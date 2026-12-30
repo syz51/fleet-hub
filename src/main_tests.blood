@@ -453,3 +453,45 @@ test "parse_config_toml loads [auth] and dual server.ingest_token_envs" {
     assert (try parse_config_toml("[server]\ningest_token_envs = [\"   \"]\n")).is_err()
     assert (try parse_config_toml("[auth]\ntokens_file = \"   \"\n")).is_err()
 }
+
+test "build_cockpit_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ck-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("cockpit.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            interval_secs = 240
+            since = "12h"
+            loop_threshold = 4
+            worktree_roots = ["/var/worktrees"]
+            check_orca = true
+        """)?
+
+        let (ck, dry) = build_cockpit_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--since", "48h",
+            "--source", "board",
+            "--worktree-root", "/tmp/extra-wt",
+            "--no-orca",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert ck.host == "node-override"
+        assert ck.interval_secs == 240
+        assert ck.since == "48h"
+        assert ck.loop_threshold == 4
+        assert ck.sources.len() == 1
+        assert ck.worktree_roots.len() == 2
+        assert ck.check_orca == false
+
+        assert (try build_cockpit_collect_config(["--unknown-flag"])).is_err()
+        assert (try build_cockpit_collect_config(["--loop-threshold", "1"])).is_err()
+    }
+}

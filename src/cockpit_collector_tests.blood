@@ -1,0 +1,668 @@
+namespace fleet_hub
+
+test "is_offlimits_cockpit_path blocks raw cockpit SQLite DBs, WAL/SHM, vaults, keys, and custom excludes" {
+    let empty_ex = Vec.new<str>()
+    // Raw cockpit SQLite DBs & sidecars must always be refused.
+    assert is_offlimits_cockpit_path("/home/alice/.t3/userdata/statev2.sqlite", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/.t3/userdata/statev2.sqlite-wal", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/.t3/userdata/statev2.sqlite-shm", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/profiles/local-default/profile-state.db", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/agent-session-domain.db", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/orchestration.db-wal", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/var/tmp/any-cache.sqlite3", empty_ex.view_of()) == true
+
+    // Vaults, keypairs, and secrets must always be refused.
+    assert is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/antigravity-accounts/vault/acct.json", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/orca-e2ee-keypair.json", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/agent-session-authority.key", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/.local/state/agent-board/secrets/token.txt", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/project/.env", empty_ex.view_of()) == true
+    assert is_offlimits_cockpit_path("/home/alice/.ssh/id_ed25519", empty_ex.view_of()) == true
+
+    // Allowed transcript and schedule artifact paths pass.
+    assert is_offlimits_cockpit_path("/home/alice/.gemini/antigravity-cli/brain/s1/.system_generated/logs/transcript.jsonl", empty_ex.view_of()) == false
+    assert is_offlimits_cockpit_path("/home/alice/.local/state/agent-schedules/runs/nightly/latest.json", empty_ex.view_of()) == false
+
+    // Custom exclude_paths block matching prefixes.
+    let custom_ex = ["/srv/private-vault", "/tmp/restricted"]
+    assert is_offlimits_cockpit_path("/srv/private-vault/run.jsonl", custom_ex) == true
+    assert is_offlimits_cockpit_path("/srv/public-logs/run.jsonl", custom_ex) == false
+}
+
+test "redact_cockpit_text strips bearer tokens, API keys, URL userinfo, PEM blocks, k=v secrets, and home paths" {
+    // Construct realistic test tokens dynamically so public-hygiene scanners never flag test source.
+    let gh_tok = "ghp"
+    gh_tok.push("_0123456789abcdefghij9876")
+    let aws_key = "AKIA"
+    aws_key.push("0123456789ABCDEF")
+    let pem_hdr = "-----BEGIN "
+    pem_hdr.push("RSA PRIVATE KEY-----")
+    let pem_end = "-----END "
+    pem_end.push("RSA PRIVATE KEY-----")
+
+    let raw_auth = "Authorization: Bearer super-secret-jwt-value failed at https://alice:hunter2@git.example.com/org/repo.git"
+    let red_auth = redact_cockpit_text(raw_auth, 300)
+    assert !red_auth.contains("super-secret-jwt-value")
+    assert !red_auth.contains("hunter2")
+    assert !red_auth.contains("alice:")
+    assert red_auth.contains("Bearer [REDACTED]")
+    assert red_auth.contains("https://[REDACTED]@git.example.com/org/repo.git")
+
+    let raw_tokens = "token=$gh_tok aws=$aws_key api_key=sk-proj-abcdefghijkl123456 password=topsecret /Users/alice/work/app"
+    let red_tokens = redact_cockpit_text(raw_tokens, 300)
+    assert !red_tokens.contains(gh_tok)
+    assert !red_tokens.contains(aws_key)
+    assert !red_tokens.contains("sk-proj-abcdefghijkl123456")
+    assert !red_tokens.contains("topsecret")
+    assert !red_tokens.contains("/Users/alice/")
+    assert red_tokens.contains("~/work/app")
+    assert red_tokens.contains("[REDACTED]")
+
+    let raw_pem = "error loading key $pem_hdr MIIEowIBAAKCAQEAtmp $pem_end in /home/bob/config"
+    let red_pem = redact_cockpit_text(raw_pem, 300)
+    assert !red_pem.contains("PRIVATE KEY")
+    assert !red_pem.contains("MIIEowIBAAKCAQEAtmp")
+    assert !red_pem.contains("/home/bob/")
+    assert red_pem.contains("[REDACTED_KEY]")
+    assert red_pem.contains("~/config")
+
+    // Bound length safely without splitting multi-byte UTF-8.
+    let long_utf8 = "warn: 日本語メッセージ repeated failure with extra context beyond limit"
+    let bounded = redact_cockpit_text(long_utf8, 28)
+    assert bounded.ends_with("...")
+    assert bounded.len() <= 31
+}
+
+test "read_cockpit_file_safe refuses off-limits SQLite files and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ck-safe-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("statev2.sqlite")?
+        std.sys.write_text(db_path, "SQLite format 3 dummy")?
+        let ok_path = tmp.join("transcript.jsonl")?
+        std.sys.write_text(ok_path, "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"ok\"}\n")?
+
+        let empty_ex = Vec.new<str>()
+        assert read_cockpit_file_safe(db_path, 4096, empty_ex.view_of()).is_none()
+        assert read_cockpit_transcript_tail_safe(db_path, 4096, empty_ex.view_of()).is_none()
+        let ok_res = read_cockpit_file_safe(ok_path, 4096, empty_ex.view_of())
+        assert ok_res is .Some(txt) && txt.contains("PLANNER_RESPONSE")
+
+        // Verify tail reader preserves the final completion line of an oversized transcript.
+        let big_path = tmp.join("big_transcript.jsonl")?
+        let big_txt = "{\"step_index\":1,\"type\":\"TOOL_ERROR\",\"status\":\"failed\",\"exit_code\":1,\"content\":\"early transient error padding 0123456789abcdefghijklmnopqrstuvwxyz\"}\n"
+        big_txt.push("{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"ok\",\"content\":\"middle filler line padding 0123456789abcdefghijklmnopqrstuvwxyz\"}\n")
+        big_txt.push("{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"response\":\"Recovered cleanly!\"}\n")
+        std.sys.write_text(big_path, big_txt)?
+        let tail_res = read_cockpit_transcript_tail_safe(big_path, 140, empty_ex.view_of())
+        assert tail_res is .Some(tail_txt) && tail_txt.contains("Recovered cleanly!")
+        let .Some(tail_s) = tail_res else {
+            assert false
+            return
+        }
+        let a_big = analyze_transcript_jsonl(tail_s, 1_767_000_000, 1800, 3)
+        assert a_big.failed == false
+    }
+}
+
+test "parse_session_search_json and analyze_transcript_jsonl detect failed, stuck, and error-loop sessions" {
+    let ss_json = """
+        {
+          "query": null,
+          "sources": ["agy-cli", "board", "orca"],
+          "count": 4,
+          "results": [
+            {
+              "session_id": "sess-healthy",
+              "source": "agy-cli",
+              "timestamp": "2026-12-30T10:00:00Z",
+              "project": "example/app",
+              "snippet": "All tests passed",
+              "transcript_path": "/tmp/sess-healthy/transcript.jsonl"
+            },
+            {
+              "session_id": "sess-failed",
+              "source": "board",
+              "timestamp": "2026-12-30T09:50:00Z",
+              "project": "example/app",
+              "snippet": "Crash during build",
+              "transcript_path": "/tmp/sess-failed/transcript.jsonl"
+            },
+            {
+              "session_id": "sess-stuck",
+              "source": "orca",
+              "timestamp": "2026-12-30T08:00:00Z",
+              "project": "example/worker",
+              "snippet": "Running command",
+              "transcript_path": "/tmp/sess-stuck/transcript.jsonl"
+            },
+            {
+              "session_id": "sess-loop",
+              "source": "agy-cli",
+              "timestamp": "2026-12-30T09:55:00Z",
+              "project": "example/app",
+              "snippet": "Hook retries",
+              "transcript_path": "/tmp/sess-loop/transcript.jsonl"
+            }
+          ]
+        }
+    """
+    let entries = parse_session_search_json(ss_json)?
+    assert entries.len() == 4
+    assert entries[0].session_id == "sess-healthy"
+    assert entries[1].source == "board"
+
+    // 2026-12-30T10:15:00Z in Unix seconds.
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:15:00Z")?.ns / 1_000_000_000
+
+    // 1. Healthy session with one transient non-zero command that recovered cleanly -> no failure, no loop.
+    let tr_healthy = """
+        {"step_index":1,"type":"USER_INPUT","status":"ok","created_at":"2026-12-30T09:58:00Z","content":"Run tests"}
+        {"step_index":2,"type":"GENERIC","status":"error","exit_code":1,"created_at":"2026-12-30T09:59:00Z","tool_name":"run_command","content":"compile error on line 12"}
+        {"step_index":3,"type":"PLANNER_RESPONSE","status":"ok","created_at":"2026-12-30T10:00:00Z","content":"Fixed the typo and all tests passed."}
+    """
+    let a_healthy = analyze_transcript_jsonl(tr_healthy, now_secs, 1800, 3)
+    assert a_healthy.failed == false
+    assert a_healthy.stuck == false
+    assert a_healthy.has_error_loop == false
+    assert a_healthy.error_event_count == 1
+
+    // 2. Failed session ending on terminal error with secret token -> failed=true and secret redacted.
+    let tr_failed = """
+        {"step_index":1,"type":"USER_INPUT","status":"ok","created_at":"2026-12-30T09:49:00Z","content":"Deploy service"}
+        {"step_index":2,"type":"TOOL_ERROR","status":"failed","exit_code":1,"created_at":"2026-12-30T09:50:00Z","error":"HTTP 401 Authorization: Bearer leak-token-xyz123"}
+    """
+    let a_failed = analyze_transcript_jsonl(tr_failed, now_secs, 1800, 3)
+    assert a_failed.failed == true
+    assert !a_failed.failure_reason.contains("leak-token-xyz123")
+    assert a_failed.failure_reason.contains("Bearer [REDACTED]")
+
+    // 3. Stuck session left waiting on a tool call > 30m ago -> stuck=true.
+    let tr_stuck = """
+        {"step_index":1,"type":"USER_INPUT","status":"ok","created_at":"2026-12-30T07:59:00Z","content":"Check host"}
+        {"step_index":2,"type":"PLANNER_RESPONSE","status":"running","created_at":"2026-12-30T08:00:00Z","tool_calls":[{"name":"run_command"}],"content":""}
+    """
+    let a_stuck = analyze_transcript_jsonl(tr_stuck, now_secs, 1800, 3)
+    assert a_stuck.failed == false
+    assert a_stuck.stuck == true
+
+    // Young in-progress session (< stuck_age_secs) is NOT falsely flagged as stuck.
+    let young_now = std.time.parse_rfc3339("2026-12-30T08:05:00Z")?.ns / 1_000_000_000
+    let a_young = analyze_transcript_jsonl(tr_stuck, young_now, 1800, 3)
+    assert a_young.stuck == false
+
+    // 4. Repeated hook error loop (4 identical guard denials with varying line numbers) -> has_error_loop=true.
+    let tr_loop = """
+        {"step_index":1,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:51:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 10"}
+        {"step_index":2,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:52:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 24"}
+        {"step_index":3,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:53:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 39"}
+        {"step_index":4,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:54:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 51"}
+        {"step_index":5,"type":"PLANNER_RESPONSE","status":"ok","created_at":"2026-12-30T09:55:00Z","content":"Stopped trying to edit main checkout."}
+    """
+    let a_loop = analyze_transcript_jsonl(tr_loop, now_secs, 1800, 3)
+    assert a_loop.failed == false
+    assert a_loop.has_error_loop == true
+    assert a_loop.loop_kind == "hook"
+    assert a_loop.loop_count == 4
+    assert !a_loop.redacted_sample.contains("/Users/alice/")
+    assert a_loop.redacted_sample.contains("~/repo")
+
+    // 5. Distinct TDD command failures with Antigravity "Created At: ... Completed At: ... Command exited with code 1. Command output:"
+    // wrapper and USER_INPUT mentioning "guard-" do NOT falsely trigger an error loop.
+    let tr_tdd = """
+        {"step_index":1,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-30T09:50:00Z","content":"Respect guard-main-checkout block rules"}
+        {"step_index":2,"type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-30T09:51:00Z","content":"Created At: 2026-12-30T19:01:00+08:00 Completed At: 2026-12-30T19:01:02+08:00 Command exited with code 1. Command output: unknown field value on toml.Value"}
+        {"step_index":3,"type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-30T09:52:00Z","content":"Created At: 2026-12-30T19:02:00+08:00 Completed At: 2026-12-30T19:02:02+08:00 Command exited with code 1. Command output: lint[needless_clone] on build_schedule_facts"}
+        {"step_index":4,"type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-30T09:53:00Z","content":"Created At: 2026-12-30T19:03:00+08:00 Completed At: 2026-12-30T19:03:02+08:00 Command exited with code 1. Command output: assert failed in redact test"}
+        {"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:54:00Z","response":"All tests now pass."}
+    """
+    let a_tdd = analyze_transcript_jsonl(tr_tdd, now_secs, 1800, 3)
+    assert a_tdd.failed == false
+    assert a_tdd.has_error_loop == false
+
+    let analyses = [
+        Option.Some(a_healthy),
+        Option.Some(a_failed),
+        Option.Some(a_stuck),
+        Option.Some(a_loop),
+    ]
+    let cfg = default_cockpit_config()
+    let facts = build_session_facts("node-a", entries.view_of(), analyses, now_secs, cfg, 1)
+    // Expect: failed alert + stuck alert + error-loop alert + summary = 4 facts.
+    assert facts.len() == 4
+}
+
+test "parse_orca_index_status_json and parse_orca_search_json handle disabled, degraded, and error-hit payloads" {
+    let disabled_json = """
+        {
+          "ok": true,
+          "result": {
+            "enabled": false,
+            "phase": "idle",
+            "filesIndexed": 0,
+            "filesFailed": 0,
+            "degradedRoots": []
+          }
+        }
+    """
+    let dis = parse_orca_index_status_json(disabled_json)?
+    assert dis.enabled == false
+    let cfg = default_cockpit_config()
+    let dis_facts = build_orca_facts("node-a", .Some(dis), [], cfg)
+    assert dis_facts.len() == 1
+    assert dis_facts[0].payload_json.contains("\"active\":false")
+
+    let degraded_json = """
+        {
+          "ok": true,
+          "result": {
+            "enabled": true,
+            "phase": "ready",
+            "filesIndexed": 120,
+            "filesDue": 0,
+            "filesFailed": 3,
+            "degradedRoots": ["/tmp/broken-root"]
+          }
+        }
+    """
+    let deg = parse_orca_index_status_json(degraded_json)?
+    assert deg.enabled == true
+    assert deg.files_failed == 3
+    assert deg.degraded_roots.len() == 1
+
+    let search_json = """
+        {
+          "ok": true,
+          "result": {
+            "kind": "hits",
+            "truncated": { "candidates": false },
+            "hits": [
+              {
+                "sessionId": "orca-sess-1",
+                "agent": "antigravity",
+                "path": "/Users/alice/dev/example",
+                "updatedAt": "2026-12-30T10:00:00Z",
+                "snippet": "Pre-tool hook blocked push with password=secretpass"
+              }
+            ]
+          }
+        }
+    """
+    let sr = parse_orca_search_json(search_json, "hook blocked")?
+    assert sr.unavailable == false
+    assert sr.hits.len() == 1
+    let deg_facts = build_orca_facts("node-a", .Some(deg), [sr], cfg)
+    assert deg_facts.len() == 2
+    assert deg_facts[0].payload_json.contains("\"active\":true")
+    assert deg_facts[1].entity_key == "cockpit/orca/orca-sess-1"
+    assert !deg_facts[1].payload_json.contains("secretpass")
+    assert !deg_facts[1].payload_json.contains("/Users/alice/")
+}
+
+test "evaluate_worktree_entry and scan_worktree_root detect stranded, dirty, and broken-gitdir worktrees" {
+    let now_secs: i64 = 1_767_000_000
+
+    // Fresh worktree -> not stranded.
+    let fresh = evaluate_worktree_entry(WorktreeInspectInfo {
+        root: "/var/worktrees",
+        name: "run-active",
+        path: "/var/worktrees/run-active",
+        branch: "task/fleet-hub-10",
+        porcelain: " M src/main.blood\n",
+        last_activity_ts: now_secs - 600,
+        ahead_count: 1,
+        gitdir_missing: false,
+    }, now_secs, 86_400)
+    assert fresh.stranded == false
+
+    // Stale dirty + unpushed worktree (> 24h) -> stranded warn.
+    let stale_dirty = evaluate_worktree_entry(WorktreeInspectInfo {
+        root: "/var/worktrees",
+        name: "run-old-dirty",
+        path: "/Users/alice/worktrees/run-old-dirty",
+        branch: "task/old-1",
+        porcelain: " M README.md\n?? scratch.txt\n",
+        last_activity_ts: now_secs - 100_000,
+        ahead_count: 2,
+        gitdir_missing: false,
+    }, now_secs, 86_400)
+    assert stale_dirty.stranded == true
+    assert stale_dirty.reason == "stale_dirty_or_unpushed"
+    assert stale_dirty.dirty_files == 2
+    assert stale_dirty.severity == "warn"
+    assert !stale_dirty.summary.contains("/Users/alice/")
+
+    // Broken .git gitdir link -> stranded even if young.
+    let broken = evaluate_worktree_entry(WorktreeInspectInfo {
+        root: "/var/worktrees",
+        name: "run-orphan",
+        path: "/var/worktrees/run-orphan",
+        last_activity_ts: now_secs - 120,
+        gitdir_missing: true,
+    }, now_secs, 86_400)
+    assert broken.stranded == true
+    assert broken.reason == "broken_gitdir"
+
+    // Two distinct stranded worktrees under a long home-dir root produce distinct, username-free entity keys.
+    let wfacts = build_worktree_facts(
+        "node-a",
+        1,
+        [
+            WorktreeInspectInfo {
+                root: "/Users/alice/.local/share/agent-board/worktrees",
+                name: "example-repo/run-aaa111",
+                path: "/Users/alice/.local/share/agent-board/worktrees/example-repo/run-aaa111",
+                branch: "task/a",
+                last_activity_ts: now_secs - 100_000,
+            },
+            WorktreeInspectInfo {
+                root: "/Users/alice/.local/share/agent-board/worktrees",
+                name: "example-repo/run-bbb222",
+                path: "/Users/alice/.local/share/agent-board/worktrees/example-repo/run-bbb222",
+                branch: "task/b",
+                last_activity_ts: now_secs - 100_000,
+            },
+        ],
+        now_secs,
+        86_400,
+    )
+    assert wfacts.len() == 3
+    assert wfacts[0].entity_key != wfacts[1].entity_key
+    assert !wfacts[0].entity_key.contains("alice")
+    assert !wfacts[1].entity_key.contains("alice")
+
+    // Live tempdir scan verifies 2-level nested worktree root + broken gitdir detection.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-wt-scan-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let repo_dir = tmp.join("example-repo")?
+        let wt_dir = std.path.join(repo_dir, "run-broken-1")
+        std.sys.Fs.make_dir_all(wt_dir)?
+        std.sys.write_text(std.path.join(wt_dir, ".git"), "gitdir: /nonexistent/path/.git/worktrees/run-broken-1\n")?
+
+        let empty_ex = Vec.new<str>()
+        let found = scan_worktree_root(tmp.path(), 50, empty_ex.view_of())
+        assert found.len() == 1
+        assert found[0].name == "example-repo/run-broken-1"
+        assert found[0].gitdir_missing == true
+    }
+}
+
+test "agent-schedule status/artifact parsing and detect_semantic_warnings catch silent exit-0 warnings and suppress zero-warning lines" {
+    let status_json = """
+        [
+          {
+            "id": "nightly-audit",
+            "title": "Nightly Audit",
+            "enabled": true,
+            "schedule": "daily 08:00",
+            "loaded": true,
+            "lastStatus": "ok",
+            "lastRunAt": "2026-12-30T08:00:00Z",
+            "consecutiveFailures": 0
+          },
+          {
+            "id": "clean-check",
+            "title": "Clean Check",
+            "enabled": true,
+            "schedule": "every 1h",
+            "loaded": true,
+            "lastStatus": "ok",
+            "lastRunAt": "2026-12-30T09:50:00Z",
+            "consecutiveFailures": 0
+          },
+          {
+            "id": "overdue-sync",
+            "title": "Overdue Sync",
+            "enabled": true,
+            "schedule": "every 1h",
+            "loaded": true,
+            "lastStatus": "ok",
+            "lastRunAt": "2026-12-30T05:00:00Z",
+            "consecutiveFailures": 0
+          },
+          {
+            "id": "broken-job",
+            "title": "Broken Job",
+            "enabled": true,
+            "schedule": "daily 07:00",
+            "loaded": true,
+            "lastStatus": "failed",
+            "lastRunAt": "2026-12-30T07:00:00Z",
+            "consecutiveFailures": 2
+          }
+        ]
+    """
+    let jobs = parse_agent_schedule_status_json(status_json)?
+    assert jobs.len() == 4
+
+    // Exit-0 job containing semantic warnings and a secret token -> warnings detected + redacted.
+    let art_warn_json = """
+        {
+          "run_id": "20261230T080000Z-abc123",
+          "job_id": "nightly-audit",
+          "status": "ok",
+          "exit_code": 0,
+          "finished_at": "2026-12-30T08:02:00Z",
+          "stdout_text": "Summary: 0 errors in local repo\\nWARNING: rate limit exceeded talking to api (Bearer secret-abc-999)\\nSkipped due to permission denied on /Users/alice/protected\\n",
+          "stderr_tail": "",
+          "git_fetch_retries": [{"attempt": 1}]
+        }
+    """
+    let art_warn = parse_schedule_run_artifact_json(art_warn_json)?
+    assert art_warn.exit_code == 0
+    assert art_warn.git_fetch_retry_count == 1
+
+    // Clean exit-0 job whose output says "0 warnings" and "no errors" -> zero false positives!
+    let art_clean_json = """
+        {
+          "run_id": "20261230T095000Z-def456",
+          "job_id": "clean-check",
+          "status": "ok",
+          "exit_code": 0,
+          "finished_at": "2026-12-30T09:50:30Z",
+          "stdout_text": "All checks passed with 0 warnings and no errors found.\\nWarnings: 0\\n",
+          "stderr_tail": ""
+        }
+    """
+    let art_clean = parse_schedule_run_artifact_json(art_clean_json)?
+    let clean_warns = detect_semantic_warnings(art_clean.stdout_text, art_clean.stderr_tail, 0, "", "", [])
+    assert clean_warns.is_empty()
+
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:00:00Z")?.ns / 1_000_000_000
+    let arts = [
+        Option.Some(art_warn),
+        Option.Some(art_clean),
+        Option.None,
+        Option.None,
+    ]
+    let sched_facts = build_schedule_facts("node-a", jobs.view_of(), arts, now_secs, true)
+    // 4 schedule_run facts + 1 summary fact
+    assert sched_facts.len() == 5
+
+    // Verify end-to-end anomaly engine integration for ALL 4 signal classes!
+    let entities = Vec.new<EntityRecord>()
+    for i in 0..sched_facts.len() {
+        let f = sched_facts[i]
+        entities.push(EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+
+    let findings = evaluate_anomalies([], entities.view_of(), now_secs, default_thresholds())
+    let saw_silent_warn = false
+    let saw_failed = false
+    let saw_overdue = false
+    let saw_clean = false
+    for i in 0..findings.len() {
+        let fl = findings[i]
+        if fl.dedup_key == "schedule_warning:node-a:nightly-audit" {
+            saw_silent_warn = true
+            assert fl.severity == "warn"
+            assert !fl.summary.contains("secret-abc-999")
+            assert !fl.summary.contains("/Users/alice/")
+            assert fl.summary.contains("Bearer [REDACTED]")
+        } else if fl.dedup_key == "schedule_failed:node-a:broken-job" {
+            saw_failed = true
+            assert fl.severity == "critical"
+        } else if fl.dedup_key == "schedule_overdue:node-a:overdue-sync" {
+            saw_overdue = true
+            assert fl.severity == "warn"
+        } else if fl.dedup_key.contains("clean-check") {
+            saw_clean = true
+        }
+    }
+    assert saw_silent_warn == true
+    assert saw_failed == true
+    assert saw_overdue == true
+    assert saw_clean == false
+}
+
+test "end-to-end evaluate_anomalies turns cockpit session, loop, worktree, and schedule facts into anomalies" {
+    let now_secs: i64 = 1_767_000_000
+    let cfg = default_cockpit_config()
+
+    let sess_entries = [
+        SessionSearchEntry {
+            session_id: "s-fail",
+            source: "board",
+            status: "failed",
+            error: "fatal error with token=ghp_dummy_not_real",
+            exit_code: 1,
+        },
+        SessionSearchEntry {
+            session_id: "s-loop",
+            source: "agy-cli",
+        },
+    ]
+    let loop_analysis = TranscriptAnalysis {
+        event_count: 5,
+        error_event_count: 3,
+        has_error_loop: true,
+        loop_kind: "tool",
+        loop_signature: "tool:run_command:permission denied",
+        loop_count: 3,
+        redacted_sample: "permission denied",
+    }
+    let sfacts = build_session_facts(
+        "node-a",
+        sess_entries,
+        [Option.None, Option.Some(loop_analysis)],
+        now_secs,
+        cfg,
+        0,
+    )
+    let wfacts = build_worktree_facts(
+        "node-a",
+        1,
+        [WorktreeInspectInfo {
+            root: "/var/worktrees",
+            name: "run-stranded",
+            path: "/var/worktrees/run-stranded",
+            branch: "task/old",
+            porcelain: " M file.txt\n",
+            last_activity_ts: now_secs - 200_000,
+            ahead_count: 1,
+        }],
+        now_secs,
+        86_400,
+    )
+
+    let entities = Vec.new<EntityRecord>()
+    for i in 0..sfacts.len() {
+        let f = sfacts[i]
+        entities.push(EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+    for i in 0..wfacts.len() {
+        let f = wfacts[i]
+        entities.push(EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+
+    let findings = evaluate_anomalies([], entities.view_of(), now_secs, default_thresholds())
+    assert findings.len() == 3
+    let has_sess = false
+    let has_loop = false
+    let has_wt = false
+    for i in 0..findings.len() {
+        let dk = findings[i].dedup_key
+        if dk == "external_alert:node-a:cockpit/session/board/s-fail" { has_sess = true }
+        if dk == "external_alert:node-a:cockpit/error-loop/agy-cli/s-loop" { has_loop = true }
+        if dk.starts_with("external_alert:node-a:cockpit/worktree/") { has_wt = true }
+    }
+    assert has_sess && has_loop && has_wt
+}
+
+test "parse_cockpit_collector_toml and since_spec_to_rfc3339 parse valid inputs and reject invalid bounds" {
+    let raw = """
+        [collector]
+        host = "node-a"
+        interval_secs = 180
+        since = "12h"
+        session_limit = 25
+        sources = ["agy-cli", "board"]
+        stuck_age_secs = 900
+        loop_threshold = 4
+        worktree_roots = ["/var/lib/worktrees"]
+        worktree_stale_secs = 43200
+        orca_queries = ["hook blocked", "timed out"]
+        exclude_paths = ["/srv/secrets"]
+        check_orca = false
+    """
+    let cfg = parse_cockpit_collector_toml(raw)?
+    assert cfg.host == "node-a"
+    assert cfg.interval_secs == 180
+    assert cfg.since == "12h"
+    assert cfg.session_limit == 25
+    assert cfg.sources.len() == 2
+    assert cfg.stuck_age_secs == 900
+    assert cfg.loop_threshold == 4
+    assert cfg.worktree_roots.len() == 1
+    assert cfg.worktree_stale_secs == 43_200
+    assert cfg.orca_queries.len() == 2
+    assert cfg.exclude_paths.len() == 1
+    assert cfg.check_orca == false
+
+    assert (try parse_cockpit_collector_toml("[collector]\nloop_threshold = 1\n")).is_err()
+    assert (try parse_cockpit_collector_toml("[collector]\ninterval_secs = 5\n")).is_err()
+
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:00:00Z")?.ns / 1_000_000_000
+    let iso = since_spec_to_rfc3339("24h", now_secs)
+    assert iso.starts_with("2026-12-29T10:00:00")
+    assert since_spec_to_rfc3339("2026-12-28T00:00:00Z", now_secs) == "2026-12-28T00:00:00Z"
+}
