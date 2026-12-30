@@ -979,8 +979,481 @@ priv fn ck_is_pending_status(low_st: str) -> bool {
     }
 }
 
+priv fn ck_is_acp_metadata_update(su_low: str) -> bool {
+    match su_low {
+        "usage_update" | "available_commands_update" | "session_info_update" | "current_mode_update" | "config_option_update" => true,
+        _ => false,
+    }
+}
+
+priv fn ck_cur_as_str(c: std.json.Cursor) -> Option<str> {
+    if (try c.as_str()) is .Ok(s) {
+        .Some(s)
+    } else {
+        .None
+    }
+}
+
+priv fn ck_cur_error_text(cur: std.json.Cursor, key: str) -> str {
+    let err_opt = cur.opt_field(key) catch {
+        std.json.Bad { .. } => return "",
+    }
+    let .Some(err_cur) = err_opt else {
+        return ""
+    }
+    let ek = err_cur.kind() catch {
+        std.json.Bad { .. } => return "",
+    }
+    if ek == std.json.Kind.Null {
+        return ""
+    }
+    if ek == std.json.Kind.Str {
+        return ck_cur_as_str(err_cur) ?? ""
+    }
+    if ek != std.json.Kind.Object {
+        return ""
+    }
+    let msg = ck_cur_opt_str(err_cur, "message")
+    let code = ck_cur_i64(err_cur, "code", 0)
+    let data_s = ""
+    let data_opt = err_cur.opt_field("data") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if data_opt is .Some(data_cur) {
+        let dk = data_cur.kind() catch {
+            std.json.Bad { .. } => std.json.Kind.Null,
+        }
+        if dk == std.json.Kind.Str {
+            data_s = ck_cur_as_str(data_cur) ?? ""
+        } else if dk == std.json.Kind.Object {
+            data_s = ck_cur_opt_str(data_cur, "message")
+            if data_s.is_empty() {
+                data_s = ck_cur_opt_str(data_cur, "details")
+            }
+            if data_s.is_empty() {
+                data_s = ck_cur_opt_str(data_cur, "error")
+            }
+        }
+    }
+    if !msg.is_empty() && !data_s.is_empty() && !msg.contains(data_s) {
+        "$msg ($data_s)"
+    } else if !msg.is_empty() {
+        msg
+    } else if !data_s.is_empty() {
+        data_s
+    } else if code != 0 {
+        "jsonrpc error code=$code"
+    } else {
+        "jsonrpc error"
+    }
+}
+
+priv fn ck_extract_acp_content_text(cur: std.json.Cursor) -> str {
+    let c_opt = cur.opt_field("content") catch {
+        std.json.Bad { .. } => return "",
+    }
+    let .Some(c_cur) = c_opt else {
+        return ""
+    }
+    let ck = c_cur.kind() catch {
+        std.json.Bad { .. } => return "",
+    }
+    if ck == std.json.Kind.Str {
+        return ck_cur_as_str(c_cur) ?? ""
+    }
+    if ck == std.json.Kind.Object {
+        let t = ck_cur_opt_str(c_cur, "text")
+        if !t.is_empty() {
+            return t
+        }
+        return ck_cur_opt_str(c_cur, "message")
+    }
+    if ck == std.json.Kind.Array {
+        let arr = c_cur
+        for _ in 0..8 {
+            let elem_opt = arr.next_elem() catch {
+                std.json.Bad { .. } => break,
+            }
+            let .Some(elem) = elem_opt else {
+                break
+            }
+            let ek = elem.kind() catch {
+                std.json.Bad { .. } => continue,
+            }
+            if ek == std.json.Kind.Str {
+                let s = ck_cur_as_str(elem) ?? ""
+                if !s.trim().is_empty() {
+                    return s
+                }
+            } else if ek == std.json.Kind.Object {
+                let t = ck_cur_opt_str(elem, "text")
+                if !t.trim().is_empty() {
+                    return t
+                }
+                let inner_opt = elem.opt_field("content") catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if inner_opt is .Some(inner) {
+                    let ik = inner.kind() catch {
+                        std.json.Bad { .. } => std.json.Kind.Null,
+                    }
+                    if ik == std.json.Kind.Object {
+                        let it = ck_cur_opt_str(inner, "text")
+                        if !it.trim().is_empty() {
+                            return it
+                        }
+                    } else if ik == std.json.Kind.Str {
+                        let is_txt = ck_cur_as_str(inner) ?? ""
+                        if !is_txt.trim().is_empty() {
+                            return is_txt
+                        }
+                    }
+                }
+                let m = ck_cur_opt_str(elem, "message")
+                if !m.trim().is_empty() {
+                    return m
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv struct TranscriptEventFields {
+    ev_type: str = "",
+    status: str = "",
+    exit_code: i64 = 0,
+    is_err_flag: bool = false,
+    hook_name: str = "",
+    tool_name: str = "",
+    err_msg: str = "",
+    msg_text: str = "",
+    content_text: str = "",
+    ts_raw: str = "",
+    has_tool_calls: bool = false,
+    is_non_tool_turn: bool = false,
+    is_completion: bool = false,
+    is_pending: bool = false,
+    is_metadata: bool = false,
+}
+
+priv fn ck_extract_acp_frame(cur: std.json.Cursor, payload: std.json.Cursor) -> TranscriptEventFields {
+    let ts_raw = ck_cur_opt_str(cur, "at")
+    if ts_raw.is_empty() {
+        ts_raw = ck_cur_opt_str(cur, "created_at")
+    }
+    if ts_raw.is_empty() {
+        ts_raw = ck_cur_opt_str(cur, "timestamp")
+    }
+
+    let method = ck_cur_opt_str(payload, "method")
+    let method_low = std.text.ascii_lower_str(method)
+
+    // 1. JSON-RPC error response (`payload.error`).
+    let err_opt = payload.opt_field("error") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if err_opt is .Some(err_cur) {
+        let ek = err_cur.kind() catch {
+            std.json.Bad { .. } => std.json.Kind.Null,
+        }
+        if ek != std.json.Kind.Null {
+            let err_msg = ck_cur_error_text(payload, "error")
+            let hook_name = ""
+            let tool_name = ""
+            let exit_code: i64 = 0
+            if ek == std.json.Kind.Object {
+                hook_name = ck_cur_opt_str(err_cur, "hook")
+                tool_name = ck_extract_first_tool_name(err_cur)
+                exit_code = ck_cur_i64(err_cur, "exit_code", 0)
+            }
+            return TranscriptEventFields {
+                ev_type: if !method.is_empty() { method } else { "acp_error" },
+                status: "error",
+                exit_code,
+                is_err_flag: true,
+                hook_name,
+                tool_name,
+                err_msg,
+                ts_raw,
+            }
+        }
+    }
+
+    // 2. JSON-RPC request/notification (`payload.params`, including `session/update`).
+    let params_opt = payload.opt_field("params") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if params_opt is .Some(params_cur) {
+        let pk = params_cur.kind() catch {
+            std.json.Bad { .. } => std.json.Kind.Null,
+        }
+        if pk == std.json.Kind.Object {
+            let upd_opt = params_cur.opt_field("update") catch {
+                std.json.Bad { .. } => .None,
+            }
+            if upd_opt is .Some(upd) {
+                let uk = upd.kind() catch {
+                    std.json.Bad { .. } => std.json.Kind.Null,
+                }
+                if uk == std.json.Kind.Object {
+                    let su = ck_cur_opt_str(upd, "sessionUpdate")
+                    if su.is_empty() {
+                        su = ck_cur_opt_str(upd, "type")
+                    }
+                    if su.is_empty() {
+                        su = method.clone()
+                    }
+                    let su_low = std.text.ascii_lower_str(su)
+                    if ck_is_acp_metadata_update(su_low) {
+                        return TranscriptEventFields {
+                            ev_type: su,
+                            ts_raw,
+                            is_metadata: true,
+                        }
+                    }
+
+                    let st = ck_cur_opt_str(upd, "status")
+                    let tool_name = ck_extract_first_tool_name(upd)
+                    if tool_name.is_empty() {
+                        tool_name = ck_cur_opt_str(upd, "name")
+                    }
+                    let hook_name = ck_cur_opt_str(upd, "hook")
+                    let exit_code = ck_cur_i64(upd, "exit_code", 0)
+                    if exit_code == 0 {
+                        exit_code = ck_cur_i64(upd, "exitCode", 0)
+                    }
+                    let is_err_flag = ck_cur_bool(upd, "is_error", false) || ck_cur_bool(upd, "isError", false)
+                    let err_msg = ck_cur_error_text(upd, "error")
+                    let msg_text = ck_cur_opt_str(upd, "message")
+                    let content_text = ck_extract_acp_content_text(upd)
+
+                    let ro_opt = upd.opt_field("rawOutput") catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    let ro_opt2 = if ro_opt.is_some() {
+                        ro_opt
+                    } else {
+                        upd.opt_field("raw_output") catch {
+                            std.json.Bad { .. } => .None,
+                        }
+                    }
+                    if ro_opt2 is .Some(ro_cur) {
+                        let rok = ro_cur.kind() catch {
+                            std.json.Bad { .. } => std.json.Kind.Null,
+                        }
+                        if rok == std.json.Kind.Str {
+                            let ro_s = ck_cur_as_str(ro_cur) ?? ""
+                            if msg_text.is_empty() && !ro_s.is_empty() {
+                                msg_text = ro_s
+                            }
+                        } else if rok == std.json.Kind.Object {
+                            if exit_code == 0 {
+                                exit_code = ck_cur_i64(ro_cur, "exit_code", 0)
+                                if exit_code == 0 {
+                                    exit_code = ck_cur_i64(ro_cur, "exitCode", 0)
+                                }
+                            }
+                            if !is_err_flag {
+                                is_err_flag = ck_cur_bool(ro_cur, "is_error", false) || ck_cur_bool(ro_cur, "isError", false)
+                            }
+                            if err_msg.is_empty() {
+                                err_msg = ck_cur_error_text(ro_cur, "error")
+                            }
+                            if msg_text.is_empty() {
+                                let ro_msg = ck_cur_opt_str(ro_cur, "stderr")
+                                if ro_msg.is_empty() {
+                                    ro_msg = ck_cur_opt_str(ro_cur, "message")
+                                }
+                                if ro_msg.is_empty() {
+                                    ro_msg = ck_cur_opt_str(ro_cur, "output")
+                                }
+                                msg_text = ro_msg
+                            }
+                        }
+                    }
+                    if !err_msg.is_empty() {
+                        is_err_flag = true
+                    }
+
+                    let is_non_tool = su_low == "agent_message_chunk" ||
+                        su_low == "agent_thought_chunk" ||
+                        su_low == "user_message_chunk"
+                    let is_comp = su_low == "agent_message_chunk" && !content_text.trim().is_empty()
+                    return TranscriptEventFields {
+                        ev_type: su,
+                        status: st,
+                        exit_code,
+                        is_err_flag,
+                        hook_name,
+                        tool_name,
+                        err_msg,
+                        msg_text,
+                        content_text,
+                        ts_raw,
+                        is_non_tool_turn: is_non_tool,
+                        is_completion: is_comp,
+                    }
+                }
+            }
+
+            if method_low == "session/prompt" {
+                return TranscriptEventFields {
+                    ev_type: method,
+                    ts_raw,
+                    is_non_tool_turn: true,
+                    is_pending: true,
+                }
+            }
+            if method_low == "initialize" ||
+                method_low == "session/new" ||
+                method_low == "session/set_mode" ||
+                method_low == "session/set_config_option" {
+                return TranscriptEventFields {
+                    ev_type: method,
+                    ts_raw,
+                    is_non_tool_turn: true,
+                    is_metadata: true,
+                }
+            }
+
+            let st = ck_cur_opt_str(params_cur, "status")
+            let exit_code = ck_cur_i64(params_cur, "exit_code", 0)
+            if exit_code == 0 {
+                exit_code = ck_cur_i64(params_cur, "exitCode", 0)
+            }
+            let err_msg = ck_cur_error_text(params_cur, "error")
+            let is_err_flag = ck_cur_bool(params_cur, "is_error", false) ||
+                ck_cur_bool(params_cur, "isError", false) ||
+                !err_msg.is_empty()
+            let hook_name = ck_cur_opt_str(params_cur, "hook")
+            let tool_name = ck_extract_first_tool_name(params_cur)
+            if tool_name.is_empty() {
+                tool_name = ck_cur_opt_str(params_cur, "name")
+            }
+            let msg_text = ck_cur_opt_str(params_cur, "message")
+            let content_text = ck_extract_acp_content_text(params_cur)
+            let is_pending = method_low == "session/request_permission"
+            return TranscriptEventFields {
+                ev_type: if !method.is_empty() { method } else { "acp_params" },
+                status: st,
+                exit_code,
+                is_err_flag,
+                hook_name,
+                tool_name,
+                err_msg,
+                msg_text,
+                content_text,
+                ts_raw,
+                is_pending,
+            }
+        }
+    }
+
+    // 3. JSON-RPC result response (`payload.result`, e.g. `stopReason: "end_turn"`).
+    let res_opt = payload.opt_field("result") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if res_opt is .Some(res_cur) {
+        let rk = res_cur.kind() catch {
+            std.json.Bad { .. } => std.json.Kind.Null,
+        }
+        if rk == std.json.Kind.Object {
+            let stop_reason = ck_cur_opt_str(res_cur, "stopReason")
+            if stop_reason.is_empty() {
+                stop_reason = ck_cur_opt_str(res_cur, "stop_reason")
+            }
+            let stop_low = std.text.ascii_lower_str(stop_reason)
+            let res_err = ck_cur_error_text(res_cur, "error")
+            let res_is_err = ck_cur_bool(res_cur, "is_error", false) ||
+                ck_cur_bool(res_cur, "isError", false) ||
+                !res_err.is_empty()
+            let res_st = ck_cur_opt_str(res_cur, "status")
+            if res_is_err {
+                return TranscriptEventFields {
+                    ev_type: "acp_result",
+                    status: if !res_st.is_empty() { res_st } else { "error" },
+                    is_err_flag: true,
+                    err_msg: res_err,
+                    ts_raw,
+                }
+            }
+            if !stop_reason.is_empty() {
+                let stop_is_fail = ck_is_terminal_failure_status(stop_low) || stop_low == "refusal"
+                let stop_is_comp = stop_low == "end_turn" ||
+                    stop_low == "completed" ||
+                    stop_low == "ok" ||
+                    stop_low == "stop" ||
+                    stop_low == "max_tokens"
+                return TranscriptEventFields {
+                    ev_type: "acp_result",
+                    status: stop_reason,
+                    is_err_flag: stop_is_fail,
+                    ts_raw,
+                    is_completion: stop_is_comp,
+                }
+            }
+            return TranscriptEventFields {
+                ev_type: "acp_result",
+                status: res_st,
+                ts_raw,
+                is_metadata: true,
+            }
+        }
+    }
+
+    TranscriptEventFields {
+        ev_type: if !method.is_empty() { method } else { "acp_frame" },
+        ts_raw,
+    }
+}
+
+priv fn ck_extract_flat_transcript_event(cur: std.json.Cursor) -> TranscriptEventFields {
+    let ev_type = ck_cur_opt_str(cur, "type")
+    if ev_type.is_empty() {
+        ev_type = ck_cur_opt_str(cur, "event")
+    }
+    if ev_type.is_empty() {
+        ev_type = ck_cur_opt_str(cur, "kind")
+    }
+    let ev_type_low = std.text.ascii_lower_str(ev_type)
+
+    let st = ck_cur_opt_str(cur, "status")
+    let exit_code = ck_cur_i64(cur, "exit_code", 0)
+    let is_err_flag = ck_cur_bool(cur, "is_error", false)
+    let hook_name = ck_cur_opt_str(cur, "hook")
+    let tool_name = ck_extract_first_tool_name(cur)
+
+    let err_msg = ck_cur_opt_str(cur, "error")
+    let msg_text = ck_cur_opt_str(cur, "message")
+    let content_text = ck_cur_opt_str(cur, "content")
+    if content_text.is_empty() {
+        content_text = ck_cur_opt_str(cur, "response")
+    }
+    let ts_raw = ck_cur_opt_str(cur, "created_at")
+    if ts_raw.is_empty() {
+        ts_raw = ck_cur_opt_str(cur, "timestamp")
+    }
+    let is_non_tool_turn = ev_type_low == "user_input" || ev_type_low == "system_message" || ev_type_low == "planner_response"
+    TranscriptEventFields {
+        ev_type,
+        status: st,
+        exit_code,
+        is_err_flag,
+        hook_name,
+        tool_name,
+        err_msg,
+        msg_text,
+        content_text,
+        ts_raw,
+        has_tool_calls: !tool_name.is_empty(),
+        is_non_tool_turn,
+    }
+}
+
 /// Analyze a bounded session JSONL transcript for failed sessions, stuck in-progress
-/// sessions, and repeated tool/hook error loops.
+/// sessions, and repeated tool/hook error loops. Supports both flat `agy-cli` JSONL
+/// events and board ACP JSON-RPC frames (`{at, dir, payload: {error, method, params, result}}`).
 pub fn analyze_transcript_jsonl(
     jsonl_text: str,
     now_secs: i64,
@@ -1023,53 +1496,69 @@ pub fn analyze_transcript_jsonl(
         }
         event_count += 1
 
-        let ev_type = ck_cur_opt_str(cur, "type")
-        if ev_type.is_empty() {
-            ev_type = ck_cur_opt_str(cur, "event")
+        let acp_payload_opt = cur.opt_field("payload") catch {
+            std.json.Bad { .. } => .None,
         }
-        if ev_type.is_empty() {
-            ev_type = ck_cur_opt_str(cur, "kind")
+        let is_acp = false
+        if acp_payload_opt is .Some(p_cur) {
+            let pk = p_cur.kind() catch {
+                std.json.Bad { .. } => std.json.Kind.Null,
+            }
+            if pk == std.json.Kind.Object {
+                let top_type = ck_cur_opt_str(cur, "type")
+                let has_env = !ck_cur_opt_str(cur, "at").is_empty() || !ck_cur_opt_str(cur, "dir").is_empty()
+                if top_type.is_empty() || has_env {
+                    is_acp = true
+                }
+            }
         }
-        let ev_type_low = std.text.ascii_lower_str(ev_type)
 
-        let st = ck_cur_opt_str(cur, "status")
+        let ev = if is_acp {
+            if acp_payload_opt is .Some(p_cur) {
+                ck_extract_acp_frame(cur, p_cur)
+            } else {
+                ck_extract_flat_transcript_event(cur)
+            }
+        } else {
+            ck_extract_flat_transcript_event(cur)
+        }
+
+        let ev_ts = ck_parse_rfc3339_secs(ev.ts_raw)
+        if ev_ts > 0 {
+            last_event_ts = ev_ts
+        }
+        if ev.is_metadata {
+            if last_event_type.is_empty() {
+                last_event_type = ev.ev_type.clone()
+            }
+            continue
+        }
+
+        let ev_type = ev.ev_type
+        let ev_type_low = std.text.ascii_lower_str(ev_type)
+        let st = ev.status
         let st_low = std.text.ascii_lower_str(st)
-        let exit_code = ck_cur_i64(cur, "exit_code", 0)
-        let is_err_flag = ck_cur_bool(cur, "is_error", false)
-        let hook_name = ck_cur_opt_str(cur, "hook")
-        let tool_name = ck_extract_first_tool_name(cur)
+        let exit_code = ev.exit_code
+        let is_err_flag = ev.is_err_flag
+        let hook_name = ev.hook_name
+        let tool_name = ev.tool_name
         if !tool_name.is_empty() {
             last_tool_name = tool_name.clone()
         }
 
-        let err_msg = ck_cur_opt_str(cur, "error")
-        let msg_text = ck_cur_opt_str(cur, "message")
-        let content_text = ck_cur_opt_str(cur, "content")
-        if content_text.is_empty() {
-            content_text = ck_cur_opt_str(cur, "response")
-        }
-        let best_text = if !err_msg.is_empty() {
-            err_msg.clone()
-        } else if !msg_text.is_empty() {
-            msg_text.clone()
+        let best_text = if !ev.err_msg.is_empty() {
+            ev.err_msg.clone()
+        } else if !ev.msg_text.is_empty() {
+            ev.msg_text.clone()
         } else {
-            content_text.clone()
+            ev.content_text.clone()
         }
         let low_text = std.text.ascii_lower_str(best_text)
 
-        let ts_raw = ck_cur_opt_str(cur, "created_at")
-        if ts_raw.is_empty() {
-            ts_raw = ck_cur_opt_str(cur, "timestamp")
-        }
-        let ev_ts = ck_parse_rfc3339_secs(ts_raw)
-        if ev_ts > 0 {
-            last_event_ts = ev_ts
-        }
         last_event_type = ev_type.clone()
         last_status = st.clone()
 
-        let is_non_tool_turn = ev_type_low == "user_input" || ev_type_low == "system_message" || ev_type_low == "planner_response"
-        let is_hook_err = !is_non_tool_turn && ck_is_hook_error_text(low_text, hook_name, ev_type_low)
+        let is_hook_err = !ev.is_non_tool_turn && ck_is_hook_error_text(low_text, hook_name, ev_type_low)
         let is_step_error = is_err_flag ||
             exit_code != 0 ||
             ck_is_terminal_failure_status(st_low) ||
@@ -1134,7 +1623,8 @@ pub fn analyze_transcript_jsonl(
             prev_sig = ""
             cur_streak = 0
             // A normal planner/assistant completion clears prior transient step errors.
-            if ev_type_low == "planner_response" ||
+            if ev.is_completion ||
+                ev_type_low == "planner_response" ||
                 ev_type_low == "assistant" ||
                 ev_type_low == "completed" ||
                 ev_type_low == "run_succeeded" ||
@@ -1143,15 +1633,14 @@ pub fn analyze_transcript_jsonl(
                 st_low == "ok" ||
                 st_low == "success" {
                 // If planner_response emitted tool_calls with no subsequent tool result, mark pending.
-                let has_calls = !ck_extract_first_tool_name(cur).is_empty()
-                if ev_type_low == "planner_response" && has_calls && content_text.trim().is_empty() {
+                if ev_type_low == "planner_response" && ev.has_tool_calls && ev.content_text.trim().is_empty() {
                     last_was_pending = true
                     last_was_error = false
                 } else {
                     last_was_error = false
                     last_was_pending = false
                 }
-            } else if ck_is_pending_status(st_low) || ev_type_low == "user_input" {
+            } else if ev.is_pending || ck_is_pending_status(st_low) || ev_type_low == "user_input" {
                 last_was_pending = true
                 last_was_error = false
             }
@@ -1549,6 +2038,10 @@ pub fn build_orca_facts(
 ) -> Vec<FactInput> {
     let facts = Vec.new<FactInput>()
     if status_opt is .Some(st) {
+        let redacted_roots = Vec.with_capacity<str>(st.degraded_roots.len())
+        for i in 0..st.degraded_roots.len() {
+            redacted_roots.push(redact_cockpit_text(st.degraded_roots[i], 140))
+        }
         if !st.enabled {
             facts.push(FactInput {
                 entity_key: "cockpit/orca-index",
@@ -1563,7 +2056,7 @@ pub fn build_orca_facts(
                     phase: st.phase.clone(),
                     files_indexed: st.files_indexed,
                     files_failed: st.files_failed,
-                    degraded_roots: st.degraded_roots.clone(),
+                    degraded_roots: redacted_roots,
                 }),
                 host: host.clone(),
             })
@@ -1571,14 +2064,14 @@ pub fn build_orca_facts(
         }
 
         let phase_low = std.text.ascii_lower_str(st.phase)
-        let degraded = !st.ok || st.files_failed > 0 || !st.degraded_roots.is_empty() || phase_low == "error" || phase_low == "failed"
+        let degraded = !st.ok || st.files_failed > 0 || !redacted_roots.is_empty() || phase_low == "error" || phase_low == "failed"
         let title = if degraded {
             "Orca search index degraded on $host (${st.files_failed} failed)"
         } else {
             "Orca search index healthy on $host"
         }
         let summary = if degraded {
-            "Orca search index phase=${st.phase}, indexed=${st.files_indexed}, failed=${st.files_failed}, degraded_roots=${st.degraded_roots.len()}"
+            "Orca search index phase=${st.phase}, indexed=${st.files_indexed}, failed=${st.files_failed}, degraded_roots=${redacted_roots.len()}"
         } else {
             "Orca search index healthy (phase=${st.phase}, indexed=${st.files_indexed})"
         }
@@ -1595,7 +2088,7 @@ pub fn build_orca_facts(
                 phase: st.phase.clone(),
                 files_indexed: st.files_indexed,
                 files_failed: st.files_failed,
-                degraded_roots: st.degraded_roots.clone(),
+                degraded_roots: redacted_roots,
             }),
             host: host.clone(),
         })
@@ -2889,6 +3382,9 @@ pub fn scan_worktree_root(
             continue
         }
         let p1 = std.path.join(root, d1.name)
+        if is_offlimits_cockpit_path(p1, extra_excludes) {
+            continue
+        }
         let git1 = std.path.join(p1, ".git")
         let has_git1 = std.sys.Fs.exists(git1) catch { std.sys.IoError { .. } => false }
         if has_git1 {
@@ -2907,6 +3403,9 @@ pub fn scan_worktree_root(
                 continue
             }
             let p2 = std.path.join(p1, d2.name)
+            if is_offlimits_cockpit_path(p2, extra_excludes) {
+                continue
+            }
             let git2 = std.path.join(p2, ".git")
             let has_git2 = std.sys.Fs.exists(git2) catch { std.sys.IoError { .. } => false }
             if has_git2 {
