@@ -915,3 +915,78 @@ test "build_drift_collect_config loads TOML and merges CLI overrides" {
         assert (try build_drift_collect_config(["--interval", "5"])).is_err()
     }
 }
+
+test "parse_config_toml loads [security_audit] section and build_security_audit_collect_config merges TOML + CLI" {
+    let raw = """
+        [security_audit]
+        min_severity = "info"
+        kev_always_critical = true
+        malware_always_critical = true
+        ignore_advisories = ["CVE-2024-0001", "RUSTSEC-2024-0002"]
+    """
+    let hub_cfg = parse_config_toml(raw)?
+    assert hub_cfg.thresholds.security_audit_min_severity == "info"
+    assert hub_cfg.thresholds.security_audit_kev_always_critical == true
+    assert hub_cfg.thresholds.security_audit_malware_always_critical == true
+    assert hub_cfg.thresholds.security_audit_ignore_advisories.len() == 2
+    assert (try parse_config_toml("[security_audit]\nmin_severity = \"bogus\"\n")).is_err()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sa-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("security-audit.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            interval_secs = 1800
+
+            [audit]
+            default_exposure = "internal"
+            min_severity = "low"
+            ignore_advisories = ["CVE-2024-0001"]
+
+            [[repos]]
+            name = "api"
+            path = "/srv/repos/api"
+            exposure = "public"
+
+            [host_packages]
+            probe_dpkg = false
+            os_distro = "ubuntu"
+            os_codename = "noble"
+
+            [feeds]
+            kev_file = "/var/cache/feeds/kev.json"
+            usn_file = "/var/cache/feeds/usn.json"
+        """)?
+
+        let (cfg, dry) = build_security_audit_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--repo", "web=/srv/repos/web:public",
+            "--ignore-advisory", "GHSA-aaaa-bbbb-cccc",
+            "--arch-file", "/var/cache/feeds/arch.json",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.host == "node-override"
+        assert cfg.interval_secs == 1800
+        assert cfg.repos.len() == 2
+        assert cfg.repos[0].name == "api"
+        assert cfg.repos[0].exposure == "public"
+        assert cfg.repos[1].name == "web"
+        assert cfg.repos[1].path == "/srv/repos/web"
+        assert cfg.repos[1].exposure == "public"
+        assert cfg.ignore_advisories.len() == 2
+        assert cfg.kev_file == "/var/cache/feeds/kev.json"
+        assert cfg.arch_file == "/var/cache/feeds/arch.json"
+
+        assert (try build_security_audit_collect_config(["--unknown-flag"])).is_err()
+        assert (try build_security_audit_collect_config(["--default-exposure", "bogus"])).is_err()
+        assert (try build_security_audit_collect_config(["--min-severity", "bogus"])).is_err()
+    }
+}
