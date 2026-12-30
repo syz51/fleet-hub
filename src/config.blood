@@ -123,6 +123,14 @@ priv fn validate_skew_compare(section: str, key: str, raw: str) -> str fails { C
     low
 }
 
+priv fn validate_meta_process_mode(section: str, key: str, raw: str) -> str fails { ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim()).replace("-", "_")
+    if low != "warn_only" && low != "enforce_autopilot" && low != "off" {
+        fail ConfigError { message: "config field '${section}.$key' must be one of warn_only, enforce_autopilot, off (got '$raw')" }
+    }
+    low
+}
+
 priv fn upsert_skew_tool_pin(mut policies: Vec<ToolSkewPolicy>, tool: str, pin: str) {
     for i in 0..policies.len() {
         if policies[i].tool == tool {
@@ -256,6 +264,11 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let probe_auth_critical_days: i64 = 1
     let probe_secret_template_max_age_secs: i64 = 86_400
     let probe_secret_template_critical_age_secs: i64 = 172_800
+    let meta_process_mode = "warn_only"
+    let meta_process_warn_only_severity = "info"
+    let meta_process_enforce_severity = "warn"
+    let meta_process_exclude_boards = Vec.new<str>()
+    let meta_process_exclude_repos = Vec.new<str>()
     let flapping = FlappingConfig {}
     let maintenance_windows = Vec.new<MaintenanceWindowConfig>()
     let notifications = NotificationsConfig {}
@@ -809,6 +822,24 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "probe.secret_template_critical_age_secs ($probe_secret_template_critical_age_secs) must not be less than probe.secret_template_max_age_secs ($probe_secret_template_max_age_secs)" }
     }
 
+    if opt_table_field(doc, "root", "meta_process")? is .Some(mp) {
+        if opt_str_field(mp, "meta_process", "mode")? is .Some(v) {
+            meta_process_mode = validate_meta_process_mode("meta_process", "mode", v)?
+        }
+        if opt_str_field(mp, "meta_process", "warn_only_severity")? is .Some(v) {
+            meta_process_warn_only_severity = validate_severity("meta_process", "warn_only_severity", v)?
+        }
+        if opt_str_field(mp, "meta_process", "enforce_severity")? is .Some(v) {
+            meta_process_enforce_severity = validate_severity("meta_process", "enforce_severity", v)?
+        }
+        if opt_str_list_field(mp, "meta_process", "exclude_boards")? is .Some(list) {
+            meta_process_exclude_boards = list
+        }
+        if opt_str_list_field(mp, "meta_process", "exclude_repos")? is .Some(list) {
+            meta_process_exclude_repos = list
+        }
+    }
+
     if opt_table_field(doc, "root", "budget")? is .Some(bdg) {
         if opt_i64_field(bdg, "budget", "token_spike_warn_pct")? is .Some(v) {
             budget_token_spike_warn_pct = validate_range("budget", "token_spike_warn_pct", v, 0, 100_000)?
@@ -1249,6 +1280,11 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             probe_auth_critical_days,
             probe_secret_template_max_age_secs,
             probe_secret_template_critical_age_secs,
+            meta_process_mode,
+            meta_process_warn_only_severity,
+            meta_process_enforce_severity,
+            meta_process_exclude_boards,
+            meta_process_exclude_repos,
             flapping,
             maintenance_windows,
         },

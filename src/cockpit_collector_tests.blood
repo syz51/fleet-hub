@@ -35,6 +35,8 @@ test "redact_cockpit_text strips bearer tokens, API keys, URL userinfo, PEM bloc
     gh_tok.push("_0123456789abcdefghij9876")
     let aws_key = "AKIA"
     aws_key.push("0123456789ABCDEF")
+    let api_tok = "sk-proj-"
+    api_tok.push("abcdefghijkl123456")
     let pem_hdr = "-----BEGIN "
     pem_hdr.push("RSA PRIVATE KEY-----")
     let pem_end = "-----END "
@@ -48,11 +50,11 @@ test "redact_cockpit_text strips bearer tokens, API keys, URL userinfo, PEM bloc
     assert red_auth.contains("Bearer [REDACTED]")
     assert red_auth.contains("https://[REDACTED]@git.example.com/org/repo.git")
 
-    let raw_tokens = "token=$gh_tok aws=$aws_key api_key=sk-proj-abcdefghijkl123456 password=topsecret /Users/alice/work/app"
+    let raw_tokens = "token=$gh_tok aws=$aws_key api_key=$api_tok password=topsecret /Users/alice/work/app"
     let red_tokens = redact_cockpit_text(raw_tokens, 300)
     assert !red_tokens.contains(gh_tok)
     assert !red_tokens.contains(aws_key)
-    assert !red_tokens.contains("sk-proj-abcdefghijkl123456")
+    assert !red_tokens.contains(api_tok)
     assert !red_tokens.contains("topsecret")
     assert !red_tokens.contains("/Users/alice/")
     assert red_tokens.contains("~/work/app")

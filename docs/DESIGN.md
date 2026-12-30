@@ -92,6 +92,7 @@ Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package
 | `cert_expiry` | Local client/mTLS/server X.509 certificate expiry (`notAfter`, days remaining, subject/issuer; strictly refuses private key paths) | `cert_expiry` (missing/invalid/expired or below warn/critical days remaining) |
 | `auth_probe` | Non-secret CLI/OAuth auth probe status (e.g. `gh auth status`), exit code, optional expiry timestamp, strictly redacted summary | `auth_probe` (logged out, invalid/expired session, or approaching expiry) |
 | `secret_delivery` | Vault `/v1/sys/health` seal/init/standby state, secret-agent unit health, and metadata-only (`stat()`/`lstat()`) rendered template freshness/size | `secret_delivery_vault`, `secret_delivery_agent`, `secret_delivery_template` |
+| `meta_process_compliance` | Active board-backed repo compliance (`AGENTS.md`/`GEMINI.md`, SHA-pinned `pull_request` CI, portable/unset `[lab.loop] home`, `config-sync` `repos.txt` parity, public-repo Tier-1 hygiene CI gate), skipping paused/closed/retired/inbox/owner-paced/unboarded/`local://` repos | `meta_process_compliance` (two-tier `active+autopilot` vs `active+manual`; defaults to `warn_only` mode) |
 
 ## 6. Pure Deterministic Anomaly Engine
 

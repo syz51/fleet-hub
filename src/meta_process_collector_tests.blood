@@ -1,0 +1,296 @@
+namespace fleet_hub
+
+test "inspect_workflow_ci_yaml detects pull_request triggers, SHA pinning, and public hygiene gates" {
+    let pinned_ci = """
+    name: CI
+    on:
+      push:
+        branches: [main]
+      pull_request:
+    jobs:
+      checks:
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+          - uses: ./local-action
+          - run: python3 scripts/check_public_hygiene.py
+    """
+    let r1 = inspect_workflow_ci_yaml("ci.yml", pinned_ci)
+    assert r1.has_pull_request_trigger
+    assert r1.unpinned_actions.is_empty()
+    assert r1.has_public_hygiene_gate
+
+    let unpinned_push_only = """
+    name: Release
+    on:
+      push:
+        tags: ["v*"]
+    jobs:
+      release:
+        steps:
+          - uses: actions/checkout@v4
+          - uses: docker/login-action@v3
+    """
+    let r2 = inspect_workflow_ci_yaml("release.yml", unpinned_push_only)
+    assert !r2.has_pull_request_trigger
+    assert r2.unpinned_actions.len() == 2
+    assert r2.unpinned_actions[0] == "release.yml:actions/checkout@v4"
+    assert r2.unpinned_actions[1] == "release.yml:docker/login-action@v3"
+    assert !r2.has_public_hygiene_gate
+}
+
+test "inspect_research_toml validates unset lab.loop.home, rejects non-portable paths, and detects owner-paced" {
+    let portable = """
+    [project]
+    name = "example-research"
+
+    [lab.loop]
+    renotify_hours = 24
+    """
+    let r1 = inspect_research_toml(portable)
+    assert r1.valid_toml
+    assert !r1.owner_paced
+    assert r1.lab_loop_home.is_empty()
+    assert r1.lab_loop_home_valid
+
+    let hardcoded = """
+    [lab.loop]
+    home = "~/.t3/projects/example-research"
+    """
+    let r2 = inspect_research_toml(hardcoded)
+    assert r2.valid_toml
+    assert !r2.lab_loop_home_valid
+    assert r2.lab_loop_home == "~/.t3/projects/example-research"
+
+    let user_home = """
+    [lab.loop]
+    home = "/Users/alice/dev/example-research"
+    """
+    let r3 = inspect_research_toml(user_home)
+    assert !r3.lab_loop_home_valid
+
+    let owner_paced = """
+    [governance]
+    mode = "owner-paced"
+    no_autonomous_proposals = true
+    """
+    let r4 = inspect_research_toml(owner_paced)
+    assert r4.valid_toml
+    assert r4.owner_paced
+    assert r4.governance == "owner-paced"
+}
+
+test "parse_config_sync_repos_txt expands tilde, strips comments and trailing slashes" {
+    let raw = """
+    # Managed checkouts
+    ~/dev/app-a/
+    /srv/repos/app-b
+
+    # Duplicate normalized entry
+    /Users/alice/dev/app-a
+    """
+    let entries = parse_config_sync_repos_txt(raw, "/Users/alice")
+    assert entries.len() == 2
+    assert entries[0] == "/Users/alice/dev/app-a"
+    assert entries[1] == "/srv/repos/app-b"
+}
+
+test "is_local_only_repo_slug identifies local://, file://, and bare local repos" {
+    assert is_local_only_repo_slug("local://personal-workbench")
+    assert is_local_only_repo_slug("LOCAL://my-tool")
+    assert is_local_only_repo_slug("file:///srv/local/repo")
+    assert is_local_only_repo_slug("")
+    assert is_local_only_repo_slug("local-only-dir")
+    assert !is_local_only_repo_slug("github.com/example/app")
+    assert !is_local_only_repo_slug("example/app")
+}
+
+test "collect_meta_process_facts scans only active board-backed repos and feeds eval_meta_process_compliance end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-mp-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+
+        let repos_root = std.path.join(root, "repos")
+        std.sys.Fs.make_dir_all(repos_root)?
+
+        // 1. Active + autopilot=true compliant public repo
+        let clean_dir = std.path.join(repos_root, "clean-pub")
+        std.sys.Fs.make_dir_all(std.path.join(clean_dir, ".github/workflows"))?
+        std.sys.write_text(std.path.join(clean_dir, "AGENTS.md"), "# Clean\n")?
+        std.sys.write_text(
+            std.path.join(clean_dir, ".github/workflows/ci.yml"),
+            "name: CI\non:\n  pull_request:\njobs:\n  test:\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n      - run: python3 scripts/check_public_hygiene.py\n",
+        )?
+
+        // 2. Active + autopilot=true non-compliant repo (unpinned CI, missing AGENTS.md, missing from repos.txt)
+        let drift_auto_dir = std.path.join(repos_root, "drift-auto")
+        std.sys.Fs.make_dir_all(std.path.join(drift_auto_dir, ".github/workflows"))?
+        std.sys.write_text(
+            std.path.join(drift_auto_dir, ".github/workflows/ci.yml"),
+            "name: CI\non:\n  pull_request:\njobs:\n  test:\n    steps:\n      - uses: actions/checkout@v4\n",
+        )?
+
+        // 3. Active + autopilot=false (manual) non-compliant research repo (bad [lab.loop] home)
+        let manual_dir = std.path.join(repos_root, "manual-lab")
+        std.sys.Fs.make_dir_all(std.path.join(manual_dir, ".github/workflows"))?
+        std.sys.write_text(std.path.join(manual_dir, "GEMINI.md"), "# Manual Lab\n")?
+        std.sys.write_text(
+            std.path.join(manual_dir, ".github/workflows/ci.yml"),
+            "name: CI\non:\n  pull_request:\njobs:\n  test:\n    steps:\n      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262\n",
+        )?
+        std.sys.write_text(
+            std.path.join(manual_dir, "research.toml"),
+            "[lab.loop]\nhome = \"~/.t3/projects/manual-lab\"\n",
+        )?
+
+        // 4. Active owner-paced repo (declared in research.toml) -> must be skipped
+        let owner_dir = std.path.join(repos_root, "owner-lab")
+        std.sys.Fs.make_dir_all(owner_dir)?
+        std.sys.write_text(
+            std.path.join(owner_dir, "research.toml"),
+            "[governance]\nmode = \"owner-paced\"\nno_autonomous_proposals = true\n",
+        )?
+
+        // 5. Paused board repo -> must be skipped
+        let paused_dir = std.path.join(repos_root, "paused-app")
+        std.sys.Fs.make_dir_all(paused_dir)?
+
+        // 6. Closed/retired board repo -> must be skipped
+        let closed_dir = std.path.join(repos_root, "retired-app")
+        std.sys.Fs.make_dir_all(closed_dir)?
+
+        // 7. Personal local:// manual board repo -> must be skipped
+        let local_board_dir = std.path.join(repos_root, "personal-workbench")
+        std.sys.Fs.make_dir_all(local_board_dir)?
+
+        // 8. Completely unboarded local directory on disk -> never tracked or counted
+        let unboarded_dir = std.path.join(repos_root, "unboarded-scratch")
+        std.sys.Fs.make_dir_all(unboarded_dir)?
+
+        let repos_txt = std.path.join(root, "repos.txt")
+        std.sys.write_text(repos_txt, "# tracked checkouts\n$clean_dir\n$manual_dir\n")?
+
+        let boards_json = """
+        [
+          {"slug":"clean-pub","status":"active","autopilot":true,"kind":"project","repos":["github.com/example/clean-pub"]},
+          {"slug":"drift-auto","status":"active","autopilot":true,"kind":"project","repos":["github.com/example/drift-auto"]},
+          {"slug":"manual-lab","status":"active","autopilot":false,"kind":"project","repos":["github.com/example/manual-lab"]},
+          {"slug":"owner-lab","status":"active","autopilot":false,"kind":"project","repos":["github.com/example/owner-lab"]},
+          {"slug":"paused-app","status":"paused","autopilot":false,"kind":"project","repos":["github.com/example/paused-app"]},
+          {"slug":"retired-app","status":"closed","autopilot":false,"kind":"project","repos":["github.com/example/retired-app"]},
+          {"slug":"personal-workbench","status":"active","autopilot":false,"kind":"project","repos":["local://personal-workbench"]},
+          {"slug":"board-feedback","status":"active","autopilot":true,"kind":"inbox","repos":[]}
+        ]
+        """
+        let boards = parse_meta_process_boards_json(boards_json)?
+
+        let cfg = MetaProcessCollectConfig {
+            host: "node-a",
+            repos_txt_path: repos_txt,
+            repo_roots: [repos_root].to_vec(),
+            public_repos: ["github.com/example/clean-pub", "github.com/example/drift-auto"].to_vec(),
+        }
+
+        let (facts, any_failed) = collect_meta_process_facts(cfg, boards.view_of())
+        assert !any_failed
+        // Only the 3 eligible active board-backed non-owner-paced non-local repos are emitted.
+        assert facts.len() == 3
+        assert facts[0].entity_key == "meta_process/clean-pub:clean-pub"
+        assert facts[1].entity_key == "meta_process/drift-auto:drift-auto"
+        assert facts[2].entity_key == "meta_process/manual-lab:manual-lab"
+
+        // Feed collected facts directly into evaluate_anomalies (warn-only default vs enforce_autopilot).
+        let entities = Vec.new<EntityRecord>()
+        for i in 0..facts.len() {
+            entities.push(EntityRecord {
+                host: "node-a",
+                entity_key: facts[i].entity_key.clone(),
+                source_id: "meta-process@node-a",
+                kind: facts[i].kind.clone(),
+                payload_json: facts[i].payload_json.clone(),
+                payload_hash: "0000",
+                first_seen_at: 1000,
+                last_seen_at: 1000,
+                updated_at: 1000,
+            })
+        }
+
+        let sources: Vec<SourceRecord> = []
+        let warn_findings = evaluate_anomalies(sources.view_of(), entities.view_of(), 2000, default_thresholds())
+        assert warn_findings.len() == 2
+        assert warn_findings[0].dedup_key == "meta_process_compliance:drift-auto:github.com/example/drift-auto"
+        assert warn_findings[0].severity == "info"
+        assert warn_findings[0].evidence_json.contains("\"tier\":\"autopilot\"")
+        assert warn_findings[0].evidence_json.contains("\"enforcement\":\"warn-only\"")
+        assert warn_findings[0].summary.contains("AGENTS.md or GEMINI.md")
+        assert warn_findings[0].summary.contains("ci.yml:actions/checkout@v4")
+        assert warn_findings[0].summary.contains("repos.txt")
+        assert warn_findings[0].summary.contains("Tier-1 public hygiene")
+
+        assert warn_findings[1].dedup_key == "meta_process_compliance:manual-lab:github.com/example/manual-lab"
+        assert warn_findings[1].severity == "info"
+        assert warn_findings[1].evidence_json.contains("\"tier\":\"manual\"")
+        assert warn_findings[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
+        assert warn_findings[1].summary.contains("[lab.loop] home")
+
+        // Flip to enforce_autopilot: drift-auto escalates to `warn` (`enforced`), manual-lab stays `info` (`warn-only`).
+        let enforce_th = default_thresholds()
+        enforce_th.meta_process_mode = "enforce_autopilot"
+        let enf_findings = evaluate_anomalies(sources.view_of(), entities.view_of(), 2000, enforce_th)
+        assert enf_findings.len() == 2
+        assert enf_findings[0].severity == "warn"
+        assert enf_findings[0].evidence_json.contains("\"enforcement\":\"enforced\"")
+        assert enf_findings[1].severity == "info"
+        assert enf_findings[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
+    }
+}
+
+test "parse_meta_process_collector_toml and build_meta_process_collect_config parse options and reject invalid flags" {
+    let raw = """
+    [collector]
+    host = "node-a"
+    interval_secs = 600
+
+    [meta_process]
+    boards_file = "/srv/state/boards.json"
+    repos_txt = "~/.local/state/config-sync/repos.txt"
+    repo_roots = ["~/dev"]
+    public_repos = ["github.com/example/pub"]
+    exclude_boards = ["sandbox"]
+
+    [[meta_process.repos]]
+    repo = "github.com/example/pub"
+    checkout_path = "/srv/repos/pub"
+    is_public = true
+    """
+    let cfg = parse_meta_process_collector_toml(raw) catch {
+        e => {
+            assert false
+            default_meta_process_config()
+        },
+    }
+    assert cfg.host == "node-a"
+    assert cfg.interval_secs == 600
+    assert cfg.boards_file == "/srv/state/boards.json"
+    assert cfg.repos.len() == 1
+    assert cfg.repos[0].is_public
+
+    provide { std.sys.Host } {
+        let (cli_cfg, dry) = build_meta_process_collect_config([
+            "--host", "node-b",
+            "--boards-file", "/tmp/boards.json",
+            "--repos-txt", "/tmp/repos.txt",
+            "--repo-root", "/srv/repos",
+            "--public-repo", "github.com/example/app",
+            "--dry-run",
+        ])?
+        assert dry
+        assert cli_cfg.host == "node-b"
+        assert cli_cfg.boards_file == "/tmp/boards.json"
+        assert cli_cfg.repos_txt_path == "/tmp/repos.txt"
+        assert cli_cfg.repo_roots.len() == 1
+        assert cli_cfg.public_repos.len() == 1
+        assert (try build_meta_process_collect_config(["--unknown-flag"])).is_err()
+    }
+}

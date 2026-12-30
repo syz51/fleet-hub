@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Public-repository hygiene check for syz51/fleet-hub.
+"""Tier-1 public-repository structural hygiene scanner for syz51/fleet-hub.
 
-Rejects accidentally committed Tailscale domains, private Tailscale CGNAT IPs,
-known secret token prefixes, private key blocks, and personal host identifiers.
+Rejects accidentally committed Tailscale domains, RFC 6598 CGNAT IPs, absolute
+local home directory paths, private key blocks, and known secret token prefixes.
+Contains zero private literals; host-specific private deny-patterns belong
+exclusively in local Tier-2 pre-push configuration.
 """
 
 from __future__ import annotations
@@ -13,12 +15,16 @@ import subprocess
 import sys
 
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("tailnet-domain", re.compile(r"\b[a-z0-9-]+\.tail[a-f0-9]+\.ts\.net\b", re.IGNORECASE)),
+    ("tailnet-domain", re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.tail[a-z0-9-]+\.ts\.net\b", re.IGNORECASE)),
     ("tailnet-cgnat-ip", re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b")),
+    (
+        "local-home-path",
+        re.compile(r'(?:^|[\s"\'`(=:])/(?:Users|home)/(?!(?:alice|bob|ops|user|example|runner|ubuntu|ci|dev|test)/)[A-Za-z0-9._-]+/'),
+    ),
     ("private-key-block", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
     ("github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b")),
-    ("aws-access-key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("personal-domain", re.compile(r"\bsyzroy\.com\b", re.IGNORECASE)),
+    ("api-secret-token", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{20,}\b")),
+    ("aws-access-key", re.compile(r"\bAKI[AD][0-9A-Z]{16}\b")),
 ]
 
 SKIP_PATHS = {
