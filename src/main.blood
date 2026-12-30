@@ -15,6 +15,9 @@ priv fn usage_text() -> str {
     Usage:
       fleet-hub serve [--port PORT] [--db PATH]
       fleet-hub init-db <PATH>
+      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--dry-run]
+      fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
+      fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
       fleet-hub --version | -V
       fleet-hub --help | -h
 
@@ -38,6 +41,110 @@ priv fn parse_port(raw: str) -> u16 needs { std.sys.Stdio } {
         return 9490
     }
     n.to_u16()
+}
+
+priv fn parse_i64_or(raw: str, fallback: i64) -> i64 needs { std.sys.Stdio } {
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow => {
+            std.sys.Stdio.eprintln("warn: invalid integer '$raw', using default $fallback")
+            fallback
+        },
+    }
+}
+
+priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.len < 2 {
+        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|profiler|repo> [options]")
+        return 2
+    }
+    let sub = args[1]
+    let token = std.sys.Env.var("FLEET_HUB_INGEST_TOKEN") ?? ""
+    let host = "localhost"
+    let hub_url = ""
+    let input_path = ""
+    let repo = ""
+    let checkout_path = ""
+    let service = ""
+    let deployed_sha = ""
+    let expected_sha = ""
+    let interval_secs: i64 = 300
+    let dry_run = false
+    let tools = Vec.new<str>()
+
+    let i: u64 = 2
+    while i < args.len {
+        let a = args[i]
+        if a == "--host" && i + 1 < args.len {
+            host = args[i + 1].clone()
+            i += 2
+        } else if a == "--hub" && i + 1 < args.len {
+            hub_url = args[i + 1].clone()
+            i += 2
+        } else if a == "--input" && i + 1 < args.len {
+            input_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--repo" && i + 1 < args.len {
+            repo = args[i + 1].clone()
+            i += 2
+        } else if a == "--path" && i + 1 < args.len {
+            checkout_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--service" && i + 1 < args.len {
+            service = args[i + 1].clone()
+            i += 2
+        } else if a == "--deployed-sha" && i + 1 < args.len {
+            deployed_sha = args[i + 1].clone()
+            i += 2
+        } else if a == "--expected-sha" && i + 1 < args.len {
+            expected_sha = args[i + 1].clone()
+            i += 2
+        } else if a == "--interval" && i + 1 < args.len {
+            interval_secs = parse_i64_or(args[i + 1], 300)
+            i += 2
+        } else if a == "--tool" && i + 1 < args.len {
+            tools.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    match sub {
+        "host" => run_collect_host(host, hub_url, token, interval_secs, tools.view_of(), dry_run),
+        "profiler" => {
+            if input_path.is_empty() {
+                std.sys.Stdio.eprintln("collect profiler requires --input <path>")
+                return 2
+            }
+            run_collect_profiler(ProfilerCollectOptions {
+                host,
+                input_path,
+                hub_url,
+                token,
+                interval_secs,
+                dry_run,
+            })
+        },
+        "repo" => run_collect_repo(RepoCollectOptions {
+            host,
+            repo,
+            checkout_path,
+            service,
+            deployed_sha,
+            expected_sha,
+            hub_url,
+            token,
+            interval_secs,
+            dry_run,
+        }),
+        _ => {
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, profiler, or repo)")
+            2
+        },
+    }
 }
 
 pub fn main() -> u8 {
@@ -102,6 +209,9 @@ pub fn main() -> u8 {
                 thresholds: default_thresholds(),
             }
             return run_server(cfg)
+        }
+        if args[0] == "collect" {
+            return dispatch_collect(args.view_of())
         }
         std.sys.Stdio.eprintln("unknown command: ${args[0]}")
         2

@@ -115,6 +115,9 @@ priv fn parse_and_ingest(
     let status = root.str_or("status", "ok") catch {
         std.json.Bad { .. } => "ok",
     }
+    let replace_source = root.bool_or("replace_source", false) catch {
+        std.json.Bad { .. } => false,
+    }
 
     upsert_source(mut store, source_id, host, expected_interval, observed_at, status, "{}") catch {
         e => return http.Response.error_json(500, "store_error", e.message),
@@ -122,6 +125,7 @@ priv fn parse_and_ingest(
 
     let facts_processed: u64 = 0
     let transitions_recorded: u64 = 0
+    let seen_keys = Set.new<str>()
 
     let facts_opt = root.opt_field("facts") catch {
         std.json.Bad { .. } => return http.Response.error_json(400, "bad_facts", "invalid facts field"),
@@ -155,6 +159,7 @@ priv fn parse_and_ingest(
                 } else {
                     "{}"
                 }
+                let _ = seen_keys.insert(entity_key.clone())
                 let fact = FactInput {
                     entity_key,
                     kind,
@@ -170,6 +175,12 @@ priv fn parse_and_ingest(
             } else {
                 break
             }
+        }
+    }
+
+    if replace_source {
+        let _ = prune_missing_source_entities(mut store, host, source_id, seen_keys) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
         }
     }
 

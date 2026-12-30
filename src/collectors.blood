@@ -1,0 +1,668 @@
+namespace fleet_hub
+
+pub struct CollectorError {
+    pub message: str,
+}
+
+@derive(std.Json)
+priv struct HostResourcesPayload {
+    kernel: str,
+    disk_used_pct: i64,
+    mem_used_pct: i64,
+    oom_kills_delta: i64,
+}
+
+@derive(std.Json)
+priv struct ServicePayload {
+    name: str,
+    manager: str,
+    status: str,
+    healthy: bool,
+    detail: str,
+}
+
+@derive(std.Json)
+priv struct ToolVersionPayload {
+    tool: str,
+    version: str,
+}
+
+@derive(std.Json)
+priv struct OsUpdatesPayload {
+    security_count: i64,
+    critical_count: i64,
+    packages: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct ProfilerFindingPayload {
+    level: str,
+    code: str,
+    subject: str,
+    message: str,
+}
+
+@derive(std.Json)
+priv struct RepoStatePayload {
+    repo: str,
+    default_sha: str,
+    open_prs: i64,
+    stalled_prs: i64,
+    failing_ci: i64,
+    dirty_main: bool,
+    stranded_worktrees: i64,
+}
+
+@derive(std.Json)
+priv struct DeployTargetPayload {
+    service: str,
+    repo: str,
+    expected_sha: str,
+    deployed_sha: str,
+}
+
+/// Build a valid `POST /v1/ingest` JSON envelope from typed facts.
+pub fn build_ingest_json(
+    source_id: str,
+    host: str,
+    expected_interval_secs: i64,
+    observed_at: i64,
+    facts: [FactInput],
+) -> str {
+    let out = "{"
+    out.push("\"source_id\":")
+    out.push(std.json.encode(source_id))
+    out.push(",\"host\":")
+    out.push(std.json.encode(host))
+    out.push(",\"expected_interval_secs\":$expected_interval_secs")
+    out.push(",\"observed_at\":$observed_at")
+    out.push(",\"replace_source\":true")
+    out.push(",\"facts\":[")
+    for i in 0..facts.len {
+        if i > 0 {
+            out.push(",")
+        }
+        let f = facts[i]
+        out.push("{\"entity_key\":")
+        out.push(std.json.encode(f.entity_key))
+        out.push(",\"kind\":")
+        out.push(std.json.encode(f.kind))
+        out.push(",\"payload\":")
+        out.push(if f.payload_json.is_empty() { "{}" } else { f.payload_json })
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Parse root filesystem usage percentage from `df -P /` output.
+pub fn parse_df_root_pct(df_out: str) -> i64 {
+    let lines = df_out.lines()
+    for i in 1..lines.len() {
+        let parts = lines[i].trim().split(" ")
+        for j in 0..parts.len() {
+            let tok = parts[j].trim()
+            if tok.ends_with("%") && tok.len() >= 2 {
+                let num_s = tok[0..(tok.len() - 1)].clone()
+                let n = std.num.parse_i64(num_s) catch {
+                    std.Malformed { .. } | std.Overflow => continue,
+                }
+                if n >= 0 && n <= 100 {
+                    return n
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}'` into service facts.
+pub fn parse_docker_ps_facts(docker_out: str) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    let lines = docker_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() < 3 {
+            continue
+        }
+        let name = cols[0].trim()
+        let state = std.text.ascii_lower_str(cols[1].trim())
+        let status_text = cols[2].trim()
+        let status_low = std.text.ascii_lower_str(status_text)
+        let unhealthy_tag = status_low.contains("(unhealthy)")
+        let healthy = state == "running" && !unhealthy_tag
+        let eff_status = if unhealthy_tag { "unhealthy" } else { state.clone() }
+        let payload = std.json.encode(ServicePayload {
+            name: name.clone(),
+            manager: "docker",
+            status: eff_status,
+            healthy,
+            detail: status_text,
+        })
+        out.push(FactInput {
+            entity_key: "service/docker:$name",
+            kind: "service",
+            payload_json: payload,
+        })
+    }
+    out
+}
+
+/// Parse `systemctl --failed --no-legend --plain` into unhealthy systemd service facts.
+pub fn parse_systemd_failed_facts(systemctl_out: str) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    let lines = systemctl_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let parts = line.split(" ")
+        let unit = parts[0].trim()
+        if unit.is_empty() || !unit.contains(".") {
+            continue
+        }
+        let payload = std.json.encode(ServicePayload {
+            name: unit.clone(),
+            manager: "systemd",
+            status: "failed",
+            healthy: false,
+            detail: line,
+        })
+        out.push(FactInput {
+            entity_key: "service/systemd:$unit",
+            kind: "service",
+            payload_json: payload,
+        })
+    }
+    out
+}
+
+/// Parse `apt list --upgradable` for security-pocket updates.
+pub fn parse_apt_security_updates(apt_out: str) -> FactInput {
+    let pkgs = Vec.new<str>()
+    let lines = apt_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("Listing") {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if low.contains("-security") {
+            let slash = line.find("/") catch {
+                NotFound => line.len(),
+            }
+            let pkg_name = line[0..slash].clone()
+            if !pkg_name.is_empty() {
+                pkgs.push(pkg_name)
+            }
+        }
+    }
+    let count = pkgs.len().to_i64()
+    FactInput {
+        entity_key: "os/updates",
+        kind: "os_updates",
+        payload_json: std.json.encode(OsUpdatesPayload {
+            security_count: count,
+            critical_count: 0,
+            packages: pkgs,
+        }),
+    }
+}
+
+/// Extract a clean semver-like version token from a CLI `--version` line.
+pub fn extract_version_token(raw_line: str) -> str {
+    let first_line = raw_line.lines()
+    if first_line.is_empty() {
+        return ""
+    }
+    let tokens = first_line[0].trim().split(" ")
+    for i in 0..tokens.len() {
+        let tok = tokens[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        let trimmed = if tok.starts_with("v") && tok.len() > 1 { tok[1..tok.len()].clone() } else { tok.clone() }
+        let b0 = trimmed.byte(0)
+        if b0 >= '0' && b0 <= '9' && trimmed.contains(".") {
+            // Strip trailing punctuation like `,` or `)`
+            let clean = trimmed.replace(",", "").replace(")", "").replace(";", "")
+            return clean
+        }
+    }
+    first_line[0].trim()
+}
+
+pub fn build_tool_version_fact(tool: str, raw_version_output: str) -> FactInput {
+    let ver = extract_version_token(raw_version_output)
+    FactInput {
+        entity_key: "tool/$tool",
+        kind: "tool_version",
+        payload_json: std.json.encode(ToolVersionPayload {
+            tool: tool.clone(),
+            version: ver,
+        }),
+    }
+}
+
+/// Parse deterministic fleet profiler Markdown (`latest.md`) into typed `profiler_finding` facts.
+/// Always emits a `profiler/summary` entity (`GREEN` when 0 findings) so resolved issues auto-clear.
+pub fn parse_profiler_markdown(host: str, markdown: str) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    let lines = markdown.lines()
+    let idx: u64 = 0
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let upper = line.replace("`", "").replace("*", "")
+        let level = if upper.contains("[RED]") || upper.starts_with("- RED") || upper.starts_with("RED:") {
+            "RED"
+        } else if upper.contains("[YELLOW]") || upper.starts_with("- YELLOW") || upper.starts_with("YELLOW:") {
+            "YELLOW"
+        } else {
+            ""
+        }
+        if level.is_empty() {
+            continue
+        }
+        idx += 1
+        let code = "FINDING_$idx"
+        let payload = std.json.encode(ProfilerFindingPayload {
+            level,
+            code: code.clone(),
+            subject: host.clone(),
+            message: line,
+        })
+        out.push(FactInput {
+            entity_key: "profiler/finding-$idx",
+            kind: "profiler_finding",
+            payload_json: payload,
+        })
+    }
+    if out.is_empty() {
+        out.push(FactInput {
+            entity_key: "profiler/summary",
+            kind: "profiler_finding",
+            payload_json: std.json.encode(ProfilerFindingPayload {
+                level: "GREEN",
+                code: "OVERALL_OK",
+                subject: host.clone(),
+                message: "Fleet profiler reported GREEN (0 RED, 0 YELLOW)",
+            }),
+        })
+    }
+    out
+}
+
+/// Parse `git status --porcelain` output: non-empty means dirty checkout.
+pub fn parse_git_status_dirty(porcelain: str) -> bool {
+    !porcelain.trim().is_empty()
+}
+
+/// Parse GitHub Actions JSON run list (`[{"status":"completed","conclusion":"failure"}]`)
+/// and count failing completed runs.
+pub fn count_failing_ci_json(runs_json: str) -> i64 {
+    let raw = std.bytes.of_str(runs_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let count: i64 = 0
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        if elem_opt is .Some(elem) {
+            let concl_opt = elem.opt_str("conclusion") catch {
+                std.json.Bad { .. } => continue,
+            }
+            if concl_opt is .Some(raw_concl) {
+                let concl = std.text.ascii_lower_str(raw_concl)
+                if concl == "failure" || concl == "timed_out" || concl == "startup_failure" {
+                    count += 1
+                }
+            }
+        } else {
+            break
+        }
+    }
+    count
+}
+
+/// Parse GitHub PR JSON array (`[{"number":1,"age_hours":30}]` or `[{"number":1,"stalled":true}]`)
+/// returning `(open_count, stalled_count)`.
+pub fn count_prs_json(prs_json: str, stall_hours: i64) -> (i64, i64) {
+    let raw = std.bytes.of_str(prs_json)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let open: i64 = 0
+    let stalled: i64 = 0
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        if elem_opt is .Some(elem) {
+            open += 1
+            let flagged = elem.bool_or("stalled", false) catch {
+                std.json.Bad { .. } => false,
+            }
+            let age_h = elem.i64_or("age_hours", 0) catch {
+                std.json.Bad { .. } => 0,
+            }
+            if flagged || (stall_hours > 0 && age_h >= stall_hours) {
+                stalled += 1
+            }
+        } else {
+            break
+        }
+    }
+    (open, stalled)
+}
+
+pub fn build_repo_state_fact(
+    repo: str,
+    default_sha: str,
+    open_prs: i64,
+    stalled_prs: i64,
+    failing_ci: i64,
+    dirty_main: bool,
+    stranded_worktrees: i64,
+) -> FactInput {
+    FactInput {
+        entity_key: "repo/$repo",
+        kind: "repo_state",
+        payload_json: std.json.encode(RepoStatePayload {
+            repo: repo.clone(),
+            default_sha: default_sha.clone(),
+            open_prs,
+            stalled_prs,
+            failing_ci,
+            dirty_main,
+            stranded_worktrees,
+        }),
+    }
+}
+
+pub struct DeployTargetSpec {
+    pub service: str,
+    pub repo: str,
+    pub expected_sha: str,
+    pub deployed_sha: str,
+}
+
+pub fn build_deploy_target_fact(spec: DeployTargetSpec) -> FactInput {
+    FactInput {
+        entity_key: "deploy/${spec.service}",
+        kind: "deploy_target",
+        payload_json: std.json.encode(DeployTargetPayload {
+            service: spec.service.clone(),
+            repo: spec.repo.clone(),
+            expected_sha: spec.expected_sha.clone(),
+            deployed_sha: spec.deployed_sha.clone(),
+        }),
+    }
+}
+
+priv fn run_cmd_stdout(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(out.stdout)
+}
+
+/// Push an ingest JSON body to `<hub_url>/v1/ingest` using system `curl` with a private
+/// temp config file so bearer tokens never appear in process argv and HTTPS uses OS TLS.
+pub fn post_ingest_json(
+    hub_url: str,
+    token: str,
+    body_json: str,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CollectorError } {
+    let tmp = std.r#test.TempDir.with_prefix("fleet-hub-post-") catch {
+        e => fail CollectorError { message: "create temp dir failed: $e" },
+    }
+    defer {
+        std.r#test.TempDir.close(move tmp) catch {
+            e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+        }
+    }
+    let body_path = tmp.join("body.json") catch {
+        e => fail CollectorError { message: "join body path failed: $e" },
+    }
+    let cfg_path = tmp.join("curl.cfg") catch {
+        e => fail CollectorError { message: "join cfg path failed: $e" },
+    }
+    std.sys.write_text(body_path, body_json) catch {
+        e => fail CollectorError { message: "write body failed: $e" },
+    }
+    let cfg_text = "header = \"Content-Type: application/json\"\n"
+    if !token.is_empty() {
+        cfg_text.push("header = \"Authorization: Bearer $token\"\n")
+    }
+    std.sys.write_text(cfg_path, cfg_text) catch {
+        e => fail CollectorError { message: "write curl config failed: $e" },
+    }
+
+    let base = if hub_url.ends_with("/") { hub_url[0..(hub_url.len() - 1)].clone() } else { hub_url.clone() }
+    let url = "$base/v1/ingest"
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, cfg_path)
+    std.sys.arg(mut cmd, "--data-binary")
+    std.sys.arg(mut cmd, "@$body_path")
+    std.sys.arg(mut cmd, url)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => fail CollectorError { message: "failed to execute curl for $url" },
+        std.sys.Nonzero { output } => fail CollectorError { message: "ingest POST to $url failed: ${output.stderr}" },
+    }
+    out.stdout
+}
+
+/// Live host snapshot collector: OS kernel, root disk %, Docker containers, failed systemd units,
+/// pending apt security updates, and optional CLI tool versions.
+pub fn run_collect_host(
+    host: str,
+    hub_url: str,
+    token: str,
+    interval_secs: i64,
+    tools: [str],
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let facts = Vec.new<FactInput>()
+
+    let kernel = (run_cmd_stdout("uname", ["-r"]) ?? "unknown").trim()
+    let disk_pct = if run_cmd_stdout("df", ["-P", "/"]) is .Some(df_out) {
+        parse_df_root_pct(df_out)
+    } else {
+        0
+    }
+    facts.push(FactInput {
+        entity_key: "host/resources",
+        kind: "host_resources",
+        payload_json: std.json.encode(HostResourcesPayload {
+            kernel,
+            disk_used_pct: disk_pct,
+            mem_used_pct: 0,
+            oom_kills_delta: 0,
+        }),
+    })
+
+    if run_cmd_stdout("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) is .Some(d_out) {
+        let dfacts = parse_docker_ps_facts(d_out)
+        for i in 0..dfacts.len() {
+            facts.push(FactInput {
+                entity_key: dfacts[i].entity_key.clone(),
+                kind: dfacts[i].kind.clone(),
+                payload_json: dfacts[i].payload_json.clone(),
+            })
+        }
+    }
+
+    if run_cmd_stdout("systemctl", ["--failed", "--no-legend", "--plain"]) is .Some(s_out) {
+        let sfacts = parse_systemd_failed_facts(s_out)
+        for i in 0..sfacts.len() {
+            facts.push(FactInput {
+                entity_key: sfacts[i].entity_key.clone(),
+                kind: sfacts[i].kind.clone(),
+                payload_json: sfacts[i].payload_json.clone(),
+            })
+        }
+    }
+
+    if run_cmd_stdout("apt", ["list", "--upgradable"]) is .Some(a_out) {
+        facts.push(parse_apt_security_updates(a_out))
+    }
+
+    for i in 0..tools.len {
+        let tool = tools[i]
+        if run_cmd_stdout(tool, ["--version"]) is .Some(v_out) {
+            facts.push(build_tool_version_fact(tool, v_out))
+        }
+    }
+
+    let envelope = build_ingest_json("host-snapshot@$host", host, interval_secs, now_secs, facts.view_of())
+    if dry_run || hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(hub_url, token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect host error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+pub struct ProfilerCollectOptions {
+    pub host: str,
+    pub input_path: str,
+    pub hub_url: str = "",
+    pub token: str = "",
+    pub interval_secs: i64 = 300,
+    pub dry_run: bool = false,
+}
+
+/// Live profiler digest bridge: reads a Markdown profiler digest file and pushes findings.
+pub fn run_collect_profiler(opts: ProfilerCollectOptions) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let md = std.sys.Fs.read_text(opts.input_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("collect profiler error: unable to read '${opts.input_path}'")
+            return 1
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("collect profiler error: invalid UTF-8 in '${opts.input_path}'")
+            return 1
+        },
+    }
+    let facts = parse_profiler_markdown(opts.host, md)
+    let envelope = build_ingest_json("profiler@${opts.host}", opts.host, opts.interval_secs, now_secs, facts.view_of())
+    if opts.dry_run || opts.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(opts.hub_url, opts.token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect profiler error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+/// Parameters for the repo/PR/CI/deploy-drift collector.
+pub struct RepoCollectOptions {
+    pub host: str,
+    pub repo: str,
+    pub checkout_path: str = "",
+    pub service: str = "",
+    pub deployed_sha: str = "",
+    pub expected_sha: str = "",
+    pub hub_url: str = "",
+    pub token: str = "",
+    pub interval_secs: i64 = 900,
+    pub dry_run: bool = false,
+}
+
+/// Live repo, PR/CI, and deploy-drift collector.
+pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let facts = Vec.new<FactInput>()
+
+    let head_sha = opts.expected_sha.clone()
+    let dirty_main = false
+    if !opts.checkout_path.is_empty() {
+        if head_sha.is_empty() {
+            head_sha = (run_cmd_stdout("git", ["-C", opts.checkout_path.clone(), "rev-parse", "--short=12", "HEAD"]) ?? "").trim()
+        }
+        if run_cmd_stdout("git", ["-C", opts.checkout_path.clone(), "status", "--porcelain"]) is .Some(st) {
+            dirty_main = parse_git_status_dirty(st)
+        }
+    }
+
+    let open_prs: i64 = 0
+    let stalled_prs: i64 = 0
+    let failing_ci: i64 = 0
+    if !opts.repo.is_empty() {
+        if run_cmd_stdout("gh", ["run", "list", "-R", opts.repo.clone(), "--limit", "5", "--json", "status,conclusion"]) is .Some(runs_out) {
+            failing_ci = count_failing_ci_json(runs_out)
+        }
+        if run_cmd_stdout("gh", ["pr", "list", "-R", opts.repo.clone(), "--state", "open", "--json", "number"]) is .Some(prs_out) {
+            let (op, st) = count_prs_json(prs_out, 24)
+            open_prs = op
+            stalled_prs = st
+        }
+    }
+
+    let repo_label = if opts.repo.is_empty() { opts.checkout_path.clone() } else { opts.repo.clone() }
+    facts.push(build_repo_state_fact(repo_label, head_sha, open_prs, stalled_prs, failing_ci, dirty_main, 0))
+
+    if !opts.service.is_empty() && !opts.deployed_sha.is_empty() {
+        facts.push(build_deploy_target_fact(DeployTargetSpec {
+            service: opts.service.clone(),
+            repo: repo_label.clone(),
+            expected_sha: head_sha.clone(),
+            deployed_sha: opts.deployed_sha.clone(),
+        }))
+    }
+
+    let envelope = build_ingest_json("repo-drift@${opts.host}:$repo_label", opts.host, opts.interval_secs, now_secs, facts.view_of())
+    if opts.dry_run || opts.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(opts.hub_url, opts.token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect repo error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

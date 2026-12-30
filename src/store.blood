@@ -399,6 +399,43 @@ pub fn prune_transitions(mut store: HubStore, before_ts: i64) -> i64 needs { std
     }
 }
 
+/// Remove entities belonging to `source_id` on `host` that were absent from its latest full snapshot.
+pub fn prune_missing_source_entities(
+    mut store: HubStore,
+    host: str,
+    source_id: str,
+    seen_keys: Set<str>,
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let q_params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(source_id),
+    ]
+    let rs = store.db.query_params(
+        "SELECT entity_key FROM entities WHERE host = ?1 AND source_id = ?2",
+        q_params,
+    ) catch {
+        e => fail db_err("list source entities for prune", e),
+    }
+    let removed: i64 = 0
+    for i in 0..rs.len() {
+        let key = cell_str(rs, i, 0)
+        if !seen_keys.contains(key) {
+            let del_params = [
+                bsqlite.OwnedVal.text(host),
+                bsqlite.OwnedVal.text(key),
+            ]
+            let n = store.db.exec_params(
+                "DELETE FROM entities WHERE host = ?1 AND entity_key = ?2",
+                del_params,
+            ) catch {
+                e => fail db_err("delete stale source entity", e),
+            }
+            removed += n
+        }
+    }
+    removed
+}
+
 /// Reconcile pure evaluator findings against persistent anomaly rows.
 pub fn reconcile_anomalies(
     mut store: HubStore,
