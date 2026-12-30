@@ -125,20 +125,20 @@ priv struct DeployTargetPayload {
 }
 
 @derive(std.Json)
-priv struct CgroupCounterState {
-    slice: str,
-    high: i64,
-    max: i64,
-    oom_kill: i64,
+pub struct CgroupCounterState {
+    pub slice: str,
+    pub high: i64,
+    pub max: i64,
+    pub oom_kill: i64,
 }
 
 @derive(std.Json)
-priv struct HostCollectorState {
-    has_oom: bool = false,
-    oom_total: i64 = 0,
-    has_jetsam_reports: bool = false,
-    jetsam_reports: Vec<str> = [],
-    cgroup_counters: Vec<CgroupCounterState> = [],
+pub struct HostCollectorState {
+    pub has_oom: bool = false,
+    pub oom_total: i64 = 0,
+    pub has_jetsam_reports: bool = false,
+    pub jetsam_reports: Vec<str> = [],
+    pub cgroup_counters: Vec<CgroupCounterState> = [],
 }
 
 priv fn split_ws(s: str) -> Vec<str> {
@@ -2929,23 +2929,28 @@ priv fn sanitize_host_filename(host: str) -> str {
     if out.is_empty() { "host" } else { out }
 }
 
-priv fn default_state_file_path(host: str) -> str needs { std.sys.Env } {
+/// Resolve the default collector state file path (`<prefix>-<host>.json`) under XDG state or HOME.
+pub fn default_collector_state_path(prefix: str, host: str) -> str needs { std.sys.Env } {
     let safe = sanitize_host_filename(host)
     if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
         if !xdg.trim().is_empty() {
-            return std.path.join(std.path.join(xdg, "fleet-hub"), "host-state-$safe.json")
+            return std.path.join(std.path.join(xdg, "fleet-hub"), "$prefix-$safe.json")
         }
     }
     if std.sys.Env.var("HOME") is .Some(home) {
         if !home.trim().is_empty() {
-            return std.path.join(std.path.join(home, ".local/state/fleet-hub"), "host-state-$safe.json")
+            return std.path.join(std.path.join(home, ".local/state/fleet-hub"), "$prefix-$safe.json")
         }
     }
     let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    std.path.join(tmp, "fleet-hub-host-state-$safe.json")
+    std.path.join(tmp, "fleet-hub-$prefix-$safe.json")
 }
 
-priv fn load_host_state(path: str) -> HostCollectorState needs { std.sys.Fs } {
+priv fn default_state_file_path(host: str) -> str needs { std.sys.Env } {
+    default_collector_state_path("host-state", host)
+}
+
+pub fn load_host_state(path: str) -> HostCollectorState needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } | std.Malformed { .. } => return HostCollectorState {},
     }
@@ -2961,7 +2966,7 @@ priv fn read_optional_proc_file(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(text)
 }
 
-priv fn save_host_state(path: str, state: HostCollectorState) needs { std.sys.Fs, std.sys.Stdio } {
+pub fn save_host_state(path: str, state: HostCollectorState) needs { std.sys.Fs, std.sys.Stdio } {
     let parent_res = try std.path.parent(path)
     if parent_res is .Ok(parent) {
         if !parent.is_empty() {
@@ -3167,24 +3172,38 @@ priv fn expected_scheduler_for(specs: [ExpectedSchedulerSpec], dev: str) -> str 
     wildcard
 }
 
-/// Live host snapshot collector: OS kernel, primary + extra mounts (macOS `/System/Volumes/Data`,
-/// inodes, free GiB, Btrfs space), real memory/swap/OOM/load/runaway-CPU, Linux cgroup v2 & PSI &
-/// block I/O schedulers, Docker containers (uptime-normalized, optional expected-stopped allowlist),
-/// failed systemd system + user units/timers, pending OS updates (`apt`, Arch `pacman`/`checkupdates`,
-/// macOS `softwareupdate`), and CLI tool versions with `--version` -> `version` fallback.
-pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
-    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-    let facts = Vec.new<FactInput>()
-    let any_probe_failed = false
+/// Options for probing core host resource telemetry (`host/resources`).
+pub struct HostResourcesProbeOptions {
+    pub host: str,
+    pub prev_oom: Option<i64> = .None,
+    pub prev_has_jetsam_reports: bool = false,
+    pub prev_jetsam_reports: Vec<str> = [],
+    pub runaway_cpu_pct: i64 = 90,
+    pub runaway_min_secs: i64 = 300,
+}
 
-    let state_path = if opts.state_file.is_empty() {
-        default_state_file_path(opts.host)
-    } else {
-        opts.state_file.clone()
-    }
-    let prev_state = load_host_state(state_path)
-    let next_cgroups = Vec.new<CgroupCounterState>()
+/// Metadata returned by `probe_host_resources_fact` for callers that probe extra mounts,
+/// tag tool versions with `os_family`, or persist OOM counters / macOS JetsamEvent baselines.
+pub struct HostResourcesProbeResult {
+    pub os_name: str,
+    pub os_family: str,
+    pub proc_mounts: str,
+    pub primary_mount: str,
+    pub has_oom: bool,
+    pub oom_total: i64,
+    pub has_jetsam_reports: bool,
+    pub jetsam_reports: Vec<str>,
+    pub failed: bool,
+}
 
+/// Probe core host resource telemetry (kernel, OS family, primary mount with macOS
+/// `/System/Volumes/Data` preference, disk %/free GiB/inodes/Btrfs space, real memory/swap,
+/// OOM kill delta, CPU count, 5m/15m load averages, sustained runaway-CPU processes, and
+/// Linux PSI), pushing `host/resources` (plus any disk/Btrfs probe alerts) into `facts`.
+pub fn probe_host_resources_fact(
+    opts: HostResourcesProbeOptions,
+    mut facts: Vec<FactInput>,
+) -> HostResourcesProbeResult needs { std.sys.Fs, std.sys.Process } {
     let os_name = match run_cmd_probe("uname", ["-s"]) {
         CmdProbe.Ok(s) => s.trim(),
         CmdProbe.Failed(_) | CmdProbe.Missing => "unknown",
@@ -3213,9 +3232,6 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     let mac_data_exists = is_darwin && path_exists("/System/Volumes/Data")
     let primary_mount = select_primary_mount(os_name, mac_data_exists)
     let primary_disk = probe_mount_disk(disk_ctx, primary_mount, mut facts)
-    if primary_disk.failed {
-        any_probe_failed = true
-    }
 
     // Memory & swap telemetry
     let mem_stats = if is_linux {
@@ -3243,9 +3259,9 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     }
 
     // OOM kill counter delta
-    let next_has_oom = prev_state.has_oom
-    let oom_total = prev_state.oom_total
-    let next_has_jetsam_reports = prev_state.has_jetsam_reports
+    let next_has_oom = opts.prev_oom.is_some()
+    let oom_total = opts.prev_oom ?? 0
+    let next_has_jetsam_reports = opts.prev_has_jetsam_reports
     let next_jetsam_reports = Vec.new<str>()
     let oom_delta: i64 = 0
 
@@ -3255,17 +3271,15 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         } else {
             0
         }
-        let prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
-        oom_delta = compute_counter_delta(prev_oom, linux_oom)
+        oom_delta = compute_counter_delta(opts.prev_oom, linux_oom)
         next_has_oom = true
         oom_total = linux_oom
     } else if is_darwin {
         if list_macos_jetsam_reports() is .Some(reports) {
-            let legacy_prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
             oom_delta = compute_macos_jetsam_delta(
-                prev_state.has_jetsam_reports,
-                prev_state.jetsam_reports.view_of(),
-                legacy_prev_oom,
+                opts.prev_has_jetsam_reports,
+                opts.prev_jetsam_reports.view_of(),
+                opts.prev_oom,
                 reports.view_of(),
             )
             next_has_oom = true
@@ -3273,8 +3287,8 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
             next_has_jetsam_reports = true
             next_jetsam_reports = reports
         } else {
-            for i in 0..prev_state.jetsam_reports.len() {
-                next_jetsam_reports.push(prev_state.jetsam_reports[i].clone())
+            for i in 0..opts.prev_jetsam_reports.len() {
+                next_jetsam_reports.push(opts.prev_jetsam_reports[i].clone())
             }
         }
     }
@@ -3369,6 +3383,102 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
             psi_mem_full_pct: psi_mem_full,
         }),
     })
+
+    HostResourcesProbeResult {
+        os_name,
+        os_family,
+        proc_mounts,
+        primary_mount,
+        has_oom: next_has_oom,
+        oom_total,
+        has_jetsam_reports: next_has_jetsam_reports,
+        jetsam_reports: next_jetsam_reports,
+        failed: primary_disk.failed,
+    }
+}
+
+/// Probe configured CLI tool versions using `<tool> --version` with `<tool> version` fallback
+/// (required for tools such as `restic` and `go`). Emits `tool/<name>` facts on success and
+/// explicit `probe/tool:<name>` alert facts on missing or failing binaries.
+/// Returns `true` if any tool probe failed or was missing.
+pub fn probe_tool_versions_facts(
+    host: str,
+    os_family: str,
+    tools: [str],
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Process } {
+    let any_failed = false
+    for i in 0..tools.len {
+        let tool = tools[i]
+        match probe_tool_version(tool) {
+            CmdProbe.Ok(v_out) => {
+                if os_family.is_empty() {
+                    facts.push(build_tool_version_fact(tool, v_out))
+                } else {
+                    facts.push(build_tool_version_fact_with_os(tool, v_out, os_family))
+                }
+            },
+            CmdProbe.Failed(err) => {
+                any_failed = true
+                facts.push(build_probe_alert_fact("tool:$tool", host, err))
+            },
+            CmdProbe.Missing => {
+                any_failed = true
+                facts.push(build_probe_alert_fact("tool:$tool", host, "tool '$tool' not found in PATH"))
+            },
+        }
+    }
+    any_failed
+}
+
+/// Live host snapshot collector: OS kernel, primary + extra mounts (macOS `/System/Volumes/Data`,
+/// inodes, free GiB, Btrfs space), real memory/swap/OOM/load/runaway-CPU, Linux cgroup v2 & PSI &
+/// block I/O schedulers, Docker containers (uptime-normalized, optional expected-stopped allowlist),
+/// failed systemd system + user units/timers, pending OS updates (`apt`, Arch `pacman`/`checkupdates`,
+/// macOS `softwareupdate`), and CLI tool versions with `--version` -> `version` fallback.
+pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let facts = Vec.new<FactInput>()
+    let any_probe_failed = false
+
+    let state_path = if opts.state_file.is_empty() {
+        default_state_file_path(opts.host)
+    } else {
+        opts.state_file.clone()
+    }
+    let prev_state = load_host_state(state_path)
+    let next_cgroups = Vec.new<CgroupCounterState>()
+
+    let prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
+    let prev_jetsam_reports = Vec.with_capacity<str>(prev_state.jetsam_reports.len())
+    for i in 0..prev_state.jetsam_reports.len() {
+        prev_jetsam_reports.push(prev_state.jetsam_reports[i].clone())
+    }
+    let host_res = probe_host_resources_fact(HostResourcesProbeOptions {
+        host: opts.host.clone(),
+        prev_oom,
+        prev_has_jetsam_reports: prev_state.has_jetsam_reports,
+        prev_jetsam_reports,
+        runaway_cpu_pct: opts.runaway_cpu_pct,
+        runaway_min_secs: opts.runaway_min_secs,
+    }, mut facts)
+    if host_res.failed {
+        any_probe_failed = true
+    }
+
+    let os_name = host_res.os_name
+    let is_linux = os_name == "Linux"
+    let os_family = host_res.os_family
+    let primary_mount = host_res.primary_mount
+    let next_has_oom = host_res.has_oom
+    let oom_total = host_res.oom_total
+    let next_has_jetsam_reports = host_res.has_jetsam_reports
+    let next_jetsam_reports = host_res.jetsam_reports
+    let disk_ctx = DiskProbeContext {
+        os_name: os_name.clone(),
+        host: opts.host.clone(),
+        proc_mounts: host_res.proc_mounts,
+    }
 
     // Extra configured mountpoints
     for i in 0..opts.mounts.len() {
@@ -3557,25 +3667,8 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         any_probe_failed = true
     }
 
-    for i in 0..opts.tools.len() {
-        let tool = opts.tools[i]
-        match probe_tool_version(tool) {
-            CmdProbe.Ok(v_out) => {
-                if os_family.is_empty() {
-                    facts.push(build_tool_version_fact(tool, v_out))
-                } else {
-                    facts.push(build_tool_version_fact_with_os(tool, v_out, os_family))
-                }
-            },
-            CmdProbe.Failed(err) => {
-                any_probe_failed = true
-                facts.push(build_probe_alert_fact("tool:$tool", opts.host, err))
-            },
-            CmdProbe.Missing => {
-                any_probe_failed = true
-                facts.push(build_probe_alert_fact("tool:$tool", opts.host, "tool '$tool' not found in PATH"))
-            },
-        }
+    if probe_tool_versions_facts(opts.host, os_family, opts.tools.view_of(), mut facts) {
+        any_probe_failed = true
     }
 
     // Only replace full source snapshot when every installed probe succeeded so a failed daemon

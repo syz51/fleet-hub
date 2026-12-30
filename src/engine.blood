@@ -2736,6 +2736,497 @@ priv fn eval_version_skew(entities: [EntityRecord], cfg: ThresholdsConfig, mut o
     }
 }
 
+priv fn json_str_list(payload: str, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let f_opt = cur.opt_field(key) catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(fc) = f_opt else {
+        return out
+    }
+    let kind = fc.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != std.json.Kind.Array {
+        return out
+    }
+    let arr = fc
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = elem_opt else { break }
+        let s = (try elem.as_str()).ok() ?? ""
+        if !s.trim().is_empty() {
+            out.push(s.trim())
+        }
+    }
+    out
+}
+
+priv fn short_sha_display(sha: str) -> str {
+    let clean = sha.trim()
+    if clean.len() > 12 { clean[0..12].clone() } else { clean }
+}
+
+priv fn eval_sqlite_state(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let exists = json_bool(e.payload_json, "exists", true)
+    let optional = json_bool(e.payload_json, "optional", false)
+    let err = json_str(e.payload_json, "error", "")
+    let db_bytes_raw = json_i64(e.payload_json, "db_size_bytes", 0)
+    let db_mb_raw = json_i64(e.payload_json, "db_size_mb", 0)
+    let wal_bytes_raw = json_i64(e.payload_json, "wal_size_bytes", 0)
+    let wal_mb_raw = json_i64(e.payload_json, "wal_size_mb", 0)
+
+    let db_bytes = if db_bytes_raw > 0 { db_bytes_raw } else { db_mb_raw * 1_048_576 }
+    let db_mb = if db_mb_raw > 0 { db_mb_raw } else { db_bytes / 1_048_576 }
+    let wal_bytes = if wal_bytes_raw > 0 { wal_bytes_raw } else { wal_mb_raw * 1_048_576 }
+    let wal_mb = if wal_mb_raw > 0 { wal_mb_raw } else { wal_bytes / 1_048_576 }
+
+    let p_db_w = json_i64(e.payload_json, "db_warn_mb", 0)
+    let p_db_c = json_i64(e.payload_json, "db_critical_mb", 0)
+    let p_wal_w = json_i64(e.payload_json, "wal_warn_mb", 0)
+    let p_wal_c = json_i64(e.payload_json, "wal_critical_mb", 0)
+    let db_warn = if p_db_w > 0 { p_db_w } else { cfg.sqlite_db_warn_mb }
+    let db_crit = if p_db_c > 0 { p_db_c } else { cfg.sqlite_db_critical_mb }
+    let wal_warn = if p_wal_w > 0 { p_wal_w } else { cfg.sqlite_wal_warn_mb }
+    let wal_crit = if p_wal_c > 0 { p_wal_c } else { cfg.sqlite_wal_critical_mb }
+
+    if !err.is_empty() || (!exists && !optional) {
+        let msg = if !err.is_empty() { err } else { "SQLite database '$name' not found on ${e.host}" }
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:sqlite:$name",
+            severity: "warn",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "SQLite state check failed: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if wal_crit > 0 && wal_bytes >= wal_crit * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("WAL=${wal_mb} MiB >= critical ${wal_crit} MiB")
+    } else if wal_warn > 0 && wal_bytes >= wal_warn * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("WAL=${wal_mb} MiB >= warn ${wal_warn} MiB")
+    }
+
+    if db_crit > 0 && db_bytes >= db_crit * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("DB=${db_mb} MiB >= critical ${db_crit} MiB")
+    } else if db_warn > 0 && db_bytes >= db_warn * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("DB=${db_mb} MiB >= warn ${db_warn} MiB")
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:sqlite:$name",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "SQLite/WAL bloat: $name on ${e.host}",
+            summary: "SQLite database '$name' exceeded thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_state_dir(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let exists = json_bool(e.payload_json, "exists", true)
+    let optional = json_bool(e.payload_json, "optional", false)
+    let err = json_str(e.payload_json, "error", "")
+    let entry_count = json_i64(e.payload_json, "entry_count", 0)
+    let stale_count = json_i64(e.payload_json, "stale_entry_count", 0)
+    let total_bytes_raw = json_i64(e.payload_json, "total_bytes", 0)
+    let total_mb_raw = json_i64(e.payload_json, "total_mb", 0)
+    let total_bytes = if total_bytes_raw > 0 { total_bytes_raw } else { total_mb_raw * 1_048_576 }
+    let total_mb = if total_mb_raw > 0 { total_mb_raw } else { total_bytes / 1_048_576 }
+
+    let p_ew = json_i64(e.payload_json, "entries_warn", 0)
+    let p_ec = json_i64(e.payload_json, "entries_critical", 0)
+    let entries_warn = if p_ew > 0 { p_ew } else { cfg.state_dir_entries_warn }
+    let entries_crit = if p_ec > 0 { p_ec } else { cfg.state_dir_entries_critical }
+    let size_warn_mb = json_i64(e.payload_json, "size_warn_mb", 0)
+    let size_crit_mb = json_i64(e.payload_json, "size_critical_mb", 0)
+    let stale_warn = json_i64(e.payload_json, "stale_entries_warn", 0)
+    let stale_crit = json_i64(e.payload_json, "stale_entries_critical", 0)
+
+    if !err.is_empty() || (!exists && !optional) {
+        let msg = if !err.is_empty() { err } else { "State directory '$name' not found on ${e.host}" }
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:dir:$name",
+            severity: "warn",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "State directory check failed: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if entries_crit > 0 && entry_count >= entries_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("entries=$entry_count >= critical $entries_crit")
+    } else if entries_warn > 0 && entry_count >= entries_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("entries=$entry_count >= warn $entries_warn")
+    }
+
+    if size_crit_mb > 0 && total_bytes >= size_crit_mb * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("size=${total_mb} MiB >= critical ${size_crit_mb} MiB")
+    } else if size_warn_mb > 0 && total_bytes >= size_warn_mb * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("size=${total_mb} MiB >= warn ${size_warn_mb} MiB")
+    }
+
+    if stale_crit > 0 && stale_count >= stale_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("stale_entries=$stale_count >= critical $stale_crit")
+    } else if stale_warn > 0 && stale_count >= stale_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("stale_entries=$stale_count >= warn $stale_warn")
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:dir:$name",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "State directory bloat: $name on ${e.host}",
+            summary: "Directory '$name' exceeded thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_runner_parity_tools(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let err = json_str(e.payload_json, "error", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let role = json_str(e.payload_json, "role", "")
+    let missing = json_str_list(e.payload_json, "missing_tools")
+    let missing_count = json_i64(e.payload_json, "missing_count", missing.len().to_i64())
+
+    if !err.is_empty() || !healthy || !missing.is_empty() || missing_count > 0 {
+        let role_tag = if role.is_empty() { "" } else { " [role=$role]" }
+        let detail = if !err.is_empty() {
+            err
+        } else if !missing.is_empty() {
+            "Missing ${missing.len()} required CLI/toolchain(s) on non-interactive PATH: ${std.text.join(missing, ", ")}"
+        } else {
+            "Missing $missing_count required CLI/toolchain(s) on non-interactive PATH"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:tools",
+            severity: "warn",
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner PATH tool parity drift on ${e.host}$role_tag",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_runner_parity_skills(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let err = json_str(e.payload_json, "error", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let role = json_str(e.payload_json, "role", "")
+    let missing_dirs = json_str_list(e.payload_json, "missing_dirs")
+    let missing_skills = json_str_list(e.payload_json, "missing_skills")
+    let broken_symlinks = json_str_list(e.payload_json, "broken_symlinks")
+
+    let reasons = Vec.new<str>()
+    if !err.is_empty() { reasons.push(err) }
+    if !missing_dirs.is_empty() { reasons.push("missing skill dir(s): ${std.text.join(missing_dirs, ", ")}") }
+    if !missing_skills.is_empty() { reasons.push("missing skill(s): ${std.text.join(missing_skills, ", ")}") }
+    if !broken_symlinks.is_empty() { reasons.push("broken symlink(s): ${std.text.join(broken_symlinks, ", ")}") }
+
+    if !reasons.is_empty() || !healthy {
+        let role_tag = if role.is_empty() { "" } else { " [role=$role]" }
+        let summary = if reasons.is_empty() {
+            "Agent skill symlink parity drift detected on ${e.host}"
+        } else {
+            std.text.join(reasons, "; ")
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:skills",
+            severity: "warn",
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner skill symlink parity drift on ${e.host}$role_tag",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_config_sync(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", "dotfiles")
+    let broken_symlink = json_bool(e.payload_json, "broken_symlink", false)
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let status = json_str(e.payload_json, "status", "ok")
+    let err = json_str(e.payload_json, "error", "")
+    let commit_sha = json_str(e.payload_json, "commit_sha", "")
+    let expected_sha = json_str(e.payload_json, "expected_sha", "")
+    let upstream_sha = json_str(e.payload_json, "upstream_sha", "")
+    let dirty = json_bool(e.payload_json, "dirty", false)
+    let check_dirty = json_bool(e.payload_json, "check_dirty", true)
+    let freshness_tracked = json_bool(e.payload_json, "freshness_tracked", false)
+    let last_sync_ts = json_i64(e.payload_json, "last_sync_ts", 0)
+    let p_max = json_i64(e.payload_json, "max_age_secs", 0)
+    let p_crit = json_i64(e.payload_json, "critical_age_secs", 0)
+    let eff_max = if p_max > 0 { p_max } else { cfg.config_sync_max_age_secs }
+    let eff_crit = if p_crit > 0 {
+        p_crit
+    } else if p_max > 0 {
+        p_max * 2
+    } else {
+        cfg.config_sync_critical_age_secs
+    }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if broken_symlink {
+        sev = max_severity(sev, "critical")
+        reasons.push(if err.is_empty() { "broken checkout symlink" } else { err.clone() })
+    } else if !err.is_empty() || !healthy {
+        let low_st = std.text.ascii_lower_str(status)
+        let st_sev = if low_st == "failed" || low_st == "missing" { "critical" } else { "warn" }
+        sev = max_severity(sev, st_sev)
+        reasons.push(if err.is_empty() { "status=$status" } else { err.clone() })
+    }
+
+    if freshness_tracked && eff_max > 0 {
+        if last_sync_ts <= 0 {
+            if err.is_empty() {
+                sev = max_severity(sev, "warn")
+                reasons.push("missing last_sync_ts")
+            }
+        } else if now_secs > last_sync_ts {
+            let age = now_secs - last_sync_ts
+            if eff_crit > 0 && age >= eff_crit {
+                sev = max_severity(sev, "critical")
+                reasons.push("stale sync (${format_duration_compact(age)} >= critical ${format_duration_compact(eff_crit)})")
+            } else if age > eff_max {
+                sev = max_severity(sev, "warn")
+                reasons.push("stale sync (${format_duration_compact(age)} > max ${format_duration_compact(eff_max)})")
+            }
+        }
+    }
+
+    let target_sha = if !expected_sha.is_empty() { expected_sha } else { upstream_sha }
+    if !commit_sha.is_empty() && !target_sha.is_empty() && !deploy_versions_match(commit_sha, target_sha, "prefix") {
+        sev = max_severity(sev, "warn")
+        reasons.push("HEAD ${short_sha_display(commit_sha)} lags expected ${short_sha_display(target_sha)}")
+    }
+
+    if check_dirty && dirty {
+        sev = max_severity(sev, "warn")
+        reasons.push("dirty working tree")
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:config_sync:$name",
+            severity: sev,
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Config-sync drift: $name on ${e.host}",
+            summary: "Managed repo '$name' drifted on ${e.host}: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv struct ConfigSyncHostSha {
+    host: str,
+    sha: str,
+}
+
+@derive(std.Json)
+priv struct ConfigSyncAlignmentEvidence {
+    name: str,
+    commits: str,
+}
+
+priv fn eval_config_sync_alignment(entities: [EntityRecord], mut out: Vec<AnomalyFinding>) {
+    let names = Vec.new<str>()
+    let by_name = Map.new<str, Vec<ConfigSyncHostSha>>()
+
+    for i in 0..entities.len {
+        let e = entities[i]
+        if e.kind != "config_sync" {
+            continue
+        }
+        if !json_bool(e.payload_json, "align_across_hosts", true) {
+            continue
+        }
+        let name = json_str(e.payload_json, "name", "dotfiles")
+        let sha = json_str(e.payload_json, "commit_sha", "").trim()
+        if name.is_empty() || sha.is_empty() {
+            continue
+        }
+        if by_name.remove(name) is .Some(existing) {
+            existing.push(ConfigSyncHostSha { host: e.host.clone(), sha })
+            by_name.insert(name, move existing)
+        } else {
+            names.push(name.clone())
+            let list = Vec.new<ConfigSyncHostSha>()
+            list.push(ConfigSyncHostSha { host: e.host.clone(), sha })
+            by_name.insert(name, move list)
+        }
+    }
+
+    for ni in 0..names.len() {
+        let name = names[ni]
+        let .Some(entries) = by_name.lookup(name) else {
+            continue
+        }
+        if entries.len() < 2 {
+            continue
+        }
+        let first_sha = entries[0].sha
+        let misaligned = for ei in 1..entries.len() {
+            if !deploy_versions_match(entries[ei].sha, first_sha, "prefix") {
+                break true
+            }
+        } else {
+            false
+        }
+        if misaligned {
+            let parts = Vec.with_capacity<str>(entries.len())
+            for ei in 0..entries.len() {
+                parts.push("${entries[ei].host}=${short_sha_display(entries[ei].sha)}")
+            }
+            let joined = std.text.join(parts, ", ")
+            let ev = std.json.encode(ConfigSyncAlignmentEvidence {
+                name: name.clone(),
+                commits: joined.clone(),
+            })
+            out.push(AnomalyFinding {
+                dedup_key: "runner_parity_drift:fleet:config_sync:$name",
+                severity: "warn",
+                category: "parity",
+                host: "fleet",
+                entity_key: "parity/config_sync:$name",
+                title: "Config-sync SHA mismatch across fleet: $name",
+                summary: "Hosts disagree on managed '$name' commit SHA: $joined",
+                evidence_json: ev,
+            })
+        }
+    }
+}
+
+priv fn eval_runner_parity_projects(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let err = json_str(e.payload_json, "error", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let role = json_str(e.payload_json, "role", "")
+    let missing_boards = json_str_list(e.payload_json, "missing_boards")
+    let missing_checkouts = json_str_list(e.payload_json, "missing_checkouts")
+    let non_git_checkouts = json_str_list(e.payload_json, "non_git_checkouts")
+    let stale_projects = json_str_list(e.payload_json, "stale_projects")
+
+    let reasons = Vec.new<str>()
+    if !err.is_empty() { reasons.push(err) }
+    if !missing_boards.is_empty() { reasons.push("missing [projects] for active board(s): ${std.text.join(missing_boards, ", ")}") }
+    if !missing_checkouts.is_empty() { reasons.push("missing on-disk checkout(s): ${std.text.join(missing_checkouts, ", ")}") }
+    if !non_git_checkouts.is_empty() { reasons.push("non-git checkout(s): ${std.text.join(non_git_checkouts, ", ")}") }
+    if !stale_projects.is_empty() { reasons.push("stale/retired [projects] entry(s): ${std.text.join(stale_projects, ", ")}") }
+
+    if !reasons.is_empty() || !healthy {
+        let role_tag = if role.is_empty() { "" } else { " [role=$role]" }
+        let summary = if reasons.is_empty() {
+            "Runner [projects] coverage drift detected on ${e.host}"
+        } else {
+            std.text.join(reasons, "; ")
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:projects",
+            severity: "warn",
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner [projects] parity drift on ${e.host}$role_tag",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_deploy_drift(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let target_kind = json_str(e.payload_json, "target_kind", "service")
+    let repo = json_str(e.payload_json, "repo", "")
+    let expected_ref = json_str(e.payload_json, "expected_ref", "origin/main")
+    let expected_ver = json_str(e.payload_json, "expected_version", "")
+    let running_ver = json_str(e.payload_json, "running_version", "")
+    let compare_mode = json_str(e.payload_json, "compare_mode", "auto")
+    let severity = normalize_severity(json_str(e.payload_json, "severity", "warn"))
+    let err = json_str(e.payload_json, "error", "")
+    let drifted_flag = json_bool(e.payload_json, "drifted", false)
+
+    if !err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "deploy_drift:${e.host}:$name",
+            severity: "warn",
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Deploy drift probe failed: $name ($target_kind) on ${e.host}",
+            summary: err,
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let is_drifted = drifted_flag ||
+        (!expected_ver.is_empty() && !running_ver.is_empty() && !deploy_versions_match(running_ver, expected_ver, compare_mode))
+    if is_drifted {
+        let label = if repo.is_empty() { "$name ($target_kind)" } else { "$name ($target_kind, $repo)" }
+        let ref_tag = if expected_ref.is_empty() { "" } else { " ($expected_ref)" }
+        out.push(AnomalyFinding {
+            dedup_key: "deploy_drift:${e.host}:$name",
+            severity,
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Deploy drift: $label on ${e.host}",
+            summary: "Running $target_kind '$name' version '$running_ver' lags expected '$expected_ver'$ref_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 /// Pure, deterministic fleet anomaly evaluator.
 /// Takes all sources, entities, an explicit Unix timestamp, and thresholds; performs zero I/O.
 pub fn evaluate_anomalies(
@@ -2758,6 +3249,7 @@ pub fn evaluate_anomalies(
             "profiler_finding" => eval_profiler(e, mut out),
             "repo_state" => eval_repo_state(e, mut out),
             "deploy_target" => eval_deploy_target(e, mut out),
+            "deploy_drift" => eval_deploy_drift(e, mut out),
             "schedule_run" => eval_schedule_run(e, mut out),
             "vm_state" => eval_vm_state(e, cfg, mut out),
             "thermal_health" => eval_thermal_health(e, cfg, mut out),
@@ -2781,9 +3273,16 @@ pub fn evaluate_anomalies(
             "tailscale_peer" => eval_tailscale_peer(e, now_secs, cfg, mut out),
             "backup_status" => eval_backup_status(e, now_secs, cfg, mut out),
             "storage_pool" => eval_storage_pool(e, now_secs, cfg, mut out),
+            "sqlite_state" => eval_sqlite_state(e, cfg, mut out),
+            "state_dir" => eval_state_dir(e, cfg, mut out),
+            "runner_parity_tools" => eval_runner_parity_tools(e, mut out),
+            "runner_parity_skills" => eval_runner_parity_skills(e, mut out),
+            "config_sync" => eval_config_sync(e, now_secs, cfg, mut out),
+            "runner_parity_projects" => eval_runner_parity_projects(e, mut out),
             _ => (),
         }
     }
     eval_version_skew(entities, cfg, mut out)
+    eval_config_sync_alignment(entities, mut out)
     out
 }

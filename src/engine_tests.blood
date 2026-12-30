@@ -735,3 +735,34 @@ test "budget evaluator raises missing and stale telemetry anomalies without fals
     assert findings[2].severity == "critical"
     assert findings[2].summary.contains("max age 1h")
 }
+
+test "drift evaluators flag WAL bloat, state dir bloat, runner parity drift, config-sync alignment, and deploy drift" {
+    let now: i64 = 1_760_200_000
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "state/sqlite:cockpit", "sqlite_state", "{\"name\":\"cockpit\",\"path\":\"/var/lib/cockpit.db\",\"exists\":true,\"db_size_mb\":120,\"wal_size_mb\":96}"),
+        mk_entity("node-a", "state/dir:shells", "state_dir", "{\"name\":\"shells\",\"path\":\"/tmp/shells\",\"exists\":true,\"entry_count\":2500}"),
+        mk_entity("node-a", "parity/tools", "runner_parity_tools", "{\"role\":\"runner\",\"healthy\":false,\"missing_count\":2,\"missing_tools\":[\"blood\",\"uv\"]}"),
+        mk_entity("node-a", "parity/skills", "runner_parity_skills", "{\"role\":\"runner\",\"healthy\":false,\"missing_skills\":[\"work-stages\"],\"broken_symlinks\":[\"old->/missing\"]}"),
+        mk_entity("node-a", "parity/config_sync:dotfiles", "config_sync", "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"aaaa1111bbbb\",\"align_across_hosts\":true,\"freshness_tracked\":true,\"last_sync_ts\":${now - 600}}"),
+        mk_entity("node-b", "parity/config_sync:dotfiles", "config_sync", "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"cccc2222dddd\",\"align_across_hosts\":true,\"freshness_tracked\":true,\"last_sync_ts\":${now - 200_000}}"),
+        mk_entity("node-a", "parity/projects", "runner_parity_projects", "{\"role\":\"runner\",\"healthy\":false,\"missing_boards\":[\"app\"],\"stale_projects\":[\"retired-app\"]}"),
+        mk_entity("node-a", "deploy_drift/api", "deploy_drift", "{\"name\":\"api\",\"target_kind\":\"container\",\"running_version\":\"sha256:11111111\",\"expected_version\":\"sha256:22222222\",\"drifted\":true}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 8
+
+    assert findings[0].dedup_key == "state_bloat:node-a:sqlite:cockpit"
+    assert findings[0].severity == "warn"
+    assert findings[1].dedup_key == "state_bloat:node-a:dir:shells"
+    assert findings[1].severity == "critical"
+    assert findings[2].dedup_key == "runner_parity_drift:node-a:tools"
+    assert findings[3].dedup_key == "runner_parity_drift:node-a:skills"
+    assert findings[4].dedup_key == "runner_parity_drift:node-b:config_sync:dotfiles"
+    assert findings[4].severity == "critical"
+    assert findings[5].dedup_key == "runner_parity_drift:node-a:projects"
+    assert findings[6].dedup_key == "deploy_drift:node-a:api"
+    assert findings[7].dedup_key == "runner_parity_drift:fleet:config_sync:dotfiles"
+    assert findings[7].host == "fleet"
+}
