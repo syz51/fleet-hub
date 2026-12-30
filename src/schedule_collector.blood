@@ -1,0 +1,2583 @@
+namespace fleet_hub
+
+/// Per-timer maximum trigger age override (`[systemd.timer_max_age]`).
+pub struct TimerMaxAgeRule {
+    pub timer: str,
+    pub max_age_secs: i64,
+}
+
+/// Configuration for `fleet-hub collect schedule` (macOS LaunchAgents, Mac runner health, and Linux systemd timers/units).
+pub struct ScheduleCollectConfig {
+    pub host: str = "localhost",
+    pub source_id: str = "",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 300,
+
+    // macOS LaunchAgent / LaunchDaemon probing
+    pub launchd_enabled: bool = true,
+    pub launchd_prefixes: Vec<str> = [],
+    pub launchd_labels: Vec<str> = [],
+    pub launchd_keepalive_labels: Vec<str> = [],
+    pub launchd_schedule_labels: Vec<str> = [],
+    pub launchd_ignore_labels: Vec<str> = [],
+
+    // macOS always-on runner health probing
+    pub macos_runner_enabled: bool = false,
+    pub require_ac_power: bool = true,
+    pub battery_warn_pct: i64 = 50,
+    pub battery_critical_pct: i64 = 20,
+    pub expect_sleep_zero: bool = true,
+    pub expect_disksleep_zero: bool = false,
+    pub pmset_expect: Vec<str> = [],
+    pub container_vms: Vec<str> = [],
+    pub apfs_mount: str = "/",
+    pub apfs_snapshots_warn: i64 = 10,
+    pub apfs_snapshots_critical: i64 = 25,
+
+    // Linux systemd timers and oneshot/daemon units
+    pub systemd_system: bool = true,
+    pub systemd_user: bool = false,
+    pub systemd_watch_units: Vec<str> = [],
+    pub systemd_watch_timers: Vec<str> = [],
+    pub systemd_oneshot_units: Vec<str> = [],
+    pub systemd_user_watch_units: Vec<str> = [],
+    pub systemd_user_watch_timers: Vec<str> = [],
+    pub systemd_user_oneshot_units: Vec<str> = [],
+    pub timer_max_age_secs: i64 = 0,
+    pub timer_grace_secs: i64 = 300,
+    pub timer_max_ages: Vec<TimerMaxAgeRule> = [],
+}
+
+pub fn default_schedule_collect_config() -> ScheduleCollectConfig {
+    ScheduleCollectConfig {}
+}
+
+/// Structured service / LaunchAgent / container-VM / systemd unit payload (`kind: "service_state"`).
+@derive(std.Json)
+pub struct ServiceStatePayload {
+    pub name: str,
+    pub manager: str,
+    pub status: str,
+    pub healthy: bool,
+    pub detail: str,
+    pub pid: i64 = 0,
+    pub exit_code: i64 = 0,
+    pub signal: i64 = 0,
+    pub keep_alive: bool = false,
+    pub loaded: bool = true,
+    pub result: str = "",
+    pub sub_state: str = "",
+    pub expected_stopped: bool = false,
+}
+
+/// Structured timer / scheduled job execution payload (`kind: "schedule_run"`).
+@derive(std.Json)
+pub struct ScheduleRunPayload {
+    pub job: str,
+    pub manager: str,
+    pub activates: str = "",
+    pub unit_state: str = "active",
+    pub last_result: str = "success",
+    pub exit_code: i64 = 0,
+    pub overdue: bool = false,
+    pub last_trigger: str = "",
+    pub next_elapse: str = "",
+    pub warnings_count: i64 = 0,
+    pub warning_summary: str = "",
+    pub detail: str = "",
+}
+
+/// Structured macOS always-on runner health payload (`kind: "host_resources"`).
+/// Volatile fields (such as battery remaining minutes or active caffeinate process lists) are omitted
+/// to avoid steady-state transition churn.
+@derive(std.Json)
+pub struct MacOsRunnerResourcesPayload {
+    pub os_family: str = "macos",
+    pub mount: str = "/",
+    pub power_checked: bool = false,
+    pub require_ac_power: bool = true,
+    pub power_source: str = "unknown",
+    pub ac_power: bool = true,
+    pub has_battery: bool = false,
+    pub battery_pct: i64 = -1,
+    pub battery_state: str = "none",
+    pub battery_warn_pct: i64 = 50,
+    pub battery_critical_pct: i64 = 20,
+    pub sleep_checked: bool = false,
+    pub sleep_disabled: i64 = -1,
+    pub sleep_mins: i64 = -1,
+    pub disksleep_mins: i64 = -1,
+    pub displaysleep_mins: i64 = -1,
+    pub standby: i64 = -1,
+    pub womp: i64 = -1,
+    pub sleep_policy_drifted: bool = false,
+    pub sleep_policy_summary: str = "",
+    pub apfs_mount: str = "/",
+    pub apfs_local_snapshots: i64 = -1,
+    pub apfs_tm_snapshots: i64 = 0,
+    pub apfs_snapshots_warn: i64 = 10,
+    pub apfs_snapshots_critical: i64 = 25,
+}
+
+/// One parsed line from `launchctl list`.
+pub struct LaunchdEntry {
+    pub pid: i64,
+    pub status: i64,
+    pub label: str,
+}
+
+/// Parsed AC power and battery state from `pmset -g batt`.
+pub struct MacPowerStatus {
+    pub power_source: str = "unknown",
+    pub ac_power: bool = true,
+    pub has_battery: bool = false,
+    pub battery_pct: i64 = -1,
+    pub battery_state: str = "none",
+}
+
+/// Parsed sleep & power-management settings from `pmset -g`.
+pub struct MacSleepPolicy {
+    pub sleep_disabled: i64 = -1,
+    pub sleep_mins: i64 = -1,
+    pub disksleep_mins: i64 = -1,
+    pub displaysleep_mins: i64 = -1,
+    pub standby: i64 = -1,
+    pub autopoweroff: i64 = -1,
+    pub hibernatemode: i64 = -1,
+    pub powernap: i64 = -1,
+    pub womp: i64 = -1,
+    pub tcpkeepalive: i64 = -1,
+    pub autorestart: i64 = -1,
+    pub drifted: bool = false,
+    pub issues: Vec<str> = [],
+}
+
+/// Parsed APFS local snapshot counts from `tmutil listlocalsnapshots <mount>`.
+@derive(Copy)
+pub struct ApfsSnapshotStats {
+    pub total_count: i64 = 0,
+    pub timemachine_count: i64 = 0,
+}
+
+/// Expected macOS `pmset -g` power-management policy for an always-on runner host.
+pub struct PmsetPolicySpec {
+    pub expect_sleep_zero: bool = true,
+    pub expect_disksleep_zero: bool = false,
+    pub custom_expects: Vec<str> = [],
+}
+
+/// One parsed timer row from `systemctl list-timers --all --no-pager --no-legend`.
+pub struct SystemdTimerEntry {
+    pub unit: str,
+    pub activates: str = "",
+    pub next_raw: str = "",
+    pub next_ts: i64 = 0,
+    pub left_secs: i64 = -1,
+    pub left_is_past: bool = false,
+    pub last_raw: str = "",
+    pub last_ts: i64 = 0,
+    pub passed_secs: i64 = -1,
+}
+
+/// One parsed unit block from `systemctl show ...`.
+pub struct SystemdShowUnit {
+    pub id: str,
+    pub load_state: str = "",
+    pub active_state: str = "",
+    pub sub_state: str = "",
+    pub result: str = "",
+    pub exec_main_status: i64 = 0,
+    pub exec_main_code: str = "",
+    pub triggers: str = "",
+    pub last_trigger_raw: str = "",
+    pub last_trigger_ts: i64 = 0,
+    pub next_elapse_raw: str = "",
+    pub next_elapse_ts: i64 = 0,
+}
+
+priv fn sc_tokens(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r' || line.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' && line.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn sc_contains(items: [str], needle: str) -> bool {
+    for i in 0..items.len {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_push_unique(mut items: Vec<str>, val: str) {
+    if !val.is_empty() && !sc_contains(items.view_of(), val) {
+        items.push(val.clone())
+    }
+}
+
+priv fn sc_starts_with_any(label: str, prefixes: [str]) -> bool {
+    for i in 0..prefixes.len {
+        let p = prefixes[i]
+        if !p.is_empty() && label.starts_with(p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sc_parse_leading_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0
+    if s.byte(0) == '-' || s.byte(0) == '+' {
+        i = 1
+    }
+    let digit_start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == digit_start {
+        return .None
+    }
+    let v = std.num.parse_i64(s[0..i].clone()) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    .Some(v)
+}
+
+// ============================================================================
+// 1. macOS LaunchAgent / LaunchDaemon probe (`launchctl list`)
+// ============================================================================
+
+/// Parse tabular `launchctl list` output (`PID\tStatus\tLabel`) into typed entries.
+pub fn parse_launchctl_list(launchctl_out: str) -> Vec<LaunchdEntry> {
+    let out = Vec.new<LaunchdEntry>()
+    let lines = launchctl_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = sc_tokens(line)
+        if toks.len() < 3 {
+            continue
+        }
+        if toks[0] == "PID" && toks[1] == "Status" {
+            continue
+        }
+        let pid: i64 = if toks[0] == "-" {
+            0
+        } else {
+            std.num.parse_i64(toks[0]) catch {
+                std.Malformed { .. } | std.Overflow => continue,
+            }
+        }
+        let status: i64 = if toks[1] == "-" {
+            0
+        } else {
+            std.num.parse_i64(toks[1]) catch {
+                std.Malformed { .. } | std.Overflow => continue,
+            }
+        }
+        // Rejoin any remaining tokens if a label ever contains spaces (rare but safe).
+        let label = if toks.len() == 3 {
+            toks[2].clone()
+        } else {
+            let parts = Vec.with_capacity<str>(toks.len() - 2)
+            for k in 2..toks.len() {
+                parts.push(toks[k].clone())
+            }
+            std.text.join(parts, " ")
+        }
+        out.push(LaunchdEntry { pid, status, label })
+    }
+    out
+}
+
+priv fn launchd_signal_from_status(status: i64) -> i64 {
+    if status < 0 { -status } else { 0 }
+}
+
+priv fn launchd_exit_detail(pid: i64, status: i64, keep_alive: bool) -> str {
+    let sig = launchd_signal_from_status(status)
+    if pid > 0 {
+        if status == 0 {
+            if keep_alive {
+                "KeepAlive LaunchAgent running (pid=$pid, last_status=0)"
+            } else {
+                "LaunchAgent running (pid=$pid, last_status=0)"
+            }
+        } else if sig > 0 {
+            "LaunchAgent running (pid=$pid) after signal $sig (status=$status)"
+        } else {
+            "LaunchAgent running (pid=$pid) after non-zero exit code $status"
+        }
+    } else if status == 0 {
+        if keep_alive {
+            "KeepAlive LaunchAgent has no live PID (status=0)"
+        } else {
+            "LaunchAgent loaded and idle (last_status=0)"
+        }
+    } else if sig > 0 {
+        "LaunchAgent terminated by signal $sig (status=$status)"
+    } else {
+        "LaunchAgent exited with non-zero code $status"
+    }
+}
+
+/// Evaluate parsed `launchctl list` entries against configured prefixes, explicit labels,
+/// KeepAlive daemons, and scheduled LaunchAgents, emitting `service_state` and `schedule_run` facts.
+pub fn evaluate_launchd_entries(
+    entries: [LaunchdEntry],
+    cfg: ScheduleCollectConfig,
+) -> Vec<FactInput> {
+    let facts = Vec.new<FactInput>()
+    let by_label = Map.new<str, u64>()
+    for i in 0..entries.len {
+        by_label.insert(entries[i].label.clone(), i)
+    }
+
+    let selected = Vec.new<str>()
+    // 1. Always inspect explicitly requested labels (required, keepalive, scheduled).
+    for i in 0..cfg.launchd_labels.len() {
+        let lbl = cfg.launchd_labels[i].trim()
+        if !lbl.is_empty() && !sc_contains(cfg.launchd_ignore_labels.view_of(), lbl) {
+            sc_push_unique(mut selected, lbl)
+        }
+    }
+    for i in 0..cfg.launchd_keepalive_labels.len() {
+        let lbl = cfg.launchd_keepalive_labels[i].trim()
+        if !lbl.is_empty() && !sc_contains(cfg.launchd_ignore_labels.view_of(), lbl) {
+            sc_push_unique(mut selected, lbl)
+        }
+    }
+    for i in 0..cfg.launchd_schedule_labels.len() {
+        let lbl = cfg.launchd_schedule_labels[i].trim()
+        if !lbl.is_empty() && !sc_contains(cfg.launchd_ignore_labels.view_of(), lbl) {
+            sc_push_unique(mut selected, lbl)
+        }
+    }
+    // 2. Add any loaded labels matching configured prefixes.
+    for i in 0..entries.len {
+        let lbl = entries[i].label
+        if sc_starts_with_any(lbl, cfg.launchd_prefixes.view_of()) &&
+            !sc_contains(cfg.launchd_ignore_labels.view_of(), lbl) {
+            sc_push_unique(mut selected, lbl)
+        }
+    }
+
+    for i in 0..selected.len() {
+        let lbl = selected[i]
+        let is_keepalive = sc_contains(cfg.launchd_keepalive_labels.view_of(), lbl)
+        let is_scheduled = sc_contains(cfg.launchd_schedule_labels.view_of(), lbl)
+
+        if by_label.lookup(lbl) is .Some(idx) {
+            let entry = entries[idx]
+            let sig = launchd_signal_from_status(entry.status)
+            let detail = launchd_exit_detail(entry.pid, entry.status, is_keepalive)
+
+            if is_scheduled && !is_keepalive {
+                // Keep service_state focused on loaded/unloaded status, and emit exit status via schedule_run
+                // so a failing scheduled LaunchAgent produces one crisp schedule_failed anomaly instead of two.
+                let svc_payload = std.json.encode(ServiceStatePayload {
+                    name: lbl.clone(),
+                    manager: "launchd",
+                    status: if entry.pid > 0 { "running" } else { "loaded" },
+                    healthy: true,
+                    detail: detail.clone(),
+                    pid: entry.pid,
+                    exit_code: entry.status,
+                    signal: sig,
+                    keep_alive: false,
+                    loaded: true,
+                    result: if entry.status == 0 { "success" } else if sig > 0 { "signal" } else { "exit-code" },
+                })
+                facts.push(FactInput {
+                    entity_key: "service/launchd:$lbl",
+                    kind: "service_state",
+                    payload_json: svc_payload,
+                })
+
+                let sched_payload = std.json.encode(ScheduleRunPayload {
+                    job: lbl.clone(),
+                    manager: "launchd",
+                    unit_state: if entry.pid > 0 { "running" } else if entry.status == 0 { "idle" } else { "failed" },
+                    last_result: if entry.status == 0 { "success" } else if sig > 0 { "signal" } else { "exit-code" },
+                    exit_code: entry.status,
+                    overdue: false,
+                    detail,
+                })
+                facts.push(FactInput {
+                    entity_key: "schedule/launchd:$lbl",
+                    kind: "schedule_run",
+                    payload_json: sched_payload,
+                })
+            } else {
+                let (st, healthy) = if entry.pid > 0 {
+                    if entry.status == 0 {
+                        ("running", true)
+                    } else {
+                        ("degraded", false)
+                    }
+                } else if entry.status != 0 {
+                    if sig > 0 {
+                        ("crashed", false)
+                    } else {
+                        ("failed", false)
+                    }
+                } else if is_keepalive {
+                    ("stopped", false)
+                } else {
+                    ("idle", true)
+                }
+
+                let svc_payload = std.json.encode(ServiceStatePayload {
+                    name: lbl.clone(),
+                    manager: "launchd",
+                    status: st,
+                    healthy,
+                    detail,
+                    pid: entry.pid,
+                    exit_code: entry.status,
+                    signal: sig,
+                    keep_alive: is_keepalive,
+                    loaded: true,
+                    result: if entry.status == 0 { "success" } else if sig > 0 { "signal" } else { "exit-code" },
+                })
+                facts.push(FactInput {
+                    entity_key: "service/launchd:$lbl",
+                    kind: "service_state",
+                    payload_json: svc_payload,
+                })
+            }
+        } else {
+            // Explicitly required/watched label is missing from `launchctl list`!
+            let kind_note = if is_keepalive {
+                "KeepAlive LaunchAgent '$lbl' is not loaded in launchctl list"
+            } else {
+                "Configured LaunchAgent '$lbl' is not loaded in launchctl list"
+            }
+            let svc_payload = std.json.encode(ServiceStatePayload {
+                name: lbl.clone(),
+                manager: "launchd",
+                status: "unloaded",
+                healthy: false,
+                detail: kind_note,
+                pid: 0,
+                exit_code: 0,
+                signal: 0,
+                keep_alive: is_keepalive,
+                loaded: false,
+                result: "unloaded",
+            })
+            facts.push(FactInput {
+                entity_key: "service/launchd:$lbl",
+                kind: "service_state",
+                payload_json: svc_payload,
+            })
+        }
+    }
+
+    facts
+}
+
+/// Parse `launchctl list` output directly into `service_state` / `schedule_run` facts.
+pub fn parse_launchctl_facts(launchctl_out: str, cfg: ScheduleCollectConfig) -> Vec<FactInput> {
+    let entries = parse_launchctl_list(launchctl_out)
+    evaluate_launchd_entries(entries.view_of(), cfg)
+}
+
+// ============================================================================
+// 2. macOS always-on runner health (`pmset -g batt`, `pmset -g`, Colima/Docker, `tmutil`)
+// ============================================================================
+
+/// Parse `pmset -g batt` output into AC power source and battery percentage/state.
+pub fn parse_pmset_batt(pmset_batt_out: str) -> MacPowerStatus {
+    let power_source = "unknown"
+    let ac_power = true
+    let has_battery = false
+    let battery_pct: i64 = -1
+    let battery_state = "none"
+
+    let lines = pmset_batt_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if low.contains("now drawing from") {
+            if low.contains("ac power") {
+                power_source = "ac"
+                ac_power = true
+            } else if low.contains("battery power") {
+                power_source = "battery"
+                ac_power = false
+            } else if low.contains("ups power") {
+                power_source = "ups"
+                ac_power = false
+            } else {
+                power_source = "unknown"
+                ac_power = false
+            }
+            continue
+        }
+        if low.contains("internalbattery") || (line.contains("%") && line.contains(";")) {
+            has_battery = true
+            let pct_idx = line.find("%") catch {
+                NotFound => 0,
+            }
+            if pct_idx > 0 {
+                let start = pct_idx
+                while start > 0 {
+                    let b = line.byte(start - 1)
+                    if b >= '0' && b <= '9' {
+                        start -= 1
+                    } else {
+                        break
+                    }
+                }
+                if start < pct_idx {
+                    let v = std.num.parse_i64(line[start..pct_idx].clone()) catch {
+                        std.Malformed { .. } | std.Overflow => -1,
+                    }
+                    if v >= 0 {
+                        battery_pct = if v > 100 { 100 } else { v }
+                    }
+                }
+            }
+            if low.contains("discharging") {
+                battery_state = "discharging"
+            } else if low.contains("finishing charge") {
+                battery_state = "finishing_charge"
+            } else if low.contains("not charging") || low.contains("ac attached") {
+                battery_state = "ac_attached"
+            } else if low.contains("charging") {
+                battery_state = "charging"
+            } else if low.contains("charged") {
+                battery_state = "charged"
+            } else {
+                battery_state = "unknown"
+            }
+        }
+    }
+
+    MacPowerStatus {
+        power_source,
+        ac_power,
+        has_battery,
+        battery_pct,
+        battery_state,
+    }
+}
+
+/// Parse `pmset -g` power-management settings and evaluate runner sleep-policy drift.
+pub fn parse_pmset_settings(
+    pmset_out: str,
+    policy: PmsetPolicySpec,
+) -> MacSleepPolicy {
+    let kv = Map.new<str, i64>()
+    let lines = pmset_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.ends_with(":") {
+            continue
+        }
+        let toks = sc_tokens(line)
+        if toks.len() < 2 {
+            continue
+        }
+        let key = std.text.ascii_lower_str(toks[0])
+        // Ignore multi-word keys like "Sleep On Power Button 1" where toks[1] is non-numeric.
+        if sc_parse_leading_i64(toks[1]) is .Some(v) {
+            kv.insert(key, v)
+        }
+    }
+
+    let sleep_disabled = kv.lookup("sleepdisabled") ?? -1
+    let sleep_mins = kv.lookup("sleep") ?? -1
+    let disksleep_mins = kv.lookup("disksleep") ?? -1
+    let displaysleep_mins = kv.lookup("displaysleep") ?? -1
+    let standby = kv.lookup("standby") ?? -1
+    let autopoweroff = kv.lookup("autopoweroff") ?? -1
+    let hibernatemode = kv.lookup("hibernatemode") ?? -1
+    let powernap = kv.lookup("powernap") ?? -1
+    let womp = kv.lookup("womp") ?? -1
+    let tcpkeepalive = kv.lookup("tcpkeepalive") ?? -1
+    let autorestart = kv.lookup("autorestart") ?? -1
+
+    let issues = Vec.new<str>()
+    if policy.expect_sleep_zero && sleep_mins > 0 && sleep_disabled != 1 {
+        issues.push("sleep=$sleep_mins (expected 0 or SleepDisabled=1)")
+    }
+    if policy.expect_disksleep_zero && disksleep_mins > 0 {
+        issues.push("disksleep=$disksleep_mins (expected 0)")
+    }
+
+    for i in 0..policy.custom_expects.len() {
+        let spec = policy.custom_expects[i].trim()
+        if spec.is_empty() {
+            continue
+        }
+        let eq = spec.find("=") catch {
+            NotFound => continue,
+        }
+        let raw_k = spec[0..eq].trim()
+        let raw_v = spec[(eq + 1)..spec.len()].trim()
+        let key_low = std.text.ascii_lower_str(raw_k)
+        let .Some(expected_val) = sc_parse_leading_i64(raw_v) else {
+            continue
+        }
+        if kv.lookup(key_low) is .Some(actual_val) {
+            if actual_val != expected_val {
+                issues.push("$raw_k=$actual_val (expected $expected_val)")
+            }
+        } else {
+            issues.push("$raw_k missing (expected $expected_val)")
+        }
+    }
+
+    MacSleepPolicy {
+        sleep_disabled,
+        sleep_mins,
+        disksleep_mins,
+        displaysleep_mins,
+        standby,
+        autopoweroff,
+        hibernatemode,
+        powernap,
+        womp,
+        tcpkeepalive,
+        autorestart,
+        drifted: !issues.is_empty(),
+        issues,
+    }
+}
+
+/// Parse `tmutil listlocalsnapshots <mount>` output into total and Time Machine snapshot counts.
+pub fn parse_tmutil_local_snapshots(tmutil_out: str) -> ApfsSnapshotStats {
+    let total: i64 = 0
+    let tm_count: i64 = 0
+    let lines = tmutil_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("snapshots for ") || line.ends_with(":") {
+            continue
+        }
+        total += 1
+        if low.starts_with("com.apple.timemachine.") {
+            tm_count += 1
+        }
+    }
+    ApfsSnapshotStats {
+        total_count: total,
+        timemachine_count: tm_count,
+    }
+}
+
+/// Build the `host_resources` fact for a macOS always-on runner host.
+pub fn build_macos_runner_fact(
+    power_opt: Option<MacPowerStatus>,
+    sleep_opt: Option<MacSleepPolicy>,
+    apfs_opt: Option<ApfsSnapshotStats>,
+    cfg: ScheduleCollectConfig,
+) -> FactInput {
+    let payload = MacOsRunnerResourcesPayload {
+        os_family: "macos",
+        mount: cfg.apfs_mount.clone(),
+        require_ac_power: cfg.require_ac_power,
+        battery_warn_pct: cfg.battery_warn_pct,
+        battery_critical_pct: cfg.battery_critical_pct,
+        apfs_mount: cfg.apfs_mount.clone(),
+        apfs_snapshots_warn: cfg.apfs_snapshots_warn,
+        apfs_snapshots_critical: cfg.apfs_snapshots_critical,
+    }
+
+    if power_opt is .Some(p) {
+        payload.power_checked = true
+        payload.power_source = p.power_source.clone()
+        payload.ac_power = p.ac_power
+        payload.has_battery = p.has_battery
+        payload.battery_pct = p.battery_pct
+        payload.battery_state = p.battery_state.clone()
+    }
+    if sleep_opt is .Some(sp) {
+        payload.sleep_checked = true
+        payload.sleep_disabled = sp.sleep_disabled
+        payload.sleep_mins = sp.sleep_mins
+        payload.disksleep_mins = sp.disksleep_mins
+        payload.displaysleep_mins = sp.displaysleep_mins
+        payload.standby = sp.standby
+        payload.womp = sp.womp
+        payload.sleep_policy_drifted = sp.drifted
+        payload.sleep_policy_summary = std.text.join(sp.issues, "; ")
+    }
+    if apfs_opt is .Some(ap) {
+        payload.apfs_local_snapshots = ap.total_count
+        payload.apfs_tm_snapshots = ap.timemachine_count
+    }
+
+    FactInput {
+        entity_key: "host/macos-runner",
+        kind: "host_resources",
+        payload_json: std.json.encode(payload),
+    }
+}
+
+/// Parse `colima status` output and exit code into a `service_state` fact.
+pub fn parse_colima_status(profile: str, exit_code: i64, stdout: str, stderr: str) -> FactInput {
+    let eff_profile = if profile.trim().is_empty() { "default" } else { profile.trim() }
+    let combined = if stdout.trim().is_empty() {
+        stderr.trim()
+    } else if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        "${stdout.trim()} | ${stderr.trim()}"
+    }
+    let low = std.text.ascii_lower_str(combined)
+    let is_stopped = low.contains("not running") || low.contains("stopped")
+    let is_running = exit_code == 0 && !is_stopped && (low.contains("is running") || low.contains("running"))
+
+    let status = if is_running {
+        "running"
+    } else if is_stopped {
+        "stopped"
+    } else if exit_code != 0 {
+        "stopped"
+    } else {
+        "unhealthy"
+    }
+    let name = if eff_profile == "default" { "colima" } else { "colima:$eff_profile" }
+    let detail = if is_running {
+        "Colima profile '$eff_profile' is running"
+    } else if !combined.is_empty() {
+        "Colima profile '$eff_profile' not running: $combined"
+    } else {
+        "Colima profile '$eff_profile' status exited with code $exit_code"
+    }
+    FactInput {
+        entity_key: "service/container-vm:$name",
+        kind: "service_state",
+        payload_json: std.json.encode(ServiceStatePayload {
+            name,
+            manager: "colima",
+            status,
+            healthy: is_running,
+            detail,
+            exit_code,
+            loaded: true,
+        }),
+    }
+}
+
+/// Parse `colima list` (tabular or `--json` JSON-lines) output for a target profile into a `service_state` fact.
+pub fn parse_colima_list(list_out: str, profile: str) -> FactInput {
+    let eff_profile = if profile.trim().is_empty() { "default" } else { profile.trim() }
+    let name = if eff_profile == "default" { "colima" } else { "colima:$eff_profile" }
+    let found = false
+    let running = false
+    let raw_status = "missing"
+    let runtime = ""
+
+    let lines = list_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("{") {
+            let raw = std.bytes.of_str(line)
+            let cur = std.json.Cursor.new(raw.view_of())
+            let pname = cur.str_or("name", "unknown") catch {
+                std.json.Bad { .. } => continue,
+            }
+            if pname == eff_profile {
+                found = true
+                raw_status = cur.str_or("status", "unknown") catch {
+                    std.json.Bad { .. } => "unknown",
+                }
+                runtime = cur.str_or("runtime", "unknown") catch {
+                    std.json.Bad { .. } => "unknown",
+                }
+                running = std.text.ascii_lower_str(raw_status) == "running"
+                break
+            }
+            continue
+        }
+        let toks = sc_tokens(line)
+        if toks.len() < 2 {
+            continue
+        }
+        if std.text.ascii_lower_str(toks[0]) == "profile" && std.text.ascii_lower_str(toks[1]) == "status" {
+            continue
+        }
+        if toks[0] == eff_profile {
+            found = true
+            raw_status = toks[1].clone()
+            running = std.text.ascii_lower_str(raw_status) == "running"
+            if toks.len() >= 7 {
+                runtime = toks[6].clone()
+            }
+            break
+        }
+    }
+
+    let status = if !found {
+        "missing"
+    } else if running {
+        "running"
+    } else {
+        std.text.ascii_lower_str(raw_status)
+    }
+    let rt_note = if runtime.is_empty() { "" } else { " (runtime=$runtime)" }
+    let detail = if !found {
+        "Colima profile '$eff_profile' not found in colima list"
+    } else if running {
+        "Colima profile '$eff_profile' is running$rt_note"
+    } else {
+        "Colima profile '$eff_profile' status is '$raw_status'$rt_note"
+    }
+    FactInput {
+        entity_key: "service/container-vm:$name",
+        kind: "service_state",
+        payload_json: std.json.encode(ServiceStatePayload {
+            name,
+            manager: "colima",
+            status,
+            healthy: found && running,
+            detail,
+            loaded: found,
+        }),
+    }
+}
+
+/// Parse `docker info --format '{{.ServerVersion}}'` output into a `service_state` fact.
+pub fn parse_docker_daemon_status(exit_code: i64, stdout: str, stderr: str) -> FactInput {
+    let ver = stdout.trim()
+    let healthy = exit_code == 0 && !ver.is_empty()
+    let status = if healthy { "running" } else { "stopped" }
+    let detail = if healthy {
+        "Docker daemon reachable (server version $ver)"
+    } else {
+        let err = stderr.trim()
+        if !err.is_empty() {
+            "Docker daemon unreachable: $err"
+        } else {
+            "Docker daemon unreachable (exit=$exit_code)"
+        }
+    }
+    FactInput {
+        entity_key: "service/container-vm:docker",
+        kind: "service_state",
+        payload_json: std.json.encode(ServiceStatePayload {
+            name: "docker",
+            manager: "docker",
+            status,
+            healthy,
+            detail,
+            exit_code,
+            loaded: true,
+        }),
+    }
+}
+
+// ============================================================================
+// 3. Linux systemd timers and oneshot/daemon units (`systemctl`)
+// ============================================================================
+
+priv fn systemd_unit_multiplier(unit: str) -> Option<i64> {
+    match unit {
+        "y" | "yr" | "year" | "years" => .Some(31_536_000),
+        "mon" | "month" | "months" => .Some(2_592_000),
+        "w" | "week" | "weeks" => .Some(604_800),
+        "d" | "day" | "days" => .Some(86_400),
+        "h" | "hr" | "hour" | "hours" => .Some(3_600),
+        "m" | "min" | "minute" | "minutes" => .Some(60),
+        "s" | "sec" | "second" | "seconds" => .Some(1),
+        "ms" | "msec" | "us" | "usec" | "µs" | "ns" => .Some(0),
+        _ => .None,
+    }
+}
+
+/// Try to consume a single systemd duration component starting at `toks[idx]`
+/// (either attached like `"16min"` / `"15h"` / `"2s"` or two tokens like `"4" "days"`).
+/// Returns `.Some((tokens_consumed, seconds))` or `.None` if `toks[idx]` is not a span component.
+priv fn consume_systemd_span_component(toks: [str], idx: u64) -> Option<(u64, i64)> {
+    if idx >= toks.len {
+        return .None
+    }
+    let tok = std.text.ascii_lower_str(toks[idx])
+    let d_end: u64 = 0
+    while d_end < tok.len() && tok.byte(d_end) >= '0' && tok.byte(d_end) <= '9' {
+        d_end += 1
+    }
+    if d_end == 0 {
+        return .None
+    }
+    let val = std.num.parse_i64(tok[0..d_end].clone()) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    if d_end < tok.len() {
+        let unit = tok[d_end..tok.len()].clone()
+        let .Some(mult) = systemd_unit_multiplier(unit) else {
+            return .None
+        }
+        return .Some((1, val * mult))
+    }
+    if idx + 1 < toks.len {
+        let next_unit = std.text.ascii_lower_str(toks[idx + 1])
+        let .Some(mult) = systemd_unit_multiplier(next_unit) else {
+            return .None
+        }
+        return .Some((2, val * mult))
+    }
+    .None
+}
+
+/// Parse a systemd relative duration string (e.g. `"1 day 15h ago"`, `"16min left"`, `"3h 47min"`, `"now"`, `"43s"`)
+/// into total seconds.
+pub fn parse_systemd_span_secs(raw: str) -> Option<i64> {
+    let toks = sc_tokens(raw)
+    if toks.is_empty() {
+        return .None
+    }
+    if toks.len() == 1 {
+        let low0 = std.text.ascii_lower_str(toks[0])
+        if low0 == "now" {
+            return .Some(0)
+        }
+        if low0 == "n/a" || low0 == "-" {
+            return .None
+        }
+    }
+    let tview = toks.view_of()
+    let total: i64 = 0
+    let matched = false
+    let i: u64 = 0
+    while i < toks.len() {
+        let tok = std.text.ascii_lower_str(toks[i])
+        if tok == "left" || tok == "ago" {
+            if !matched {
+                return .None
+            }
+            i += 1
+            continue
+        }
+        if tok == "n/a" || tok == "-" {
+            return .None
+        }
+        let .Some((consumed, secs_part)) = consume_systemd_span_component(tview, i) else {
+            return .None
+        }
+        total += secs_part
+        matched = true
+        i += consumed
+    }
+    if matched { .Some(total) } else { .None }
+}
+
+priv fn is_iso_date_tok(tok: str) -> bool {
+    tok.len() == 10 && tok.byte(4) == '-' && tok.byte(7) == '-' &&
+        tok.byte(0) >= '0' && tok.byte(0) <= '9'
+}
+
+priv fn is_hms_tok(tok: str) -> bool {
+    tok.len() == 8 && tok.byte(2) == ':' && tok.byte(5) == ':' &&
+        tok.byte(0) >= '0' && tok.byte(0) <= '9'
+}
+
+/// Parse a systemd timestamp (e.g. `"Wed 2026-12-30 18:00:00 UTC"`, `"2026-12-30 18:00:00 +0800"`, `"@1767000000"`)
+/// into Unix epoch seconds, or `0` if unparseable / `n/a` / local non-offset zone abbreviation.
+pub fn parse_systemd_timestamp_secs(raw: str) -> i64 {
+    let clean = raw.trim()
+    if clean.is_empty() || clean == "n/a" || clean == "-" {
+        return 0
+    }
+    if clean.starts_with("@") && clean.len() > 1 {
+        let rest = clean[1..clean.len()].clone()
+        let dot = rest.find(".") catch {
+            NotFound => rest.len(),
+        }
+        let secs_str = rest[0..dot].clone()
+        return std.num.parse_i64(secs_str) catch {
+            std.Malformed { .. } | std.Overflow => 0,
+        }
+    }
+    let toks = sc_tokens(clean)
+    if toks.len() < 2 {
+        return 0
+    }
+    let date_idx: Option<u64> = .None
+    for i in 0..toks.len() {
+        if is_iso_date_tok(toks[i]) {
+            date_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(di) = date_idx else {
+        return 0
+    }
+    if di + 1 >= toks.len() || !is_hms_tok(toks[di + 1]) {
+        return 0
+    }
+    let date_s = toks[di]
+    let time_s = toks[di + 1]
+    let tz_raw = if di + 2 < toks.len() { toks[di + 2] } else { "UTC" }
+    let tz_up = std.text.ascii_lower_str(tz_raw)
+    let rfc_tz = if tz_up == "utc" || tz_up == "gmt" || tz_up == "z" {
+        "Z"
+    } else if (tz_raw.starts_with("+") || tz_raw.starts_with("-")) && tz_raw.len() == 5 {
+        "${tz_raw[0..3]}:${tz_raw[3..5]}"
+    } else if (tz_raw.starts_with("+") || tz_raw.starts_with("-")) && tz_raw.len() == 6 && tz_raw.byte(3) == ':' {
+        tz_raw.clone()
+    } else {
+        // Non-UTC local timezone abbreviation (e.g. PST, JST): cannot convert accurately without tzdata;
+        // caller falls back to systemd's timezone-independent LEFT/PASSED relative spans.
+        return 0
+    }
+    let rfc = "${date_s}T${time_s}$rfc_tz"
+    let parsed = try std.time.parse_rfc3339(rfc)
+    if parsed is .Ok(ts) {
+        ts.ns / 1_000_000_000
+    } else {
+        0
+    }
+}
+
+priv fn consume_systemd_ts_field(toks: [str], start: u64) -> (u64, str, i64) {
+    if start >= toks.len {
+        return (start, "", 0)
+    }
+    let t0 = toks[start]
+    if t0 == "n/a" || t0 == "-" {
+        return (start + 1, "", 0)
+    }
+    if t0.starts_with("@") {
+        let ts = parse_systemd_timestamp_secs(t0)
+        return (start + 1, t0.clone(), ts)
+    }
+    // Format: `<Day> YYYY-MM-DD HH:MM:SS <TZ>` (4 tokens)
+    if start + 3 < toks.len && is_iso_date_tok(toks[start + 1]) && is_hms_tok(toks[start + 2]) {
+        let raw = "${toks[start]} ${toks[start + 1]} ${toks[start + 2]} ${toks[start + 3]}"
+        let ts = parse_systemd_timestamp_secs(raw)
+        return (start + 4, raw, ts)
+    }
+    // Format: `YYYY-MM-DD HH:MM:SS <TZ>` (3 tokens)
+    if start + 2 < toks.len && is_iso_date_tok(t0) && is_hms_tok(toks[start + 1]) {
+        let raw = "${t0} ${toks[start + 1]} ${toks[start + 2]}"
+        let ts = parse_systemd_timestamp_secs(raw)
+        return (start + 3, raw, ts)
+    }
+    (start + 1, t0.clone(), 0)
+}
+
+priv fn is_systemd_ts_start(toks: [str], idx: u64) -> bool {
+    if idx >= toks.len {
+        return false
+    }
+    let t0 = toks[idx]
+    if t0 == "n/a" || t0 == "-" || t0.starts_with("@") {
+        return true
+    }
+    if idx + 3 < toks.len && is_iso_date_tok(toks[idx + 1]) && is_hms_tok(toks[idx + 2]) {
+        return true
+    }
+    idx + 2 < toks.len && is_iso_date_tok(t0) && is_hms_tok(toks[idx + 1])
+}
+
+priv fn consume_systemd_rel_field(toks: [str], start: u64) -> (u64, i64, bool) {
+    if start >= toks.len {
+        return (start, -1, false)
+    }
+    let t0 = std.text.ascii_lower_str(toks[start])
+    if t0 == "n/a" || t0 == "-" {
+        return (start + 1, -1, false)
+    }
+    if t0 == "now" {
+        let secs = parse_systemd_span_secs("now") ?? 0
+        return (start + 1, secs, false)
+    }
+
+    let parts = Vec.new<str>()
+    let is_past = false
+    let idx = start
+    while idx < toks.len {
+        let low = std.text.ascii_lower_str(toks[idx])
+        if low == "left" {
+            if !parts.is_empty() {
+                parts.push(toks[idx].clone())
+                idx += 1
+                is_past = false
+            }
+            break
+        }
+        if low == "ago" {
+            if !parts.is_empty() {
+                parts.push(toks[idx].clone())
+                idx += 1
+                is_past = true
+            }
+            break
+        }
+        if !parts.is_empty() && is_systemd_ts_start(toks, idx) {
+            break
+        }
+        let .Some((consumed, _)) = consume_systemd_span_component(toks, idx) else {
+            break
+        }
+        for k in 0..consumed {
+            parts.push(toks[idx + k].clone())
+        }
+        idx += consumed
+    }
+    if !parts.is_empty() {
+        let secs = parse_systemd_span_secs(std.text.join(parts, " ")) ?? -1
+        (idx, secs, is_past)
+    } else if is_systemd_ts_start(toks, start) {
+        (start, -1, false)
+    } else {
+        (start + 1, -1, false)
+    }
+}
+
+/// Parse `systemctl list-timers --all --no-pager --no-legend` output into structured timer entries.
+pub fn parse_systemctl_list_timers(list_out: str) -> Vec<SystemdTimerEntry> {
+    let out = Vec.new<SystemdTimerEntry>()
+    let lines = list_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = sc_tokens(line)
+        if toks.len() < 3 {
+            continue
+        }
+        let low0 = std.text.ascii_lower_str(toks[0])
+        if low0 == "next" || low0 == "timers" {
+            continue
+        }
+
+        // Identify UNIT (*.timer) and optional ACTIVATES from the right end of the line.
+        let n = toks.len()
+        let unit = ""
+        let activates = ""
+        let prefix_end: u64 = 0
+        if toks[n - 1].ends_with(".timer") {
+            unit = toks[n - 1].clone()
+            prefix_end = n - 1
+        } else if n >= 2 && toks[n - 2].ends_with(".timer") {
+            unit = toks[n - 2].clone()
+            activates = if toks[n - 1] == "-" || toks[n - 1] == "n/a" { "" } else { toks[n - 1].clone() }
+            prefix_end = n - 2
+        } else {
+            continue
+        }
+
+        let prefix = Vec.with_capacity<str>(prefix_end)
+        for k in 0..prefix_end {
+            prefix.push(toks[k].clone())
+        }
+        let pview = prefix.view_of()
+        let (pos1, next_raw, next_ts) = consume_systemd_ts_field(pview, 0)
+        let (pos2, left_secs, left_is_past) = consume_systemd_rel_field(pview, pos1)
+        let (pos3, last_raw, last_ts) = consume_systemd_ts_field(pview, pos2)
+        let (_, passed_secs, _) = consume_systemd_rel_field(pview, pos3)
+
+        out.push(SystemdTimerEntry {
+            unit,
+            activates,
+            next_raw,
+            next_ts,
+            left_secs,
+            left_is_past,
+            last_raw,
+            last_ts,
+            passed_secs,
+        })
+    }
+    out
+}
+
+/// Parse multi-unit `systemctl show ...` output (key=value blocks separated by blank lines).
+pub fn parse_systemctl_show(show_out: str) -> Vec<SystemdShowUnit> {
+    let out = Vec.new<SystemdShowUnit>()
+    let cur_id = ""
+    let cur_load = ""
+    let cur_active = ""
+    let cur_sub = ""
+    let cur_result = ""
+    let cur_status: i64 = 0
+    let cur_code = ""
+    let cur_triggers = ""
+    let cur_last_raw = ""
+    let cur_last_ts: i64 = 0
+    let cur_next_raw = ""
+    let cur_next_ts: i64 = 0
+
+    let lines = show_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            if !cur_id.is_empty() {
+                out.push(SystemdShowUnit {
+                    id: cur_id,
+                    load_state: cur_load,
+                    active_state: cur_active,
+                    sub_state: cur_sub,
+                    result: cur_result,
+                    exec_main_status: cur_status,
+                    exec_main_code: cur_code,
+                    triggers: cur_triggers,
+                    last_trigger_raw: cur_last_raw,
+                    last_trigger_ts: cur_last_ts,
+                    next_elapse_raw: cur_next_raw,
+                    next_elapse_ts: cur_next_ts,
+                })
+                cur_id = ""
+                cur_load = ""
+                cur_active = ""
+                cur_sub = ""
+                cur_result = ""
+                cur_status = 0
+                cur_code = ""
+                cur_triggers = ""
+                cur_last_raw = ""
+                cur_last_ts = 0
+                cur_next_raw = ""
+                cur_next_ts = 0
+            }
+            continue
+        }
+        let eq = line.find("=") catch {
+            NotFound => continue,
+        }
+        let k = line[0..eq].trim()
+        let v = line[(eq + 1)..line.len()].trim()
+        match k {
+            "Id" => cur_id = v,
+            "LoadState" => cur_load = std.text.ascii_lower_str(v),
+            "ActiveState" => cur_active = std.text.ascii_lower_str(v),
+            "SubState" => cur_sub = std.text.ascii_lower_str(v),
+            "Result" => cur_result = std.text.ascii_lower_str(v),
+            "ExecMainStatus" => {
+                cur_status = std.num.parse_i64(v) catch {
+                    std.Malformed { .. } | std.Overflow => 0,
+                }
+            },
+            "ExecMainCode" => cur_code = std.text.ascii_lower_str(v),
+            "Triggers" => cur_triggers = v,
+            "LastTriggerUSec" => {
+                if v != "n/a" && !v.is_empty() {
+                    cur_last_raw = v.clone()
+                    cur_last_ts = parse_systemd_timestamp_secs(v)
+                }
+            },
+            "NextElapseUSecRealtime" => {
+                if v != "n/a" && !v.is_empty() {
+                    cur_next_raw = v.clone()
+                    cur_next_ts = parse_systemd_timestamp_secs(v)
+                }
+            },
+            _ => (),
+        }
+    }
+    if !cur_id.is_empty() {
+        out.push(SystemdShowUnit {
+            id: cur_id,
+            load_state: cur_load,
+            active_state: cur_active,
+            sub_state: cur_sub,
+            result: cur_result,
+            exec_main_status: cur_status,
+            exec_main_code: cur_code,
+            triggers: cur_triggers,
+            last_trigger_raw: cur_last_raw,
+            last_trigger_ts: cur_last_ts,
+            next_elapse_raw: cur_next_raw,
+            next_elapse_ts: cur_next_ts,
+        })
+    }
+    out
+}
+
+/// Extract unit names from `systemctl [--user] --failed --no-legend --plain`.
+pub fn parse_systemctl_failed_unit_names(failed_out: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = failed_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = sc_tokens(line)
+        for j in 0..toks.len() {
+            let t = toks[j]
+            if t == "*" || t == "-" || t == "●" {
+                continue
+            }
+            if t.contains(".") {
+                sc_push_unique(mut out, t)
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn lookup_timer_max_age(manager: str, timer: str, default_max: i64, overrides: [TimerMaxAgeRule]) -> i64 {
+    let scope_prefix = if manager == "systemd-user" { "user:" } else { "system:" }
+    let scoped_short = "$scope_prefix$timer"
+    let scoped_mgr = "$manager:$timer"
+    let fallback: Option<i64> = .None
+    for i in 0..overrides.len {
+        let k = overrides[i].timer.trim()
+        if k == scoped_short || k == scoped_mgr {
+            return overrides[i].max_age_secs
+        }
+        if k == timer {
+            fallback = .Some(overrides[i].max_age_secs)
+        }
+    }
+    fallback ?? default_max
+}
+
+priv fn show_unit_has_failure(u: SystemdShowUnit) -> (bool, i64, str) {
+    if u.load_state == "not-found" || u.load_state == "error" {
+        return (true, 1, u.load_state.clone())
+    }
+    if u.active_state == "failed" || u.sub_state == "failed" {
+        let code = if u.exec_main_status != 0 { u.exec_main_status } else { 1 }
+        let res = if !u.result.is_empty() && u.result != "success" { u.result.clone() } else { "failed" }
+        return (true, code, res)
+    }
+    if !u.result.is_empty() && u.result != "success" {
+        let code = if u.exec_main_status != 0 { u.exec_main_status } else { 1 }
+        return (true, code, u.result.clone())
+    }
+    if u.exec_main_status != 0 {
+        return (true, u.exec_main_status, "exit-code")
+    }
+    (false, 0, if u.result.is_empty() { "success" } else { u.result.clone() })
+}
+
+/// Evaluate parsed systemd timers, failed units, and `systemctl show` unit details into
+/// `schedule_run` and `service_state` facts.
+pub fn evaluate_systemd_state(
+    manager: str,
+    timers: [SystemdTimerEntry],
+    failed_units: [str],
+    show_units: [SystemdShowUnit],
+    watch_units: [str],
+    watch_timers: [str],
+    oneshot_units: [str],
+    now_secs: i64,
+    default_max_age_secs: i64,
+    timer_grace_secs: i64,
+    timer_max_ages: [TimerMaxAgeRule],
+) -> Vec<FactInput> {
+    let facts = Vec.new<FactInput>()
+    let show_map = Map.new<str, u64>()
+    for i in 0..show_units.len {
+        show_map.insert(show_units[i].id.clone(), i)
+    }
+
+    let timer_map = Map.new<str, u64>()
+    let timer_names = Vec.new<str>()
+    for i in 0..timers.len {
+        timer_map.insert(timers[i].unit.clone(), i)
+        sc_push_unique(mut timer_names, timers[i].unit.clone())
+    }
+    for i in 0..watch_timers.len {
+        let wt = watch_timers[i].trim()
+        if !wt.is_empty() {
+            sc_push_unique(mut timer_names, wt)
+        }
+    }
+
+    // Track services already evaluated via their parent timer so failed triggered services are not lost
+    // if they are ALSO in watch_units or failed_units.
+    let timer_activated_services = Vec.new<str>()
+
+    // 1. Emit `schedule_run` for each systemd timer (discovered or explicitly watched).
+    for i in 0..timer_names.len() {
+        let tname = timer_names[i]
+        let is_watched = sc_contains(watch_timers, tname)
+        let max_age = lookup_timer_max_age(manager, tname, default_max_age_secs, timer_max_ages)
+        let grace = if timer_grace_secs < 0 { 0 } else { timer_grace_secs }
+
+        let activates = ""
+        let next_raw = ""
+        let next_ts: i64 = 0
+        let left_secs: i64 = -1
+        let left_is_past = false
+        let last_raw = ""
+        let last_ts: i64 = 0
+        let passed_secs: i64 = -1
+        let present_in_list = false
+
+        if timer_map.lookup(tname) is .Some(tidx) {
+            present_in_list = true
+            let t = timers[tidx]
+            activates = t.activates.clone()
+            next_raw = t.next_raw.clone()
+            next_ts = t.next_ts
+            left_secs = t.left_secs
+            left_is_past = t.left_is_past
+            last_raw = t.last_raw.clone()
+            last_ts = t.last_ts
+            passed_secs = t.passed_secs
+        }
+
+        let unit_state = if present_in_list { "active" } else { "missing" }
+        let last_result = "success"
+        let exit_code: i64 = 0
+        let overdue = false
+        let overdue_reason = ""
+
+        // Enrich from `systemctl show <timer>` if available.
+        if show_map.lookup(tname) is .Some(sidx) {
+            let su = show_units[sidx]
+            if !su.active_state.is_empty() {
+                unit_state = su.active_state.clone()
+            }
+            if activates.is_empty() && !su.triggers.is_empty() {
+                activates = su.triggers.clone()
+            }
+            if last_raw.is_empty() && !su.last_trigger_raw.is_empty() {
+                last_raw = su.last_trigger_raw.clone()
+            }
+            if last_ts == 0 && su.last_trigger_ts > 0 {
+                last_ts = su.last_trigger_ts
+            }
+            if next_raw.is_empty() && !su.next_elapse_raw.is_empty() {
+                next_raw = su.next_elapse_raw.clone()
+            }
+            if next_ts == 0 && su.next_elapse_ts > 0 {
+                next_ts = su.next_elapse_ts
+            }
+            let (tfail, tcode, tres) = show_unit_has_failure(su)
+            if tfail {
+                exit_code = tcode
+                last_result = tres
+            }
+        } else if !present_in_list {
+            exit_code = 1
+            last_result = "not-found"
+            overdue = true
+            overdue_reason = "watched timer '$tname' not found in systemctl list-timers"
+        }
+
+        if sc_contains(failed_units, tname) && exit_code == 0 {
+            unit_state = "failed"
+            exit_code = 1
+            last_result = "failed"
+        }
+
+        // Enrich with the activated service's last execution outcome (`ExecMainStatus`, `Result`, `ActiveState`).
+        if !activates.is_empty() {
+            sc_push_unique(mut timer_activated_services, activates)
+            if show_map.lookup(activates) is .Some(aidx) {
+                let au = show_units[aidx]
+                let (afail, acode, ares) = show_unit_has_failure(au)
+                if afail {
+                    exit_code = acode
+                    last_result = ares
+                    if au.active_state == "failed" {
+                        unit_state = "failed"
+                    }
+                }
+            }
+            if sc_contains(failed_units, activates) && exit_code == 0 {
+                unit_state = "failed"
+                exit_code = 1
+                last_result = "failed"
+            }
+        }
+
+        // Evaluate overdue conditions:
+        // (1) NEXT trigger is already in the past beyond grace (via LEFT "... ago" or next_ts < now - grace).
+        if !overdue && left_is_past && (left_secs < 0 || left_secs > grace) {
+            overdue = true
+            overdue_reason = "next elapse is in the past (grace=${grace}s)"
+        }
+        if !overdue && next_ts > 0 && now_secs > 0 && next_ts + grace < now_secs {
+            overdue = true
+            overdue_reason = "next elapse timestamp '$next_raw' is in the past (grace=${grace}s)"
+        }
+        // (2) Elapsed time since LAST trigger exceeds max_age_secs.
+        if !overdue && max_age > 0 {
+            if passed_secs > max_age {
+                overdue = true
+                overdue_reason = "last trigger age exceeds max_age_secs=${max_age}s"
+            } else if last_ts > 0 && now_secs > last_ts && (now_secs - last_ts) > max_age {
+                overdue = true
+                overdue_reason = "last trigger '$last_raw' exceeds max_age_secs=${max_age}s"
+            } else if is_watched && last_raw.is_empty() && next_raw.is_empty() {
+                overdue = true
+                overdue_reason = "watched timer '$tname' has no scheduled next elapse or last trigger"
+            }
+        }
+        // (3) Watched timer is inactive/dead with no next trigger.
+        if !overdue && is_watched && (unit_state == "inactive" || unit_state == "dead") && next_raw.is_empty() {
+            overdue = true
+            overdue_reason = "watched timer '$tname' is $unit_state with no next trigger"
+        }
+
+        let detail = if !overdue_reason.is_empty() {
+            overdue_reason.clone()
+        } else if exit_code != 0 {
+            let svc_tag = if activates.is_empty() { tname.clone() } else { "$tname -> $activates" }
+            "$svc_tag failed (result=$last_result, exit_code=$exit_code)"
+        } else {
+            let svc_tag = if activates.is_empty() { tname.clone() } else { "$tname -> $activates" }
+            "$svc_tag healthy (state=$unit_state, result=$last_result)"
+        }
+
+        let payload = std.json.encode(ScheduleRunPayload {
+            job: tname.clone(),
+            manager: manager.clone(),
+            activates,
+            unit_state,
+            last_result,
+            exit_code,
+            overdue,
+            last_trigger: last_raw,
+            next_elapse: next_raw,
+            warnings_count: 0,
+            warning_summary: overdue_reason,
+            detail,
+        })
+        facts.push(FactInput {
+            entity_key: "schedule/$manager:$tname",
+            kind: "schedule_run",
+            payload_json: payload,
+        })
+    }
+
+    // 2. Emit `service_state` for failed units and explicitly watched daemon/oneshot units.
+    let target_units = Vec.new<str>()
+    for i in 0..failed_units.len {
+        let u = failed_units[i]
+        if !u.ends_with(".timer") {
+            sc_push_unique(mut target_units, u)
+        }
+    }
+    for i in 0..watch_units.len {
+        let u = watch_units[i].trim()
+        if !u.is_empty() && !u.ends_with(".timer") {
+            sc_push_unique(mut target_units, u)
+        }
+    }
+    for i in 0..oneshot_units.len {
+        let u = oneshot_units[i].trim()
+        if !u.is_empty() && !u.ends_with(".timer") {
+            sc_push_unique(mut target_units, u)
+        }
+    }
+
+    for i in 0..target_units.len() {
+        let uname = target_units[i]
+        let is_oneshot = sc_contains(oneshot_units, uname) || sc_contains(timer_activated_services.view_of(), uname)
+        let is_failed_listed = sc_contains(failed_units, uname)
+
+        if show_map.lookup(uname) is .Some(sidx) {
+            let su = show_units[sidx]
+            let (has_fail, code, res) = show_unit_has_failure(su)
+            let is_missing = su.load_state == "not-found" || su.load_state == "error"
+            let (eff_status, healthy) = if is_missing {
+                (if su.load_state == "not-found" { "missing" } else { "failed" }, false)
+            } else if has_fail || is_failed_listed {
+                ("failed", false)
+            } else if su.active_state == "active" || su.active_state == "reloading" || su.active_state == "activating" {
+                ("active", true)
+            } else if is_oneshot && (su.active_state == "inactive" || su.sub_state == "dead" || su.sub_state == "exited") {
+                ("idle", true)
+            } else if su.active_state.is_empty() {
+                ("unknown", false)
+            } else {
+                (su.active_state.clone(), false)
+            }
+            let eff_code = if has_fail { code } else if is_failed_listed { 1 } else { su.exec_main_status }
+            let detail = "load=${su.load_state} active=${su.active_state}/${su.sub_state} result=$res exit_code=$eff_code"
+            facts.push(FactInput {
+                entity_key: "service/$manager:$uname",
+                kind: "service_state",
+                payload_json: std.json.encode(ServiceStatePayload {
+                    name: uname.clone(),
+                    manager: manager.clone(),
+                    status: eff_status,
+                    healthy,
+                    detail,
+                    exit_code: eff_code,
+                    loaded: !is_missing,
+                    result: res,
+                    sub_state: su.sub_state.clone(),
+                }),
+            })
+        } else if is_failed_listed {
+            facts.push(FactInput {
+                entity_key: "service/$manager:$uname",
+                kind: "service_state",
+                payload_json: std.json.encode(ServiceStatePayload {
+                    name: uname.clone(),
+                    manager: manager.clone(),
+                    status: "failed",
+                    healthy: false,
+                    detail: "Unit '$uname' reported in systemctl --failed",
+                    exit_code: 1,
+                    loaded: true,
+                    result: "failed",
+                }),
+            })
+        } else {
+            facts.push(FactInput {
+                entity_key: "service/$manager:$uname",
+                kind: "service_state",
+                payload_json: std.json.encode(ServiceStatePayload {
+                    name: uname.clone(),
+                    manager: manager.clone(),
+                    status: "missing",
+                    healthy: false,
+                    detail: "Watched unit '$uname' not found via systemctl show",
+                    exit_code: 1,
+                    loaded: false,
+                    result: "not-found",
+                }),
+            })
+        }
+    }
+
+    facts
+}
+
+// ============================================================================
+// 4. TOML + CLI Configuration Parsing
+// ============================================================================
+
+priv fn sc_opt_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v),
+            _ => fail ConfigError { message: "schedule config '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sc_opt_i64(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail ConfigError { message: "schedule config '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sc_opt_bool(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Bool { v } => .Some(v),
+            _ => fail ConfigError { message: "schedule config '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sc_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => fail ConfigError { message: "schedule config '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail ConfigError { message: "schedule config '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parse a TOML configuration document for `fleet-hub collect schedule --config PATH`.
+pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fails { ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail ConfigError { message: "schedule collector TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let cfg = default_schedule_collect_config()
+
+    if doc.get("collector") is .Some(col_val) {
+        if !(col_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "schedule config 'collector' must be a table" }
+        }
+        if sc_opt_str(col_val, "collector", "host")? is .Some(v) {
+            if v.trim().is_empty() {
+                fail ConfigError { message: "schedule config 'collector.host' must not be empty" }
+            }
+            cfg.host = v
+        }
+        if sc_opt_str(col_val, "collector", "source_id")? is .Some(v) {
+            cfg.source_id = v.trim()
+        }
+        if sc_opt_str(col_val, "collector", "hub_url")? is .Some(v) {
+            cfg.hub_url = v
+        }
+        if sc_opt_i64(col_val, "collector", "interval_secs")? is .Some(v) {
+            if v < 10 || v > 86_400 {
+                fail ConfigError { message: "schedule config 'collector.interval_secs' must be between 10 and 86400 (got $v)" }
+            }
+            cfg.interval_secs = v
+        }
+    }
+
+    if doc.get("launchd") is .Some(ld_val) {
+        if !(ld_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "schedule config 'launchd' must be a table" }
+        }
+        if sc_opt_bool(ld_val, "launchd", "enabled")? is .Some(v) { cfg.launchd_enabled = v }
+        if sc_opt_str_list(ld_val, "launchd", "prefixes")? is .Some(v) { cfg.launchd_prefixes = v }
+        if sc_opt_str_list(ld_val, "launchd", "labels")? is .Some(v) { cfg.launchd_labels = v }
+        if sc_opt_str_list(ld_val, "launchd", "keepalive_labels")? is .Some(v) { cfg.launchd_keepalive_labels = v }
+        if sc_opt_str_list(ld_val, "launchd", "schedule_labels")? is .Some(v) { cfg.launchd_schedule_labels = v }
+        if sc_opt_str_list(ld_val, "launchd", "ignore_labels")? is .Some(v) { cfg.launchd_ignore_labels = v }
+    }
+
+    if doc.get("macos_runner") is .Some(mr_val) {
+        if !(mr_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "schedule config 'macos_runner' must be a table" }
+        }
+        if sc_opt_bool(mr_val, "macos_runner", "enabled")? is .Some(v) { cfg.macos_runner_enabled = v }
+        if sc_opt_bool(mr_val, "macos_runner", "require_ac_power")? is .Some(v) { cfg.require_ac_power = v }
+        if sc_opt_i64(mr_val, "macos_runner", "battery_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'macos_runner.battery_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_warn_pct = v
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "battery_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'macos_runner.battery_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_critical_pct = v
+        }
+        if sc_opt_bool(mr_val, "macos_runner", "expect_sleep_zero")? is .Some(v) { cfg.expect_sleep_zero = v }
+        if sc_opt_bool(mr_val, "macos_runner", "expect_disksleep_zero")? is .Some(v) { cfg.expect_disksleep_zero = v }
+        if sc_opt_str_list(mr_val, "macos_runner", "pmset_expect")? is .Some(v) { cfg.pmset_expect = v }
+        if sc_opt_str_list(mr_val, "macos_runner", "container_vms")? is .Some(v) { cfg.container_vms = v }
+        if sc_opt_str(mr_val, "macos_runner", "apfs_mount")? is .Some(v) {
+            if !v.trim().is_empty() { cfg.apfs_mount = v.trim() }
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "apfs_snapshots_warn")? is .Some(v) {
+            if v < 0 || v > 10_000 {
+                fail ConfigError { message: "schedule config 'macos_runner.apfs_snapshots_warn' must be 0..10000 (got $v)" }
+            }
+            cfg.apfs_snapshots_warn = v
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "apfs_snapshots_critical")? is .Some(v) {
+            if v < 0 || v > 10_000 {
+                fail ConfigError { message: "schedule config 'macos_runner.apfs_snapshots_critical' must be 0..10000 (got $v)" }
+            }
+            cfg.apfs_snapshots_critical = v
+        }
+    }
+
+    if doc.get("systemd") is .Some(sd_val) {
+        if !(sd_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "schedule config 'systemd' must be a table" }
+        }
+        let user_explicit = false
+        if sc_opt_bool(sd_val, "systemd", "system")? is .Some(v) { cfg.systemd_system = v }
+        if sc_opt_bool(sd_val, "systemd", "user")? is .Some(v) {
+            cfg.systemd_user = v
+            user_explicit = true
+        }
+        if sc_opt_str_list(sd_val, "systemd", "watch_units")? is .Some(v) { cfg.systemd_watch_units = v }
+        if sc_opt_str_list(sd_val, "systemd", "watch_timers")? is .Some(v) { cfg.systemd_watch_timers = v }
+        if sc_opt_str_list(sd_val, "systemd", "oneshot_units")? is .Some(v) { cfg.systemd_oneshot_units = v }
+        if sc_opt_str_list(sd_val, "systemd", "user_watch_units")? is .Some(v) { cfg.systemd_user_watch_units = v }
+        if sc_opt_str_list(sd_val, "systemd", "user_watch_timers")? is .Some(v) { cfg.systemd_user_watch_timers = v }
+        if sc_opt_str_list(sd_val, "systemd", "user_oneshot_units")? is .Some(v) { cfg.systemd_user_oneshot_units = v }
+        if !user_explicit && has_user_scoped_systemd_watches(cfg) {
+            cfg.systemd_user = true
+        }
+        if sc_opt_i64(sd_val, "systemd", "timer_max_age_secs")? is .Some(v) {
+            if v < 0 || v > 31_536_000 {
+                fail ConfigError { message: "schedule config 'systemd.timer_max_age_secs' must be 0..31536000 (got $v)" }
+            }
+            cfg.timer_max_age_secs = v
+        }
+        if sc_opt_i64(sd_val, "systemd", "timer_grace_secs")? is .Some(v) {
+            if v < 0 || v > 86_400 {
+                fail ConfigError { message: "schedule config 'systemd.timer_grace_secs' must be 0..86400 (got $v)" }
+            }
+            cfg.timer_grace_secs = v
+        }
+        if sd_val.get("timer_max_age") is .Some(tma_val) {
+            match tma_val {
+                toml.Value.Table { entries } => {
+                    for i in 0..entries.len() {
+                        let k = entries[i].key.clone()
+                        match entries[i].value {
+                            toml.Value.Int { v } => {
+                                if v < 0 || v > 31_536_000 {
+                                    fail ConfigError { message: "schedule config 'systemd.timer_max_age.$k' must be 0..31536000 (got $v)" }
+                                }
+                                cfg.timer_max_ages.push(TimerMaxAgeRule { timer: k, max_age_secs: v })
+                            },
+                            _ => fail ConfigError { message: "schedule config 'systemd.timer_max_age.$k' must be an integer" },
+                        }
+                    }
+                },
+                _ => fail ConfigError { message: "schedule config 'systemd.timer_max_age' must be a table" },
+            }
+        }
+    }
+
+    if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
+        fail ConfigError { message: "macos_runner.battery_critical_pct (${cfg.battery_critical_pct}) must not exceed battery_warn_pct (${cfg.battery_warn_pct})" }
+    }
+    if cfg.apfs_snapshots_warn > 0 && cfg.apfs_snapshots_critical > 0 && cfg.apfs_snapshots_warn > cfg.apfs_snapshots_critical {
+        fail ConfigError { message: "macos_runner.apfs_snapshots_warn (${cfg.apfs_snapshots_warn}) must not exceed apfs_snapshots_critical (${cfg.apfs_snapshots_critical})" }
+    }
+
+    cfg
+}
+
+/// Load a TOML configuration file for `fleet-hub collect schedule`.
+pub fn load_schedule_collector_config(path: str) -> ScheduleCollectConfig needs { std.sys.Fs } fails { ConfigError } {
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "failed to read schedule collector config '$path'" },
+        std.Malformed { .. } => fail ConfigError { message: "schedule collector config '$path' is not valid UTF-8" },
+    }
+    parse_schedule_collector_toml(raw)?
+}
+
+/// Parse CLI arguments for `fleet-hub collect schedule` (slice after `"schedule"`), merging optional `--config` TOML.
+pub fn build_schedule_collect_config(
+    sc_args: [str],
+) -> (ScheduleCollectConfig, bool) needs { std.sys.Fs } fails { ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_source_id: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_launchd_prefixes = Vec.new<str>()
+    let cli_launchd_labels = Vec.new<str>()
+    let cli_launchd_keepalive = Vec.new<str>()
+    let cli_launchd_schedule = Vec.new<str>()
+    let cli_launchd_ignore = Vec.new<str>()
+    let cli_macos_runner: Option<bool> = .None
+    let cli_require_ac: Option<bool> = .None
+    let cli_batt_warn: Option<i64> = .None
+    let cli_batt_crit: Option<i64> = .None
+    let cli_disksleep_zero: Option<bool> = .None
+    let cli_pmset_expect = Vec.new<str>()
+    let cli_container_vms = Vec.new<str>()
+    let cli_apfs_mount: Option<str> = .None
+    let cli_apfs_warn: Option<i64> = .None
+    let cli_apfs_crit: Option<i64> = .None
+    let cli_systemd_system: Option<bool> = .None
+    let cli_systemd_user: Option<bool> = .None
+    let cli_watch_units = Vec.new<str>()
+    let cli_watch_timers = Vec.new<str>()
+    let cli_oneshot_units = Vec.new<str>()
+    let cli_user_watch_units = Vec.new<str>()
+    let cli_user_watch_timers = Vec.new<str>()
+    let cli_user_oneshot_units = Vec.new<str>()
+    let cli_timer_max_age: Option<i64> = .None
+    let cli_timer_grace: Option<i64> = .None
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < sc_args.len {
+        let a = sc_args[i]
+        if a == "--config" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--config requires a file path" } }
+            config_path = sc_args[i + 1].clone()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--host requires a hostname" } }
+            cli_host = .Some(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--source-id requires a value" } }
+            cli_source_id = .Some(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--hub requires a URL" } }
+            cli_hub = .Some(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--interval requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --interval '${sc_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 { fail ConfigError { message: "--interval must be between 10 and 86400 (got $n)" } }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--launchd-prefix" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--launchd-prefix requires a prefix" } }
+            cli_launchd_prefixes.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--launchd-label" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--launchd-label requires a label" } }
+            cli_launchd_labels.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--launchd-keepalive" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--launchd-keepalive requires a label" } }
+            cli_launchd_keepalive.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--launchd-schedule" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--launchd-schedule requires a label" } }
+            cli_launchd_schedule.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--launchd-ignore" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--launchd-ignore requires a label" } }
+            cli_launchd_ignore.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--macos-runner" {
+            cli_macos_runner = .Some(true)
+            i += 1
+        } else if a == "--no-require-ac" {
+            cli_require_ac = .Some(false)
+            i += 1
+        } else if a == "--battery-warn-pct" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--battery-warn-pct requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-warn-pct '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 { fail ConfigError { message: "--battery-warn-pct must be 0..100 (got $n)" } }
+            cli_batt_warn = .Some(n)
+            i += 2
+        } else if a == "--battery-critical-pct" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--battery-critical-pct requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-critical-pct '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 { fail ConfigError { message: "--battery-critical-pct must be 0..100 (got $n)" } }
+            cli_batt_crit = .Some(n)
+            i += 2
+        } else if a == "--expect-disksleep-zero" {
+            cli_disksleep_zero = .Some(true)
+            i += 1
+        } else if a == "--pmset-expect" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--pmset-expect requires KEY=VAL" } }
+            cli_pmset_expect.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--container-vm" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--container-vm requires a runtime name (colima, colima:<profile>, docker)" } }
+            cli_container_vms.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--apfs-mount" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--apfs-mount requires a mount path" } }
+            cli_apfs_mount = .Some(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--apfs-warn" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--apfs-warn requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --apfs-warn '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 10_000 { fail ConfigError { message: "--apfs-warn must be 0..10000 (got $n)" } }
+            cli_apfs_warn = .Some(n)
+            i += 2
+        } else if a == "--apfs-critical" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--apfs-critical requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --apfs-critical '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 10_000 { fail ConfigError { message: "--apfs-critical must be 0..10000 (got $n)" } }
+            cli_apfs_crit = .Some(n)
+            i += 2
+        } else if a == "--systemd-user" {
+            cli_systemd_user = .Some(true)
+            i += 1
+        } else if a == "--no-systemd-user" {
+            cli_systemd_user = .Some(false)
+            i += 1
+        } else if a == "--no-systemd-system" {
+            cli_systemd_system = .Some(false)
+            i += 1
+        } else if a == "--systemd-unit" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-unit requires a unit name" } }
+            cli_watch_units.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-timer" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-timer requires a timer unit name" } }
+            cli_watch_timers.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-oneshot" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-oneshot requires a unit name" } }
+            cli_oneshot_units.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-user-unit" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-user-unit requires a unit name" } }
+            cli_user_watch_units.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-user-timer" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-user-timer requires a timer unit name" } }
+            cli_user_watch_timers.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-user-oneshot" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-user-oneshot requires a unit name" } }
+            cli_user_oneshot_units.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--timer-max-age-secs" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--timer-max-age-secs requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --timer-max-age-secs '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 31_536_000 { fail ConfigError { message: "--timer-max-age-secs must be 0..31536000 (got $n)" } }
+            cli_timer_max_age = .Some(n)
+            i += 2
+        } else if a == "--timer-grace-secs" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--timer-grace-secs requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --timer-grace-secs '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 86_400 { fail ConfigError { message: "--timer-grace-secs must be 0..86400 (got $n)" } }
+            cli_timer_grace = .Some(n)
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail ConfigError { message: "unknown collect schedule option: '$a'" }
+        }
+    }
+
+    let cfg = if !config_path.is_empty() {
+        load_schedule_collector_config(config_path)?
+    } else {
+        default_schedule_collect_config()
+    }
+    if cli_host is .Some(h) { cfg.host = h }
+    if cli_source_id is .Some(s) { cfg.source_id = s }
+    if cli_hub is .Some(u) { cfg.hub_url = u }
+    if cli_interval is .Some(iv) { cfg.interval_secs = iv }
+    if cli_macos_runner is .Some(b) { cfg.macos_runner_enabled = b }
+    if cli_require_ac is .Some(b) { cfg.require_ac_power = b }
+    if cli_batt_warn is .Some(v) { cfg.battery_warn_pct = v }
+    if cli_batt_crit is .Some(v) { cfg.battery_critical_pct = v }
+    if cli_disksleep_zero is .Some(b) { cfg.expect_disksleep_zero = b }
+    if cli_apfs_mount is .Some(m) { cfg.apfs_mount = m }
+    if cli_apfs_warn is .Some(v) { cfg.apfs_snapshots_warn = v }
+    if cli_apfs_crit is .Some(v) { cfg.apfs_snapshots_critical = v }
+    if cli_systemd_system is .Some(b) { cfg.systemd_system = b }
+    if cli_systemd_user is .Some(b) { cfg.systemd_user = b }
+    if cli_timer_max_age is .Some(v) { cfg.timer_max_age_secs = v }
+    if cli_timer_grace is .Some(v) { cfg.timer_grace_secs = v }
+
+    for j in 0..cli_launchd_prefixes.len() { cfg.launchd_prefixes.push(cli_launchd_prefixes[j].clone()) }
+    for j in 0..cli_launchd_labels.len() { cfg.launchd_labels.push(cli_launchd_labels[j].clone()) }
+    for j in 0..cli_launchd_keepalive.len() { cfg.launchd_keepalive_labels.push(cli_launchd_keepalive[j].clone()) }
+    for j in 0..cli_launchd_schedule.len() { cfg.launchd_schedule_labels.push(cli_launchd_schedule[j].clone()) }
+    for j in 0..cli_launchd_ignore.len() { cfg.launchd_ignore_labels.push(cli_launchd_ignore[j].clone()) }
+    for j in 0..cli_pmset_expect.len() { cfg.pmset_expect.push(cli_pmset_expect[j].clone()) }
+    for j in 0..cli_container_vms.len() { cfg.container_vms.push(cli_container_vms[j].clone()) }
+    for j in 0..cli_watch_units.len() { cfg.systemd_watch_units.push(cli_watch_units[j].clone()) }
+    for j in 0..cli_watch_timers.len() { cfg.systemd_watch_timers.push(cli_watch_timers[j].clone()) }
+    for j in 0..cli_oneshot_units.len() { cfg.systemd_oneshot_units.push(cli_oneshot_units[j].clone()) }
+    for j in 0..cli_user_watch_units.len() { cfg.systemd_user_watch_units.push(cli_user_watch_units[j].clone()) }
+    for j in 0..cli_user_watch_timers.len() { cfg.systemd_user_watch_timers.push(cli_user_watch_timers[j].clone()) }
+    for j in 0..cli_user_oneshot_units.len() { cfg.systemd_user_oneshot_units.push(cli_user_oneshot_units[j].clone()) }
+    if cli_systemd_user.is_none() && (
+        !cli_user_watch_units.is_empty() || !cli_user_watch_timers.is_empty() || !cli_user_oneshot_units.is_empty() ||
+        sc_list_has_prefix(cli_watch_units.view_of(), "user:") ||
+        sc_list_has_prefix(cli_watch_timers.view_of(), "user:") ||
+        sc_list_has_prefix(cli_oneshot_units.view_of(), "user:")
+    ) {
+        cfg.systemd_user = true
+    }
+
+    if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
+        fail ConfigError { message: "--battery-critical-pct (${cfg.battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.battery_warn_pct})" }
+    }
+    if cfg.apfs_snapshots_warn > 0 && cfg.apfs_snapshots_critical > 0 && cfg.apfs_snapshots_warn > cfg.apfs_snapshots_critical {
+        fail ConfigError { message: "--apfs-warn (${cfg.apfs_snapshots_warn}) must not exceed --apfs-critical (${cfg.apfs_snapshots_critical})" }
+    }
+
+    (cfg, dry_run)
+}
+
+// ============================================================================
+// 5. Live System Probes (macOS + Linux)
+// ============================================================================
+
+/// Live probe of macOS `launchctl list` against configured LaunchAgent prefixes/labels.
+pub fn probe_launchd_facts(
+    cfg: ScheduleCollectConfig,
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Process } {
+    if !cfg.launchd_enabled {
+        return false
+    }
+    if cfg.launchd_prefixes.is_empty() && cfg.launchd_labels.is_empty() &&
+        cfg.launchd_keepalive_labels.is_empty() && cfg.launchd_schedule_labels.is_empty() {
+        return false
+    }
+    match run_cmd_exec("launchctl", ["list"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let lfacts = parse_launchctl_facts(stdout, cfg)
+            for i in 0..lfacts.len() {
+                facts.push(FactInput {
+                    entity_key: lfacts[i].entity_key.clone(),
+                    kind: lfacts[i].kind.clone(),
+                    payload_json: lfacts[i].payload_json.clone(),
+                })
+            }
+            false
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            let err = if stderr.trim().is_empty() { "launchctl list failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("launchctl", cfg.host, err))
+            true
+        },
+        CmdExecResult.Missing => false,
+    }
+}
+
+/// Live probe of macOS always-on runner health (`pmset -g batt`, `pmset -g`, `tmutil`, and configured container VMs).
+pub fn probe_macos_runner_facts(
+    cfg: ScheduleCollectConfig,
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Process } {
+    if !cfg.macos_runner_enabled && cfg.container_vms.is_empty() {
+        return false
+    }
+    let any_failed = false
+
+    if cfg.macos_runner_enabled {
+        let power_opt: Option<MacPowerStatus> = .None
+        let sleep_opt: Option<MacSleepPolicy> = .None
+        let apfs_opt: Option<ApfsSnapshotStats> = .None
+
+        match run_cmd_exec("pmset", ["-g", "batt"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                power_opt = .Some(parse_pmset_batt(stdout))
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                any_failed = true
+                let err = if stderr.trim().is_empty() { "pmset -g batt failed" } else { stderr.trim() }
+                facts.push(build_probe_alert_fact("pmset-batt", cfg.host, err))
+            },
+            CmdExecResult.Missing => (),
+        }
+
+        match run_cmd_exec("pmset", ["-g"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                sleep_opt = .Some(parse_pmset_settings(
+                    stdout,
+                    PmsetPolicySpec {
+                        expect_sleep_zero: cfg.expect_sleep_zero,
+                        expect_disksleep_zero: cfg.expect_disksleep_zero,
+                        custom_expects: cfg.pmset_expect.clone(),
+                    },
+                ))
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                any_failed = true
+                let err = if stderr.trim().is_empty() { "pmset -g failed" } else { stderr.trim() }
+                facts.push(build_probe_alert_fact("pmset", cfg.host, err))
+            },
+            CmdExecResult.Missing => (),
+        }
+
+        let mount = if cfg.apfs_mount.trim().is_empty() { "/" } else { cfg.apfs_mount.trim() }
+        match run_cmd_exec("tmutil", ["listlocalsnapshots", mount]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                apfs_opt = .Some(parse_tmutil_local_snapshots(stdout))
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                any_failed = true
+                let err = if stderr.trim().is_empty() { "tmutil listlocalsnapshots failed" } else { stderr.trim() }
+                facts.push(build_probe_alert_fact("tmutil", cfg.host, err))
+            },
+            CmdExecResult.Missing => (),
+        }
+
+        if power_opt.is_some() || sleep_opt.is_some() || apfs_opt.is_some() {
+            facts.push(build_macos_runner_fact(power_opt, sleep_opt, apfs_opt, cfg))
+        }
+    }
+
+    for i in 0..cfg.container_vms.len() {
+        let spec = std.text.ascii_lower_str(cfg.container_vms[i].trim())
+        if spec.is_empty() {
+            continue
+        }
+        if spec == "colima" || spec.starts_with("colima:") {
+            let profile = if spec.starts_with("colima:") {
+                cfg.container_vms[i].trim()[7..cfg.container_vms[i].trim().len()].trim()
+            } else {
+                "default"
+            }
+            let args = Vec.new<str>()
+            args.push("status")
+            if !profile.is_empty() && profile != "default" {
+                args.push("--profile")
+                args.push(profile.clone())
+            }
+            match run_cmd_exec("colima", args.view_of()) {
+                CmdExecResult.Ok { stdout, stderr } => {
+                    facts.push(parse_colima_status(profile, 0, stdout, stderr))
+                },
+                CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+                    if stdout.trim().is_empty() && stderr.trim().is_empty() {
+                        match run_cmd_exec("colima", ["list"]) {
+                            CmdExecResult.Ok { stdout: list_out, .. } => {
+                                facts.push(parse_colima_list(list_out, profile))
+                            },
+                            CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => {
+                                facts.push(parse_colima_status(profile, exit_code, stdout, stderr))
+                            },
+                        }
+                    } else {
+                        facts.push(parse_colima_status(profile, exit_code, stdout, stderr))
+                    }
+                },
+                CmdExecResult.Missing => {
+                    facts.push(parse_colima_status(profile, 127, "", "colima binary not found in PATH"))
+                },
+            }
+        } else if spec == "docker" {
+            match run_cmd_exec("docker", ["info", "--format", "{{.ServerVersion}}"]) {
+                CmdExecResult.Ok { stdout, stderr } => {
+                    facts.push(parse_docker_daemon_status(0, stdout, stderr))
+                },
+                CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+                    facts.push(parse_docker_daemon_status(exit_code, stdout, stderr))
+                },
+                CmdExecResult.Missing => {
+                    facts.push(parse_docker_daemon_status(127, "", "docker binary not found in PATH"))
+                },
+            }
+        }
+    }
+
+    any_failed
+}
+
+priv fn sc_list_has_prefix(items: [str], prefix: str) -> bool {
+    for i in 0..items.len {
+        let s = items[i].trim()
+        if s.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_user_scoped_systemd_watches(cfg: ScheduleCollectConfig) -> bool {
+    !cfg.systemd_user_watch_units.is_empty() ||
+        !cfg.systemd_user_watch_timers.is_empty() ||
+        !cfg.systemd_user_oneshot_units.is_empty() ||
+        sc_list_has_prefix(cfg.systemd_watch_units.view_of(), "user:") ||
+        sc_list_has_prefix(cfg.systemd_watch_timers.view_of(), "user:") ||
+        sc_list_has_prefix(cfg.systemd_oneshot_units.view_of(), "user:")
+}
+
+priv fn filter_scoped_systemd_names(
+    items: [str],
+    user_items: [str],
+    is_user: bool,
+    both_enabled: bool,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len {
+        let s = items[i].trim()
+        if s.is_empty() {
+            continue
+        }
+        if s.starts_with("user:") {
+            if is_user {
+                let name = s[5..s.len()].trim()
+                sc_push_unique(mut out, name)
+            }
+        } else if s.starts_with("system:") {
+            if !is_user {
+                let name = s[7..s.len()].trim()
+                sc_push_unique(mut out, name)
+            }
+        } else if !is_user || !both_enabled {
+            sc_push_unique(mut out, s)
+        }
+    }
+    if is_user {
+        for i in 0..user_items.len {
+            let s = user_items[i].trim()
+            if s.is_empty() || s.starts_with("system:") {
+                continue
+            }
+            let name = if s.starts_with("user:") {
+                s[5..s.len()].trim()
+            } else {
+                s
+            }
+            sc_push_unique(mut out, name)
+        }
+    }
+    out
+}
+
+/// Resolve the watched daemon units, timers, and oneshot units that apply to the requested systemd scope.
+/// When both system and user scopes are enabled, unprefixed `systemd_watch_*` entries apply only to system
+/// scope while `systemd_user_watch_*` and explicit `"user:<unit>"` entries apply only to user scope.
+pub fn resolve_systemd_scope_watches(
+    is_user: bool,
+    cfg: ScheduleCollectConfig,
+) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let both_enabled = cfg.systemd_system && cfg.systemd_user
+    let watch_units = filter_scoped_systemd_names(
+        cfg.systemd_watch_units.view_of(),
+        cfg.systemd_user_watch_units.view_of(),
+        is_user,
+        both_enabled,
+    )
+    let watch_timers = filter_scoped_systemd_names(
+        cfg.systemd_watch_timers.view_of(),
+        cfg.systemd_user_watch_timers.view_of(),
+        is_user,
+        both_enabled,
+    )
+    let oneshot_units = filter_scoped_systemd_names(
+        cfg.systemd_oneshot_units.view_of(),
+        cfg.systemd_user_oneshot_units.view_of(),
+        is_user,
+        both_enabled,
+    )
+    (watch_units, watch_timers, oneshot_units)
+}
+
+priv fn probe_systemd_scope(
+    is_user: bool,
+    cfg: ScheduleCollectConfig,
+    now_secs: i64,
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Process } {
+    let manager = if is_user { "systemd-user" } else { "systemd" }
+    let (scope_watch_units, scope_watch_timers, scope_oneshot_units) = resolve_systemd_scope_watches(is_user, cfg)
+    let any_failed = false
+
+    let timer_args = Vec.new<str>()
+    if is_user { timer_args.push("--user") }
+    timer_args.push("list-timers")
+    timer_args.push("--all")
+    timer_args.push("--no-pager")
+    timer_args.push("--no-legend")
+
+    let timers = Vec.new<SystemdTimerEntry>()
+    match run_cmd_exec("systemctl", timer_args.view_of()) {
+        CmdExecResult.Ok { stdout, .. } => {
+            timers = parse_systemctl_list_timers(stdout)
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            if is_user && is_systemd_user_bus_unavailable(stderr) {
+                return false
+            }
+            any_failed = true
+            let err = if stderr.trim().is_empty() { "systemctl list-timers failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("$manager-timers", cfg.host, err))
+        },
+        CmdExecResult.Missing => return false,
+    }
+
+    let failed_args = Vec.new<str>()
+    if is_user { failed_args.push("--user") }
+    failed_args.push("--failed")
+    failed_args.push("--no-legend")
+    failed_args.push("--plain")
+
+    let failed_units = Vec.new<str>()
+    match run_cmd_exec("systemctl", failed_args.view_of()) {
+        CmdExecResult.Ok { stdout, .. } => {
+            failed_units = parse_systemctl_failed_unit_names(stdout)
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            if is_user && is_systemd_user_bus_unavailable(stderr) {
+                return false
+            }
+            any_failed = true
+            let err = if stderr.trim().is_empty() { "systemctl --failed failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("$manager-failed", cfg.host, err))
+        },
+        CmdExecResult.Missing => return false,
+    }
+
+    // Collect every unit name that needs `systemctl show` inspection (timers, activated services, failed, watched).
+    let show_targets = Vec.new<str>()
+    for i in 0..timers.len() {
+        sc_push_unique(mut show_targets, timers[i].unit.clone())
+        if !timers[i].activates.is_empty() {
+            sc_push_unique(mut show_targets, timers[i].activates.clone())
+        }
+    }
+    for i in 0..failed_units.len() {
+        sc_push_unique(mut show_targets, failed_units[i].clone())
+    }
+    for i in 0..scope_watch_units.len() {
+        sc_push_unique(mut show_targets, scope_watch_units[i].clone())
+    }
+    for i in 0..scope_watch_timers.len() {
+        sc_push_unique(mut show_targets, scope_watch_timers[i].clone())
+    }
+    for i in 0..scope_oneshot_units.len() {
+        sc_push_unique(mut show_targets, scope_oneshot_units[i].clone())
+    }
+
+    let show_units = Vec.new<SystemdShowUnit>()
+    if !show_targets.is_empty() {
+        let show_args = Vec.new<str>()
+        if is_user { show_args.push("--user") }
+        show_args.push("show")
+        show_args.push("--no-pager")
+        show_args.push("--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainCode,Triggers,LastTriggerUSec,NextElapseUSecRealtime")
+        for i in 0..show_targets.len() {
+            show_args.push(show_targets[i].clone())
+        }
+        match run_cmd_exec("systemctl", show_args.view_of()) {
+            CmdExecResult.Ok { stdout, .. } => {
+                show_units = parse_systemctl_show(stdout)
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                if !(is_user && is_systemd_user_bus_unavailable(stderr)) {
+                    any_failed = true
+                    let err = if stderr.trim().is_empty() { "systemctl show failed" } else { stderr.trim() }
+                    facts.push(build_probe_alert_fact("$manager-show", cfg.host, err))
+                }
+            },
+            CmdExecResult.Missing => (),
+        }
+    }
+
+    let sd_facts = evaluate_systemd_state(
+        manager,
+        timers.view_of(),
+        failed_units.view_of(),
+        show_units.view_of(),
+        scope_watch_units.view_of(),
+        scope_watch_timers.view_of(),
+        scope_oneshot_units.view_of(),
+        now_secs,
+        cfg.timer_max_age_secs,
+        cfg.timer_grace_secs,
+        cfg.timer_max_ages.view_of(),
+    )
+    for i in 0..sd_facts.len() {
+        facts.push(FactInput {
+            entity_key: sd_facts[i].entity_key.clone(),
+            kind: sd_facts[i].kind.clone(),
+            payload_json: sd_facts[i].payload_json.clone(),
+        })
+    }
+
+    any_failed
+}
+
+/// Run the full macOS LaunchAgent / Mac-runner / Linux systemd schedule collector and return `(facts, any_probe_failed)`.
+pub fn collect_schedule_facts(
+    cfg: ScheduleCollectConfig,
+    now_secs: i64,
+) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+    let facts = Vec.new<FactInput>()
+    let any_probe_failed = false
+
+    let os_family = match run_cmd_exec("uname", ["-s"]) {
+        CmdExecResult.Ok { stdout, .. } => detect_os_family_from_uname(stdout),
+        CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
+    }
+
+    if os_family == "macos" {
+        if probe_launchd_facts(cfg, mut facts) {
+            any_probe_failed = true
+        }
+        if probe_macos_runner_facts(cfg, mut facts) {
+            any_probe_failed = true
+        }
+    } else if os_family == "linux" {
+        if cfg.systemd_system {
+            if probe_systemd_scope(false, cfg, now_secs, mut facts) {
+                any_probe_failed = true
+            }
+        }
+        if cfg.systemd_user {
+            if probe_systemd_scope(true, cfg, now_secs, mut facts) {
+                any_probe_failed = true
+            }
+        }
+    }
+
+    (facts, any_probe_failed)
+}
+
+/// CLI entry point for `fleet-hub collect schedule`.
+pub fn run_collect_schedule(
+    cfg: ScheduleCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let (facts, any_probe_failed) = collect_schedule_facts(cfg, now_secs)
+    let source_id = if cfg.source_id.is_empty() {
+        "schedule-health@${cfg.host}"
+    } else {
+        cfg.source_id.clone()
+    }
+    let envelope = build_ingest_json(
+        source_id,
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !any_probe_failed,
+        facts.view_of(),
+    )
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(cfg.hub_url, token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect schedule error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
