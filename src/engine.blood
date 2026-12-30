@@ -1538,6 +1538,382 @@ priv fn eval_agent_board_deploy_train(e: EntityRecord, mut out: Vec<AnomalyFindi
     })
 }
 
+priv fn format_days_or_hours(secs: i64) -> str {
+    if secs <= 0 {
+        return "0s"
+    }
+    let days = secs / 86_400
+    let rem_hours = (secs % 86_400) / 3600
+    if days > 0 {
+        if rem_hours > 0 { "${days}d ${rem_hours}h" } else { "${days}d" }
+    } else {
+        format_duration_compact(secs)
+    }
+}
+
+priv fn eval_tailscale_status(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let backend_state = json_str(e.payload_json, "backend_state", "unknown")
+    let low_state = std.text.ascii_lower_str(backend_state.trim())
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let err = json_str(e.payload_json, "error", "")
+    let warn_count = json_i64(e.payload_json, "health_warnings_count", 0)
+    let warn_summary = json_str(e.payload_json, "health_warnings_summary", "")
+
+    if !healthy || low_state != "running" {
+        let detail = if !err.is_empty() {
+            err
+        } else {
+            "Tailscale backend state is '$backend_state' on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_backend:${e.host}",
+            severity: "critical",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Tailscale backend unhealthy on ${e.host} ($backend_state)",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if warn_count > 0 {
+        let detail = if !warn_summary.is_empty() {
+            warn_summary
+        } else {
+            "Tailscale reported $warn_count health warning(s) on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_health:${e.host}",
+            severity: "warn",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Tailscale health warning on ${e.host} ($warn_count)",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_tailscale_peer(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let present = json_bool(e.payload_json, "present", true)
+    let online = json_bool(e.payload_json, "online", true)
+    let always_on = json_bool(e.payload_json, "always_on", false)
+    let conn_mode = std.text.ascii_lower_str(json_str(e.payload_json, "connection_mode", "").trim())
+    let relay = json_str(e.payload_json, "active_derp_relay", "")
+    let allow_derp = json_bool(e.payload_json, "allow_derp", false)
+    let unexpected_derp = json_bool(e.payload_json, "unexpected_derp", false) ||
+        (conn_mode == "derp" && !allow_derp)
+
+    if always_on && (!present || !online) {
+        let title = if !present {
+            "Tailscale always-on peer missing: $name"
+        } else {
+            "Tailscale always-on peer offline: $name"
+        }
+        let summary = if !present {
+            "Always-on peer '$name' is absent from Tailscale mesh as observed by ${e.host}"
+        } else {
+            "Always-on peer '$name' is offline in Tailscale mesh as observed by ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_peer_offline:${e.host}:$name",
+            severity: "critical",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if unexpected_derp && present && online {
+        let relay_label = if relay.is_empty() { "DERP" } else { "DERP($relay)" }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_derp_relay:${e.host}:$name",
+            severity: "warn",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Unexpected DERP relay for peer $name ($relay_label)",
+            summary: "Active Tailscale connection from ${e.host} to peer '$name' is relayed via $relay_label instead of direct",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let key_disabled = json_bool(e.payload_json, "key_expiry_disabled", false)
+    let key_expired = json_bool(e.payload_json, "key_expired", false)
+    let key_expiry_ts = json_i64(e.payload_json, "key_expiry_ts", 0)
+    let key_expiry_at = json_str(e.payload_json, "key_expiry_at", "")
+    let warn_days_ov = json_i64(e.payload_json, "key_expiry_warn_days", 0)
+    let crit_days_ov = json_i64(e.payload_json, "key_expiry_critical_days", 0)
+    let warn_days = if warn_days_ov > 0 { warn_days_ov } else { cfg.mesh_key_expiry_warn_days }
+    let crit_days = if crit_days_ov > 0 { crit_days_ov } else { cfg.mesh_key_expiry_critical_days }
+
+    if !key_disabled && present {
+        if key_expired || (key_expiry_ts > 0 && now_secs > 0 && now_secs >= key_expiry_ts) {
+            let exp_tag = if key_expiry_at.is_empty() { "" } else { " (expiry='$key_expiry_at')" }
+            out.push(AnomalyFinding {
+                dedup_key: "tailscale_key_expiry:${e.host}:$name",
+                severity: "critical",
+                category: "network",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Tailscale node key expired: $name",
+                summary: "Tailscale node key for '$name' has expired$exp_tag",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if key_expiry_ts > 0 && now_secs > 0 {
+            let rem_secs = key_expiry_ts - now_secs
+            let sev = if crit_days > 0 && rem_secs <= crit_days * 86_400 {
+                "critical"
+            } else if warn_days > 0 && rem_secs <= warn_days * 86_400 {
+                "warn"
+            } else {
+                ""
+            }
+            if !sev.is_empty() {
+                let rem_str = format_days_or_hours(rem_secs)
+                let exp_tag = if key_expiry_at.is_empty() { "" } else { "$key_expiry_at; " }
+                out.push(AnomalyFinding {
+                    dedup_key: "tailscale_key_expiry:${e.host}:$name",
+                    severity: sev,
+                    category: "network",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Tailscale node key expiring soon: $name ($rem_str)",
+                    summary: "Tailscale node key for '$name' expires in $rem_str (${exp_tag}warn <= ${warn_days}d, critical <= ${crit_days}d)",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn eval_backup_status(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let backend = json_str(e.payload_json, "backend", "backup")
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "ok").trim())
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let last_success_ts = json_i64(e.payload_json, "last_success_ts", 0)
+    let last_success_at = json_str(e.payload_json, "last_success_at", "")
+    let max_age_ov = json_i64(e.payload_json, "max_age_secs", 0)
+    let crit_age_ov = json_i64(e.payload_json, "critical_age_secs", 0)
+    let err = json_str(e.payload_json, "error", "")
+    let detail = json_str(e.payload_json, "detail", "")
+
+    if !healthy || status == "failed" || status == "error" {
+        let msg = if !err.is_empty() {
+            err
+        } else if !detail.is_empty() {
+            detail
+        } else {
+            "Backup '$name' ($backend) reported status='$status' on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "backup_failed:${e.host}:$name",
+            severity: "critical",
+            category: "backup",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Backup failed: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if status == "degraded" || status == "warning" {
+        let msg = if !err.is_empty() {
+            err
+        } else if !detail.is_empty() {
+            detail
+        } else {
+            "Backup '$name' ($backend) reported status='$status' on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "backup_failed:${e.host}:$name",
+            severity: "warn",
+            category: "backup",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Backup degraded: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let eff_max_age = if max_age_ov > 0 { max_age_ov } else { cfg.backup_max_age_secs }
+    let eff_crit_age = if crit_age_ov > 0 {
+        crit_age_ov
+    } else if max_age_ov > 0 {
+        max_age_ov * 2
+    } else if cfg.backup_critical_age_secs > 0 {
+        cfg.backup_critical_age_secs
+    } else {
+        eff_max_age * 2
+    }
+
+    if status == "missing" || last_success_ts <= 0 {
+        let msg = if !detail.is_empty() {
+            detail
+        } else {
+            "No successful backup snapshot recorded for '$name' ($backend) on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "backup_stale:${e.host}:$name",
+            severity: "critical",
+            category: "backup",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Backup missing: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if eff_max_age > 0 && now_secs > last_success_ts {
+        let age = now_secs - last_success_ts
+        if age > eff_max_age {
+            let sev = if eff_crit_age > 0 && age >= eff_crit_age { "critical" } else { "warn" }
+            let age_str = format_duration_compact(age)
+            let max_str = format_duration_compact(eff_max_age)
+            let last_tag = if last_success_at.is_empty() { "" } else { " (last='$last_success_at')" }
+            out.push(AnomalyFinding {
+                dedup_key: "backup_stale:${e.host}:$name",
+                severity: sev,
+                category: "backup",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Backup stale: $name on ${e.host} ($age_str)",
+                summary: "Backup '$name' ($backend) last succeeded $age_str ago, exceeding max age $max_str$last_tag",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+}
+
+priv fn eval_storage_pool(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let backend = json_str(e.payload_json, "backend", "pool")
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "ok").trim())
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let used_pct = json_i64(e.payload_json, "used_pct", -1)
+    let free_bytes = json_i64(e.payload_json, "free_bytes", -1)
+    let warn_pct_ov = json_i64(e.payload_json, "warn_pct", 0)
+    let crit_pct_ov = json_i64(e.payload_json, "critical_pct", 0)
+    let free_warn_gib = json_i64(e.payload_json, "free_warn_gib", -1)
+    let free_crit_gib = json_i64(e.payload_json, "free_critical_gib", -1)
+    let freshness_tracked = json_bool(e.payload_json, "freshness_tracked", false)
+    let last_sync_ts = json_i64(e.payload_json, "last_sync_ts", 0)
+    let last_sync_at = json_str(e.payload_json, "last_sync_at", "")
+    let max_age_ov = json_i64(e.payload_json, "max_age_secs", 0)
+    let crit_age_ov = json_i64(e.payload_json, "critical_age_secs", 0)
+    let detail = json_str(e.payload_json, "detail", "")
+
+    let is_bad_status = match status {
+        "degraded" | "faulted" | "offline" | "unavail" | "suspended" | "removed" | "failed" | "error" => true,
+        _ => false,
+    }
+    if !healthy || is_bad_status {
+        let sev = if status == "degraded" { "warn" } else { "critical" }
+        let summary = if !detail.is_empty() {
+            "Storage pool '$name' ($backend) status='$status': $detail"
+        } else {
+            "Storage pool '$name' ($backend) reported status='$status', healthy=$healthy"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "storage_pool_unhealthy:${e.host}:$name",
+            severity: sev,
+            category: "storage",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Storage pool unhealthy: $name ($status) on ${e.host}",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let eff_warn = if warn_pct_ov > 0 { warn_pct_ov } else { cfg.storage_pool_warn_pct }
+    let eff_crit = if crit_pct_ov > 0 { crit_pct_ov } else { cfg.storage_pool_critical_pct }
+    let pct_sev = if used_pct >= 0 && eff_crit > 0 && used_pct >= eff_crit {
+        "critical"
+    } else if used_pct >= 0 && eff_warn > 0 && used_pct >= eff_warn {
+        "warn"
+    } else {
+        ""
+    }
+    let free_gib = if free_bytes >= 0 { free_bytes / 1_073_741_824 } else { -1 }
+    let free_sev = if free_gib >= 0 && free_crit_gib >= 0 && free_gib <= free_crit_gib {
+        "critical"
+    } else if free_gib >= 0 && free_warn_gib >= 0 && free_gib <= free_warn_gib {
+        "warn"
+    } else {
+        ""
+    }
+    let quota_sev = max_severity(pct_sev, free_sev)
+    if !quota_sev.is_empty() {
+        let pct_tag = if used_pct >= 0 { "${used_pct}%" } else { "low free space" }
+        let free_tag = if free_gib >= 0 { ", ${free_gib} GiB free" } else { "" }
+        out.push(AnomalyFinding {
+            dedup_key: "storage_pool_quota:${e.host}:$name",
+            severity: quota_sev,
+            category: "storage",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Storage pool near quota: $name on ${e.host} ($pct_tag$free_tag)",
+            summary: "Storage pool '$name' ($backend) utilization is $pct_tag$free_tag (warn >= ${eff_warn}%, critical >= ${eff_crit}%)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if freshness_tracked || max_age_ov > 0 || last_sync_ts > 0 {
+        let eff_max_age = if max_age_ov > 0 { max_age_ov } else { cfg.storage_pool_max_age_secs }
+        let eff_crit_age = if crit_age_ov > 0 { crit_age_ov } else { eff_max_age * 2 }
+        if freshness_tracked && last_sync_ts <= 0 {
+            out.push(AnomalyFinding {
+                dedup_key: "storage_pool_stale:${e.host}:$name",
+                severity: "critical",
+                category: "storage",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Storage pool sync missing: $name on ${e.host}",
+                summary: "Storage pool '$name' ($backend) has no recorded sync timestamp on ${e.host}",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if eff_max_age > 0 && last_sync_ts > 0 && now_secs > last_sync_ts {
+            let age = now_secs - last_sync_ts
+            if age > eff_max_age {
+                let sev = if eff_crit_age > 0 && age >= eff_crit_age { "critical" } else { "warn" }
+                let age_str = format_duration_compact(age)
+                let max_str = format_duration_compact(eff_max_age)
+                let last_tag = if last_sync_at.is_empty() { "" } else { " (last='$last_sync_at')" }
+                out.push(AnomalyFinding {
+                    dedup_key: "storage_pool_stale:${e.host}:$name",
+                    severity: sev,
+                    category: "storage",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Storage pool stale: $name on ${e.host} ($age_str)",
+                    summary: "Storage pool '$name' ($backend) last synced $age_str ago, exceeding max age $max_str$last_tag",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+}
+
 priv fn resolve_budget_threshold(override_val: i64, global_default: i64) -> i64 {
     if override_val < 0 { global_default } else { override_val }
 }
@@ -2401,6 +2777,10 @@ pub fn evaluate_anomalies(
             "ai_quota" => eval_ai_quota(e, now_secs, cfg, mut out),
             "ci_quota" => eval_ci_quota(e, now_secs, cfg, mut out),
             "cloud_budget" => eval_cloud_budget(e, now_secs, cfg, mut out),
+            "tailscale_status" => eval_tailscale_status(e, mut out),
+            "tailscale_peer" => eval_tailscale_peer(e, now_secs, cfg, mut out),
+            "backup_status" => eval_backup_status(e, now_secs, cfg, mut out),
+            "storage_pool" => eval_storage_pool(e, now_secs, cfg, mut out),
             _ => (),
         }
     }

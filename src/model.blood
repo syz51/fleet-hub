@@ -161,6 +161,13 @@ pub struct ThresholdsConfig {
     pub budget_cloud_noncurrent_warn_pct: i64 = 30,
     pub budget_cloud_noncurrent_critical_pct: i64 = 60,
     pub budget_telemetry_max_age_secs: i64 = 86_400,
+    pub mesh_key_expiry_warn_days: i64 = 14,
+    pub mesh_key_expiry_critical_days: i64 = 3,
+    pub backup_max_age_secs: i64 = 86_400,
+    pub backup_critical_age_secs: i64 = 172_800,
+    pub storage_pool_warn_pct: i64 = 80,
+    pub storage_pool_critical_pct: i64 = 92,
+    pub storage_pool_max_age_secs: i64 = 86_400,
     pub flapping: FlappingConfig = FlappingConfig {},
     pub maintenance_windows: Vec<MaintenanceWindowConfig> = [],
 }

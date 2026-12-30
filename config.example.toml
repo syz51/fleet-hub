@@ -179,6 +179,20 @@ cloud_noncurrent_critical_pct = 60
 # Maximum age (seconds) for budget telemetry sample timestamps before raising a stale-telemetry alert (0 disables).
 telemetry_max_age_secs = 86400
 
+[mesh]
+# Tailscale node key expiry warning/critical thresholds (days remaining; 0 disables).
+key_expiry_warn_days = 14
+key_expiry_critical_days = 3
+
+[storage]
+# Backup freshness defaults (seconds; 0 disables global default unless overridden per target).
+backup_max_age_secs = 86400
+backup_critical_age_secs = 172800
+# Storage pool quota utilization thresholds (%) and sync freshness default (seconds).
+pool_warn_pct = 80
+pool_critical_pct = 92
+pool_max_age_secs = 86400
+
 [flapping]
 # Enable flapping dampening to hold rapidly oscillating anomalies open instead of churning open/resolve.
 enabled = false
