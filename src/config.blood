@@ -99,6 +99,37 @@ priv fn validate_range(section: str, key: str, v: i64, lo: i64, hi: i64) -> i64 
     v
 }
 
+priv fn validate_severity(section: str, key: str, raw: str) -> str fails { ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low != "info" && low != "warn" && low != "critical" {
+        fail ConfigError { message: "config field '${section}.$key' must be one of info, warn, critical (got '$raw')" }
+    }
+    low
+}
+
+priv fn validate_skew_compare(section: str, key: str, raw: str) -> str fails { ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low != "exact" && low != "major.minor" && low != "major" {
+        fail ConfigError { message: "config field '${section}.$key' must be one of exact, major.minor, major (got '$raw')" }
+    }
+    low
+}
+
+priv fn upsert_skew_tool_pin(mut policies: Vec<ToolSkewPolicy>, tool: str, pin: str) {
+    for i in 0..policies.len() {
+        if policies[i].tool == tool {
+            if policies[i].pin.is_empty() {
+                policies[i].pin = pin.clone()
+            }
+            return
+        }
+    }
+    policies.push(ToolSkewPolicy {
+        tool: tool.clone(),
+        pin: pin.clone(),
+    })
+}
+
 /// Parse and validate a `fleet-hub` TOML configuration document.
 pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let doc = toml.parse(raw_toml) catch {
@@ -142,8 +173,11 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
 
     let skew_enabled = true
     let skew_severity = "warn"
+    let skew_compare = "exact"
+    let skew_group_by_os = false
     let skew_ignore_tools = Vec.new<str>()
     let skew_require_tools = Vec.new<str>()
+    let skew_tool_policies = Vec.new<ToolSkewPolicy>()
 
     let ignore_mounts = Vec.new<str>()
     let mount_overrides = Vec.new<MountThresholdOverride>()
@@ -329,17 +363,82 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             skew_enabled = v
         }
         if opt_str_field(sk, "skew", "severity")? is .Some(s) {
-            let low = std.text.ascii_lower_str(s)
-            if low != "info" && low != "warn" && low != "critical" {
-                fail ConfigError { message: "config field 'skew.severity' must be one of info, warn, critical (got '$s')" }
-            }
-            skew_severity = low
+            skew_severity = validate_severity("skew", "severity", s)?
+        }
+        if opt_str_field(sk, "skew", "compare")? is .Some(c) {
+            skew_compare = validate_skew_compare("skew", "compare", c)?
+        }
+        if opt_bool_field(sk, "skew", "group_by_os")? is .Some(g) {
+            skew_group_by_os = g
         }
         if opt_str_list_field(sk, "skew", "ignore_tools")? is .Some(list) {
             skew_ignore_tools = list
         }
         if opt_str_list_field(sk, "skew", "require_tools")? is .Some(list) {
             skew_require_tools = list
+        }
+        if opt_table_field(sk, "skew", "tools")? is .Some(tools_tbl) {
+            if tools_tbl is toml.Value.Table { entries } {
+                for i in 0..entries.len() {
+                    let tool_name = entries[i].key.clone()
+                    let entry_val = entries[i].value
+                    if !(entry_val is toml.Value.Table { .. }) {
+                        fail ConfigError { message: "config field 'skew.tools.$tool_name' must be a table" }
+                    }
+                    let t_ignore = false
+                    let t_compare = ""
+                    let t_has_group = false
+                    let t_group = false
+                    let t_pin = ""
+                    let t_sev = ""
+                    if opt_bool_field(entry_val, "skew.tools.$tool_name", "ignore")? is .Some(v) {
+                        t_ignore = v
+                    }
+                    if opt_str_field(entry_val, "skew.tools.$tool_name", "compare")? is .Some(c) {
+                        t_compare = validate_skew_compare("skew.tools.$tool_name", "compare", c)?
+                    }
+                    if opt_bool_field(entry_val, "skew.tools.$tool_name", "group_by_os")? is .Some(g) {
+                        t_has_group = true
+                        t_group = g
+                    }
+                    if opt_str_field(entry_val, "skew.tools.$tool_name", "pin")? is .Some(p) {
+                        let trimmed = p.trim()
+                        if trimmed.is_empty() {
+                            fail ConfigError { message: "config field 'skew.tools.$tool_name.pin' must not be empty" }
+                        }
+                        t_pin = trimmed
+                    }
+                    if opt_str_field(entry_val, "skew.tools.$tool_name", "severity")? is .Some(s) {
+                        t_sev = validate_severity("skew.tools.$tool_name", "severity", s)?
+                    }
+                    skew_tool_policies.push(ToolSkewPolicy {
+                        tool: tool_name,
+                        ignore: t_ignore,
+                        compare: t_compare,
+                        has_group_by_os: t_has_group,
+                        group_by_os: t_group,
+                        pin: t_pin,
+                        severity: t_sev,
+                    })
+                }
+            }
+        }
+        if opt_table_field(sk, "skew", "pins")? is .Some(pins_tbl) {
+            if pins_tbl is toml.Value.Table { entries } {
+                for i in 0..entries.len() {
+                    let tool_name = entries[i].key.clone()
+                    match entries[i].value {
+                        toml.Value.Str { v } => {
+                            let trimmed = v.trim()
+                            if trimmed.is_empty() {
+                                fail ConfigError { message: "config field 'skew.pins.$tool_name' must not be empty" }
+                            }
+                            upsert_skew_tool_pin(mut skew_tool_policies, tool_name, trimmed)
+                        },
+                        _ => fail ConfigError { message: "config field 'skew.pins.$tool_name' must be a version string" },
+                    }
+                }
+            }
         }
     }
 
@@ -475,8 +574,11 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             vacuum_max_pages,
             skew_enabled,
             skew_severity,
+            skew_compare,
+            skew_group_by_os,
             skew_ignore_tools,
             skew_require_tools,
+            skew_tool_policies,
             ignore_mounts,
             mount_overrides,
             expected_stopped_services,

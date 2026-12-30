@@ -53,10 +53,23 @@ vacuum_max_pages = 65536
 [skew]
 enabled = true
 severity = "warn"
+# Comparison granularity: "exact" (default), "major.minor", or "major".
+compare = "exact"
+# When true, compare tool versions only among hosts in the same OS family (e.g. linux vs macos).
+group_by_os = false
 # Tools excluded from cross-host version skew detection.
 ignore_tools = []
 # Optional allowlist: if non-empty, only listed tools are checked for version skew.
 require_tools = []
+
+# Optional per-tool pinned versions (any host whose version disagrees triggers pin drift):
+# [skew.pins]
+# blood = "0.0.27"
+
+# Optional per-tool skew overrides (compare, group_by_os, pin, ignore, severity):
+# [skew.tools.docker]
+# compare = "major.minor"
+# group_by_os = true
 
 [mounts]
 # Mount points excluded from disk pressure alerts (e.g. read-only or tiny boot partitions).

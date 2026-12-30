@@ -1,5 +1,17 @@
 namespace fleet_hub
 
+/// Per-tool version-skew policy override configured under `[skew.tools.<tool>]` or `[skew.pins]`.
+@derive(std.Json)
+pub struct ToolSkewPolicy {
+    pub tool: str,
+    pub ignore: bool = false,
+    pub compare: str = "",
+    pub has_group_by_os: bool = false,
+    pub group_by_os: bool = false,
+    pub pin: str = "",
+    pub severity: str = "",
+}
+
 /// Per-mount disk threshold override configured under `[mounts.overrides."/path"]`.
 /// A value of `-1` for optional floor/inode fields inherits the global threshold.
 @derive(std.Json)
@@ -47,8 +59,11 @@ pub struct ThresholdsConfig {
     pub vacuum_max_pages: i64 = 65536,
     pub skew_enabled: bool = true,
     pub skew_severity: str = "warn",
+    pub skew_compare: str = "exact",
+    pub skew_group_by_os: bool = false,
     pub skew_ignore_tools: Vec<str> = [],
     pub skew_require_tools: Vec<str> = [],
+    pub skew_tool_policies: Vec<ToolSkewPolicy> = [],
     pub ignore_mounts: Vec<str> = [],
     pub mount_overrides: Vec<MountThresholdOverride> = [],
     pub expected_stopped_services: Vec<str> = [],
@@ -79,6 +94,7 @@ pub struct FactInput {
     pub entity_key: str,
     pub kind: str,
     pub payload_json: str,
+    pub host: str = "",
 }
 
 /// Latest granular state for a tracked entity on a host.

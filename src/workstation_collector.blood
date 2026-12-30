@@ -1612,6 +1612,10 @@ pub fn collect_workstation_facts(
         CmdExecResult.Ok { stdout, .. } => stdout.trim(),
         CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "unknown",
     }
+    let os_family = match run_cmd_exec("uname", ["-s"]) {
+        CmdExecResult.Ok { stdout, .. } => detect_os_family_from_uname(stdout),
+        CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
+    }
     let disk_pct: i64 = match run_cmd_exec("df", ["-P", "/"]) {
         CmdExecResult.Ok { stdout, .. } => parse_df_root_pct(stdout),
         CmdExecResult.Nonzero { stderr, .. } => {
@@ -1625,7 +1629,7 @@ pub fn collect_workstation_facts(
     facts.push(FactInput {
         entity_key: "host/resources",
         kind: "host_resources",
-        payload_json: "{\"kernel\":${std.json.encode(kernel)},\"disk_used_pct\":$disk_pct,\"mem_used_pct\":0,\"oom_kills_delta\":0}",
+        payload_json: "{\"kernel\":${std.json.encode(kernel)},\"os_family\":${std.json.encode(os_family)},\"disk_used_pct\":$disk_pct,\"mem_used_pct\":0,\"oom_kills_delta\":0}",
     })
 
     // Automatically allowlist configured on-demand Docker VMs as expected-stopped containers
@@ -1709,7 +1713,7 @@ pub fn collect_workstation_facts(
     for i in 0..cfg.tools.len() {
         let tool = cfg.tools[i]
         if run_cmd_exec(tool, ["--version"]) is CmdExecResult.Ok { stdout, .. } {
-            facts.push(build_tool_version_fact(tool, stdout))
+            facts.push(build_tool_version_fact_with_os(tool, stdout, os_family))
         }
     }
 

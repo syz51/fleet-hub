@@ -352,3 +352,60 @@ test "build_source_retire_config, build_retire_source_url, and local run_source_
         assert run_source_retire(local_cfg2) == 1
     }
 }
+
+test "parse_config_toml loads skew granularity, group_by_os, pins, and per-tool policies" {
+    let raw = """
+        [skew]
+        enabled = true
+        severity = "warn"
+        compare = "major.minor"
+        group_by_os = true
+        ignore_tools = ["curl"]
+
+        [skew.pins]
+        blood = "0.0.27"
+        tailscale = "1.80.2"
+
+        [skew.tools.docker]
+        compare = "major"
+        group_by_os = true
+
+        [skew.tools.blood]
+        compare = "exact"
+        severity = "critical"
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.skew_compare == "major.minor"
+    assert cfg.thresholds.skew_group_by_os == true
+    assert cfg.thresholds.skew_ignore_tools.len() == 1
+    // docker + blood (merged with [skew.pins].blood) + tailscale = 3 policies
+    assert cfg.thresholds.skew_tool_policies.len() == 3
+
+    let found_blood = false
+    let found_docker = false
+    let found_ts = false
+    for i in 0..cfg.thresholds.skew_tool_policies.len() {
+        let p = cfg.thresholds.skew_tool_policies[i]
+        if p.tool == "blood" {
+            found_blood = true
+            assert p.compare == "exact"
+            assert p.pin == "0.0.27"
+            assert p.severity == "critical"
+        } else if p.tool == "docker" {
+            found_docker = true
+            assert p.compare == "major"
+            assert p.has_group_by_os == true
+            assert p.group_by_os == true
+        } else if p.tool == "tailscale" {
+            found_ts = true
+            assert p.pin == "1.80.2"
+        }
+    }
+    assert found_blood && found_docker && found_ts
+
+    // Reject invalid skew compare mode, severity, and empty pins.
+    assert (try parse_config_toml("[skew]\ncompare = \"patch\"\n")).is_err()
+    assert (try parse_config_toml("[skew.tools.docker]\ncompare = \"bogus\"\n")).is_err()
+    assert (try parse_config_toml("[skew.tools.docker]\nseverity = \"urgent\"\n")).is_err()
+    assert (try parse_config_toml("[skew.pins]\nblood = \"   \"\n")).is_err()
+}

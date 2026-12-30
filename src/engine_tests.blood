@@ -292,3 +292,100 @@ test "expected_stopped services, vm_state, thermal_health, and health_hook rules
     assert res[5].severity == "critical"
     assert res[5].category == "desktop"
 }
+
+test "version_skew policy supports major.minor comparison, OS-family scoping, pins, and per-tool overrides" {
+    assert normalize_version_for_compare("28.1.4-ce", "exact") == "28.1.4-ce"
+    assert normalize_version_for_compare("v28.1.4-ce", "major.minor") == "28.1"
+    assert normalize_version_for_compare("28.1.1 (4eba377)", "major.minor") == "28.1"
+    assert normalize_version_for_compare("28.1.1", "major.minor") == "28.1"
+    assert normalize_version_for_compare("28.2.0", "major") == "28"
+    assert normalize_version_for_compare("dev-snapshot", "major.minor") == "dev-snapshot"
+
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Host OS signals: node-mac via Darwin kernel, node-lin-1 & node-lin-2 via Linux kernel/apt.
+        mk_entity("node-mac", "host/resources", "host_resources", "{\"kernel\":\"24.3.0\",\"disk_used_pct\":40,\"mem_used_pct\":40}"),
+        mk_entity("node-lin-1", "host/resources", "host_resources", "{\"kernel\":\"6.12.20-amd64\",\"disk_used_pct\":40,\"mem_used_pct\":40}"),
+        mk_entity("node-lin-2", "os/updates", "os_updates", "{\"manager\":\"apt\",\"security_count\":0,\"critical_count\":0}"),
+        // Patch-only drift across OSes on tailscale: 1.80.1 vs 1.80.3
+        mk_entity("node-mac", "tool/tailscale", "tool_version", "{\"tool\":\"tailscale\",\"version\":\"1.80.1\"}"),
+        mk_entity("node-lin-1", "tool/tailscale", "tool_version", "{\"tool\":\"tailscale\",\"version\":\"1.80.3\"}"),
+        // Cross-OS minor drift on docker (macos 28.1.1 vs linux 28.0.4 on both Linux hosts)
+        mk_entity("node-mac", "tool/docker", "tool_version", "{\"tool\":\"docker\",\"version\":\"28.1.1\"}"),
+        mk_entity("node-lin-1", "tool/docker", "tool_version", "{\"tool\":\"docker\",\"version\":\"28.0.4\"}"),
+        mk_entity("node-lin-2", "tool/docker", "tool_version", "{\"tool\":\"docker\",\"version\":\"28.0.4\"}"),
+        // Pinned tool blood: uniform across hosts at 0.0.26, but pinned to 0.0.27 -> pin drift!
+        mk_entity("node-mac", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.26\"}"),
+        mk_entity("node-lin-1", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.26\"}"),
+        // Ignored per-tool override
+        mk_entity("node-mac", "tool/curl", "tool_version", "{\"tool\":\"curl\",\"version\":\"8.7.1\"}"),
+        mk_entity("node-lin-1", "tool/curl", "tool_version", "{\"tool\":\"curl\",\"version\":\"8.14.1\"}"),
+    ]
+
+    // With default exact + fleet-wide policy, tailscale, docker, and curl all skew (blood is uniform).
+    let res_default = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert res_default.len() == 3
+
+    // With major.minor + OS-family scoping + per-tool overrides + pin:
+    // - tailscale: 1.80.1 vs 1.80.3 -> equal under major.minor -> no skew
+    // - docker: macos has 1 host, linux hosts agree on 28.0.4 -> no skew under group_by_os
+    // - curl: ignored via ToolSkewPolicy.ignore -> no skew
+    // - blood: pinned to 0.0.27 (critical) -> triggers pin drift even though both hosts are at 0.0.26!
+    let policy_cfg = ThresholdsConfig {
+        skew_compare: "major.minor",
+        skew_group_by_os: false,
+        skew_tool_policies: [
+            ToolSkewPolicy {
+                tool: "docker",
+                compare: "major.minor",
+                has_group_by_os: true,
+                group_by_os: true,
+            },
+            ToolSkewPolicy {
+                tool: "blood",
+                compare: "exact",
+                pin: "0.0.27",
+                severity: "critical",
+            },
+            ToolSkewPolicy {
+                tool: "curl",
+                ignore: true,
+            },
+        ].to_vec(),
+    }
+    let res_policy = evaluate_anomalies(sources.view_of(), entities, 2000, policy_cfg)
+    assert res_policy.len() == 1
+    assert res_policy[0].dedup_key == "version_skew:blood"
+    assert res_policy[0].severity == "critical"
+    assert res_policy[0].title.contains("0.0.27")
+
+    // Same-OS minor skew IS still caught under group_by_os + major.minor.
+    let linux_skew = [
+        mk_entity("node-lin-1", "tool/docker", "tool_version", "{\"tool\":\"docker\",\"version\":\"28.0.4\",\"os_family\":\"linux\"}"),
+        mk_entity("node-lin-2", "tool/docker", "tool_version", "{\"tool\":\"docker\",\"version\":\"27.5.1\",\"os_family\":\"linux\"}"),
+        mk_entity("node-mac", "tool/docker", "tool_version", "{\"tool\":\"docker\",\"version\":\"28.1.1\",\"os_family\":\"macos\"}"),
+    ]
+    let group_cfg = ThresholdsConfig {
+        skew_compare: "major.minor",
+        skew_group_by_os: true,
+    }
+    let res_linux = evaluate_anomalies(sources.view_of(), linux_skew, 2000, group_cfg)
+    assert res_linux.len() == 1
+    assert res_linux[0].dedup_key == "version_skew:docker:linux"
+    assert res_linux[0].title.contains("linux")
+    assert res_linux[0].summary.contains("node-lin-1=28.0.4")
+    assert res_linux[0].summary.contains("node-lin-2=27.5.1")
+    assert !res_linux[0].summary.contains("node-mac")
+}
+
+test "eval_profiler respects target_host attribution when present in payload" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "profiler/watch_log_warns/node-b", "profiler_finding", "{\"level\":\"YELLOW\",\"code\":\"watch_log_warns\",\"subject\":\"node-b\",\"target_host\":\"node-b\",\"message\":\"197 WARN lines\"}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert res.len() == 1
+    assert res[0].host == "node-b"
+    assert res[0].dedup_key == "profiler:node-b:profiler/watch_log_warns/node-b"
+    assert res[0].title == "Profiler [yellow]: watch_log_warns (node-b)"
+}

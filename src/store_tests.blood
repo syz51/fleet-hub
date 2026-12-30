@@ -603,6 +603,31 @@ test "retire_source atomically removes source, prunes its entities, and resolves
         // Retiring an already-retired source returns found=false cleanly.
         let again = retire_source(mut store, "node-a", "host@node-a", now + 30, cfg)?
         assert again.found == false
+
+        // Retiring a multi-host source (e.g. fleet profiler on hub emitting findings for node-b)
+        // prunes entities across all hosts owned by that source_id and rejects host mismatch.
+        upsert_source(mut store, "profiler@hub", "hub", 300, now, "ok", "{}")?
+        let _ = upsert_entity(mut store, "node-b", "profiler@hub", FactInput {
+            entity_key: "profiler/quota/node-b",
+            kind: "profiler_finding",
+            payload_json: "{\"level\":\"red\",\"code\":\"quota\",\"subject\":\"node-b\",\"message\":\"quota high\"}",
+        }, now)?
+        let srcs_m = list_sources(mut store)?
+        let ents_m = list_all_entities(mut store)?
+        reconcile_anomalies(mut store, evaluate_anomalies(srcs_m.view_of(), ents_m.view_of(), now + 40, cfg).view_of(), now + 40)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "agent" })?.len() == 1
+
+        // Passing node-b instead of source owner hub is rejected cleanly.
+        assert retire_source(mut store, "node-b", "profiler@hub", now + 50, cfg)?.found == false
+        assert list_entities(mut store, EntityFilter { source_id: "profiler@hub" })?.len() == 1
+
+        let prof_ret = retire_source(mut store, "hub", "profiler@hub", now + 60, cfg)?
+        assert prof_ret.found == true
+        assert prof_ret.source_removed == true
+        assert prof_ret.entities_pruned == 1
+        assert prof_ret.anomalies_resolved == 1
+        assert list_entities(mut store, EntityFilter { source_id: "profiler@hub" })?.len() == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "agent" })?.len() == 0
     }
 }
 

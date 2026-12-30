@@ -858,9 +858,9 @@ pub fn compact_store(
 }
 
 /// Atomically retire `(host, source_id)` in ONE `BEGIN IMMEDIATE` transaction:
-/// removes the source row, prunes all entities owned by `(host, source_id)`,
-/// and reconciles/resolves open anomalies caused by that source while keeping
-/// unrelated sources, entities, and anomalies intact.
+/// removes the source row, prunes all entities owned by that source (including multi-host
+/// entities emitted by fleet-wide sources such as profilers), and reconciles/resolves open
+/// anomalies caused by that source while keeping unrelated sources, entities, and anomalies intact.
 pub fn retire_source(
     mut store: HubStore,
     host: str,
@@ -870,21 +870,39 @@ pub fn retire_source(
 ) -> RetireSourceResult needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
     begin_tx(mut store)?
 
+    let src_lookup_params = [bsqlite.OwnedVal.text(source_id)]
+    let src_owner_rs = store.db.query_params(
+        "SELECT host FROM sources WHERE source_id = ?1",
+        src_lookup_params,
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("check source owner", e)
+        },
+    }
+    let src_exists = false
+    if !src_owner_rs.is_empty() {
+        let owner_host = cell_str(src_owner_rs, 0, 0)
+        if owner_host != host {
+            commit_tx(mut store) catch {
+                e => {
+                    rollback_tx(mut store)
+                    fail e
+                },
+            }
+            return RetireSourceResult {
+                found: false,
+                host: host.clone(),
+                source_id: source_id.clone(),
+            }
+        }
+        src_exists = true
+    }
+
     let key_params = [
         bsqlite.OwnedVal.text(host),
         bsqlite.OwnedVal.text(source_id),
     ]
-    let src_cnt_rs = store.db.query_params(
-        "SELECT COUNT(*) FROM sources WHERE host = ?1 AND source_id = ?2",
-        key_params,
-    ) catch {
-        e => {
-            rollback_tx(mut store)
-            fail db_err("check source existence", e)
-        },
-    }
-    let src_exists = !src_cnt_rs.is_empty() && cell_i64(src_cnt_rs, 0, 0) > 0
-
     let ent_cnt_rs = store.db.query_params(
         "SELECT COUNT(*) FROM entities WHERE host = ?1 AND source_id = ?2",
         key_params,
@@ -946,14 +964,26 @@ pub fn retire_source(
             fail db_err("delete retired source", e)
         },
     }
-    let entities_pruned = store.db.exec_params(
-        "DELETE FROM entities WHERE host = ?1 AND source_id = ?2",
-        key_params,
-    ) catch {
-        e => {
-            rollback_tx(mut store)
-            fail db_err("prune retired source entities", e)
-        },
+    let entities_pruned = if src_exists {
+        store.db.exec_params(
+            "DELETE FROM entities WHERE source_id = ?1",
+            src_lookup_params,
+        ) catch {
+            e => {
+                rollback_tx(mut store)
+                fail db_err("prune retired source entities", e)
+            },
+        }
+    } else {
+        store.db.exec_params(
+            "DELETE FROM entities WHERE host = ?1 AND source_id = ?2",
+            key_params,
+        ) catch {
+            e => {
+                rollback_tx(mut store)
+                fail db_err("prune retired source entities", e)
+            },
+        }
     }
 
     let remaining_sources = list_sources(mut store) catch {
@@ -1015,29 +1045,31 @@ pub fn retire_source(
     }
 }
 
-/// Remove entities belonging exclusively to `(host, source_id)` absent from its latest full snapshot.
+/// Remove entities belonging exclusively to `source_id` absent from its latest full snapshot.
+/// Accepts either bare `entity_key` entries (matched against `host`) or `"$host\n$entity_key"`
+/// composite entries for multi-host sources (such as a fleet profiler).
 pub fn prune_missing_source_entities(
     mut store: HubStore,
     host: str,
     source_id: str,
     seen_keys: Set<str>,
 ) -> i64 needs { std.sys.Fs } fails { StoreError } {
-    let q_params = [
-        bsqlite.OwnedVal.text(host),
-        bsqlite.OwnedVal.text(source_id),
-    ]
+    let q_params = [bsqlite.OwnedVal.text(source_id)]
     let rs = store.db.query_params(
-        "SELECT entity_key FROM entities WHERE host = ?1 AND source_id = ?2",
+        "SELECT host, entity_key FROM entities WHERE source_id = ?1",
         q_params,
     ) catch {
         e => fail db_err("list source entities for prune", e),
     }
     let removed: i64 = 0
     for i in 0..rs.len() {
-        let key = cell_str(rs, i, 0)
-        if !seen_keys.contains(key) {
+        let ent_host = cell_str(rs, i, 0)
+        let key = cell_str(rs, i, 1)
+        let composite = "$ent_host\n$key"
+        let kept = seen_keys.contains(composite) || (ent_host == host && seen_keys.contains(key))
+        if !kept {
             let del_params = [
-                bsqlite.OwnedVal.text(host),
+                bsqlite.OwnedVal.text(ent_host),
                 bsqlite.OwnedVal.text(source_id),
                 bsqlite.OwnedVal.text(key),
             ]
