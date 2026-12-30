@@ -61,6 +61,17 @@ priv struct ActionResponse {
 }
 
 @derive(std.Json)
+pub struct RetireSourceResponse {
+    pub ok: bool,
+    pub host: str,
+    pub source_id: str,
+    pub source_removed: bool,
+    pub entities_pruned: i64,
+    pub anomalies_resolved: i64,
+    pub active_anomalies: u64,
+}
+
+@derive(std.Json)
 priv struct EntityDetailResponse {
     entity: EntityRecord,
     transitions: Vec<TransitionRecord>,
@@ -476,6 +487,32 @@ pub fn dispatch_request(
         return http.Response.json(200, rows)
     }
 
+    if method == http.Method.Delete && path == "/v1/sources" {
+        if !check_auth(cfg, auth_header) {
+            return http.Response.error_json(401, "unauthorized", "invalid or missing bearer token")
+        }
+        let host = query_param(query, "host")
+        let source_id = query_param(query, "source_id")
+        if host.is_empty() || source_id.is_empty() {
+            return http.Response.error_json(400, "missing_params", "host and source_id query parameters are required")
+        }
+        let res = retire_source(mut store, host, source_id, now_secs, cfg.thresholds) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        if !res.found {
+            return http.Response.error_json(404, "not_found", "source '$source_id' on host '$host' not found")
+        }
+        return http.Response.json(200, RetireSourceResponse {
+            ok: true,
+            host: res.host,
+            source_id: res.source_id,
+            source_removed: res.source_removed,
+            entities_pruned: res.entities_pruned,
+            anomalies_resolved: res.anomalies_resolved,
+            active_anomalies: res.active_anomalies,
+        })
+    }
+
     if method == http.Method.Get && path == "/v1/entities" {
         let filter = EntityFilter {
             host: query_param(query, "host"),
@@ -535,6 +572,7 @@ priv layer HubApp(cfg: ServerConfig): http.App needs { std.sys.Fs, std.sys.Clock
         b.add(http.Method.Get, "/v1/entities", 10)?
         b.add(http.Method.Get, "/v1/entity", 11)?
         b.add(http.Method.Get, "/v1/entities/:host/:key", 12)?
+        b.add(http.Method.Delete, "/v1/sources", 13)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
