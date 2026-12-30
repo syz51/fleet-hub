@@ -14,7 +14,8 @@ RUN apt-get update && \
 ENV PATH="/root/.blood/bin:${PATH}"
 
 WORKDIR /src
-COPY package.blood package.lock ./
+COPY package.blood package.lock config.example.toml ./
+COPY deploy ./deploy
 COPY src ./src
 
 RUN blood check && \
@@ -36,6 +37,10 @@ RUN apt-get update && \
     chmod 0750 /var/lib/fleet-hub
 
 COPY --from=builder --chmod=0755 /usr/local/bin/fleet-hub /usr/local/bin/fleet-hub
+
+LABEL org.opencontainers.image.title="fleet-hub" \
+      org.opencontainers.image.description="Centralized fleet observability hub with anomaly-only UI" \
+      org.opencontainers.image.source="https://github.com/syz51/fleet-hub"
 
 USER 11095:11095
 WORKDIR /var/lib/fleet-hub

@@ -39,6 +39,16 @@ blood build -o ./fleet-hub
 
 Then open `http://127.0.0.1:9490/`.
 
+### Container image (GHCR)
+
+Release tags publish `linux/amd64` multi-stage container images to GitHub Container Registry (`ghcr.io/syz51/fleet-hub:<tag>` and `:latest` for stable releases, with immutable `sha256` digest output in the Release workflow summary):
+
+```sh
+docker run --rm -p 127.0.0.1:9490:9490 ghcr.io/syz51/fleet-hub:latest
+# Or pin an immutable digest:
+docker run --rm -p 127.0.0.1:9490:9490 ghcr.io/syz51/fleet-hub@sha256:<digest>
+```
+
 ## Built-in collectors
 
 - `fleet-hub collect host --host node-a [--hub URL] [--tool NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--expected-stopped NAME]... [--dry-run]` — OS kernel, primary + extra mount usage (macOS `/System/Volumes/Data`, free-GiB floors, inodes, Btrfs space), real memory/swap/OOM/load/runaway-CPU, Linux cgroup v2/PSI/block I/O scheduler drift, uptime-normalized Docker containers (with optional expected-stopped allowlist), `systemd` system and `--user` units/timers, pending OS updates (`apt`, Arch `pacman`/`checkupdates`, macOS `softwareupdate -l --no-scan`), and tool versions (with `--version` -> `version` fallback and commit SHA fidelity).
