@@ -39,4 +39,8 @@ jobs:
           blood lint
           blood test
           blood build -o ./fleet-hub
-          ./fleet-hub --help || true
+          ./fleet-hub --version
+          ./fleet-hub --help
+          ./fleet-hub init-db /tmp/ci-smoke.db
+          ./fleet-hub collect host --host ci-runner --dry-run > /dev/null
+          rm -f /tmp/ci-smoke.db ./fleet-hub

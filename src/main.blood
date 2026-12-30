@@ -13,7 +13,7 @@ priv fn usage_text() -> str {
     fleet-hub ${version()} — centralized fleet fact/diff hub with anomaly-only UI
 
     Usage:
-      fleet-hub serve [--port PORT] [--db PATH]
+      fleet-hub serve [--bind IPV4] [--port PORT] [--db PATH]
       fleet-hub init-db <PATH>
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
@@ -187,11 +187,20 @@ pub fn main() -> u8 {
             return 0
         }
         if args[0] == "serve" {
+            let bind_addr: u32 = http.LOOPBACK
             let port: u16 = 9490
             let db_path = "./fleet-hub.db"
             let i: u64 = 1
             while i < args.len() {
-                if args[i] == "--port" && i + 1 < args.len() {
+                if args[i] == "--bind" && i + 1 < args.len() {
+                    bind_addr = parse_ipv4(args[i + 1]) catch {
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("error: invalid --bind IPv4 address '${args[i + 1]}'")
+                            return 2
+                        },
+                    }
+                    i += 2
+                } else if args[i] == "--port" && i + 1 < args.len() {
                     port = parse_port(args[i + 1])
                     i += 2
                 } else if args[i] == "--db" && i + 1 < args.len() {
@@ -204,6 +213,7 @@ pub fn main() -> u8 {
             let token = std.sys.Env.var("FLEET_HUB_INGEST_TOKEN") ?? ""
             let cfg = ServerConfig {
                 db_path,
+                bind_addr,
                 port,
                 ingest_token: token,
                 thresholds: default_thresholds(),

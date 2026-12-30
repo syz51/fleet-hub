@@ -1,0 +1,25 @@
+services:
+  fleet-hub:
+    build:
+      context: .
+    image: fleet-hub:local
+    restart: unless-stopped
+    user: "11095:11095"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    ports:
+      - "127.0.0.1:9490:9490"
+    command: ["serve", "--bind", "0.0.0.0", "--port", "9490", "--db", "/var/lib/fleet-hub/fleet-hub.db"]
+    environment:
+      # Supply via your secret manager or .env file; never commit tokens.
+      FLEET_HUB_INGEST_TOKEN: "${FLEET_HUB_INGEST_TOKEN:-}"
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    volumes:
+      - fleet-hub-data:/var/lib/fleet-hub
+
+volumes:
+  fleet-hub-data:

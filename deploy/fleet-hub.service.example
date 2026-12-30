@@ -1,0 +1,27 @@
+[Unit]
+Description=fleet-hub centralized fleet anomaly hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fleethub
+Group=fleethub
+StateDirectory=fleet-hub
+StateDirectoryMode=0750
+EnvironmentFile=-/etc/fleet-hub/env
+ExecStart=/usr/local/bin/fleet-hub serve --port 9490 --db /var/lib/fleet-hub/fleet-hub.db
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/fleet-hub
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -149,3 +149,11 @@ test "HubApp router compiles without conflicts and dispatches live routes" {
         }
     }
 }
+
+test "parse_ipv4 handles loopback, wildcard, and rejects invalid addresses" {
+    assert parse_ipv4("127.0.0.1")? == http.LOOPBACK
+    assert parse_ipv4("0.0.0.0")? == 0
+    assert parse_ipv4("10.0.0.1")? == 167772161
+    assert (try parse_ipv4("999.0.0.1")).is_err()
+    assert (try parse_ipv4("not-an-ip")).is_err()
+}

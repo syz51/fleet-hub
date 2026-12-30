@@ -2,9 +2,35 @@ namespace fleet_hub
 
 pub struct ServerConfig {
     pub db_path: str,
+    pub bind_addr: u32 = http.LOOPBACK,
     pub port: u16 = 9490,
     pub ingest_token: str = "",
     pub thresholds: ThresholdsConfig = ThresholdsConfig {},
+}
+
+/// Parse an IPv4 bind address (`127.0.0.1`, `0.0.0.0`, or dotted quad) into host-order `u32`.
+pub fn parse_ipv4(raw: str) -> u32 fails { std.Malformed } {
+    if raw == "127.0.0.1" || raw == "localhost" {
+        return http.LOOPBACK
+    }
+    if raw == "0.0.0.0" {
+        return 0
+    }
+    let parts = raw.split(".")
+    if parts.len() != 4 {
+        fail std.Malformed { at: 0 }
+    }
+    let acc: u32 = 0
+    for i in 0..4 {
+        let octet = std.num.parse_u64(parts[i]) catch {
+            std.Malformed { .. } | std.Overflow => fail std.Malformed { at: i },
+        }
+        if octet > 255 {
+            fail std.Malformed { at: i }
+        }
+        acc = (acc << 8u32) | octet.to_u32()
+    }
+    acc
 }
 
 @derive(std.Json)
@@ -508,9 +534,10 @@ pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Host } {
     }
 
     let port = cfg.port
-    let listener = http.listen_on(http.LOOPBACK, port) catch {
+    let bind_addr = cfg.bind_addr
+    let listener = http.listen_on(bind_addr, port) catch {
         e => {
-            std.sys.Stdio.eprintln("fleet-hub: failed to bind 127.0.0.1:$port: $e")
+            std.sys.Stdio.eprintln("fleet-hub: failed to bind port $port: $e")
             return 1
         },
     }
@@ -531,9 +558,10 @@ pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Host } {
         }
     }
 
-    std.sys.Stdio.eprintln("fleet-hub ${version()} listening on http://127.0.0.1:$port")
+    let bind_label = if bind_addr == 0 { "0.0.0.0" } else { "127.0.0.1" }
+    std.sys.Stdio.eprintln("fleet-hub ${version()} listening on http://$bind_label:$port")
     let options = http.ServeOptions {
-        addr: http.LOOPBACK,
+        addr: bind_addr,
         config: http.Config { max_body: 1_048_576 },
         max_conns: 128,
         tick_ms: .None,
