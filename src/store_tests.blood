@@ -1,0 +1,172 @@
+namespace fleet_hub
+
+test "upsert_entity records transition only when payload hash changes" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        upsert_source(mut store, "host@node-a", "node-a", 300, 1000, "ok", "{}")?
+        let f1 = FactInput {
+            entity_key: "service/docker:api",
+            kind: "service",
+            payload_json: "{\"status\":\"running\",\"healthy\":true}",
+        }
+        assert upsert_entity(mut store, "node-a", "host@node-a", f1, 1000)? == true
+
+        // Identical payload at later timestamp touches last_seen_at without adding a transition.
+        let f2 = FactInput {
+            entity_key: "service/docker:api",
+            kind: "service",
+            payload_json: "{\"status\":\"running\",\"healthy\":true}",
+        }
+        assert upsert_entity(mut store, "node-a", "host@node-a", f2, 1060)? == false
+        let t_same = list_transitions(mut store, "node-a", "service/docker:api", 20)?
+        assert t_same.len() == 1
+
+        // Changed payload appends a transition with prev_hash -> next_hash.
+        let f3 = FactInput {
+            entity_key: "service/docker:api",
+            kind: "service",
+            payload_json: "{\"status\":\"restarting\",\"healthy\":false}",
+        }
+        assert upsert_entity(mut store, "node-a", "host@node-a", f3, 1120)? == true
+        let t_changed = list_transitions(mut store, "node-a", "service/docker:api", 20)?
+        assert t_changed.len() == 2
+        assert t_changed[0].changed_at == 1120
+        assert t_changed[0].prev_hash == t_changed[1].next_hash
+        assert t_changed[0].next_hash != t_changed[0].prev_hash
+
+        let ent = get_entity(mut store, "node-a", "service/docker:api")?
+        assert ent is .Some(_)
+        if ent is .Some(e) {
+            assert e.first_seen_at == 1000
+            assert e.last_seen_at == 1120
+            assert e.updated_at == 1120
+        }
+
+        // Pruning old transitions removes rows before cutoff.
+        let pruned = prune_transitions(mut store, 1100)?
+        assert pruned == 1
+        let t_after = list_transitions(mut store, "node-a", "service/docker:api", 20)?
+        assert t_after.len() == 1
+    }
+}
+
+test "anomaly reconciliation preserves ack and snooze, escalates severity, and auto-resolves" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let warn_finding = [
+            AnomalyFinding {
+                dedup_key: "resource_pressure:node-a:disk",
+                severity: "warn",
+                category: "resource",
+                host: "node-a",
+                entity_key: "host/resources",
+                title: "Disk usage elevated on node-a",
+                summary: "Root disk at 87%",
+                evidence_json: "{\"disk_used_pct\":87}",
+            },
+        ]
+        reconcile_anomalies(mut store, warn_finding, 2000)?
+        let active1 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active1.len() == 1
+        let aid = active1[0].id
+
+        // Ack keeps it acked while severity stays warn.
+        assert ack_anomaly(mut store, aid, 2010)? == true
+        reconcile_anomalies(mut store, warn_finding, 2060)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "acked" })?.len() == 1
+
+        // Severity escalation warn -> critical reactivates an acked anomaly.
+        let crit_finding = [
+            AnomalyFinding {
+                dedup_key: "resource_pressure:node-a:disk",
+                severity: "critical",
+                category: "resource",
+                host: "node-a",
+                entity_key: "host/resources",
+                title: "Disk usage critical on node-a",
+                summary: "Root disk at 95%",
+                evidence_json: "{\"disk_used_pct\":95}",
+            },
+        ]
+        reconcile_anomalies(mut store, crit_finding, 2100)?
+        let active2 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active2.len() == 1
+        assert active2[0].severity == "critical"
+
+        // Snooze suppresses until expiry, then reactivates automatically.
+        assert snooze_anomaly(mut store, aid, 2500)? == true
+        reconcile_anomalies(mut store, crit_finding, 2400)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "snoozed" })?.len() == 1
+        reconcile_anomalies(mut store, crit_finding, 2500)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 1
+
+        // Clearing the finding auto-resolves it.
+        let empty: Vec<AnomalyFinding> = []
+        reconcile_anomalies(mut store, empty.view_of(), 2600)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+        let resolved = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert resolved.len() == 1
+        assert resolved[0].resolved_at == 2600
+
+        // Reappearing reopens it as active.
+        reconcile_anomalies(mut store, warn_finding, 2700)?
+        let reopened = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert reopened.len() == 1
+        assert reopened[0].id == aid
+    }
+}
+
+test "file-backed bsqlite store persists entities and anomalies across reopen" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-store-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("hub.db")?
+
+        {
+            let s1 = open_store(db_path)?
+            defer { close_store(move s1) }
+            upsert_source(mut s1, "src-1", "node-b", 120, 5000, "ok", "{}")?
+            let fact = FactInput {
+                entity_key: "tool/blood",
+                kind: "tool_version",
+                payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.27\"}",
+            }
+            assert upsert_entity(mut s1, "node-b", "src-1", fact, 5000)? == true
+            let finding = [
+                AnomalyFinding {
+                    dedup_key: "test:persist",
+                    severity: "warn",
+                    category: "drift",
+                    host: "node-b",
+                    entity_key: "tool/blood",
+                    title: "Test persistence",
+                    summary: "Persisted across reopen",
+                    evidence_json: "{}",
+                },
+            ]
+            reconcile_anomalies(mut s1, finding, 5000)?
+        }
+
+        // Reopen and verify all records persisted cleanly.
+        let s2 = open_store(db_path)?
+        defer { close_store(move s2) }
+        let sources = list_sources(mut s2)?
+        assert sources.len() == 1
+        assert sources[0].source_id == "src-1"
+        let entities = list_entities(mut s2, EntityFilter { host: "node-b", kind: "tool_version", query: "0.0.27" })?
+        assert entities.len() == 1
+        let anomalies = list_anomalies(mut s2, AnomalyFilter { state: "active", severity: "warn", category: "drift", host: "node-b" })?
+        assert anomalies.len() == 1
+        assert resolve_anomaly(mut s2, anomalies[0].id, 5100)? == true
+        assert list_anomalies(mut s2, AnomalyFilter { state: "resolved" })?.len() == 1
+    }
+}

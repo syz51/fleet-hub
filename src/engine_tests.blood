@@ -1,0 +1,128 @@
+namespace fleet_hub
+
+priv fn mk_entity(host: str, key: str, kind: str, payload: str) -> EntityRecord {
+    EntityRecord {
+        host: host.clone(),
+        entity_key: key.clone(),
+        source_id: "test-src",
+        kind: kind.clone(),
+        payload_json: payload.clone(),
+        payload_hash: "0000",
+        first_seen_at: 1000,
+        last_seen_at: 1000,
+        updated_at: 1000,
+    }
+}
+
+test "stale collector triggers warn then critical as injected clock advances" {
+    let sources = [
+        SourceRecord {
+            source_id: "host@node-a",
+            host: "node-a",
+            expected_interval_secs: 60,
+            last_seen_at: 1000,
+            last_status: "ok",
+            meta_json: "{}",
+        },
+    ]
+    let entities: Vec<EntityRecord> = []
+    let cfg = default_thresholds()
+
+    // Within interval + grace (1000 + 60 + 30 = 1090): healthy.
+    assert evaluate_anomalies(sources, entities.view_of(), 1090, cfg).len() == 0
+
+    // Just past deadline (1091): warn.
+    let warn_res = evaluate_anomalies(sources, entities.view_of(), 1091, cfg)
+    assert warn_res.len() == 1
+    assert warn_res[0].dedup_key == "source_stale:host@node-a"
+    assert warn_res[0].severity == "warn"
+
+    // Past 3x interval (1000 + 180 = 1180): critical.
+    let crit_res = evaluate_anomalies(sources, entities.view_of(), 1180, cfg)
+    assert crit_res.len() == 1
+    assert crit_res[0].severity == "critical"
+
+    // Extreme expected_interval_secs clamps cleanly without i64 overflow traps.
+    let huge = [
+        SourceRecord {
+            source_id: "huge@node-x",
+            host: "node-x",
+            expected_interval_secs: 9_000_000_000_000_000_000,
+            last_seen_at: 1000,
+            last_status: "ok",
+            meta_json: "{}",
+        },
+    ]
+    assert evaluate_anomalies(huge, entities.view_of(), 2000, cfg).len() == 0
+}
+
+test "service health rule detects failed/unhealthy and ignores running healthy" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "service/docker:ok", "service", "{\"name\":\"ok\",\"manager\":\"docker\",\"status\":\"running\",\"healthy\":true}"),
+        mk_entity("node-a", "service/systemd:bad", "service", "{\"name\":\"bad\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false}"),
+        mk_entity("node-a", "service/docker:deg", "service", "{\"name\":\"deg\",\"manager\":\"docker\",\"status\":\"degraded\",\"healthy\":true}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert res.len() == 2
+    assert res[0].dedup_key == "service_unhealthy:node-a:service/systemd:bad"
+    assert res[0].severity == "critical"
+    assert res[1].dedup_key == "service_unhealthy:node-a:service/docker:deg"
+    assert res[1].severity == "warn"
+}
+
+test "host resources rule checks disk, memory, and oom boundaries" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+
+    let healthy = [
+        mk_entity("node-a", "host/resources", "host_resources", "{\"disk_used_pct\":84,\"mem_used_pct\":89,\"oom_kills_delta\":0}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), healthy, 2000, cfg).len() == 0
+
+    let stressed = [
+        mk_entity("node-a", "host/resources", "host_resources", "{\"disk_used_pct\":93,\"mem_used_pct\":91,\"oom_kills_delta\":2}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), stressed, 2000, cfg)
+    assert res.len() == 3
+    assert res[0].dedup_key == "resource_pressure:node-a:disk"
+    assert res[0].severity == "critical"
+    assert res[1].dedup_key == "resource_pressure:node-a:memory"
+    assert res[1].severity == "warn"
+    assert res[2].dedup_key == "resource_pressure:node-a:oom"
+    assert res[2].severity == "critical"
+}
+
+test "version skew detects multi-host mismatch and ignores uniform tools" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.27\"}"),
+        mk_entity("node-b", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.27\"}"),
+        mk_entity("node-a", "tool/board", "tool_version", "{\"tool\":\"board\",\"version\":\"0.8.1\"}"),
+        mk_entity("node-b", "tool/board", "tool_version", "{\"tool\":\"board\",\"version\":\"0.8.0\"}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert res.len() == 1
+    assert res[0].dedup_key == "version_skew:board"
+    assert res[0].category == "drift"
+    assert res[0].summary.contains("node-a=0.8.1")
+    assert res[0].summary.contains("node-b=0.8.0")
+}
+
+test "profiler, deploy drift, repo hygiene, os updates, schedule warnings, and external alerts" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "os/updates", "os_updates", "{\"security_count\":3,\"critical_count\":0}"),
+        mk_entity("node-a", "profiler/db", "profiler_finding", "{\"level\":\"RED\",\"code\":\"DB_WAL\",\"subject\":\"hub\",\"message\":\"WAL > 512MB\"}"),
+        mk_entity("node-a", "profiler/ok", "profiler_finding", "{\"level\":\"GREEN\",\"code\":\"OK\",\"subject\":\"hub\",\"message\":\"clean\"}"),
+        mk_entity("node-a", "repo/app", "repo_state", "{\"repo\":\"example/app\",\"failing_ci\":1,\"stalled_prs\":2,\"dirty_main\":true,\"stranded_worktrees\":0}"),
+        mk_entity("node-a", "deploy/app", "deploy_target", "{\"service\":\"app\",\"repo\":\"example/app\",\"expected_sha\":\"aaa111\",\"deployed_sha\":\"bbb222\"}"),
+        mk_entity("node-a", "schedule/nightly", "schedule_run", "{\"job\":\"nightly\",\"exit_code\":0,\"overdue\":false,\"warnings_count\":2,\"warning_summary\":\"2 stale cache entries\"}"),
+        mk_entity("node-a", "schedule/backup", "schedule_run", "{\"job\":\"backup\",\"exit_code\":1,\"overdue\":true,\"warnings_count\":0}"),
+        mk_entity("node-a", "alert/prom", "alert", "{\"active\":true,\"severity\":\"critical\",\"category\":\"infra\",\"title\":\"VaultSealed\",\"summary\":\"Vault is sealed\"}"),
+        mk_entity("node-a", "alert/resolved", "alert", "{\"active\":false,\"severity\":\"critical\",\"category\":\"infra\",\"title\":\"Old\",\"summary\":\"Cleared\"}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    // Expect: os_updates(1) + profiler RED(1) + repo ci/pr/hygiene(3) + deploy(1) + nightly warn(1) + backup failed+overdue(2) + active alert(1) = 10
+    assert res.len() == 10
+}

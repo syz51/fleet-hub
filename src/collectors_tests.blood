@@ -1,0 +1,133 @@
+namespace fleet_hub
+
+test "parse_df_root_pct handles Linux and macOS df -P output" {
+    let linux_df = """
+        Filesystem     1024-blocks     Used Available Capacity Mounted on
+        /dev/vda3         60917248 28114944  32802304      47% /
+    """
+    assert parse_df_root_pct(linux_df) == 47
+
+    let mac_df = """
+        Filesystem     512-blocks      Used Available Capacity  Mounted on
+        /dev/disk3s1s1  965595304 422112344 510000000    89%    /
+    """
+    assert parse_df_root_pct(mac_df) == 89
+}
+
+test "parse_docker_ps_facts and parse_systemd_failed_facts produce typed service facts" {
+    let docker_out = "api\trunning\tUp 2 hours (healthy)\texample/api:1\nworker\trunning\tUp 5 minutes (unhealthy)\texample/worker:1\ncrash\trestarting\tRestarting (1) 3 seconds ago\texample/crash:1\n"
+    let dfacts = parse_docker_ps_facts(docker_out)
+    assert dfacts.len() == 3
+    assert dfacts[0].entity_key == "service/docker:api"
+    assert dfacts[0].payload_json.contains("\"healthy\":true")
+    assert dfacts[1].payload_json.contains("\"healthy\":false")
+    assert dfacts[1].payload_json.contains("\"status\":\"unhealthy\"")
+    assert dfacts[2].payload_json.contains("\"status\":\"restarting\"")
+
+    let sysd_out = "backup.service loaded failed failed Nightly backup\n"
+    let sfacts = parse_systemd_failed_facts(sysd_out)
+    assert sfacts.len() == 1
+    assert sfacts[0].entity_key == "service/systemd:backup.service"
+    assert sfacts[0].payload_json.contains("\"healthy\":false")
+}
+
+test "parse_apt_security_updates and extract_version_token" {
+    let apt_out = """
+        Listing...
+        openssl/trixie-security 3.5.1-1 amd64 [upgradable from: 3.5.0-1]
+        curl/trixie 8.14.1-2 amd64 [upgradable from: 8.14.0-1]
+        sudo/noble-security 1.9.15p5-3ubuntu5.1 amd64 [upgradable from: 1.9.15p5-3ubuntu5]
+    """
+    let fact = parse_apt_security_updates(apt_out)
+    assert fact.kind == "os_updates"
+    assert fact.payload_json.contains("\"security_count\":2")
+    assert fact.payload_json.contains("openssl")
+    assert fact.payload_json.contains("sudo")
+    assert !fact.payload_json.contains("curl")
+
+    assert extract_version_token("blood 0.0.27 (#fcb6d629, store vintage #b6a0044a)") == "0.0.27"
+    assert extract_version_token("Docker version 28.1.1, build 4eba377") == "28.1.1"
+    let tv = build_tool_version_fact("blood", "blood 0.0.27 (#fcb6d629)")
+    assert tv.entity_key == "tool/blood"
+    assert tv.payload_json.contains("\"version\":\"0.0.27\"")
+}
+
+test "parse_profiler_markdown extracts RED and YELLOW findings and emits GREEN when clean" {
+    let dirty_md = """
+        # Fleet Profiler Digest
+        - [RED] DB_WAL: cockpit-db WAL exceeded 512 MiB
+        - [YELLOW] WORKTREE_STALE: 2 worktrees idle > 48h
+        - [GREEN] BACKUPS: all pools fresh
+    """
+    let findings = parse_profiler_markdown("node-a", dirty_md)
+    assert findings.len() == 2
+    assert findings[0].payload_json.contains("\"level\":\"RED\"")
+    assert findings[1].payload_json.contains("\"level\":\"YELLOW\"")
+
+    let clean_md = """
+        # Fleet Profiler Digest
+        overall_status: GREEN
+    """
+    let clean = parse_profiler_markdown("node-a", clean_md)
+    assert clean.len() == 1
+    assert clean[0].payload_json.contains("\"level\":\"GREEN\"")
+}
+
+test "repo CI, PR stall, dirty checkout, and deploy drift helpers round-trip through hub ingest" {
+    provide { std.sys.Host } {
+        assert parse_git_status_dirty("") == false
+        assert parse_git_status_dirty(" M README.md\n") == true
+
+        let runs_json = "[{\"status\":\"completed\",\"conclusion\":\"success\"},{\"status\":\"completed\",\"conclusion\":\"failure\"}]"
+        assert count_failing_ci_json(runs_json) == 1
+
+        let prs_json = "[{\"number\":10,\"updatedAt\":\"2026-12-30T04:00:00Z\"},{\"number\":11,\"updatedAt\":\"2026-12-28T00:00:00Z\"}]"
+        let now_2026_12_30 = 1798610400 // 2026-12-30T06:00:00Z
+        let (open_prs, stalled_prs) = count_prs_json(prs_json, now_2026_12_30, 24)
+        assert open_prs == 2
+        assert stalled_prs == 1
+
+        let facts = [
+            build_repo_state_fact("example/service", "abc1234", open_prs, stalled_prs, 1, true, 0),
+            build_deploy_target_fact(DeployTargetSpec {
+                service: "service",
+                repo: "example/service",
+                expected_sha: "abc1234",
+                deployed_sha: "def5678",
+            }),
+        ]
+        let envelope = build_ingest_json("repo-drift@node-a", "node-a", 900, 3000, true, facts)
+
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+        let resp = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, envelope, 3000)
+        let wire = resp_body_str(move resp)?
+        assert wire.starts_with("HTTP/1.1 200 ")
+        // Expect 4 anomalies: ci_failing, pr_stalled, worktree_hygiene, deploy_drift
+        assert wire.contains("\"active_anomalies\":4")
+
+        // Full snapshot replacement clears resolved profiler findings when digest flips RED -> GREEN.
+        let red_facts = parse_profiler_markdown("node-a", "- [RED] DB_WAL: WAL > 512 MiB\n")
+        let red_env = build_ingest_json("profiler@node-a", "node-a", 300, 3100, true, red_facts.view_of())
+        let red_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, red_env, 3100))?
+        assert red_resp.contains("\"active_anomalies\":5")
+
+        let green_facts = parse_profiler_markdown("node-a", "overall_status: GREEN\n")
+        let green_env = build_ingest_json("profiler@node-a", "node-a", 300, 3200, true, green_facts.view_of())
+        let green_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, green_env, 3200))?
+        assert green_resp.contains("\"active_anomalies\":4")
+    }
+}
+
+test "format_curl_config escapes quotes and backslashes and rejects newlines" {
+    let safe = format_curl_config("tok\"en\\val")?
+    assert safe.contains("Authorization: Bearer tok\\\"en\\\\val")
+    assert (try format_curl_config("bad\nurl = https://evil")).is_err()
+    assert (try format_curl_config("bad\rheader")).is_err()
+}

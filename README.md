@@ -23,7 +23,7 @@ blood check
 blood lint
 blood test
 blood build -o ./fleet-hub
-./fleet-hub --port 9490 --db ./fleet-hub.db
+./fleet-hub serve --port 9490 --db ./fleet-hub.db
 ```
 
 Then open `http://127.0.0.1:9490/`.
@@ -38,7 +38,7 @@ Then open `http://127.0.0.1:9490/`.
 | `POST /v1/anomalies/{id}/snooze` | Snooze an anomaly for a bounded duration |
 | `POST /v1/anomalies/{id}/resolve` | Manually resolve an anomaly |
 | `GET /v1/entities` | List tracked entities across hosts (optional `host`, `kind`, `q` filters) |
-| `GET /v1/entities/{host}/{key}` | Inspect full granular payload + change-diff transition history for one entity |
+| `GET /v1/entity?host=H&key=K` | Inspect full granular payload + change-diff transition history for one entity (also `/v1/entities/{host}/{key}` for slash-free keys) |
 | `GET /v1/sources` | Inspect collector freshness and missed heartbeats |
 | `GET /v1/healthz` | Liveness and store health check |
 | `GET /metrics` | Prometheus exposition metrics for self-monitoring |

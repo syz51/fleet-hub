@@ -1,0 +1,132 @@
+namespace fleet_hub
+
+/// Threshold configuration for deterministic anomaly evaluation.
+@derive(Copy, std.Json)
+pub struct ThresholdsConfig {
+    pub disk_warn_pct: i64 = 85,
+    pub disk_critical_pct: i64 = 92,
+    pub memory_warn_pct: i64 = 90,
+    pub memory_critical_pct: i64 = 96,
+    pub stale_grace_secs: i64 = 30,
+    pub pr_stalled_hours: i64 = 24,
+    pub transition_retention_days: i64 = 30,
+}
+
+pub fn default_thresholds() -> ThresholdsConfig {
+    ThresholdsConfig {}
+}
+
+/// Collector heartbeat & freshness record.
+@derive(std.Json)
+pub struct SourceRecord {
+    pub source_id: str,
+    pub host: str,
+    pub expected_interval_secs: i64,
+    pub last_seen_at: i64,
+    pub last_status: str,
+    pub meta_json: str,
+}
+
+/// One fact submitted inside an ingest envelope.
+pub struct FactInput {
+    pub entity_key: str,
+    pub kind: str,
+    pub payload_json: str,
+}
+
+/// Latest granular state for a tracked entity on a host.
+@derive(std.Json)
+pub struct EntityRecord {
+    pub host: str,
+    pub entity_key: str,
+    pub source_id: str,
+    pub kind: str,
+    pub payload_json: str,
+    pub payload_hash: str,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub updated_at: i64,
+}
+
+/// Append-only change-diff record emitted when an entity payload hash changes.
+@derive(std.Json)
+pub struct TransitionRecord {
+    pub id: i64,
+    pub host: str,
+    pub entity_key: str,
+    pub kind: str,
+    pub prev_hash: str,
+    pub next_hash: str,
+    pub prev_payload_json: str,
+    pub next_payload_json: str,
+    pub changed_at: i64,
+}
+
+/// Output of the pure anomaly evaluator before reconciling against storage.
+@derive(std.Json)
+pub struct AnomalyFinding {
+    pub dedup_key: str,
+    pub severity: str,
+    pub category: str,
+    pub host: str,
+    pub entity_key: str,
+    pub title: str,
+    pub summary: str,
+    pub evidence_json: str,
+}
+
+/// Filter parameters for listing anomalies without positional string confusion.
+pub struct AnomalyFilter {
+    pub state: str = "active",
+    pub severity: str = "",
+    pub category: str = "",
+    pub host: str = "",
+}
+
+/// Filter parameters for listing tracked entities.
+pub struct EntityFilter {
+    pub host: str = "",
+    pub kind: str = "",
+    pub query: str = "",
+}
+
+/// Persistent anomaly lifecycle record.
+@derive(std.Json)
+pub struct AnomalyRecord {
+    pub id: i64,
+    pub dedup_key: str,
+    pub severity: str,
+    pub category: str,
+    pub host: str,
+    pub entity_key: str,
+    pub title: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub state: str,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub resolved_at: i64,
+    pub acked_at: i64,
+    pub snoozed_until: i64,
+}
+
+/// Severity rank for escalation checks (`info` < `warn` < `critical`).
+pub fn severity_rank(severity: str) -> i64 {
+    match severity {
+        "critical" => 3,
+        "warn" => 2,
+        "info" => 1,
+        _ => 0,
+    }
+}
+
+/// Deterministic fast 64-bit hex digest for payload diff detection.
+pub fn hash_payload(payload: str) -> str {
+    let raw = std.bytes.of_str(payload)
+    let h = std.hash.xxh64(raw.view_of(), 0)
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_hex(h, 16, std.enc.Case.Lower)
+    out.to_str() catch {
+        std.Malformed { .. } => "0000000000000000",
+    }
+}

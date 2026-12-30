@@ -1,0 +1,668 @@
+namespace fleet_hub
+
+/// Storage failure surfaced by `HubStore`.
+pub struct StoreError {
+    pub message: str,
+}
+
+/// Persistent SQLite store backed by Blood's native `bsqlite`.
+pub linear struct HubStore {
+    priv db: bsqlite.Database,
+}
+
+priv fn db_err(ctx: str, e: bsqlite.Error) -> StoreError {
+    StoreError { message: "$ctx: $e" }
+}
+
+priv fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    if rs.cell(row, col) is .Some(v) {
+        v.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    if rs.cell(row, col) is .Some(v) {
+        v.as_i64() ?? 0
+    } else {
+        0
+    }
+}
+
+priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StoreError } {
+    let ddl = """
+        CREATE TABLE IF NOT EXISTS sources (
+            source_id TEXT PRIMARY KEY,
+            host TEXT NOT NULL,
+            expected_interval_secs INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            last_status TEXT NOT NULL,
+            meta_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS entities (
+            host TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            source_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            payload_hash TEXT NOT NULL,
+            first_seen_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (host, entity_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_entities_kind ON entities (kind);
+        CREATE INDEX IF NOT EXISTS idx_entities_source ON entities (source_id);
+        CREATE TABLE IF NOT EXISTS transitions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            host TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            prev_hash TEXT NOT NULL,
+            next_hash TEXT NOT NULL,
+            prev_payload_json TEXT NOT NULL,
+            next_payload_json TEXT NOT NULL,
+            changed_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_transitions_entity ON transitions (host, entity_key, changed_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_transitions_changed_at ON transitions (changed_at);
+        CREATE TABLE IF NOT EXISTS anomalies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dedup_key TEXT NOT NULL UNIQUE,
+            severity TEXT NOT NULL,
+            category TEXT NOT NULL,
+            host TEXT NOT NULL,
+            entity_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            state TEXT NOT NULL,
+            first_seen_at INTEGER NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            resolved_at INTEGER NOT NULL,
+            acked_at INTEGER NOT NULL,
+            snoozed_until INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_anomalies_state ON anomalies (state, severity);
+    """
+    let _ = db.exec(ddl) catch {
+        e => fail db_err("init schema", e),
+    }
+}
+
+pub fn open_store(path: str) -> HubStore needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_rw(path) catch {
+        e => fail db_err("open db", e),
+    }
+    errdefer {
+        bsqlite.Database.close(move db)
+    }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
+    init_schema(mut db)?
+    HubStore { db: move db }
+}
+
+pub fn begin_tx(mut store: HubStore) needs { std.sys.Fs } fails { StoreError } {
+    let _ = store.db.exec("BEGIN IMMEDIATE") catch {
+        e => fail db_err("begin transaction", e),
+    }
+}
+
+pub fn commit_tx(mut store: HubStore) needs { std.sys.Fs } fails { StoreError } {
+    let _ = store.db.exec("COMMIT") catch {
+        e => fail db_err("commit transaction", e),
+    }
+}
+
+pub fn rollback_tx(mut store: HubStore) needs { std.sys.Fs, std.sys.Stdio } {
+    if store.db.is_in_transaction() {
+        let _ = store.db.exec("ROLLBACK") catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: rollback failed: $e")
+                return
+            },
+        }
+    }
+}
+
+priv fn open_memory_store() -> HubStore needs { std.sys.Fs } fails { StoreError } {
+    let db = bsqlite.Database.open_memory_rw() catch {
+        e => fail db_err("open memory db", e),
+    }
+    errdefer {
+        bsqlite.Database.close(move db)
+    }
+    init_schema(mut db)?
+    HubStore { db: move db }
+}
+
+pub fn close_store(move store: HubStore) needs { std.sys.Fs } {
+    let HubStore { db } = move store
+    bsqlite.Database.close(move db)
+}
+
+/// Upsert a collector heartbeat record.
+pub fn upsert_source(
+    mut store: HubStore,
+    source_id: str,
+    host: str,
+    expected_interval_secs: i64,
+    seen_at: i64,
+    status: str,
+    meta_json: str,
+) needs { std.sys.Fs } fails { StoreError } {
+    let params = [
+        bsqlite.OwnedVal.text(source_id),
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.Int(expected_interval_secs),
+        bsqlite.OwnedVal.Int(seen_at),
+        bsqlite.OwnedVal.text(status),
+        bsqlite.OwnedVal.text(meta_json),
+    ]
+    let sql = """
+        INSERT INTO sources (source_id, host, expected_interval_secs, last_seen_at, last_status, meta_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(source_id) DO UPDATE SET
+            host = excluded.host,
+            expected_interval_secs = excluded.expected_interval_secs,
+            last_seen_at = excluded.last_seen_at,
+            last_status = excluded.last_status,
+            meta_json = excluded.meta_json
+    """
+    let _ = store.db.exec_params(sql, params) catch {
+        e => fail db_err("upsert source", e),
+    }
+}
+
+/// Upsert an entity fact. Appends a `transitions` row iff the payload hash changed.
+/// Returns `true` when the entity was created or its payload hash changed.
+pub fn upsert_entity(
+    mut store: HubStore,
+    host: str,
+    source_id: str,
+    fact: FactInput,
+    observed_at: i64,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let next_hash = hash_payload(fact.payload_json)
+    let q_params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(fact.entity_key),
+    ]
+    let existing = store.db.query_params(
+        "SELECT payload_hash, payload_json FROM entities WHERE host = ?1 AND entity_key = ?2",
+        q_params,
+    ) catch {
+        e => fail db_err("lookup entity", e),
+    }
+    if existing.is_empty() {
+        let ins_params = [
+            bsqlite.OwnedVal.text(host),
+            bsqlite.OwnedVal.text(fact.entity_key),
+            bsqlite.OwnedVal.text(source_id),
+            bsqlite.OwnedVal.text(fact.kind),
+            bsqlite.OwnedVal.text(fact.payload_json),
+            bsqlite.OwnedVal.text(next_hash),
+            bsqlite.OwnedVal.Int(observed_at),
+            bsqlite.OwnedVal.Int(observed_at),
+            bsqlite.OwnedVal.Int(observed_at),
+        ]
+        let _ = store.db.exec_params(
+            "INSERT INTO entities (host, entity_key, source_id, kind, payload_json, payload_hash, first_seen_at, last_seen_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            ins_params,
+        ) catch {
+            e => fail db_err("insert entity", e),
+        }
+        let tr_params = [
+            bsqlite.OwnedVal.text(host),
+            bsqlite.OwnedVal.text(fact.entity_key),
+            bsqlite.OwnedVal.text(fact.kind),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(next_hash),
+            bsqlite.OwnedVal.text(""),
+            bsqlite.OwnedVal.text(fact.payload_json),
+            bsqlite.OwnedVal.Int(observed_at),
+        ]
+        let _ = store.db.exec_params(
+            "INSERT INTO transitions (host, entity_key, kind, prev_hash, next_hash, prev_payload_json, next_payload_json, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            tr_params,
+        ) catch {
+            e => fail db_err("insert initial transition", e),
+        }
+        return true
+    }
+
+    let prev_hash = cell_str(existing, 0, 0)
+    let prev_payload = cell_str(existing, 0, 1)
+    if prev_hash == next_hash {
+        let upd_params = [
+            bsqlite.OwnedVal.text(source_id),
+            bsqlite.OwnedVal.Int(observed_at),
+            bsqlite.OwnedVal.text(host),
+            bsqlite.OwnedVal.text(fact.entity_key),
+        ]
+        let _ = store.db.exec_params(
+            "UPDATE entities SET source_id = ?1, last_seen_at = ?2 WHERE host = ?3 AND entity_key = ?4",
+            upd_params,
+        ) catch {
+            e => fail db_err("touch entity", e),
+        }
+        return false
+    }
+
+    let upd_params = [
+        bsqlite.OwnedVal.text(source_id),
+        bsqlite.OwnedVal.text(fact.kind),
+        bsqlite.OwnedVal.text(fact.payload_json),
+        bsqlite.OwnedVal.text(next_hash),
+        bsqlite.OwnedVal.Int(observed_at),
+        bsqlite.OwnedVal.Int(observed_at),
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(fact.entity_key),
+    ]
+    let _ = store.db.exec_params(
+        "UPDATE entities SET source_id = ?1, kind = ?2, payload_json = ?3, payload_hash = ?4, last_seen_at = ?5, updated_at = ?6 WHERE host = ?7 AND entity_key = ?8",
+        upd_params,
+    ) catch {
+        e => fail db_err("update entity", e),
+    }
+    let tr_params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(fact.entity_key),
+        bsqlite.OwnedVal.text(fact.kind),
+        bsqlite.OwnedVal.text(prev_hash),
+        bsqlite.OwnedVal.text(next_hash),
+        bsqlite.OwnedVal.text(prev_payload),
+        bsqlite.OwnedVal.text(fact.payload_json),
+        bsqlite.OwnedVal.Int(observed_at),
+    ]
+    let _ = store.db.exec_params(
+        "INSERT INTO transitions (host, entity_key, kind, prev_hash, next_hash, prev_payload_json, next_payload_json, changed_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        tr_params,
+    ) catch {
+        e => fail db_err("insert diff transition", e),
+    }
+    true
+}
+
+pub fn list_sources(mut store: HubStore) -> Vec<SourceRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = store.db.query(
+        "SELECT source_id, host, expected_interval_secs, last_seen_at, last_status, meta_json FROM sources ORDER BY source_id ASC",
+    ) catch {
+        e => fail db_err("list sources", e),
+    }
+    let out = Vec.with_capacity<SourceRecord>(rs.len())
+    for i in 0..rs.len() {
+        out.push(SourceRecord {
+            source_id: cell_str(rs, i, 0),
+            host: cell_str(rs, i, 1),
+            expected_interval_secs: cell_i64(rs, i, 2),
+            last_seen_at: cell_i64(rs, i, 3),
+            last_status: cell_str(rs, i, 4),
+            meta_json: cell_str(rs, i, 5),
+        })
+    }
+    out
+}
+
+pub fn list_entities(
+    mut store: HubStore,
+    filter: EntityFilter,
+) -> Vec<EntityRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = store.db.query(
+        "SELECT host, entity_key, source_id, kind, payload_json, payload_hash, first_seen_at, last_seen_at, updated_at FROM entities ORDER BY host ASC, entity_key ASC",
+    ) catch {
+        e => fail db_err("list entities", e),
+    }
+    let q_low = std.text.ascii_lower_str(filter.query)
+    let out = Vec.new<EntityRecord>()
+    for i in 0..rs.len() {
+        let host = cell_str(rs, i, 0)
+        let entity_key = cell_str(rs, i, 1)
+        let kind = cell_str(rs, i, 3)
+        let payload_json = cell_str(rs, i, 4)
+        if !filter.host.is_empty() && host != filter.host {
+            continue
+        }
+        if !filter.kind.is_empty() && kind != filter.kind {
+            continue
+        }
+        if !q_low.is_empty() {
+            let h_low = std.text.ascii_lower_str(host)
+            let k_low = std.text.ascii_lower_str(entity_key)
+            let p_low = std.text.ascii_lower_str(payload_json)
+            if !h_low.contains(q_low) && !k_low.contains(q_low) && !p_low.contains(q_low) {
+                continue
+            }
+        }
+        out.push(EntityRecord {
+            host,
+            entity_key,
+            source_id: cell_str(rs, i, 2),
+            kind,
+            payload_json,
+            payload_hash: cell_str(rs, i, 5),
+            first_seen_at: cell_i64(rs, i, 6),
+            last_seen_at: cell_i64(rs, i, 7),
+            updated_at: cell_i64(rs, i, 8),
+        })
+    }
+    out
+}
+
+pub fn get_entity(
+    mut store: HubStore,
+    host: str,
+    entity_key: str,
+) -> Option<EntityRecord> needs { std.sys.Fs } fails { StoreError } {
+    let params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(entity_key),
+    ]
+    let rs = store.db.query_params(
+        "SELECT host, entity_key, source_id, kind, payload_json, payload_hash, first_seen_at, last_seen_at, updated_at FROM entities WHERE host = ?1 AND entity_key = ?2",
+        params,
+    ) catch {
+        e => fail db_err("get entity", e),
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(EntityRecord {
+        host: cell_str(rs, 0, 0),
+        entity_key: cell_str(rs, 0, 1),
+        source_id: cell_str(rs, 0, 2),
+        kind: cell_str(rs, 0, 3),
+        payload_json: cell_str(rs, 0, 4),
+        payload_hash: cell_str(rs, 0, 5),
+        first_seen_at: cell_i64(rs, 0, 6),
+        last_seen_at: cell_i64(rs, 0, 7),
+        updated_at: cell_i64(rs, 0, 8),
+    })
+}
+
+pub fn list_transitions(
+    mut store: HubStore,
+    host: str,
+    entity_key: str,
+    limit: i64,
+) -> Vec<TransitionRecord> needs { std.sys.Fs } fails { StoreError } {
+    let safe_limit = if limit <= 0 { 50 } else { limit }
+    let params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(entity_key),
+        bsqlite.OwnedVal.Int(safe_limit),
+    ]
+    let rs = store.db.query_params(
+        "SELECT id, host, entity_key, kind, prev_hash, next_hash, prev_payload_json, next_payload_json, changed_at FROM transitions WHERE host = ?1 AND entity_key = ?2 ORDER BY id DESC LIMIT ?3",
+        params,
+    ) catch {
+        e => fail db_err("list transitions", e),
+    }
+    let out = Vec.with_capacity<TransitionRecord>(rs.len())
+    for i in 0..rs.len() {
+        out.push(TransitionRecord {
+            id: cell_i64(rs, i, 0),
+            host: cell_str(rs, i, 1),
+            entity_key: cell_str(rs, i, 2),
+            kind: cell_str(rs, i, 3),
+            prev_hash: cell_str(rs, i, 4),
+            next_hash: cell_str(rs, i, 5),
+            prev_payload_json: cell_str(rs, i, 6),
+            next_payload_json: cell_str(rs, i, 7),
+            changed_at: cell_i64(rs, i, 8),
+        })
+    }
+    out
+}
+
+pub fn prune_transitions(mut store: HubStore, before_ts: i64) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let params = [bsqlite.OwnedVal.Int(before_ts)]
+    store.db.exec_params("DELETE FROM transitions WHERE changed_at < ?1", params) catch {
+        e => fail db_err("prune transitions", e),
+    }
+}
+
+/// Remove entities belonging to `source_id` on `host` that were absent from its latest full snapshot.
+pub fn prune_missing_source_entities(
+    mut store: HubStore,
+    host: str,
+    source_id: str,
+    seen_keys: Set<str>,
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let q_params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(source_id),
+    ]
+    let rs = store.db.query_params(
+        "SELECT entity_key FROM entities WHERE host = ?1 AND source_id = ?2",
+        q_params,
+    ) catch {
+        e => fail db_err("list source entities for prune", e),
+    }
+    let removed: i64 = 0
+    for i in 0..rs.len() {
+        let key = cell_str(rs, i, 0)
+        if !seen_keys.contains(key) {
+            let del_params = [
+                bsqlite.OwnedVal.text(host),
+                bsqlite.OwnedVal.text(key),
+            ]
+            let n = store.db.exec_params(
+                "DELETE FROM entities WHERE host = ?1 AND entity_key = ?2",
+                del_params,
+            ) catch {
+                e => fail db_err("delete stale source entity", e),
+            }
+            removed += n
+        }
+    }
+    removed
+}
+
+/// Reconcile pure evaluator findings against persistent anomaly rows.
+pub fn reconcile_anomalies(
+    mut store: HubStore,
+    findings: [AnomalyFinding],
+    now: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    let present = Set.new<str>()
+    for i in 0..findings.len {
+        let f = findings[i]
+        let _ = present.insert(f.dedup_key.clone())
+        let q_params = [bsqlite.OwnedVal.text(f.dedup_key)]
+        let existing = store.db.query_params(
+            "SELECT id, severity, state, acked_at, snoozed_until, evidence_json FROM anomalies WHERE dedup_key = ?1",
+            q_params,
+        ) catch {
+            e => fail db_err("lookup anomaly", e),
+        }
+        if existing.is_empty() {
+            let ins_params = [
+                bsqlite.OwnedVal.text(f.dedup_key),
+                bsqlite.OwnedVal.text(f.severity),
+                bsqlite.OwnedVal.text(f.category),
+                bsqlite.OwnedVal.text(f.host),
+                bsqlite.OwnedVal.text(f.entity_key),
+                bsqlite.OwnedVal.text(f.title),
+                bsqlite.OwnedVal.text(f.summary),
+                bsqlite.OwnedVal.text(f.evidence_json),
+                bsqlite.OwnedVal.text("active"),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(0),
+            ]
+            let _ = store.db.exec_params(
+                "INSERT INTO anomalies (dedup_key, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                ins_params,
+            ) catch {
+                e => fail db_err("insert anomaly", e),
+            }
+        } else {
+            let id = cell_i64(existing, 0, 0)
+            let prev_sev = cell_str(existing, 0, 1)
+            let prev_state = cell_str(existing, 0, 2)
+            let prev_acked_at = cell_i64(existing, 0, 3)
+            let prev_snoozed = cell_i64(existing, 0, 4)
+            let prev_evidence = cell_str(existing, 0, 5)
+            let escalated = severity_rank(f.severity) > severity_rank(prev_sev)
+            let evidence_changed = prev_evidence != f.evidence_json
+
+            // Manual resolve sets acked_at > 0 on a resolved row; keep it resolved
+            // until severity escalates, evidence changes, or the condition clears and recurs.
+            let next_state = match prev_state {
+                "resolved" => if prev_acked_at > 0 && !escalated && !evidence_changed { "resolved" } else { "active" },
+                "acked" => if escalated { "active" } else { "acked" },
+                "snoozed" => if escalated || (prev_snoozed > 0 && now >= prev_snoozed) { "active" } else { "snoozed" },
+                _ => "active",
+            }
+            let next_resolved_at = if next_state == "resolved" { now } else { 0 }
+            let next_acked = if next_state == "acked" || (next_state == "resolved" && prev_acked_at > 0) { prev_acked_at } else { 0 }
+            let next_snoozed = if next_state == "snoozed" { prev_snoozed } else { 0 }
+            let upd_params = [
+                bsqlite.OwnedVal.text(f.severity),
+                bsqlite.OwnedVal.text(f.category),
+                bsqlite.OwnedVal.text(f.host),
+                bsqlite.OwnedVal.text(f.entity_key),
+                bsqlite.OwnedVal.text(f.title),
+                bsqlite.OwnedVal.text(f.summary),
+                bsqlite.OwnedVal.text(f.evidence_json),
+                bsqlite.OwnedVal.text(next_state),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(next_resolved_at),
+                bsqlite.OwnedVal.Int(next_acked),
+                bsqlite.OwnedVal.Int(next_snoozed),
+                bsqlite.OwnedVal.Int(id),
+            ]
+            let _ = store.db.exec_params(
+                "UPDATE anomalies SET severity = ?1, category = ?2, host = ?3, entity_key = ?4, title = ?5, summary = ?6, evidence_json = ?7, state = ?8, last_seen_at = ?9, resolved_at = ?10, acked_at = ?11, snoozed_until = ?12 WHERE id = ?13",
+                upd_params,
+            ) catch {
+                e => fail db_err("update anomaly", e),
+            }
+        }
+    }
+
+    // Auto-resolve any currently open anomalies (and clear manual-resolve markers once cleared).
+    let open_rs = store.db.query(
+        "SELECT id, dedup_key, state FROM anomalies WHERE state != 'resolved' OR acked_at > 0",
+    ) catch {
+        e => fail db_err("list open anomalies for resolve", e),
+    }
+    for i in 0..open_rs.len() {
+        let id = cell_i64(open_rs, i, 0)
+        let dkey = cell_str(open_rs, i, 1)
+        let st = cell_str(open_rs, i, 2)
+        if !present.contains(dkey) {
+            if st != "resolved" {
+                let res_params = [
+                    bsqlite.OwnedVal.Int(now),
+                    bsqlite.OwnedVal.Int(id),
+                ]
+                let _ = store.db.exec_params(
+                    "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = 0, snoozed_until = 0 WHERE id = ?2",
+                    res_params,
+                ) catch {
+                    e => fail db_err("auto-resolve anomaly", e),
+                }
+            } else {
+                let clr_params = [bsqlite.OwnedVal.Int(id)]
+                let _ = store.db.exec_params(
+                    "UPDATE anomalies SET acked_at = 0 WHERE id = ?1",
+                    clr_params,
+                ) catch {
+                    e => fail db_err("clear manual resolve marker", e),
+                }
+            }
+        }
+    }
+}
+
+pub fn list_anomalies(
+    mut store: HubStore,
+    filter: AnomalyFilter,
+) -> Vec<AnomalyRecord> needs { std.sys.Fs } fails { StoreError } {
+    let rs = store.db.query(
+        "SELECT id, dedup_key, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until FROM anomalies ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, first_seen_at ASC, id ASC",
+    ) catch {
+        e => fail db_err("list anomalies", e),
+    }
+    let out = Vec.new<AnomalyRecord>()
+    for i in 0..rs.len() {
+        let sev = cell_str(rs, i, 2)
+        let cat = cell_str(rs, i, 3)
+        let host = cell_str(rs, i, 4)
+        let state = cell_str(rs, i, 9)
+        if !filter.state.is_empty() && filter.state != "all" {
+            if filter.state == "open" {
+                if state == "resolved" {
+                    continue
+                }
+            } else if state != filter.state {
+                continue
+            }
+        }
+        if !filter.severity.is_empty() && sev != filter.severity {
+            continue
+        }
+        if !filter.category.is_empty() && cat != filter.category {
+            continue
+        }
+        if !filter.host.is_empty() && host != filter.host {
+            continue
+        }
+        out.push(AnomalyRecord {
+            id: cell_i64(rs, i, 0),
+            dedup_key: cell_str(rs, i, 1),
+            severity: sev,
+            category: cat,
+            host,
+            entity_key: cell_str(rs, i, 5),
+            title: cell_str(rs, i, 6),
+            summary: cell_str(rs, i, 7),
+            evidence_json: cell_str(rs, i, 8),
+            state,
+            first_seen_at: cell_i64(rs, i, 10),
+            last_seen_at: cell_i64(rs, i, 11),
+            resolved_at: cell_i64(rs, i, 12),
+            acked_at: cell_i64(rs, i, 13),
+            snoozed_until: cell_i64(rs, i, 14),
+        })
+    }
+    out
+}
+
+pub fn ack_anomaly(mut store: HubStore, id: i64, now: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)]
+    let changed = store.db.exec_params(
+        "UPDATE anomalies SET state = 'acked', acked_at = ?1, snoozed_until = 0 WHERE id = ?2 AND state != 'resolved'",
+        params,
+    ) catch {
+        e => fail db_err("ack anomaly", e),
+    }
+    changed > 0
+}
+
+pub fn snooze_anomaly(mut store: HubStore, id: i64, until_ts: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params = [bsqlite.OwnedVal.Int(until_ts), bsqlite.OwnedVal.Int(id)]
+    let changed = store.db.exec_params(
+        "UPDATE anomalies SET state = 'snoozed', snoozed_until = ?1 WHERE id = ?2 AND state != 'resolved'",
+        params,
+    ) catch {
+        e => fail db_err("snooze anomaly", e),
+    }
+    changed > 0
+}
+
+pub fn resolve_anomaly(mut store: HubStore, id: i64, now: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let params = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)]
+    let changed = store.db.exec_params(
+        "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = ?1, snoozed_until = 0 WHERE id = ?2",
+        params,
+    ) catch {
+        e => fail db_err("resolve anomaly", e),
+    }
+    changed > 0
+}
