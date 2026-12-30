@@ -20,6 +20,7 @@ pub struct HubFileConfig {
     pub auth_tokens_file: str = "",
     pub auth_token_specs: Vec<AuthTokenSpec> = [],
     pub thresholds: ThresholdsConfig = ThresholdsConfig {},
+    pub notifications: NotificationsConfig = NotificationsConfig {},
 }
 
 pub fn default_file_config() -> HubFileConfig {
@@ -210,6 +211,9 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let security_hub_auth_errors_critical: i64 = 20
     let security_firewall_drop_warn: i64 = 10
     let security_firewall_drop_critical: i64 = 100
+    let flapping = FlappingConfig {}
+    let maintenance_windows = Vec.new<MaintenanceWindowConfig>()
+    let notifications = NotificationsConfig {}
 
     if opt_table_field(doc, "root", "server")? is .Some(srv) {
         if opt_str_field(srv, "server", "bind")? is .Some(b) {
@@ -637,6 +641,248 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "security.firewall_drop_warn ($security_firewall_drop_warn) must not exceed security.firewall_drop_critical ($security_firewall_drop_critical)" }
     }
 
+    if opt_table_field(doc, "root", "flapping")? is .Some(flp) {
+        if opt_bool_field(flp, "flapping", "enabled")? is .Some(v) {
+            flapping.enabled = v
+        }
+        if opt_i64_field(flp, "flapping", "window_secs")? is .Some(v) {
+            flapping.window_secs = validate_range("flapping", "window_secs", v, 10, 86_400)?
+        }
+        if opt_i64_field(flp, "flapping", "flap_threshold")? is .Some(v) {
+            flapping.flap_threshold = validate_range("flapping", "flap_threshold", v, 2, 100)?
+        }
+        if opt_i64_field(flp, "flapping", "cooldown_secs")? is .Some(v) {
+            flapping.cooldown_secs = validate_range("flapping", "cooldown_secs", v, 0, 86_400)?
+        }
+        if opt_i64_field(flp, "flapping", "hold_resolve_secs")? is .Some(v) {
+            flapping.hold_resolve_secs = validate_range("flapping", "hold_resolve_secs", v, 0, 86_400)?
+        }
+    }
+
+    if doc.get("maintenance_windows") is .Some(mw_val) {
+        match mw_val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    let sec = "maintenance_windows[$i]"
+                    let entry = items[i]
+                    if !(entry is toml.Value.Table { .. }) {
+                        fail ConfigError { message: "config field '$sec' must be a table" }
+                    }
+                    let w_name = match opt_str_field(entry, sec, "name")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    if w_name.is_empty() {
+                        fail ConfigError { message: "config field '${sec}.name' is required and must not be empty" }
+                    }
+                    let w_reason = match opt_str_field(entry, sec, "reason")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let w_enabled = match opt_bool_field(entry, sec, "enabled")? {
+                        .Some(b) => b,
+                        .None => true,
+                    }
+                    let start_ts: i64 = 0
+                    let end_ts: i64 = 0
+                    let has_start = false
+                    let has_end = false
+                    if opt_str_field(entry, sec, "start")? is .Some(s) {
+                        start_ts = parse_window_rfc3339_secs(sec, "start", s)?
+                        has_start = true
+                    }
+                    if opt_i64_field(entry, sec, "start_at")? is .Some(v) {
+                        if has_start {
+                            fail ConfigError { message: "config section '$sec' cannot specify both 'start' and 'start_at'" }
+                        }
+                        if v <= 0 {
+                            fail ConfigError { message: "config field '${sec}.start_at' must be positive Unix epoch seconds" }
+                        }
+                        start_ts = v
+                        has_start = true
+                    }
+                    if opt_str_field(entry, sec, "end")? is .Some(s) {
+                        end_ts = parse_window_rfc3339_secs(sec, "end", s)?
+                        has_end = true
+                    }
+                    if opt_i64_field(entry, sec, "end_at")? is .Some(v) {
+                        if has_end {
+                            fail ConfigError { message: "config section '$sec' cannot specify both 'end' and 'end_at'" }
+                        }
+                        if v <= 0 {
+                            fail ConfigError { message: "config field '${sec}.end_at' must be positive Unix epoch seconds" }
+                        }
+                        end_ts = v
+                        has_end = true
+                    }
+                    if has_start != has_end {
+                        fail ConfigError { message: "config section '$sec' must specify both start/start_at and end/end_at" }
+                    }
+                    if has_start && end_ts <= start_ts {
+                        fail ConfigError { message: "config section '$sec' end ($end_ts) must be greater than start ($start_ts)" }
+                    }
+
+                    let start_minute: i64 = -1
+                    let end_minute: i64 = -1
+                    if opt_str_field(entry, sec, "start_time")? is .Some(st) {
+                        start_minute = parse_hhmm_minutes(sec, "start_time", st, false)?
+                    }
+                    if opt_str_field(entry, sec, "end_time")? is .Some(et) {
+                        end_minute = parse_hhmm_minutes(sec, "end_time", et, true)?
+                    }
+                    if (start_minute >= 0) != (end_minute >= 0) {
+                        fail ConfigError { message: "config section '$sec' must specify both start_time and end_time" }
+                    }
+                    if start_minute >= 0 && start_minute == end_minute {
+                        fail ConfigError { message: "config section '$sec' start_time and end_time must differ" }
+                    }
+                    if !has_start && start_minute < 0 {
+                        fail ConfigError { message: "config section '$sec' must define either start/end or start_time/end_time" }
+                    }
+
+                    let w_days = Vec.new<str>()
+                    if opt_str_list_field(entry, sec, "days")? is .Some(raw_days) {
+                        for d_idx in 0..raw_days.len() {
+                            let low_d = std.text.ascii_lower_str(raw_days[d_idx].trim())
+                            if low_d == "daily" || low_d == "*" {
+                                w_days.clear()
+                                break
+                            }
+                            let norm = normalize_weekday_name(sec, raw_days[d_idx])?
+                            if !str_list_contains(w_days.view_of(), norm) {
+                                w_days.push(norm)
+                            }
+                        }
+                    }
+
+                    let tz_offset_mins: i64 = 0
+                    if opt_i64_field(entry, sec, "tz_offset_mins")? is .Some(v) {
+                        tz_offset_mins = validate_range(sec, "tz_offset_mins", v, -720, 840)?
+                    }
+
+                    let w_hosts = match opt_str_list_field(entry, sec, "hosts")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+                    let w_categories = match opt_str_list_field(entry, sec, "categories")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+                    let w_severities = Vec.new<str>()
+                    if opt_str_list_field(entry, sec, "severities")? is .Some(raw_sevs) {
+                        for s_idx in 0..raw_sevs.len() {
+                            w_severities.push(validate_severity(sec, "severities", raw_sevs[s_idx])?)
+                        }
+                    }
+                    let w_entity_keys = match opt_str_list_field(entry, sec, "entity_keys")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+                    let w_dedup_keys = match opt_str_list_field(entry, sec, "dedup_keys")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+
+                    maintenance_windows.push(MaintenanceWindowConfig {
+                        name: w_name,
+                        reason: w_reason,
+                        enabled: w_enabled,
+                        start_ts,
+                        end_ts,
+                        days: w_days,
+                        start_minute,
+                        end_minute,
+                        tz_offset_mins,
+                        hosts: w_hosts,
+                        categories: w_categories,
+                        severities: w_severities,
+                        entity_keys: w_entity_keys,
+                        dedup_keys: w_dedup_keys,
+                    })
+                }
+            },
+            _ => fail ConfigError { message: "config field 'maintenance_windows' must be an array of tables" },
+        }
+    }
+
+    if opt_table_field(doc, "root", "notifications")? is .Some(ntf) {
+        if opt_i64_field(ntf, "notifications", "digest_interval_secs")? is .Some(v) {
+            notifications.digest_interval_secs = validate_range("notifications", "digest_interval_secs", v, 0, 86_400)?
+        }
+        if opt_i64_field(ntf, "notifications", "max_items")? is .Some(v) {
+            notifications.max_items = validate_range("notifications", "max_items", v, 1, 500)?
+        }
+        if opt_str_field(ntf, "notifications", "min_severity")? is .Some(v) {
+            notifications.min_severity = validate_severity("notifications", "min_severity", v)?
+        }
+        if opt_table_field(ntf, "notifications", "webhook")? is .Some(wh) {
+            if opt_bool_field(wh, "notifications.webhook", "enabled")? is .Some(v) {
+                notifications.webhook.enabled = v
+            }
+            if opt_str_field(wh, "notifications.webhook", "url")? is .Some(v) {
+                let trimmed = v.trim()
+                if trimmed.contains("\r") || trimmed.contains("\n") {
+                    fail ConfigError { message: "config field 'notifications.webhook.url' must not contain newlines" }
+                }
+                notifications.webhook.url = trimmed
+            }
+            if opt_str_field(wh, "notifications.webhook", "bearer_token_env")? is .Some(v) {
+                notifications.webhook.bearer_token_env = v.trim()
+            }
+            if opt_i64_field(wh, "notifications.webhook", "timeout_secs")? is .Some(v) {
+                notifications.webhook.timeout_secs = validate_range("notifications.webhook", "timeout_secs", v, 1, 60)?
+            }
+            if notifications.webhook.enabled {
+                if !notifications.webhook.url.starts_with("http://") && !notifications.webhook.url.starts_with("https://") {
+                    fail ConfigError { message: "config field 'notifications.webhook.url' must start with http:// or https:// when enabled" }
+                }
+            }
+        }
+        if opt_table_field(ntf, "notifications", "email")? is .Some(em) {
+            if opt_bool_field(em, "notifications.email", "enabled")? is .Some(v) {
+                notifications.email.enabled = v
+            }
+            if opt_str_list_field(em, "notifications.email", "to")? is .Some(list) {
+                let cleaned = Vec.with_capacity<str>(list.len())
+                for i in 0..list.len() {
+                    let addr = list[i].trim()
+                    if addr.is_empty() || addr.contains("\r") || addr.contains("\n") {
+                        fail ConfigError { message: "config field 'notifications.email.to[$i]' must be a non-empty single-line address" }
+                    }
+                    cleaned.push(addr)
+                }
+                notifications.email.to = cleaned
+            }
+            if opt_str_field(em, "notifications.email", "from")? is .Some(v) {
+                let addr = v.trim()
+                if addr.is_empty() || addr.contains("\r") || addr.contains("\n") {
+                    fail ConfigError { message: "config field 'notifications.email.from' must be a non-empty single-line address" }
+                }
+                notifications.email.from = addr
+            }
+            if opt_str_field(em, "notifications.email", "subject_prefix")? is .Some(v) {
+                let pref = v.trim()
+                if pref.contains("\r") || pref.contains("\n") {
+                    fail ConfigError { message: "config field 'notifications.email.subject_prefix' must not contain newlines" }
+                }
+                notifications.email.subject_prefix = pref
+            }
+            if opt_str_field(em, "notifications.email", "sendmail_path")? is .Some(v) {
+                let path = v.trim()
+                if path.is_empty() {
+                    fail ConfigError { message: "config field 'notifications.email.sendmail_path' must not be empty" }
+                }
+                notifications.email.sendmail_path = path
+            }
+            if opt_str_list_field(em, "notifications.email", "sendmail_args")? is .Some(args) {
+                notifications.email.sendmail_args = args
+            }
+            if notifications.email.enabled && notifications.email.to.is_empty() {
+                fail ConfigError { message: "config field 'notifications.email.to' must contain at least one recipient when enabled" }
+            }
+        }
+    }
+
     HubFileConfig {
         config_path: "",
         bind,
@@ -705,7 +951,10 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             security_hub_auth_errors_critical,
             security_firewall_drop_warn,
             security_firewall_drop_critical,
+            flapping,
+            maintenance_windows,
         },
+        notifications,
     }
 }
 
@@ -772,6 +1021,7 @@ pub fn resolve_server_config(
         ingest_token,
         tick_interval_secs,
         thresholds: file_cfg.thresholds,
+        notifications: file_cfg.notifications,
         auth: AuthConfig {
             require_read_auth: file_cfg.auth_require_read,
             protect_healthz: file_cfg.auth_protect_healthz,

@@ -1,0 +1,1711 @@
+namespace fleet_hub
+
+/// Configuration for `fleet-hub collect prometheus` (Prometheus + Alertmanager bridge).
+pub struct PrometheusCollectConfig {
+    pub host: str = "localhost",
+    pub source_id: str = "",
+    pub alertmanager_url: str = "",
+    pub prometheus_url: str = "",
+    pub alertmanager_token_env: str = "",
+    pub prometheus_token_env: str = "",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 60,
+    pub timeout_secs: i64 = 15,
+    pub watchdog_names: Vec<str> = ["Watchdog"],
+    pub require_watchdog: bool = true,
+    pub ignore_jobs: Vec<str> = [],
+}
+
+pub fn default_prometheus_collect_config() -> PrometheusCollectConfig {
+    PrometheusCollectConfig {}
+}
+
+/// Outcome of polling a single HTTP JSON endpoint.
+pub enum PollResult {
+    NotConfigured,
+    Ok(str),
+    Unreachable(str),
+}
+
+/// Structured Alertmanager / Prometheus alert fact payload (`kind: "alert"`).
+/// Volatile timestamps (`updatedAt`, `endsAt`) are intentionally omitted so steady-state
+/// polling does not churn the SQLite `transitions` table.
+@derive(std.Json)
+pub struct ExternalAlertPayload {
+    pub active: bool,
+    pub severity: str,
+    pub category: str = "alert",
+    pub title: str,
+    pub summary: str,
+    pub source: str = "alertmanager",
+    pub state: str = "firing",
+    pub alertname: str = "",
+    pub raw_severity: str = "",
+    pub instance: str = "",
+    pub job: str = "",
+    pub fingerprint: str = "",
+    pub silenced: bool = false,
+    pub inhibited: bool = false,
+    pub muted: bool = false,
+    pub silenced_by: Vec<str> = [],
+    pub inhibited_by: Vec<str> = [],
+    pub muted_by: Vec<str> = [],
+    pub starts_at: str = "",
+    pub description: str = "",
+    pub generator_url: str = "",
+    pub labels_summary: str = "",
+}
+
+/// Structured Watchdog heartbeat fact payload (`kind: "alert"`, `entity_key: "alert/watchdog"`).
+@derive(std.Json)
+pub struct WatchdogStatusPayload {
+    pub active: bool,
+    pub severity: str,
+    pub category: str = "alert",
+    pub title: str,
+    pub summary: str,
+    pub source: str,
+    pub state: str,
+    pub watchdog_name: str,
+    pub alertmanager_state: str = "not_configured",
+    pub prometheus_state: str = "not_configured",
+    pub silenced_by: Vec<str> = [],
+}
+
+/// Structured Prometheus active scrape target fact payload (`kind: "alert"`).
+/// Volatile fields (`lastScrape`, `lastScrapeDuration`) are omitted to prevent transition churn.
+@derive(std.Json)
+pub struct PrometheusTargetPayload {
+    pub active: bool,
+    pub severity: str,
+    pub category: str = "alert",
+    pub title: str,
+    pub summary: str,
+    pub source: str = "prometheus",
+    pub state: str,
+    pub job: str,
+    pub instance: str,
+    pub scrape_url: str = "",
+    pub last_error: str = "",
+}
+
+/// Structured bridge endpoint reachability / API health payload (`kind: "alert"`).
+@derive(std.Json)
+pub struct BridgeEndpointPayload {
+    pub active: bool,
+    pub severity: str,
+    pub category: str = "alert",
+    pub title: str,
+    pub summary: str,
+    pub source: str,
+    pub state: str,
+    pub endpoint: str,
+    pub detail: str = "",
+}
+
+/// Aggregated result of one Prometheus + Alertmanager bridge poll cycle.
+pub struct PrometheusBridgeBatch {
+    pub facts: Vec<FactInput>,
+    pub any_probe_failed: bool,
+    pub active_alert_count: u64 = 0,
+    pub silenced_alert_count: u64 = 0,
+    pub down_target_count: u64 = 0,
+    pub watchdog_ok: bool = true,
+}
+
+priv struct LabelPair {
+    key: str,
+    val: str,
+}
+
+priv struct WatchdogObservation {
+    seen: bool = false,
+    firing: bool = false,
+    silenced: bool = false,
+    inhibited: bool = false,
+    pending: bool = false,
+    matched_name: str = "",
+    silenced_by: Vec<str> = [],
+}
+
+/// Strip any trailing `/` characters from a base URL.
+pub fn trim_trailing_slashes(url: str) -> str {
+    let trimmed = url.trim()
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    trimmed[0..end].clone()
+}
+
+/// Strip any embedded `user:pass@` userinfo from a URL before placing it in alert metadata.
+pub fn sanitize_url_for_display(url: str) -> str {
+    let trimmed = url.trim()
+    let scheme_idx = trimmed.find("://") catch {
+        NotFound => return trimmed,
+    }
+    let after_scheme = scheme_idx + 3
+    if after_scheme >= trimmed.len() {
+        return trimmed
+    }
+    let rest = trimmed[after_scheme..trimmed.len()].clone()
+    let slash_idx = rest.find("/") catch {
+        NotFound => rest.len(),
+    }
+    let authority = rest[0..slash_idx].clone()
+    let at_idx = authority.find("@") catch {
+        NotFound => return trimmed,
+    }
+    let scheme_prefix = trimmed[0..after_scheme].clone()
+    let host_and_path = rest[(at_idx + 1)..rest.len()].clone()
+    "$scheme_prefix$host_and_path"
+}
+
+/// Build the Alertmanager v2 alerts endpoint URL requesting active, silenced, and inhibited alerts.
+pub fn build_alertmanager_alerts_url(base_url: str) -> str {
+    let base = trim_trailing_slashes(base_url)
+    "$base/api/v2/alerts?active=true&silenced=true&inhibited=true&unprocessed=false"
+}
+
+/// Build the Prometheus v1 active scrape targets URL.
+pub fn build_prometheus_targets_url(base_url: str) -> str {
+    let base = trim_trailing_slashes(base_url)
+    "$base/api/v1/targets?state=active"
+}
+
+/// Build the Prometheus v1 alerts URL.
+pub fn build_prometheus_alerts_url(base_url: str) -> str {
+    let base = trim_trailing_slashes(base_url)
+    "$base/api/v1/alerts"
+}
+
+/// Map arbitrary Alertmanager/Prometheus severity labels onto `fleet-hub` severities.
+pub fn normalize_alert_severity(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "critical" | "crit" | "page" | "pager" | "emergency" | "fatal" | "p1" | "high" => "critical",
+        "warning" | "warn" | "error" | "err" | "p2" | "medium" => "warn",
+        "info" | "informational" | "notice" | "low" | "none" | "p3" => "info",
+        _ => "warn",
+    }
+}
+
+/// Extract a clean hostname from a Prometheus `instance` label (e.g. `node-a:9100`, `http://node-a:8080/metrics`).
+/// Returns `""` for bare loopback addresses so local exporters attribute to the collector's `--host`.
+pub fn extract_host_from_instance(instance: str) -> str {
+    let s = instance.trim()
+    if s.is_empty() {
+        return ""
+    }
+    if (try s.find("://")) is .Ok(idx) {
+        s = s[(idx + 3)..s.len()].clone()
+    }
+    if (try s.find("/")) is .Ok(slash) {
+        s = s[0..slash].clone()
+    }
+    if (try s.find("@")) is .Ok(at_idx) {
+        s = s[(at_idx + 1)..s.len()].clone()
+    }
+    let host = if s.starts_with("[") {
+        if (try s.find("]")) is .Ok(close_idx) {
+            s[1..close_idx].clone()
+        } else {
+            s.clone()
+        }
+    } else if (try s.find(":")) is .Ok(colon) {
+        s[0..colon].clone()
+    } else {
+        s.clone()
+    }
+    let low = std.text.ascii_lower_str(host.trim())
+    if low.is_empty() || low == "localhost" || low == "127.0.0.1" || low == "::1" || low == "0.0.0.0" {
+        return ""
+    }
+    host.trim()
+}
+
+/// Sanitize a string for safe inclusion as an `entity_key` path segment.
+pub fn sanitize_entity_segment(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "unknown"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_dash = false
+    for i in 0..trimmed.len() {
+        if out.len() >= 64 {
+            break
+        }
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z') ||
+            (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') ||
+            b == '.' || b == '_' || b == '-'
+        if ok {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+    }
+    let s = out.to_str() catch {
+        std.Malformed { .. } => return "unknown",
+    }
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '-' {
+        end -= 1
+    }
+    let clean = s[0..end].clone()
+    if clean.is_empty() { "unknown" } else { clean }
+}
+
+priv fn truncate_ascii_safe(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let prefix = s[0..cut].trim()
+    "$prefix..."
+}
+
+priv fn is_watchdog_name(alertname: str, watchdog_names: [str]) -> bool {
+    let target = std.text.ascii_lower_str(alertname.trim())
+    if target.is_empty() {
+        return false
+    }
+    for i in 0..watchdog_names.len {
+        if std.text.ascii_lower_str(watchdog_names[i].trim()) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_slice_contains_exact(items: [str], needle: str) -> bool {
+    for i in 0..items.len {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_http_url(url: str) -> bool {
+    let trimmed = url.trim()
+    if trimmed.contains("\n") || trimmed.contains("\r") || trimmed.contains(" ") || trimmed.contains("\t") {
+        return false
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    (low.starts_with("http://") && low.len() > 7) || (low.starts_with("https://") && low.len() > 8)
+}
+
+/// Parse `fleet-hub collect prometheus` CLI arguments (slice after `"prometheus"`).
+pub fn build_prometheus_collect_config(
+    prom_args: [str],
+) -> (PrometheusCollectConfig, bool) fails { ConfigError } {
+    let cfg = default_prometheus_collect_config()
+    let custom_watchdogs = Vec.new<str>()
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < prom_args.len {
+        let a = prom_args[i]
+        if a == "--host" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--host requires a hostname" }
+            }
+            cfg.host = prom_args[i + 1].trim()
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--source-id requires a source id" }
+            }
+            cfg.source_id = prom_args[i + 1].trim()
+            i += 2
+        } else if a == "--alertmanager-url" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--alertmanager-url requires a URL" }
+            }
+            cfg.alertmanager_url = prom_args[i + 1].trim()
+            i += 2
+        } else if a == "--prometheus-url" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--prometheus-url requires a URL" }
+            }
+            cfg.prometheus_url = prom_args[i + 1].trim()
+            i += 2
+        } else if a == "--alertmanager-token-env" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--alertmanager-token-env requires an env var name" }
+            }
+            cfg.alertmanager_token_env = prom_args[i + 1].trim()
+            i += 2
+        } else if a == "--prometheus-token-env" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--prometheus-token-env requires an env var name" }
+            }
+            cfg.prometheus_token_env = prom_args[i + 1].trim()
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--hub requires a URL" }
+            }
+            cfg.hub_url = prom_args[i + 1].trim()
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--interval requires an integer" }
+            }
+            let n = std.num.parse_i64(prom_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --interval '${prom_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 {
+                fail ConfigError { message: "--interval must be between 10 and 86400 (got $n)" }
+            }
+            cfg.interval_secs = n
+            i += 2
+        } else if a == "--timeout" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--timeout requires an integer" }
+            }
+            let t = std.num.parse_i64(prom_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --timeout '${prom_args[i + 1]}'" },
+            }
+            if t < 1 || t > 120 {
+                fail ConfigError { message: "--timeout must be between 1 and 120 (got $t)" }
+            }
+            cfg.timeout_secs = t
+            i += 2
+        } else if a == "--watchdog-name" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--watchdog-name requires an alertname" }
+            }
+            let wname = prom_args[i + 1].trim()
+            if !wname.is_empty() {
+                custom_watchdogs.push(wname)
+            }
+            i += 2
+        } else if a == "--no-require-watchdog" {
+            cfg.require_watchdog = false
+            i += 1
+        } else if a == "--require-watchdog" {
+            cfg.require_watchdog = true
+            i += 1
+        } else if a == "--ignore-job" {
+            if i + 1 >= prom_args.len {
+                fail ConfigError { message: "--ignore-job requires a job name" }
+            }
+            let jname = prom_args[i + 1].trim()
+            if !jname.is_empty() {
+                cfg.ignore_jobs.push(jname)
+            }
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail ConfigError { message: "unknown collect prometheus option: '$a'" }
+        }
+    }
+
+    if cfg.host.is_empty() {
+        fail ConfigError { message: "--host must not be empty" }
+    }
+    if cfg.alertmanager_url.is_empty() && cfg.prometheus_url.is_empty() {
+        fail ConfigError { message: "collect prometheus requires --alertmanager-url <URL> and/or --prometheus-url <URL>" }
+    }
+    if !cfg.alertmanager_url.is_empty() && !is_http_url(cfg.alertmanager_url) {
+        fail ConfigError { message: "invalid --alertmanager-url (must start with http:// or https://)" }
+    }
+    if !cfg.prometheus_url.is_empty() && !is_http_url(cfg.prometheus_url) {
+        fail ConfigError { message: "invalid --prometheus-url (must start with http:// or https://)" }
+    }
+    if !custom_watchdogs.is_empty() {
+        cfg.watchdog_names = move custom_watchdogs
+    }
+    (cfg, dry_run)
+}
+
+priv fn read_json_string_map(obj_cur_init: std.json.Cursor) -> Vec<LabelPair> {
+    let pairs = Vec.new<LabelPair>()
+    let cur = obj_cur_init
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => return pairs,
+    }
+    if kind != std.json.Kind.Object {
+        return pairs
+    }
+    loop {
+        let fld_opt = cur.next_field() catch {
+            std.json.Bad { .. } => break,
+        }
+        if fld_opt is .Some(fld) {
+            let k = fld.key_str() catch {
+                std.json.Bad { .. } => continue,
+            }
+            let v = fld.value.as_str() catch {
+                std.json.Bad { .. } => continue,
+            }
+            pairs.push(LabelPair { key: k, val: v })
+        } else {
+            break
+        }
+    }
+    pairs
+}
+
+priv fn lookup_label(pairs: [LabelPair], key: str) -> str {
+    for i in 0..pairs.len {
+        if pairs[i].key == key {
+            return pairs[i].val.clone()
+        }
+    }
+    ""
+}
+
+priv fn format_canonical_labels(pairs: [LabelPair]) -> str {
+    if pairs.len == 0 {
+        return ""
+    }
+    let items = Vec.with_capacity<str>(pairs.len)
+    for i in 0..pairs.len {
+        items.push("${pairs[i].key}=${pairs[i].val}")
+    }
+    items.sort()
+    std.text.join(items, ", ")
+}
+
+priv fn read_json_string_array(arr_cur_init: std.json.Cursor) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = arr_cur_init
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != std.json.Kind.Array {
+        return out
+    }
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        if elem_opt is .Some(elem) {
+            let s = elem.as_str() catch {
+                std.json.Bad { .. } => continue,
+            }
+            let clean = s.trim()
+            if !clean.is_empty() {
+                out.push(clean)
+            }
+        } else {
+            break
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn resolve_alert_target_host(labels: [LabelPair], default_host: str) -> str {
+    let candidates = ["host", "hostname", "node", "nodename"]
+    for i in 0..candidates.len() {
+        let v = lookup_label(labels, candidates[i]).trim()
+        if !v.is_empty() {
+            return v
+        }
+    }
+    let inst = lookup_label(labels, "instance")
+    let from_inst = extract_host_from_instance(inst)
+    if !from_inst.is_empty() {
+        return from_inst
+    }
+    default_host.clone()
+}
+
+priv fn read_optional_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    match (try cur.opt_str(key)) {
+        .Ok(opt) => opt,
+        .Err(_) => .None,
+    }
+}
+
+priv struct AlertTextInput {
+    alertname: str,
+    state: str,
+    raw_sev: str,
+    instance: str,
+    job: str,
+    ann_desc: str,
+    ann_summary: str,
+    ann_msg: str,
+}
+
+priv fn build_alert_title(info: AlertTextInput) -> str {
+    let prefix = if info.state == "silenced" {
+        "[silenced] "
+    } else if info.state == "inhibited" {
+        "[inhibited] "
+    } else if info.state == "muted" {
+        "[muted] "
+    } else if info.state == "suppressed" {
+        "[suppressed] "
+    } else {
+        ""
+    }
+    if !info.ann_summary.trim().is_empty() {
+        return truncate_ascii_safe("$prefix${info.alertname}: ${info.ann_summary.trim()}", 140)
+    }
+    if !info.instance.trim().is_empty() {
+        return truncate_ascii_safe("$prefix${info.alertname} (${info.instance.trim()})", 140)
+    }
+    "$prefix${info.alertname}"
+}
+
+priv fn build_alert_summary(
+    info: AlertTextInput,
+    silenced_by: [str],
+    inhibited_by: [str],
+    muted_by: [str],
+) -> str {
+    let base = if !info.ann_desc.trim().is_empty() {
+        info.ann_desc.trim()
+    } else if !info.ann_summary.trim().is_empty() {
+        info.ann_summary.trim()
+    } else if !info.ann_msg.trim().is_empty() {
+        info.ann_msg.trim()
+    } else {
+        let parts = Vec.new<str>()
+        if !info.raw_sev.is_empty() { parts.push("severity=${info.raw_sev}") }
+        if !info.job.is_empty() { parts.push("job=${info.job}") }
+        if !info.instance.is_empty() { parts.push("instance=${info.instance}") }
+        if parts.is_empty() {
+            "Alert '${info.alertname}' is ${info.state}"
+        } else {
+            "Alert '${info.alertname}' is ${info.state} (${std.text.join(parts, ", ")})"
+        }
+    }
+    if info.state == "silenced" && silenced_by.len > 0 {
+        let ids = Vec.with_capacity<str>(silenced_by.len)
+        for i in 0..silenced_by.len { ids.push(silenced_by[i].clone()) }
+        let joined = std.text.join(ids, ", ")
+        return "$base (silenced by: $joined)"
+    }
+    if info.state == "inhibited" && inhibited_by.len > 0 {
+        let ids = Vec.with_capacity<str>(inhibited_by.len)
+        for i in 0..inhibited_by.len { ids.push(inhibited_by[i].clone()) }
+        let joined = std.text.join(ids, ", ")
+        return "$base (inhibited by: $joined)"
+    }
+    if info.state == "muted" && muted_by.len > 0 {
+        let ids = Vec.with_capacity<str>(muted_by.len)
+        for i in 0..muted_by.len { ids.push(muted_by[i].clone()) }
+        let joined = std.text.join(ids, ", ")
+        return "$base (muted by: $joined)"
+    }
+    base
+}
+
+priv struct AlertmanagerParseResult {
+    facts: Vec<FactInput>,
+    watchdog: WatchdogObservation,
+    active_count: u64,
+    silenced_count: u64,
+}
+
+priv fn parse_alertmanager_alerts_internal(
+    raw_json: str,
+    default_host: str,
+    watchdog_names: [str],
+) -> AlertmanagerParseResult fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        fail CollectorError { message: "empty response from Alertmanager /api/v2/alerts" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = cur.kind() catch {
+        e => fail CollectorError { message: "invalid JSON from Alertmanager /api/v2/alerts: $e" },
+    }
+    if kind != std.json.Kind.Array {
+        fail CollectorError { message: "Alertmanager /api/v2/alerts returned non-array JSON" }
+    }
+
+    let facts = Vec.new<FactInput>()
+    let watchdog = WatchdogObservation {}
+    let active_count: u64 = 0
+    let silenced_count: u64 = 0
+    let seen_keys = Set.new<str>()
+
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            e => fail CollectorError { message: "malformed alert element from Alertmanager: $e" },
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let ekind = elem.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        if ekind != std.json.Kind.Object {
+            continue
+        }
+
+        let labels = if (elem.opt_field("labels") catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+            read_json_string_map(lc)
+        } else {
+            Vec.new<LabelPair>()
+        }
+        let annotations = if (elem.opt_field("annotations") catch { std.json.Bad { .. } => .None }) is .Some(ac) {
+            read_json_string_map(ac)
+        } else {
+            Vec.new<LabelPair>()
+        }
+
+        let alertname = lookup_label(labels.view_of(), "alertname")
+        if alertname.is_empty() {
+            alertname = "UnnamedAlert"
+        }
+
+        let status_state_raw = "active"
+        let silenced_by = Vec.new<str>()
+        let inhibited_by = Vec.new<str>()
+        let muted_by = Vec.new<str>()
+        if (elem.opt_field("status") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+            status_state_raw = std.text.ascii_lower_str(
+                (sc.str_or("state", "active") catch { std.json.Bad { .. } => "active" }).trim(),
+            )
+            if (sc.opt_field("silencedBy") catch { std.json.Bad { .. } => .None }) is .Some(sbc) {
+                silenced_by = read_json_string_array(sbc)
+            }
+            if (sc.opt_field("inhibitedBy") catch { std.json.Bad { .. } => .None }) is .Some(ibc) {
+                inhibited_by = read_json_string_array(ibc)
+            }
+            if (sc.opt_field("mutedBy") catch { std.json.Bad { .. } => .None }) is .Some(mbc) {
+                muted_by = read_json_string_array(mbc)
+            }
+        }
+
+        let is_silenced = !silenced_by.is_empty()
+        let is_inhibited = !inhibited_by.is_empty()
+        let is_muted = !muted_by.is_empty()
+        let mapped_state = if status_state_raw == "resolved" || status_state_raw == "inactive" {
+            "resolved"
+        } else if status_state_raw == "unprocessed" {
+            "unprocessed"
+        } else if status_state_raw == "suppressed" || is_silenced || is_inhibited || is_muted {
+            if is_silenced {
+                "silenced"
+            } else if is_inhibited {
+                "inhibited"
+            } else if is_muted {
+                "muted"
+            } else {
+                "suppressed"
+            }
+        } else {
+            "firing"
+        }
+        let is_active = mapped_state == "firing"
+
+        if is_watchdog_name(alertname, watchdog_names) {
+            watchdog.seen = true
+            if watchdog.matched_name.is_empty() {
+                watchdog.matched_name = alertname.clone()
+            }
+            if is_active {
+                watchdog.firing = true
+            } else if mapped_state == "silenced" {
+                watchdog.silenced = true
+                for si in 0..silenced_by.len() {
+                    if !str_slice_contains_exact(watchdog.silenced_by.view_of(), silenced_by[si]) {
+                        watchdog.silenced_by.push(silenced_by[si].clone())
+                    }
+                }
+            } else if mapped_state == "inhibited" {
+                watchdog.inhibited = true
+            }
+            continue
+        }
+
+        let fingerprint = (read_optional_str(elem, "fingerprint") ?? "").trim()
+        let starts_at = (read_optional_str(elem, "startsAt") ?? "").trim()
+        let generator_url = sanitize_url_for_display(read_optional_str(elem, "generatorURL") ?? "")
+
+        let raw_sev = lookup_label(labels.view_of(), "severity")
+        let severity = normalize_alert_severity(raw_sev)
+        let category_lbl = lookup_label(labels.view_of(), "category").trim()
+        let category = if category_lbl.is_empty() { "alert" } else { category_lbl }
+        let instance = lookup_label(labels.view_of(), "instance")
+        let job = lookup_label(labels.view_of(), "job")
+        let ann_summary = lookup_label(annotations.view_of(), "summary")
+        let ann_desc = lookup_label(annotations.view_of(), "description")
+        let ann_msg = lookup_label(annotations.view_of(), "message")
+        let labels_summary = format_canonical_labels(labels.view_of())
+        let target_host = resolve_alert_target_host(labels.view_of(), default_host)
+
+        let key_id = if !fingerprint.is_empty() {
+            sanitize_entity_segment(fingerprint)
+        } else {
+            hash_payload("$alertname|$labels_summary")
+        }
+        let alert_seg = sanitize_entity_segment(alertname)
+        let entity_key = "alert/am/$alert_seg/$key_id"
+        if !seen_keys.insert("$target_host\n$entity_key") {
+            continue
+        }
+
+        let text_info = AlertTextInput {
+            alertname: alertname.clone(),
+            state: mapped_state.clone(),
+            raw_sev: raw_sev.clone(),
+            instance: instance.clone(),
+            job: job.clone(),
+            ann_desc: ann_desc.clone(),
+            ann_summary: ann_summary.clone(),
+            ann_msg: ann_msg.clone(),
+        }
+        let title = build_alert_title(text_info)
+        let summary = build_alert_summary(
+            text_info,
+            silenced_by.view_of(),
+            inhibited_by.view_of(),
+            muted_by.view_of(),
+        )
+
+        if is_active {
+            active_count += 1
+        } else if mapped_state == "silenced" || mapped_state == "inhibited" || mapped_state == "muted" || mapped_state == "suppressed" {
+            silenced_count += 1
+        }
+
+        let payload = std.json.encode(ExternalAlertPayload {
+            active: is_active,
+            severity,
+            category,
+            title,
+            summary,
+            source: "alertmanager",
+            state: mapped_state,
+            alertname,
+            raw_severity: raw_sev,
+            instance,
+            job,
+            fingerprint,
+            silenced: is_silenced,
+            inhibited: is_inhibited,
+            muted: is_muted,
+            silenced_by: move silenced_by,
+            inhibited_by: move inhibited_by,
+            muted_by: move muted_by,
+            starts_at,
+            description: ann_desc,
+            generator_url,
+            labels_summary,
+        })
+
+        facts.push(FactInput {
+            entity_key,
+            kind: "alert",
+            payload_json: payload,
+            host: target_host,
+        })
+    }
+
+    watchdog.silenced_by.sort()
+    AlertmanagerParseResult {
+        facts,
+        watchdog,
+        active_count,
+        silenced_count,
+    }
+}
+
+priv struct PromTargetsParseResult {
+    facts: Vec<FactInput>,
+    down_count: u64,
+}
+
+priv fn parse_prometheus_targets_internal(
+    raw_json: str,
+    default_host: str,
+    ignore_jobs: [str],
+) -> PromTargetsParseResult fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        fail CollectorError { message: "empty response from Prometheus /api/v1/targets" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rkind = root.kind() catch {
+        e => fail CollectorError { message: "invalid JSON from Prometheus /api/v1/targets: $e" },
+    }
+    if rkind != std.json.Kind.Object {
+        fail CollectorError { message: "Prometheus /api/v1/targets returned non-object JSON" }
+    }
+    let api_status_raw = root.str_or("status", "") catch {
+        e => fail CollectorError { message: "invalid status field from Prometheus /api/v1/targets: $e" },
+    }
+    let api_status = std.text.ascii_lower_str(api_status_raw.trim())
+    if api_status != "success" {
+        let err_msg = root.str_or("error", "unexpected status '$api_status'") catch {
+            std.json.Bad { .. } => "unexpected status '$api_status'",
+        }
+        fail CollectorError { message: "Prometheus /api/v1/targets API error: $err_msg" }
+    }
+
+    let data_opt = root.opt_field("data") catch {
+        e => fail CollectorError { message: "Prometheus /api/v1/targets missing data: $e" },
+    }
+    let .Some(data_cur) = data_opt else {
+        fail CollectorError { message: "Prometheus /api/v1/targets missing data object" }
+    }
+    let active_opt = data_cur.opt_field("activeTargets") catch {
+        e => fail CollectorError { message: "Prometheus /api/v1/targets invalid activeTargets: $e" },
+    }
+    let facts = Vec.new<FactInput>()
+    let down_count: u64 = 0
+    let seen_keys = Set.new<str>()
+    let .Some(arr_init) = active_opt else {
+        return PromTargetsParseResult { facts, down_count }
+    }
+    let arr = arr_init
+    let akind = arr.kind() catch {
+        e => fail CollectorError { message: "Prometheus activeTargets is not an array: $e" },
+    }
+    if akind != std.json.Kind.Array {
+        fail CollectorError { message: "Prometheus activeTargets must be a JSON array" }
+    }
+
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            e => fail CollectorError { message: "malformed target entry in Prometheus /api/v1/targets: $e" },
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let ekind = elem.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        if ekind != std.json.Kind.Object {
+            continue
+        }
+
+        let labels = if (elem.opt_field("labels") catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+            read_json_string_map(lc)
+        } else {
+            Vec.new<LabelPair>()
+        }
+        let scrape_pool = (read_optional_str(elem, "scrapePool") ?? "").trim()
+        let scrape_url = sanitize_url_for_display(read_optional_str(elem, "scrapeUrl") ?? "")
+        let job_lbl = lookup_label(labels.view_of(), "job").trim()
+        let job = if !job_lbl.is_empty() {
+            job_lbl
+        } else if !scrape_pool.is_empty() {
+            scrape_pool
+        } else {
+            "unknown"
+        }
+        if str_slice_contains_exact(ignore_jobs, job) {
+            continue
+        }
+
+        let inst_lbl = lookup_label(labels.view_of(), "instance").trim()
+        let instance = if !inst_lbl.is_empty() { inst_lbl } else { scrape_url.clone() }
+        let health = std.text.ascii_lower_str(
+            (elem.str_or("health", "unknown") catch { std.json.Bad { .. } => "unknown" }).trim(),
+        )
+        let last_error = (read_optional_str(elem, "lastError") ?? "").trim()
+        let target_host = resolve_alert_target_host(labels.view_of(), default_host)
+
+        let is_down = health == "down"
+        let state = if health == "up" {
+            "up"
+        } else if is_down {
+            "down"
+        } else {
+            "unknown"
+        }
+        let sev = if is_down { "warn" } else { "info" }
+        let title = if is_down {
+            "Prometheus target down: $job ($instance)"
+        } else {
+            "Prometheus target $state: $job ($instance)"
+        }
+        let summary = if is_down {
+            if !last_error.is_empty() {
+                "Prometheus scrape target '$job' ($instance) is down: $last_error"
+            } else {
+                "Prometheus scrape target '$job' ($instance) is down"
+            }
+        } else {
+            "Prometheus scrape target '$job' ($instance) is $state"
+        }
+
+        let job_seg = sanitize_entity_segment(job)
+        let inst_seg = sanitize_entity_segment(instance)
+        let key_hash = hash_payload("$job|$instance|$scrape_url")
+        let entity_key = "alert/prom-target/$job_seg/$inst_seg-${key_hash[0..8]}"
+        if !seen_keys.insert("$target_host\n$entity_key") {
+            continue
+        }
+
+        if is_down {
+            down_count += 1
+        }
+
+        let payload = std.json.encode(PrometheusTargetPayload {
+            active: is_down,
+            severity: sev,
+            category: "alert",
+            title,
+            summary,
+            source: "prometheus",
+            state,
+            job,
+            instance,
+            scrape_url,
+            last_error: if is_down { last_error } else { "" },
+        })
+        facts.push(FactInput {
+            entity_key,
+            kind: "alert",
+            payload_json: payload,
+            host: target_host,
+        })
+    }
+
+    PromTargetsParseResult { facts, down_count }
+}
+
+priv struct PromAlertsParseResult {
+    facts: Vec<FactInput>,
+    watchdog: WatchdogObservation,
+    active_count: u64,
+}
+
+priv fn parse_prometheus_alerts_internal(
+    raw_json: str,
+    default_host: str,
+    watchdog_names: [str],
+    emit_non_watchdog_alerts: bool,
+) -> PromAlertsParseResult fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        fail CollectorError { message: "empty response from Prometheus /api/v1/alerts" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rkind = root.kind() catch {
+        e => fail CollectorError { message: "invalid JSON from Prometheus /api/v1/alerts: $e" },
+    }
+    if rkind != std.json.Kind.Object {
+        fail CollectorError { message: "Prometheus /api/v1/alerts returned non-object JSON" }
+    }
+    let api_status_raw = root.str_or("status", "") catch {
+        e => fail CollectorError { message: "invalid status field from Prometheus /api/v1/alerts: $e" },
+    }
+    let api_status = std.text.ascii_lower_str(api_status_raw.trim())
+    if api_status != "success" {
+        let err_msg = root.str_or("error", "unexpected status '$api_status'") catch {
+            std.json.Bad { .. } => "unexpected status '$api_status'",
+        }
+        fail CollectorError { message: "Prometheus /api/v1/alerts API error: $err_msg" }
+    }
+
+    let data_opt = root.opt_field("data") catch {
+        e => fail CollectorError { message: "Prometheus /api/v1/alerts missing data: $e" },
+    }
+    let .Some(data_cur) = data_opt else {
+        fail CollectorError { message: "Prometheus /api/v1/alerts missing data object" }
+    }
+    let alerts_opt = data_cur.opt_field("alerts") catch {
+        e => fail CollectorError { message: "Prometheus /api/v1/alerts invalid alerts field: $e" },
+    }
+    let facts = Vec.new<FactInput>()
+    let watchdog = WatchdogObservation {}
+    let active_count: u64 = 0
+    let seen_keys = Set.new<str>()
+    let .Some(arr_init) = alerts_opt else {
+        return PromAlertsParseResult { facts, watchdog, active_count }
+    }
+    let arr = arr_init
+    let akind = arr.kind() catch {
+        e => fail CollectorError { message: "Prometheus alerts field is not an array: $e" },
+    }
+    if akind != std.json.Kind.Array {
+        fail CollectorError { message: "Prometheus alerts field must be a JSON array" }
+    }
+
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            e => fail CollectorError { message: "malformed alert in Prometheus /api/v1/alerts: $e" },
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let ekind = elem.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        if ekind != std.json.Kind.Object {
+            continue
+        }
+
+        let labels = if (elem.opt_field("labels") catch { std.json.Bad { .. } => .None }) is .Some(lc) {
+            read_json_string_map(lc)
+        } else {
+            Vec.new<LabelPair>()
+        }
+        let annotations = if (elem.opt_field("annotations") catch { std.json.Bad { .. } => .None }) is .Some(ac) {
+            read_json_string_map(ac)
+        } else {
+            Vec.new<LabelPair>()
+        }
+        let alertname = lookup_label(labels.view_of(), "alertname")
+        if alertname.is_empty() {
+            alertname = "UnnamedAlert"
+        }
+        let prom_state = std.text.ascii_lower_str(
+            (elem.str_or("state", "inactive") catch { std.json.Bad { .. } => "inactive" }).trim(),
+        )
+
+        if is_watchdog_name(alertname, watchdog_names) {
+            watchdog.seen = true
+            if watchdog.matched_name.is_empty() {
+                watchdog.matched_name = alertname.clone()
+            }
+            if prom_state == "firing" {
+                watchdog.firing = true
+            } else if prom_state == "pending" {
+                watchdog.pending = true
+            }
+            continue
+        }
+
+        if !emit_non_watchdog_alerts {
+            continue
+        }
+
+        let is_firing = prom_state == "firing"
+        let mapped_state = if is_firing {
+            "firing"
+        } else if prom_state == "pending" {
+            "pending"
+        } else {
+            "resolved"
+        }
+
+        let raw_sev = lookup_label(labels.view_of(), "severity")
+        let severity = normalize_alert_severity(raw_sev)
+        let category_lbl = lookup_label(labels.view_of(), "category").trim()
+        let category = if category_lbl.is_empty() { "alert" } else { category_lbl }
+        let instance = lookup_label(labels.view_of(), "instance")
+        let job = lookup_label(labels.view_of(), "job")
+        let ann_summary = lookup_label(annotations.view_of(), "summary")
+        let ann_desc = lookup_label(annotations.view_of(), "description")
+        let ann_msg = lookup_label(annotations.view_of(), "message")
+        let active_at = (read_optional_str(elem, "activeAt") ?? "").trim()
+        let labels_summary = format_canonical_labels(labels.view_of())
+        let target_host = resolve_alert_target_host(labels.view_of(), default_host)
+
+        let key_hash = hash_payload("$alertname|$labels_summary")
+        let alert_seg = sanitize_entity_segment(alertname)
+        let entity_key = "alert/prom/$alert_seg/$key_hash"
+        if !seen_keys.insert("$target_host\n$entity_key") {
+            continue
+        }
+
+        if is_firing {
+            active_count += 1
+        }
+
+        let empty_sil = Vec.new<str>()
+        let empty_inh = Vec.new<str>()
+        let empty_mut = Vec.new<str>()
+        let text_info = AlertTextInput {
+            alertname: alertname.clone(),
+            state: mapped_state.clone(),
+            raw_sev: raw_sev.clone(),
+            instance: instance.clone(),
+            job: job.clone(),
+            ann_desc: ann_desc.clone(),
+            ann_summary: ann_summary.clone(),
+            ann_msg: ann_msg.clone(),
+        }
+        let title = build_alert_title(text_info)
+        let summary = build_alert_summary(
+            text_info,
+            empty_sil.view_of(),
+            empty_inh.view_of(),
+            empty_mut.view_of(),
+        )
+
+        let payload = std.json.encode(ExternalAlertPayload {
+            active: is_firing,
+            severity,
+            category,
+            title,
+            summary,
+            source: "prometheus",
+            state: mapped_state,
+            alertname,
+            raw_severity: raw_sev,
+            instance,
+            job,
+            fingerprint: key_hash,
+            silenced: false,
+            inhibited: false,
+            muted: false,
+            silenced_by: move empty_sil,
+            inhibited_by: move empty_inh,
+            muted_by: move empty_mut,
+            starts_at: active_at,
+            description: ann_desc,
+            generator_url: "",
+            labels_summary,
+        })
+        facts.push(FactInput {
+            entity_key,
+            kind: "alert",
+            payload_json: payload,
+            host: target_host,
+        })
+    }
+
+    PromAlertsParseResult { facts, watchdog, active_count }
+}
+
+priv struct EndpointNotice {
+    source: str,
+    endpoint_url: str,
+    host: str,
+    detail: str,
+}
+
+priv fn build_endpoint_unreachable_fact(notice: EndpointNotice) -> FactInput {
+    let safe_url = sanitize_url_for_display(notice.endpoint_url)
+    let label = if notice.source == "alertmanager" { "Alertmanager" } else { "Prometheus" }
+    let payload = std.json.encode(BridgeEndpointPayload {
+        active: true,
+        severity: "critical",
+        category: "alert",
+        title: "$label unreachable ($safe_url)",
+        summary: "Failed to poll $label at $safe_url: ${notice.detail}",
+        source: notice.source.clone(),
+        state: "unreachable",
+        endpoint: safe_url,
+        detail: notice.detail.clone(),
+    })
+    FactInput {
+        entity_key: "alert/${notice.source}:health",
+        kind: "alert",
+        payload_json: payload,
+        host: notice.host.clone(),
+    }
+}
+
+priv fn build_endpoint_ok_fact(
+    source: str,
+    endpoint_url: str,
+    host: str,
+) -> FactInput {
+    let safe_url = sanitize_url_for_display(endpoint_url)
+    let label = if source == "alertmanager" { "Alertmanager" } else { "Prometheus" }
+    let payload = std.json.encode(BridgeEndpointPayload {
+        active: false,
+        severity: "info",
+        category: "alert",
+        title: "$label reachable ($safe_url)",
+        summary: "$label API at $safe_url responded normally",
+        source: source.clone(),
+        state: "ok",
+        endpoint: safe_url,
+        detail: "",
+    })
+    FactInput {
+        entity_key: "alert/$source:health",
+        kind: "alert",
+        payload_json: payload,
+        host: host.clone(),
+    }
+}
+
+priv fn summarize_watchdog_obs(obs: WatchdogObservation, ok: bool, configured: bool) -> str {
+    if !configured {
+        return "not_configured"
+    }
+    if !ok {
+        return "unreachable"
+    }
+    if obs.firing {
+        "firing"
+    } else if obs.silenced {
+        "silenced"
+    } else if obs.inhibited {
+        "inhibited"
+    } else if obs.pending {
+        "pending"
+    } else {
+        "missing"
+    }
+}
+
+/// Pure, deterministic bridge collector transforming Alertmanager and Prometheus poll results
+/// into `fleet-hub` facts (`kind: "alert"`), cleanly separating active vs silenced alerts,
+/// collapsing Watchdog heartbeats without noise, and surfacing missing watchdogs or unreachable endpoints.
+pub fn collect_prometheus_bridge_batch(
+    cfg: PrometheusCollectConfig,
+    am_poll: PollResult,
+    prom_targets_poll: PollResult,
+    prom_alerts_poll: PollResult,
+) -> PrometheusBridgeBatch {
+    let facts = Vec.new<FactInput>()
+    let any_probe_failed = false
+    let active_alert_count: u64 = 0
+    let silenced_alert_count: u64 = 0
+    let down_target_count: u64 = 0
+
+    let am_configured = !cfg.alertmanager_url.trim().is_empty()
+    let prom_configured = !cfg.prometheus_url.trim().is_empty()
+    let am_ok = false
+    let prom_targets_ok = false
+    let prom_alerts_ok = false
+    let am_watchdog = WatchdogObservation {}
+    let prom_watchdog = WatchdogObservation {}
+
+    if am_configured {
+        match am_poll {
+            PollResult.Ok(body) => {
+                let parsed_am = try parse_alertmanager_alerts_internal(
+                    body,
+                    cfg.host,
+                    cfg.watchdog_names.view_of(),
+                )
+                match parsed_am {
+                    .Ok(parsed) => {
+                        am_ok = true
+                        am_watchdog = parsed.watchdog
+                        active_alert_count += parsed.active_count
+                        silenced_alert_count += parsed.silenced_count
+                        facts.push(build_endpoint_ok_fact("alertmanager", cfg.alertmanager_url, cfg.host))
+                        for i in 0..parsed.facts.len() {
+                            facts.push(FactInput {
+                                entity_key: parsed.facts[i].entity_key.clone(),
+                                kind: parsed.facts[i].kind.clone(),
+                                payload_json: parsed.facts[i].payload_json.clone(),
+                                host: parsed.facts[i].host.clone(),
+                            })
+                        }
+                    },
+                    .Err(e) => {
+                        any_probe_failed = true
+                        facts.push(build_endpoint_unreachable_fact(EndpointNotice {
+                            source: "alertmanager",
+                            endpoint_url: cfg.alertmanager_url.clone(),
+                            host: cfg.host.clone(),
+                            detail: e.message,
+                        }))
+                    },
+                }
+            },
+            PollResult.Unreachable(err) => {
+                any_probe_failed = true
+                facts.push(build_endpoint_unreachable_fact(EndpointNotice {
+                    source: "alertmanager",
+                    endpoint_url: cfg.alertmanager_url.clone(),
+                    host: cfg.host.clone(),
+                    detail: err.clone(),
+                }))
+            },
+            PollResult.NotConfigured => {
+                any_probe_failed = true
+                facts.push(build_endpoint_unreachable_fact(EndpointNotice {
+                    source: "alertmanager",
+                    endpoint_url: cfg.alertmanager_url.clone(),
+                    host: cfg.host.clone(),
+                    detail: "Alertmanager poll was not executed",
+                }))
+            },
+        }
+    }
+
+    if prom_configured {
+        let prom_err = ""
+        match prom_targets_poll {
+            PollResult.Ok(body) => {
+                let parsed_t = try parse_prometheus_targets_internal(
+                    body,
+                    cfg.host,
+                    cfg.ignore_jobs.view_of(),
+                )
+                match parsed_t {
+                    .Ok(res) => {
+                        prom_targets_ok = true
+                        down_target_count += res.down_count
+                        for i in 0..res.facts.len() {
+                            facts.push(FactInput {
+                                entity_key: res.facts[i].entity_key.clone(),
+                                kind: res.facts[i].kind.clone(),
+                                payload_json: res.facts[i].payload_json.clone(),
+                                host: res.facts[i].host.clone(),
+                            })
+                        }
+                    },
+                    .Err(e) => {
+                        prom_err = e.message
+                    },
+                }
+            },
+            PollResult.Unreachable(err) => {
+                prom_err = err.clone()
+            },
+            PollResult.NotConfigured => (),
+        }
+
+        match prom_alerts_poll {
+            PollResult.Ok(body) => {
+                let parsed_a = try parse_prometheus_alerts_internal(
+                    body,
+                    cfg.host,
+                    cfg.watchdog_names.view_of(),
+                    !am_configured,
+                )
+                match parsed_a {
+                    .Ok(res) => {
+                        prom_alerts_ok = true
+                        prom_watchdog = res.watchdog
+                        active_alert_count += res.active_count
+                        for i in 0..res.facts.len() {
+                            facts.push(FactInput {
+                                entity_key: res.facts[i].entity_key.clone(),
+                                kind: res.facts[i].kind.clone(),
+                                payload_json: res.facts[i].payload_json.clone(),
+                                host: res.facts[i].host.clone(),
+                            })
+                        }
+                    },
+                    .Err(e) => {
+                        if prom_err.is_empty() {
+                            prom_err = e.message
+                        } else {
+                            prom_err = "$prom_err; ${e.message}"
+                        }
+                    },
+                }
+            },
+            PollResult.Unreachable(err) => {
+                if prom_err.is_empty() {
+                    prom_err = err.clone()
+                } else {
+                    prom_err = "$prom_err; $err"
+                }
+            },
+            PollResult.NotConfigured => (),
+        }
+
+        if !prom_err.is_empty() {
+            any_probe_failed = true
+            facts.push(build_endpoint_unreachable_fact(EndpointNotice {
+                source: "prometheus",
+                endpoint_url: cfg.prometheus_url.clone(),
+                host: cfg.host.clone(),
+                detail: prom_err,
+            }))
+        } else if prom_targets_ok || prom_alerts_ok {
+            facts.push(build_endpoint_ok_fact("prometheus", cfg.prometheus_url, cfg.host))
+        } else {
+            any_probe_failed = true
+            facts.push(build_endpoint_unreachable_fact(EndpointNotice {
+                source: "prometheus",
+                endpoint_url: cfg.prometheus_url.clone(),
+                host: cfg.host.clone(),
+                detail: "Prometheus poll was not executed",
+            }))
+        }
+    }
+
+    // Synthesize a single deduplicated Watchdog heartbeat fact whenever at least one
+    // alerting endpoint (Alertmanager or Prometheus /api/v1/alerts) was reachable.
+    let watchdog_ok = true
+    let can_evaluate_watchdog = am_ok || prom_alerts_ok
+    if can_evaluate_watchdog {
+        let primary_name = if !am_watchdog.matched_name.is_empty() {
+            am_watchdog.matched_name.clone()
+        } else if !prom_watchdog.matched_name.is_empty() {
+            prom_watchdog.matched_name.clone()
+        } else if !cfg.watchdog_names.is_empty() {
+            cfg.watchdog_names[0].clone()
+        } else {
+            "Watchdog"
+        }
+
+        let am_state = summarize_watchdog_obs(am_watchdog, am_ok, am_configured)
+        let prom_state = summarize_watchdog_obs(prom_watchdog, prom_alerts_ok, prom_configured)
+        let source_label = if am_ok && prom_alerts_ok {
+            "prometheus+alertmanager"
+        } else if am_ok {
+            "alertmanager"
+        } else {
+            "prometheus"
+        }
+
+        let wd_active = false
+        let wd_sev = "info"
+        let wd_state = "ok"
+        let wd_title = "Alerting Watchdog healthy ($primary_name)"
+        let wd_summary = "Watchdog alert '$primary_name' is firing normally ($source_label)"
+
+        if am_ok {
+            // When Alertmanager is reachable, it is authoritative for end-to-end delivery.
+            if am_watchdog.firing {
+                watchdog_ok = true
+            } else if am_watchdog.silenced {
+                watchdog_ok = !cfg.require_watchdog
+                wd_active = cfg.require_watchdog
+                wd_sev = if cfg.require_watchdog { "warn" } else { "info" }
+                wd_state = "silenced"
+                wd_title = "Alerting Watchdog silenced ($primary_name)"
+                let sil_joined = std.text.join(am_watchdog.silenced_by, ", ")
+                wd_summary = if sil_joined.is_empty() {
+                    "Watchdog alert '$primary_name' is silenced in Alertmanager"
+                } else {
+                    "Watchdog alert '$primary_name' is silenced in Alertmanager (silencedBy: $sil_joined)"
+                }
+            } else if am_watchdog.inhibited {
+                watchdog_ok = !cfg.require_watchdog
+                wd_active = cfg.require_watchdog
+                wd_sev = if cfg.require_watchdog { "warn" } else { "info" }
+                wd_state = "inhibited"
+                wd_title = "Alerting Watchdog inhibited ($primary_name)"
+                wd_summary = "Watchdog alert '$primary_name' is inhibited in Alertmanager"
+            } else {
+                watchdog_ok = !cfg.require_watchdog
+                wd_active = cfg.require_watchdog
+                wd_sev = if cfg.require_watchdog { "critical" } else { "info" }
+                wd_state = "missing"
+                wd_title = "Alerting Watchdog beat missing ($primary_name)"
+                wd_summary = if prom_alerts_ok && prom_watchdog.firing {
+                    "Watchdog '$primary_name' is firing in Prometheus but missing from Alertmanager (check Prometheus -> Alertmanager delivery)"
+                } else if prom_alerts_ok {
+                    "Expected Watchdog alert '$primary_name' is not firing in Prometheus or Alertmanager"
+                } else {
+                    "Expected Watchdog alert '$primary_name' was not firing in Alertmanager"
+                }
+            }
+        } else if prom_alerts_ok {
+            // Alertmanager is either not configured or unreachable; evaluate from Prometheus /api/v1/alerts.
+            if prom_watchdog.firing {
+                watchdog_ok = true
+                wd_summary = if am_configured {
+                    "Watchdog alert '$primary_name' is firing in Prometheus (Alertmanager unreachable)"
+                } else {
+                    "Watchdog alert '$primary_name' is firing normally in Prometheus"
+                }
+            } else {
+                watchdog_ok = !cfg.require_watchdog
+                wd_active = cfg.require_watchdog
+                wd_sev = if cfg.require_watchdog { "critical" } else { "info" }
+                wd_state = "missing"
+                wd_title = "Alerting Watchdog beat missing ($primary_name)"
+                wd_summary = if prom_watchdog.pending {
+                    "Watchdog alert '$primary_name' is pending (not yet firing) in Prometheus"
+                } else {
+                    "Expected Watchdog alert '$primary_name' was not firing in Prometheus"
+                }
+            }
+        }
+
+        let wd_payload = std.json.encode(WatchdogStatusPayload {
+            active: wd_active,
+            severity: wd_sev,
+            category: "alert",
+            title: wd_title,
+            summary: wd_summary,
+            source: source_label,
+            state: wd_state,
+            watchdog_name: primary_name,
+            alertmanager_state: am_state,
+            prometheus_state: prom_state,
+            silenced_by: move am_watchdog.silenced_by,
+        })
+        facts.push(FactInput {
+            entity_key: "alert/watchdog",
+            kind: "alert",
+            payload_json: wd_payload,
+            host: cfg.host.clone(),
+        })
+    }
+
+    PrometheusBridgeBatch {
+        facts,
+        any_probe_failed,
+        active_alert_count,
+        silenced_alert_count,
+        down_target_count,
+        watchdog_ok,
+    }
+}
+
+priv fn format_curl_get_config(token: str) -> str fails { CollectorError } {
+    let clean = token.trim()
+    if clean.contains("\n") || clean.contains("\r") {
+        fail CollectorError { message: "bearer token must not contain CR or LF characters" }
+    }
+    let cfg_text = "header = \"Accept: application/json\"\n"
+    if !clean.is_empty() {
+        let escaped = clean.replace("\\", "\\\\").replace("\"", "\\\"")
+        cfg_text.push("header = \"Authorization: Bearer $escaped\"\n")
+    }
+    cfg_text
+}
+
+priv enum HttpGetAttempt {
+    Success(str),
+    Transient(str),
+    Permanent(str),
+}
+
+priv fn http_get_once(url: str, stdin_cfg: str, timeout_secs: i64) -> HttpGetAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "$timeout_secs")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return HttpGetAttempt.Permanent("failed to execute curl for ${sanitize_url_for_display(url)}"),
+    }
+    let cfg_bytes = std.bytes.of_str(stdin_cfg)
+    let write_res = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+    if write_res is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return HttpGetAttempt.Transient("failed writing curl stdin config for ${sanitize_url_for_display(url)}")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return HttpGetAttempt.Transient("curl I/O error polling ${sanitize_url_for_display(url)}"),
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => {
+            let (http_code, body) = parse_curl_http_response(out.stdout)
+            if http_code >= 200 && http_code < 300 {
+                return HttpGetAttempt.Success(body)
+            }
+            let detail = if !body.trim().is_empty() { truncate_ascii_safe(body.trim(), 200) } else { out.stderr.trim() }
+            let msg = "HTTP $http_code: $detail"
+            if is_retryable_http_status(http_code) {
+                HttpGetAttempt.Transient(msg)
+            } else {
+                HttpGetAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Code { code } => {
+            let err_s = out.stderr.trim()
+            let msg = "curl exit $code: $err_s"
+            if is_retryable_curl_exit(code) {
+                HttpGetAttempt.Transient(msg)
+            } else {
+                HttpGetAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Signal { .. } => HttpGetAttempt.Transient("curl terminated by signal"),
+        _ => HttpGetAttempt.Transient("curl terminated abnormally"),
+    }
+}
+
+/// Poll an HTTP JSON URL via `curl -K -` over stdin with bounded retries on transient failures.
+pub fn http_get_json(
+    url: str,
+    token: str,
+    timeout_secs: i64,
+    max_attempts: u64,
+) -> PollResult needs { std.sys.Clock, std.sys.Process } {
+    let stdin_cfg = format_curl_get_config(token) catch {
+        e => return PollResult.Unreachable(e.message),
+    }
+    let attempts = if max_attempts == 0 { 1 } else { max_attempts }
+    let eff_timeout = if timeout_secs < 1 { 1 } else { timeout_secs }
+    let last_err = "request failed"
+    for attempt in 0..attempts {
+        match http_get_once(url, stdin_cfg, eff_timeout) {
+            HttpGetAttempt.Success(body) => return PollResult.Ok(body),
+            HttpGetAttempt.Permanent(msg) => return PollResult.Unreachable(msg),
+            HttpGetAttempt.Transient(msg) => {
+                last_err = msg
+                if attempt + 1 < attempts {
+                    let delay_ms = retry_backoff_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ms * 1_000_000 })
+                }
+            },
+        }
+    }
+    PollResult.Unreachable("$last_err (after $attempts attempts)")
+}
+
+/// Live entry point for `fleet-hub collect prometheus`.
+pub fn run_collect_prometheus(
+    cfg: PrometheusCollectConfig,
+    ingest_token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let am_token = if cfg.alertmanager_token_env.is_empty() {
+        ""
+    } else {
+        std.sys.Env.var(cfg.alertmanager_token_env) ?? ""
+    }
+    let prom_token = if cfg.prometheus_token_env.is_empty() {
+        ""
+    } else {
+        std.sys.Env.var(cfg.prometheus_token_env) ?? ""
+    }
+
+    let am_poll = if !cfg.alertmanager_url.is_empty() {
+        http_get_json(build_alertmanager_alerts_url(cfg.alertmanager_url), am_token, cfg.timeout_secs, 3)
+    } else {
+        PollResult.NotConfigured
+    }
+    let prom_targets_poll = if !cfg.prometheus_url.is_empty() {
+        http_get_json(build_prometheus_targets_url(cfg.prometheus_url), prom_token, cfg.timeout_secs, 3)
+    } else {
+        PollResult.NotConfigured
+    }
+    let prom_alerts_poll = if !cfg.prometheus_url.is_empty() {
+        http_get_json(build_prometheus_alerts_url(cfg.prometheus_url), prom_token, cfg.timeout_secs, 3)
+    } else {
+        PollResult.NotConfigured
+    }
+
+    let batch = collect_prometheus_bridge_batch(cfg, am_poll, prom_targets_poll, prom_alerts_poll)
+    let source_id = if cfg.source_id.is_empty() {
+        "prometheus-bridge@${cfg.host}"
+    } else {
+        cfg.source_id.clone()
+    }
+    let envelope = build_ingest_json(
+        source_id,
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !batch.any_probe_failed,
+        batch.facts.view_of(),
+    )
+
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(cfg.hub_url, ingest_token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect prometheus error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

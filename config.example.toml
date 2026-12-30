@@ -149,3 +149,62 @@ hub_auth_errors_warn = 3
 hub_auth_errors_critical = 20
 firewall_drop_warn = 10
 firewall_drop_critical = 100
+
+[flapping]
+# Enable flapping dampening to hold rapidly oscillating anomalies open instead of churning open/resolve.
+enabled = false
+# Rolling window (seconds) in which present/absent state transitions are counted.
+window_secs = 900
+# Number of state transitions within `window_secs` required to enter flapping dampening.
+flap_threshold = 3
+# Continuous quiet duration (seconds) required before a flapping anomaly auto-resolves.
+cooldown_secs = 600
+# Optional resolve grace period (seconds) applied even before flapping threshold is reached (0 = immediate).
+hold_resolve_secs = 0
+
+# Optional scheduled maintenance / silence windows.
+# Matching anomalies are suppressed while raw facts and transitions continue to be recorded.
+# Supports either one-time RFC3339 (`start`/`end`) or recurring weekly/daily (`days`/`start_time`/`end_time`,
+# with optional `tz_offset_mins` in minutes from UTC and overnight wrap support).
+# Wildcards (`*`) are supported in `hosts`, `entity_keys`, and `dedup_keys`.
+#
+# [[maintenance_windows]]
+# name = "weekly-backup"
+# reason = "Scheduled Sunday backup I/O spike"
+# enabled = true
+# days = ["sun"]
+# start_time = "02:00"
+# end_time = "04:00"
+# tz_offset_mins = 0
+# hosts = ["node-*"]
+# categories = ["resource"]
+#
+# [[maintenance_windows]]
+# name = "planned-upgrade"
+# reason = "OS kernel reboot window"
+# start = "2026-12-31T01:00:00Z"
+# end = "2026-12-31T02:00:00Z"
+# hosts = ["node-a"]
+
+[notifications]
+# Minimum interval (seconds) between digest deliveries per channel (0 = send on every tick with new items).
+digest_interval_secs = 300
+# Maximum newly opened anomalies included per digest message.
+max_items = 50
+# Minimum severity included in digests: "critical" (default), "warn", or "info".
+min_severity = "critical"
+
+[notifications.webhook]
+enabled = false
+# url = "https://hooks.example.com/fleet-hub-digest"
+# Optional environment variable name holding a Bearer token sent via Authorization header.
+# bearer_token_env = "FLEET_HUB_WEBHOOK_TOKEN"
+timeout_secs = 10
+
+[notifications.email]
+enabled = false
+# from = "fleet-hub@example.com"
+# to = ["ops@example.com"]
+subject_prefix = "[fleet-hub]"
+# sendmail_path = "/usr/sbin/sendmail"
+# sendmail_args = ["-t", "-i"]

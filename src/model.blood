@@ -25,6 +25,66 @@ pub struct MountThresholdOverride {
     pub inode_critical_pct: i64 = -1,
 }
 
+/// Flapping dampening configuration (`[flapping]`) preventing repeated open/resolve churn.
+@derive(std.Json, Copy)
+pub struct FlappingConfig {
+    pub enabled: bool = false,
+    pub window_secs: i64 = 900,
+    pub flap_threshold: i64 = 3,
+    pub cooldown_secs: i64 = 600,
+    pub hold_resolve_secs: i64 = 0,
+}
+
+/// Scheduled maintenance or silence window (`[[maintenance_windows]]`).
+/// Suppresses matching anomalies while raw facts and transitions continue to be recorded.
+@derive(std.Json)
+pub struct MaintenanceWindowConfig {
+    pub name: str,
+    pub reason: str = "",
+    pub enabled: bool = true,
+    pub start_ts: i64 = 0,
+    pub end_ts: i64 = 0,
+    pub days: Vec<str> = [],
+    pub start_minute: i64 = -1,
+    pub end_minute: i64 = -1,
+    pub tz_offset_mins: i64 = 0,
+    pub hosts: Vec<str> = [],
+    pub categories: Vec<str> = [],
+    pub severities: Vec<str> = [],
+    pub entity_keys: Vec<str> = [],
+    pub dedup_keys: Vec<str> = [],
+}
+
+/// Optional webhook digest channel (`[notifications.webhook]`).
+@derive(std.Json)
+pub struct WebhookDigestConfig {
+    pub enabled: bool = false,
+    pub url: str = "",
+    pub bearer_token_env: str = "",
+    pub timeout_secs: i64 = 10,
+}
+
+/// Optional email digest channel (`[notifications.email]`) delivered via sendmail-compatible stdin.
+@derive(std.Json)
+pub struct EmailDigestConfig {
+    pub enabled: bool = false,
+    pub to: Vec<str> = [],
+    pub from: str = "fleet-hub@localhost",
+    pub subject_prefix: str = "[fleet-hub]",
+    pub sendmail_path: str = "/usr/sbin/sendmail",
+    pub sendmail_args: Vec<str> = [],
+}
+
+/// Digest notification settings (`[notifications]`) for newly opened critical anomalies.
+@derive(std.Json)
+pub struct NotificationsConfig {
+    pub digest_interval_secs: i64 = 300,
+    pub max_items: i64 = 50,
+    pub min_severity: str = "critical",
+    pub webhook: WebhookDigestConfig = WebhookDigestConfig {},
+    pub email: EmailDigestConfig = EmailDigestConfig {},
+}
+
 /// Threshold, skew, mount, and retention configuration for deterministic anomaly evaluation.
 @derive(std.Json)
 pub struct ThresholdsConfig {
@@ -82,6 +142,8 @@ pub struct ThresholdsConfig {
     pub security_hub_auth_errors_critical: i64 = 20,
     pub security_firewall_drop_warn: i64 = 10,
     pub security_firewall_drop_critical: i64 = 100,
+    pub flapping: FlappingConfig = FlappingConfig {},
+    pub maintenance_windows: Vec<MaintenanceWindowConfig> = [],
 }
 
 pub fn default_thresholds() -> ThresholdsConfig {
@@ -183,10 +245,29 @@ pub struct StoreStats {
     pub info_anomalies: u64 = 0,
 }
 
+/// Summary counters returned by `reconcile_anomalies_with_config`.
+@derive(Copy)
+pub struct ReconcileResult {
+    pub active_findings: u64 = 0,
+    pub suppressed_findings: u64 = 0,
+    pub flapping_held: u64 = 0,
+}
+
+/// Summary counters returned by `dispatch_critical_digests`.
+@derive(std.Json)
+pub struct DigestDispatchResult {
+    pub webhook_sent: u64 = 0,
+    pub email_sent: u64 = 0,
+    pub webhook_error: str = "",
+    pub email_error: str = "",
+}
+
 /// Summary counters returned by `run_maintenance_tick`.
 @derive(Copy)
 pub struct MaintenanceTickResult {
     pub stale_findings: u64 = 0,
+    pub suppressed_findings: u64 = 0,
+    pub flapping_held: u64 = 0,
     pub snoozes_expired: i64 = 0,
     pub transitions_pruned: i64 = 0,
     pub resolved_anomalies_pruned: i64 = 0,
@@ -239,6 +320,9 @@ pub struct AnomalyRecord {
     pub resolved_at: i64,
     pub acked_at: i64,
     pub snoozed_until: i64,
+    pub flapping: bool = false,
+    pub flap_count: i64 = 0,
+    pub suppressed_by: str = "",
 }
 
 /// Severity rank for escalation checks (`info` < `warn` < `critical`).

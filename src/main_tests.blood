@@ -1,8 +1,8 @@
 namespace fleet_hub
 
 test "version and banner format cleanly" {
-    assert version() == "0.1.0"
-    assert format_banner() == "fleet-hub 0.1.0\n"
+    assert version() == "0.2.0"
+    assert format_banner() == "fleet-hub 0.2.0\n"
 }
 
 test "load_config_file parses config.example.toml cleanly" {
@@ -524,4 +524,54 @@ test "parse_config_toml validates [security] thresholds and build_security_colle
         assert (try build_security_collect_config(["--protected-port", "99999"])).is_err()
         assert (try build_security_collect_config(["--unknown-flag"])).is_err()
     }
+}
+
+test "build_agent_board_collect_config parses flags and rejects invalid inputs" {
+    let opts = build_agent_board_collect_config([
+        "--host", "node-a",
+        "--hub", "http://127.0.0.1:9490",
+        "--interval", "120",
+        "--board-url", "http://127.0.0.1:8787",
+        "--board-token-env", "CUSTOM_BOARD_TOKEN",
+        "--runs-limit", "150",
+        "--run-window-secs", "43200",
+        "--stuck-run-secs", "1800",
+        "--stale-lease-secs", "3600",
+        "--device-stale-secs", "300",
+        "--schedule-json", "/tmp/sched.json",
+        "--no-local-schedules",
+        "--watch-log", "runner-a=/var/log/watch.log",
+        "--log-window-secs", "600",
+        "--log-warn-threshold", "20",
+        "--log-error-threshold", "5",
+        "--deploy-train-json", "/tmp/train.json",
+        "--deploy-train-max-age-secs", "43200",
+        "--no-check-blockers",
+        "--dry-run",
+    ])?
+    assert opts.host == "node-a"
+    assert opts.hub_url == "http://127.0.0.1:9490"
+    assert opts.interval_secs == 120
+    assert opts.board_url == "http://127.0.0.1:8787"
+    assert opts.board_token_env == "CUSTOM_BOARD_TOKEN"
+    assert opts.runs_limit == 150
+    assert opts.run_window_secs == 43_200
+    assert opts.stuck_run_secs == 1800
+    assert opts.stale_lease_secs == 3600
+    assert opts.device_stale_secs == 300
+    assert opts.schedule_json_paths.len() == 1
+    assert opts.include_local_schedules == false
+    assert opts.watch_logs.len() == 1
+    assert opts.log_window_secs == 600
+    assert opts.log_warn_threshold == 20
+    assert opts.log_error_threshold == 5
+    assert opts.deploy_train_json == "/tmp/train.json"
+    assert opts.deploy_train_max_age_secs == 43_200
+    assert opts.check_blockers == false
+    assert opts.dry_run == true
+
+    assert (try build_agent_board_collect_config(["--interval", "5"])).is_err()
+    assert (try build_agent_board_collect_config(["--runs-limit", "0"])).is_err()
+    assert (try build_agent_board_collect_config(["--unknown-flag"])).is_err()
+    assert (try build_agent_board_collect_config(["--board-url"])).is_err()
 }
