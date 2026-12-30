@@ -22,6 +22,80 @@ test "render_ui_html includes triage filter chips, URL state sync, clustering, a
     assert html.contains("All clear")
 }
 
+priv fn slice_between(haystack: str, start_marker: str, end_marker: str) -> str fails { NotFound } {
+    let s = haystack.find(start_marker)?
+    let e = haystack.find_from(end_marker, s + start_marker.len())?
+    haystack[s..e]
+}
+
+test "api() attaches Bearer token on same-origin GET and mutation requests" {
+    let html = render_ui_html()
+    let api_fn = slice_between(html, "async function api(path, opts)", "function formatApiError(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert api_fn.contains("isSameOriginUrl(path)")
+    assert api_fn.contains("\"Authorization\": \"Bearer \" + tok")
+    assert !api_fn.contains("reqOpts.method !== \"GET\"")
+    assert !api_fn.contains("reqOpts.method &&")
+}
+
+test "token-btn prompt covers read and mutation access and triggers refresh()" {
+    let html = render_ui_html()
+    let token_handler = slice_between(
+        html,
+        "document.getElementById(\"token-btn\").addEventListener(\"click\"",
+        "setToken(getToken());",
+    ) catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert token_handler.contains("read and mutation access")
+    assert token_handler.contains("setToken(next.trim());")
+    assert token_handler.contains("refresh();")
+}
+
+test "refresh() surfaces actionable 401/403 hint without calling window.prompt" {
+    let html = render_ui_html()
+    let err_helper = slice_between(html, "function formatApiError(", "function clearAuthLockedView(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert err_helper.contains("e.status === 401")
+    assert err_helper.contains("Authentication required (401)")
+    assert err_helper.contains("Authentication failed (401)")
+    assert err_helper.contains("Click Token")
+    assert err_helper.contains("e.status === 403")
+
+    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert clear_fn.contains("state.healthActiveAnomalies = 0;")
+    assert clear_fn.contains("state.healthCriticalAnomalies = 0;")
+    assert clear_fn.contains("document.getElementById(\"truncation-banner\")")
+    assert clear_fn.contains("truncEl.style.display = \"none\";")
+    assert clear_fn.contains("truncEl.textContent = \"\";")
+
+    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert refresh_fn.contains("formatApiError(\"Failed to refresh fleet-hub\", e)")
+    assert refresh_fn.contains("clearAuthLockedView(e.status)")
+    assert !refresh_fn.contains("window.prompt")
+}
+
 test "render_ui_html fetches open and resolved separately and guards All clear with healthz active counts" {
     let html = render_ui_html()
     assert html.contains("api(\"/v1/anomalies?state=open&limit=1000\")")

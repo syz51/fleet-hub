@@ -722,10 +722,20 @@ function setToken(val) {
   if (btn) btn.classList.toggle("active", Boolean(getToken()));
 }
 
+function isSameOriginUrl(path) {
+  if (typeof path !== "string" || !path) return false;
+  try {
+    const resolved = new URL(path, window.location.href);
+    return resolved.origin !== "null" && resolved.origin === window.location.origin;
+  } catch (_) {
+    return path.startsWith("/") && !path.startsWith("//") && !path.startsWith("/\\");
+  }
+}
+
 async function api(path, opts) {
   const reqOpts = Object.assign({}, opts || {});
   const tok = getToken();
-  if (tok && reqOpts.method && reqOpts.method !== "GET") {
+  if (tok && isSameOriginUrl(path)) {
     reqOpts.headers = Object.assign({}, reqOpts.headers || {}, { "Authorization": "Bearer " + tok });
   }
   const res = await fetch(path, reqOpts);
@@ -736,6 +746,49 @@ async function api(path, opts) {
     throw err;
   }
   return res.json();
+}
+
+function formatApiError(prefix, e) {
+  if (e && e.status === 401) {
+    return getToken()
+      ? "Authentication failed (401): stored bearer token was rejected. Click Token to enter a valid read or admin token."
+      : "Authentication required (401): click Token to enter a read or admin bearer token.";
+  }
+  if (e && e.status === 403) {
+    return "Access denied (403): a read or admin bearer token is required. Click Token to update it.";
+  }
+  return prefix + ": " + (e ? e.message : "unknown error");
+}
+
+function clearAuthLockedView(status) {
+  state.allAnomalies = [];
+  state.entitySources = new Map();
+  state.sourcesCount = 0;
+  state.entitiesCount = 0;
+  state.healthActiveAnomalies = 0;
+  state.healthCriticalAnomalies = 0;
+  state.loaded = false;
+  document.getElementById("status-dot").className = "dot warn";
+  document.getElementById("status-label").textContent = status === 403 ? "access denied" : "auth required";
+  document.getElementById("sources-pill").textContent = "0 sources";
+  document.getElementById("entities-pill").textContent = "0 entities";
+  const truncEl = document.getElementById("truncation-banner");
+  truncEl.style.display = "none";
+  truncEl.textContent = "";
+  document.getElementById("state-chips").innerHTML = "";
+  document.getElementById("view-controls").innerHTML = "";
+  const facetBar = document.getElementById("facet-bar");
+  facetBar.style.display = "none";
+  facetBar.innerHTML = "";
+  const metaEl = document.getElementById("triage-meta");
+  metaEl.style.display = "none";
+  metaEl.innerHTML = "";
+  document.getElementById("anomaly-list").innerHTML = "";
+  document.getElementById("sources-list").innerHTML = "";
+  document.getElementById("entities-list").innerHTML = "";
+  const detail = document.getElementById("entity-detail");
+  detail.style.display = "none";
+  detail.innerHTML = "";
 }
 
 function showErr(msg) {
@@ -1220,7 +1273,6 @@ function renderAll() {
 async function refresh() {
   const seq = ++state.refreshSeq;
   try {
-    showErr("");
     const [health, openAnomalies, suppressedAnomalies, resolvedAnomalies] = await Promise.all([
       api("/v1/healthz"),
       api("/v1/anomalies?state=open&limit=1000"),
@@ -1228,6 +1280,7 @@ async function refresh() {
       api("/v1/anomalies?state=resolved&limit=200"),
     ]);
     if (seq !== state.refreshSeq) return;
+    showErr("");
 
     const seenIds = new Set();
     const combinedAnomalies = [];
@@ -1268,25 +1321,36 @@ async function refresh() {
     if (state.inspector) await loadInspector();
   } catch (e) {
     if (seq !== state.refreshSeq) return;
-    showErr("Failed to refresh fleet-hub: " + e.message);
+    if (e && (e.status === 401 || e.status === 403)) {
+      clearAuthLockedView(e.status);
+    }
+    showErr(formatApiError("Failed to refresh fleet-hub", e));
   }
 }
 
 async function loadInspector() {
-  const q = document.getElementById("entity-search").value.trim();
-  const [sources, entities] = await Promise.all([
-    api("/v1/sources"),
-    api("/v1/entities" + (q ? "?q=" + encodeURIComponent(q) : "")),
-  ]);
-  const sEl = document.getElementById("sources-list");
-  sEl.innerHTML = sources.length === 0
-    ? `<div style="color:var(--muted);font-size:13px;">No sources registered yet.</div>`
-    : sources.map(s => `<div class="row-item"><span>${esc(s.source_id)} (${esc(s.host)})</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${renderTime(s.last_seen_at, "ago")}</span></div>`).join("");
+  try {
+    const q = document.getElementById("entity-search").value.trim();
+    const [sources, entities] = await Promise.all([
+      api("/v1/sources"),
+      api("/v1/entities" + (q ? "?q=" + encodeURIComponent(q) : "")),
+    ]);
+    showErr("");
+    const sEl = document.getElementById("sources-list");
+    sEl.innerHTML = sources.length === 0
+      ? `<div style="color:var(--muted);font-size:13px;">No sources registered yet.</div>`
+      : sources.map(s => `<div class="row-item"><span>${esc(s.source_id)} (${esc(s.host)})</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${renderTime(s.last_seen_at, "ago")}</span></div>`).join("");
 
-  const eEl = document.getElementById("entities-list");
-  eEl.innerHTML = entities.length === 0
-    ? `<div style="color:var(--muted);font-size:13px;">No entities match.</div>`
-    : entities.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}"><span>${esc(e.host)} / ${esc(e.entity_key)}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
+    const eEl = document.getElementById("entities-list");
+    eEl.innerHTML = entities.length === 0
+      ? `<div style="color:var(--muted);font-size:13px;">No entities match.</div>`
+      : entities.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}"><span>${esc(e.host)} / ${esc(e.entity_key)}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
+  } catch (e) {
+    if (e && (e.status === 401 || e.status === 403)) {
+      clearAuthLockedView(e.status);
+    }
+    showErr(formatApiError("Failed to load inspector", e));
+  }
 }
 
 async function inspectEntity(host, key) {
@@ -1309,7 +1373,7 @@ async function inspectEntity(host, key) {
       <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
       ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
   } catch (e) {
-    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)}</h2><div style="color:#fca5a5;">${esc(e.message)}</div>`;
+    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)}</h2><div style="color:#fca5a5;">${esc(formatApiError("Failed to load entity", e))}</div>`;
   }
 }
 
@@ -1438,8 +1502,11 @@ document.getElementById("entity-search").addEventListener("input", () => { loadI
 document.getElementById("refresh-btn").addEventListener("click", () => refresh());
 document.getElementById("token-btn").addEventListener("click", () => {
   const cur = getToken();
-  const next = window.prompt("Bearer token for Ack/Snooze/Resolve (leave blank to clear; sessionStorage only):", cur);
-  if (next !== null) setToken(next.trim());
+  const next = window.prompt("Bearer token for read and mutation access (leave blank to clear; sessionStorage only):", cur);
+  if (next !== null) {
+    setToken(next.trim());
+    refresh();
+  }
 });
 setToken(getToken());
 document.getElementById("toggle-inspector").addEventListener("click", async () => {
