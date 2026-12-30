@@ -28,6 +28,8 @@ blood build -o ./fleet-hub
 ./fleet-hub serve --port 9490 --db ./fleet-hub.db
 # Collect a host snapshot (dry-run prints the ingest JSON to stdout):
 ./fleet-hub collect host --host node-a --tool blood --tool restic --mount /var/lib/data --dry-run
+# Retire a decommissioned collector source (via API or local SQLite DB):
+./fleet-hub source retire --host node-a --source-id host@node-a --hub http://127.0.0.1:9490
 ```
 
 Then open `http://127.0.0.1:9490/`.
@@ -51,6 +53,7 @@ Then open `http://127.0.0.1:9490/`.
 | `GET /v1/entities` | List tracked entities across hosts (SQL-filtered by `host`, `kind`, `source_id`, `q`, `limit`, `offset`) |
 | `GET /v1/entity?host=H&key=K` | Inspect full granular payload + change-diff transition history for one entity (optional `source_id`, `limit`; also `/v1/entities/{host}/{key}` for slash-free keys) |
 | `GET /v1/sources` | Inspect collector freshness and missed heartbeats |
+| `DELETE /v1/sources?host=H&source_id=S` | Atomically retire a source, prune its entities, and resolve its open anomalies (optional bearer auth) |
 | `GET /v1/healthz` | Liveness and store health check |
 | `GET /metrics` | Prometheus exposition metrics for self-monitoring |
 | `GET /` | Minimal anomaly-only web UI |

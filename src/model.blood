@@ -52,6 +52,11 @@ pub struct ThresholdsConfig {
     pub pr_stalled_hours: i64 = 24,
     pub transition_retention_days: i64 = 30,
     pub resolved_anomaly_retention_days: i64 = 90,
+    pub retention_prune_batch_size: i64 = 5000,
+    pub wal_autocheckpoint_pages: i64 = 1000,
+    pub compaction_interval_secs: i64 = 3600,
+    pub vacuum_freelist_pages: i64 = 256,
+    pub vacuum_max_pages: i64 = 65536,
     pub skew_enabled: bool = true,
     pub skew_severity: str = "warn",
     pub skew_compare: str = "exact",
@@ -175,6 +180,35 @@ pub struct MaintenanceTickResult {
     pub snoozes_expired: i64 = 0,
     pub transitions_pruned: i64 = 0,
     pub resolved_anomalies_pruned: i64 = 0,
+    pub compaction_ran: bool = false,
+    pub wal_checkpointed_pages: i64 = 0,
+    pub vacuumed: bool = false,
+}
+
+/// Summary of a bounded SQLite WAL checkpoint and freelist compaction pass.
+@derive(Copy, std.Json)
+pub struct CompactionResult {
+    pub ran: bool = false,
+    pub wal_busy: i64 = 0,
+    pub wal_log_pages: i64 = 0,
+    pub wal_checkpointed_pages: i64 = 0,
+    pub freelist_before: i64 = 0,
+    pub freelist_after: i64 = 0,
+    pub page_count_before: i64 = 0,
+    pub page_count_after: i64 = 0,
+    pub vacuumed: bool = false,
+}
+
+/// Result of atomically retiring a source, pruning its entities, and resolving its anomalies.
+@derive(std.Json)
+pub struct RetireSourceResult {
+    pub found: bool = false,
+    pub host: str = "",
+    pub source_id: str = "",
+    pub source_removed: bool = false,
+    pub entities_pruned: i64 = 0,
+    pub anomalies_resolved: i64 = 0,
+    pub active_anomalies: u64 = 0,
 }
 
 /// Persistent anomaly lifecycle record.

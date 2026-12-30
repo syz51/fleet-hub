@@ -509,3 +509,320 @@ test "run_maintenance_tick atomically evaluates staleness, wakes expired snoozes
         assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "outage" })?.len() == 1
     }
 }
+
+test "retire_source atomically removes source, prunes its entities, and resolves its anomalies while preserving peers" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t0: i64 = 10_000
+        let now: i64 = 12_000
+        let cfg = default_thresholds()
+
+        // Seed retired source (stale + unhealthy service + disk pressure + skewed tool version)
+        // alongside a peer source on the SAME host and a source on another host.
+        upsert_source(mut store, "host@node-a", "node-a", 60, t0, "ok", "{}")?
+        upsert_source(mut store, "repo@node-a", "node-a", 300, now - 30, "ok", "{}")?
+        upsert_source(mut store, "host@node-b", "node-b", 300, now - 30, "ok", "{}")?
+
+        let _ = upsert_entity(mut store, "node-a", "host@node-a", FactInput {
+            entity_key: "service/api",
+            kind: "service",
+            payload_json: "{\"name\":\"api\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false}",
+        }, t0)?
+        let _ = upsert_entity(mut store, "node-a", "host@node-a", FactInput {
+            entity_key: "host/resources",
+            kind: "host_resources",
+            payload_json: "{\"disk_used_pct\":95,\"mem_used_pct\":40}",
+        }, t0)?
+        let _ = upsert_entity(mut store, "node-a", "host@node-a", FactInput {
+            entity_key: "tool/blood",
+            kind: "tool_version",
+            payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.26\"}",
+        }, t0)?
+
+        // Peer source on same host has its own outage that must survive host@node-a retirement.
+        let _ = upsert_entity(mut store, "node-a", "repo@node-a", FactInput {
+            entity_key: "repo/example/app",
+            kind: "repo_state",
+            payload_json: "{\"repo\":\"example/app\",\"failing_ci\":2}",
+        }, now - 30)?
+
+        // Peer host has newer blood version, creating version_skew:blood while node-a exists.
+        let _ = upsert_entity(mut store, "node-b", "host@node-b", FactInput {
+            entity_key: "tool/blood",
+            kind: "tool_version",
+            payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.27\"}",
+        }, now - 30)?
+
+        let srcs = list_sources(mut store)?
+        let ents = list_all_entities(mut store)?
+        let findings = evaluate_anomalies(srcs.view_of(), ents.view_of(), now, cfg)
+        reconcile_anomalies(mut store, findings.view_of(), now)?
+
+        // Ack disk anomaly to ensure acked anomalies owned by retired source are also resolved.
+        let all_open = list_anomalies(mut store, AnomalyFilter { state: "open" })?
+        assert all_open.len() == 5
+        for i in 0..all_open.len() {
+            if all_open[i].dedup_key == "resource_pressure:node-a:disk" {
+                assert ack_anomaly(mut store, all_open[i].id, now)? == true
+            }
+        }
+
+        // Wrong host for existing source_id must fail safely without mutating anything.
+        let wrong_host = retire_source(mut store, "node-b", "host@node-a", now + 10, cfg)?
+        assert wrong_host.found == false
+        assert list_sources(mut store)?.len() == 3
+
+        // Retiring (node-a, host@node-a) atomically removes source, prunes its 3 entities,
+        // and resolves source_stale, service_unhealthy, disk (acked), and version_skew.
+        let retired = retire_source(mut store, "node-a", "host@node-a", now + 20, cfg)?
+        assert retired.found == true
+        assert retired.source_removed == true
+        assert retired.entities_pruned == 3
+        assert retired.anomalies_resolved == 4
+        assert retired.active_anomalies == 1
+
+        // Peer sources and entities stay intact.
+        let srcs_after = list_sources(mut store)?
+        assert srcs_after.len() == 2
+        assert list_entities(mut store, EntityFilter { host: "node-a", source_id: "host@node-a" })?.len() == 0
+        assert list_entities(mut store, EntityFilter { host: "node-a", source_id: "repo@node-a" })?.len() == 1
+        assert list_entities(mut store, EntityFilter { host: "node-b", source_id: "host@node-b" })?.len() == 1
+
+        // Only repo@node-a's CI failure remains active; retired anomalies are resolved with resolved_at = now + 20.
+        let active_after = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_after.len() == 1
+        assert active_after[0].dedup_key == "ci_failing:example/app"
+        let resolved_after = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert resolved_after.len() == 4
+        for i in 0..resolved_after.len() {
+            assert resolved_after[i].resolved_at == now + 20
+        }
+
+        // Retiring an already-retired source returns found=false cleanly.
+        let again = retire_source(mut store, "node-a", "host@node-a", now + 30, cfg)?
+        assert again.found == false
+
+        // Retiring a multi-host source (e.g. fleet profiler on hub emitting findings for node-b)
+        // prunes entities across all hosts owned by that source_id and rejects host mismatch.
+        upsert_source(mut store, "profiler@hub", "hub", 300, now, "ok", "{}")?
+        let _ = upsert_entity(mut store, "node-b", "profiler@hub", FactInput {
+            entity_key: "profiler/quota/node-b",
+            kind: "profiler_finding",
+            payload_json: "{\"level\":\"red\",\"code\":\"quota\",\"subject\":\"node-b\",\"message\":\"quota high\"}",
+        }, now)?
+        let srcs_m = list_sources(mut store)?
+        let ents_m = list_all_entities(mut store)?
+        reconcile_anomalies(mut store, evaluate_anomalies(srcs_m.view_of(), ents_m.view_of(), now + 40, cfg).view_of(), now + 40)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "agent" })?.len() == 1
+
+        // Passing node-b instead of source owner hub is rejected cleanly.
+        assert retire_source(mut store, "node-b", "profiler@hub", now + 50, cfg)?.found == false
+        assert list_entities(mut store, EntityFilter { source_id: "profiler@hub" })?.len() == 1
+
+        let prof_ret = retire_source(mut store, "hub", "profiler@hub", now + 60, cfg)?
+        assert prof_ret.found == true
+        assert prof_ret.source_removed == true
+        assert prof_ret.entities_pruned == 1
+        assert prof_ret.anomalies_resolved == 1
+        assert list_entities(mut store, EntityFilter { source_id: "profiler@hub" })?.len() == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "agent" })?.len() == 0
+    }
+}
+
+test "bounded retention pruning respects batch limits, preserves active/recent rows, and disables when 0" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let now: i64 = 20_000_000
+        let old_ts: i64 = now - (45 * 86400)
+        let recent_ts: i64 = now - (2 * 86400)
+
+        upsert_source(mut store, "src-a", "node-a", 300, now - 10, "ok", "{}")?
+
+        // Insert 12 expired transitions and 3 recent transitions.
+        for i in 0i64..12i64 {
+            let _ = upsert_entity(mut store, "node-a", "src-a", FactInput {
+                entity_key: "service/api",
+                kind: "service",
+                payload_json: "{\"seq\":$i}",
+            }, old_ts + i)?
+        }
+        for i in 12i64..15i64 {
+            let _ = upsert_entity(mut store, "node-a", "src-a", FactInput {
+                entity_key: "service/api",
+                kind: "service",
+                payload_json: "{\"seq\":$i}",
+            }, recent_ts + i)?
+        }
+
+        // Insert 8 expired resolved anomalies, 2 recent resolved, 1 active, 1 acked, 1 snoozed.
+        let findings = Vec.new<AnomalyFinding>()
+        for i in 0i64..13i64 {
+            findings.push(AnomalyFinding {
+                dedup_key: "ret:test:$i",
+                severity: "warn",
+                category: "drift",
+                host: "node-a",
+                entity_key: "item/$i",
+                title: "Item $i",
+                summary: "Summary $i",
+                evidence_json: "{}",
+            })
+        }
+        reconcile_anomalies(mut store, findings.view_of(), old_ts)?
+        let rows = list_anomalies(mut store, AnomalyFilter { state: "all" })?
+        assert rows.len() == 13
+        for i in 0..rows.len() {
+            let k = rows[i].dedup_key
+            if k == "ret:test:0" || k == "ret:test:1" || k == "ret:test:2" || k == "ret:test:3" ||
+               k == "ret:test:4" || k == "ret:test:5" || k == "ret:test:6" || k == "ret:test:7" {
+                assert resolve_anomaly(mut store, rows[i].id, old_ts)? == true
+            } else if k == "ret:test:8" || k == "ret:test:9" {
+                assert resolve_anomaly(mut store, rows[i].id, recent_ts)? == true
+            } else if k == "ret:test:10" {
+                assert ack_anomaly(mut store, rows[i].id, old_ts)? == true
+            } else if k == "ret:test:11" {
+                assert snooze_anomaly(mut store, rows[i].id, now + 3600)? == true
+            }
+        }
+
+        // Retention disabled (0 days) prunes nothing.
+        let disabled_cfg = ThresholdsConfig {
+            transition_retention_days: 0,
+            resolved_anomaly_retention_days: 0,
+            compaction_interval_secs: 0,
+        }
+        let t_off = run_maintenance_tick(mut store, now, disabled_cfg)?
+        assert t_off.transitions_pruned == 0
+        assert t_off.resolved_anomalies_pruned == 0
+        assert t_off.compaction_ran == false
+
+        // Bounded batch size of 5 drains expired rows across ticks without touching active/recent rows.
+        let bounded_cfg = ThresholdsConfig {
+            transition_retention_days: 30,
+            resolved_anomaly_retention_days: 30,
+            retention_prune_batch_size: 5,
+            compaction_interval_secs: 0,
+        }
+        let t1 = run_maintenance_tick(mut store, now, bounded_cfg)?
+        assert t1.transitions_pruned == 5
+        assert t1.resolved_anomalies_pruned == 5
+
+        let t2 = run_maintenance_tick(mut store, now + 15, bounded_cfg)?
+        assert t2.transitions_pruned == 5
+        assert t2.resolved_anomalies_pruned == 3
+
+        let t3 = run_maintenance_tick(mut store, now + 30, bounded_cfg)?
+        assert t3.transitions_pruned == 2
+        assert t3.resolved_anomalies_pruned == 0
+
+        // Recent transitions and all non-expired/non-resolved anomalies remain intact.
+        assert list_transitions(mut store, "node-a", "service/api", 50)?.len() == 3
+        assert list_anomalies(mut store, AnomalyFilter { state: "resolved" })?.len() == 2
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 1
+        assert list_anomalies(mut store, AnomalyFilter { state: "acked" })?.len() == 1
+        assert list_anomalies(mut store, AnomalyFilter { state: "snoozed" })?.len() == 1
+    }
+}
+
+test "periodic WAL checkpoint and bounded vacuum compaction reclaim freelist pages and respect cadence and page caps" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-compact-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("compact.db")?
+        let store = init_store(db_path)?
+        defer { close_store(move store) }
+        assert store_journal_mode(mut store)? == "wal"
+
+        let now: i64 = 30_000_000
+        let old_ts: i64 = now - (60 * 86400)
+        let recent_ts: i64 = now - 600
+        upsert_source(mut store, "src-a", "node-a", 300, now - 10, "ok", "{}")?
+
+        // Build a ~2 KiB payload pad so 120 expired transitions allocate plenty of SQLite pages.
+        let pad = "0123456789abcdef"
+        for _ in 0..7 {
+            let chunk = pad.clone()
+            pad.push(chunk)
+        }
+        begin_tx(mut store)?
+        for i in 0i64..120i64 {
+            let _ = upsert_entity(mut store, "node-a", "src-a", FactInput {
+                entity_key: "service/bulk",
+                kind: "service",
+                payload_json: "{\"seq\":$i,\"pad\":\"$pad\"}",
+            }, old_ts + i)?
+        }
+        let _ = upsert_entity(mut store, "node-a", "src-a", FactInput {
+            entity_key: "service/bulk",
+            kind: "service",
+            payload_json: "{\"seq\":999,\"keep\":true}",
+        }, recent_ts)?
+        commit_tx(mut store)?
+
+        let (pages_loaded, _) = store_page_stats(mut store)?
+        assert pages_loaded > 30
+
+        // Prune expired transitions without compaction first to create real freelist pages.
+        let prune_only = ThresholdsConfig {
+            transition_retention_days: 30,
+            resolved_anomaly_retention_days: 90,
+            retention_prune_batch_size: 5000,
+            compaction_interval_secs: 0,
+        }
+        let p_tick = run_maintenance_tick(mut store, now, prune_only)?
+        assert p_tick.transitions_pruned == 120
+        assert p_tick.compaction_ran == false
+
+        let (pages_pre, free_pre) = store_page_stats(mut store)?
+        assert free_pre >= 20
+
+        // Cap below current page_count skips VACUUM while still checkpointing WAL cleanly.
+        let capped = ThresholdsConfig {
+            vacuum_freelist_pages: 10,
+            vacuum_max_pages: 5,
+        }
+        let c_cap = compact_store(mut store, capped)?
+        assert c_cap.ran == true
+        assert c_cap.vacuumed == false
+        assert c_cap.freelist_after >= 20
+
+        // Maintenance tick with compaction enabled checkpoints WAL, runs VACUUM, and shrinks pages.
+        let compact_cfg = ThresholdsConfig {
+            transition_retention_days: 30,
+            resolved_anomaly_retention_days: 90,
+            compaction_interval_secs: 3600,
+            vacuum_freelist_pages: 10,
+            vacuum_max_pages: 65536,
+        }
+        let t_compact = run_maintenance_tick(mut store, now + 10, compact_cfg)?
+        assert t_compact.compaction_ran == true
+        assert t_compact.vacuumed == true
+
+        let (pages_post, free_post) = store_page_stats(mut store)?
+        assert free_post == 0
+        assert pages_post < pages_pre
+
+        // Recent transition survived compaction intact.
+        let kept = list_transitions(mut store, "node-a", "service/bulk", 10)?
+        assert kept.len() == 1
+        assert kept[0].changed_at == recent_ts
+
+        // Subsequent tick within compaction_interval_secs skips compaction.
+        let t_skip = run_maintenance_tick(mut store, now + 120, compact_cfg)?
+        assert t_skip.compaction_ran == false
+        assert t_skip.vacuumed == false
+
+        // Tick once interval elapses runs compaction again without unnecessary VACUUM (freelist == 0).
+        let t_next = run_maintenance_tick(mut store, now + 3700, compact_cfg)?
+        assert t_next.compaction_ran == true
+        assert t_next.vacuumed == false
+    }
+}
