@@ -627,6 +627,8 @@ test "collect workstation reports macOS /System/Volumes/Data, real RAM/OOM/load,
             assert ok_failed == false
             assert ok_next_state.has_oom == true
             assert ok_next_state.oom_total == 3
+            assert ok_next_state.has_jetsam_reports == true
+            assert ok_next_state.jetsam_reports.len() == 3
             let saw_res = false
             let saw_restic = false
             for i in 0..ok_facts.len() {
@@ -658,6 +660,39 @@ test "collect workstation reports macOS /System/Volumes/Data, real RAM/OOM/load,
             }
             assert saw_res == true
             assert saw_restic == true
+
+            // 2b. Rotating/deleting an older JetsamEvent report yields oom_kills_delta == 0,
+            // while simultaneous rotation + adding a new report yields exact positive delta 1.
+            save_host_state("/tmp/ws-state/mac.json", ok_next_state)
+            std.sys.Fs.remove("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-28.ips")?
+            let (rot_facts, rot_next_state, rot_failed) = collect_workstation_facts(ok_cfg, 1798632060)
+            assert rot_failed == false
+            assert rot_next_state.has_jetsam_reports == true
+            assert rot_next_state.jetsam_reports.len() == 2
+            let saw_rot_res = false
+            for i in 0..rot_facts.len() {
+                if rot_facts[i].entity_key == "host/resources" {
+                    saw_rot_res = true
+                    assert rot_facts[i].payload_json.contains("\"oom_kills_delta\":0")
+                }
+            }
+            assert saw_rot_res == true
+
+            save_host_state("/tmp/ws-state/mac.json", rot_next_state)
+            std.sys.Fs.remove("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-29.ips")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-31.ips", "{}")?
+            let (add_facts, add_next_state, add_failed) = collect_workstation_facts(ok_cfg, 1798632120)
+            assert add_failed == false
+            assert add_next_state.has_jetsam_reports == true
+            assert add_next_state.jetsam_reports.len() == 2
+            let saw_add_res = false
+            for i in 0..add_facts.len() {
+                if add_facts[i].entity_key == "host/resources" {
+                    saw_add_res = true
+                    assert add_facts[i].payload_json.contains("\"oom_kills_delta\":1")
+                }
+            }
+            assert saw_add_res == true
 
             // 2. Dry-run envelope with broken + missing tools emits probe/tool alerts and disables replace_source.
             let bad_cfg = WorkstationCollectConfig {

@@ -1643,6 +1643,8 @@ pub fn collect_workstation_facts(
     let host_res = probe_host_resources_fact(HostResourcesProbeOptions {
         host: cfg.host.clone(),
         prev_oom,
+        prev_has_jetsam_reports: prev_state.has_jetsam_reports,
+        prev_jetsam_reports: prev_state.jetsam_reports,
         runaway_cpu_pct: cfg.runaway_cpu_pct,
         runaway_min_secs: cfg.runaway_min_secs,
     }, mut facts)
@@ -1734,8 +1736,10 @@ pub fn collect_workstation_facts(
     }
 
     let next_state = HostCollectorState {
-        has_oom: true,
+        has_oom: host_res.has_oom,
         oom_total: host_res.oom_total,
+        has_jetsam_reports: host_res.has_jetsam_reports,
+        jetsam_reports: host_res.jetsam_reports,
         cgroup_counters: Vec.new<CgroupCounterState>(),
     }
     (facts, next_state, any_probe_failed)
