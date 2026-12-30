@@ -1,5 +1,12 @@
 namespace fleet_hub
 
+priv fn ui_test_resp_body(move resp: http.Response) -> str fails { std.Malformed } {
+    let tx = std.bytes.Bytes.new()
+    let date = std.bytes.of_str("Wed, 30 Dec 2026 00:00:00 GMT")
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    tx.to_str()?
+}
+
 test "render_ui_html includes triage filter chips, URL state sync, clustering, and hover timestamps" {
     let html = render_ui_html()
     assert html.starts_with("<!doctype html>")
@@ -13,4 +20,128 @@ test "render_ui_html includes triage filter chips, URL state sync, clustering, a
     assert html.contains("Critical ·")
     assert html.contains("class=\"rel-time\"")
     assert html.contains("All clear")
+}
+
+test "render_ui_html fetches open and resolved separately and guards All clear with healthz active counts" {
+    let html = render_ui_html()
+    assert html.contains("api(\"/v1/anomalies?state=open&limit=1000\")")
+    assert html.contains("api(\"/v1/anomalies?state=resolved&limit=200\")")
+    assert !html.contains("/v1/anomalies?state=all")
+    assert html.contains("id=\"truncation-banner\"")
+    assert html.contains("health.active_anomalies")
+    assert html.contains("health.critical_anomalies")
+    assert html.contains("const effectiveActiveCount = Math.max(loadedActiveCount, state.healthActiveAnomalies);")
+    assert html.contains("const isActiveTruncated = state.healthActiveAnomalies > loadedActiveCount;")
+    assert html.contains("if (effectiveActiveCount > 0)")
+    assert html.contains("reported by /v1/healthz")
+}
+
+test "Web UI API endpoints keep active anomalies visible alongside >200 historical resolved critical anomalies" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let hist_t: i64 = 10_000
+        let new_t: i64 = 60_000
+
+        // Seed 220 older resolved critical anomalies.
+        let hist_findings = Vec.new<AnomalyFinding>()
+        for i in 0i64..220i64 {
+            hist_findings.push(AnomalyFinding {
+                dedup_key: "ui:hist:crit:$i",
+                severity: "critical",
+                category: "outage",
+                host: "node-a",
+                entity_key: "service/old-$i",
+                title: "Historical outage $i",
+                summary: "Resolved outage $i",
+                evidence_json: "{}",
+            })
+        }
+        begin_tx(mut store)?
+        reconcile_anomalies(mut store, hist_findings.view_of(), hist_t)?
+        let seeded = list_anomalies(mut store, AnomalyFilter { state: "active", limit: 300 })?
+        assert seeded.len() == 220
+        for i in 0..seeded.len() {
+            assert resolve_anomaly(mut store, seeded[i].id, hist_t + 50 + i.to_i64())? == true
+        }
+        commit_tx(mut store)?
+
+        // Open 2 active anomalies (one critical, one warn) plus 1 acked anomaly.
+        let live_findings = [
+            AnomalyFinding {
+                dedup_key: "ui:live:crit",
+                severity: "critical",
+                category: "outage",
+                host: "node-b",
+                entity_key: "service/live-api",
+                title: "Live API outage",
+                summary: "API container restarting",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "ui:live:warn",
+                severity: "warn",
+                category: "resource",
+                host: "node-b",
+                entity_key: "host/disk",
+                title: "Live disk warn",
+                summary: "Disk at 88%",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "ui:live:acked",
+                severity: "warn",
+                category: "drift",
+                host: "node-b",
+                entity_key: "tool/blood",
+                title: "Acked tool drift",
+                summary: "Version skew acked",
+                evidence_json: "{}",
+            },
+        ]
+        reconcile_anomalies(mut store, live_findings, new_t)?
+        let live_rows = list_anomalies(mut store, AnomalyFilter { state: "active", limit: 10 })?
+        for i in 0..live_rows.len() {
+            if live_rows[i].dedup_key == "ui:live:acked" {
+                assert ack_anomaly(mut store, live_rows[i].id, new_t + 1)? == true
+            }
+        }
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        // 1. /v1/healthz reports accurate active and critical counts.
+        let hz = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/healthz", "", .None, "", new_t + 10))?
+        assert hz.starts_with("HTTP/1.1 200 ")
+        assert hz.contains("\"active_anomalies\":2")
+        assert hz.contains("\"critical_anomalies\":1")
+
+        // 2. /v1/anomalies?state=open&limit=1000 returns all open rows and no resolved rows.
+        let open_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=open&limit=1000", .None, "", new_t + 10))?
+        assert open_wire.starts_with("HTTP/1.1 200 ")
+        assert open_wire.contains("ui:live:crit")
+        assert open_wire.contains("ui:live:warn")
+        assert open_wire.contains("ui:live:acked")
+        assert !open_wire.contains("ui:hist:crit:")
+
+        // 3. /v1/anomalies?state=resolved&limit=200 returns newest resolved rows first (219 present, oldest 0 omitted).
+        let res_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=resolved&limit=200", .None, "", new_t + 10))?
+        assert res_wire.starts_with("HTTP/1.1 200 ")
+        assert res_wire.contains("ui:hist:crit:219")
+        assert !res_wire.contains("ui:hist:crit:0\"")
+        assert !res_wire.contains("ui:live:")
+
+        // 4. Default-limit /v1/anomalies?state=all also surfaces active/open rows ahead of >200 resolved criticals.
+        let all_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=all", .None, "", new_t + 10))?
+        assert all_wire.starts_with("HTTP/1.1 200 ")
+        assert all_wire.contains("ui:live:crit")
+        assert all_wire.contains("ui:live:warn")
+        assert all_wire.contains("ui:live:acked")
+        assert all_wire.contains("ui:hist:crit:219")
+    }
 }

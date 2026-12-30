@@ -826,3 +826,148 @@ test "periodic WAL checkpoint and bounded vacuum compaction reclaim freelist pag
         assert t_next.vacuumed == false
     }
 }
+
+test "list_anomalies prioritizes open states ahead of >200 older resolved criticals and orders resolved newest-first" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let hist_t: i64 = 10_000
+        let new_t: i64 = 50_000
+
+        // Seed 220 older critical anomalies and resolve them with distinct resolved_at timestamps.
+        let hist_findings = Vec.new<AnomalyFinding>()
+        for i in 0i64..220i64 {
+            hist_findings.push(AnomalyFinding {
+                dedup_key: "hist:crit:$i",
+                severity: "critical",
+                category: "outage",
+                host: "node-a",
+                entity_key: "service/hist-$i",
+                title: "Historical critical $i",
+                summary: "Resolved history $i",
+                evidence_json: "{}",
+            })
+        }
+        begin_tx(mut store)?
+        reconcile_anomalies(mut store, hist_findings.view_of(), hist_t)?
+        let seeded = list_anomalies(mut store, AnomalyFilter { state: "active", limit: 300 })?
+        assert seeded.len() == 220
+        for i in 0..seeded.len() {
+            assert resolve_anomaly(mut store, seeded[i].id, hist_t + 100 + i.to_i64())? == true
+        }
+        commit_tx(mut store)?
+
+        // Open 5 new anomalies at a much later timestamp: active (info + warn), acked (warn), snoozed (warn), suppressed (critical).
+        let live_findings = [
+            AnomalyFinding {
+                dedup_key: "live:active:info",
+                severity: "info",
+                category: "drift",
+                host: "node-b",
+                entity_key: "tool/a",
+                title: "New active info",
+                summary: "Active info anomaly",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "live:active:warn",
+                severity: "warn",
+                category: "resource",
+                host: "node-b",
+                entity_key: "host/resources",
+                title: "New active warn",
+                summary: "Active warn anomaly",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "live:acked:warn",
+                severity: "warn",
+                category: "resource",
+                host: "node-b",
+                entity_key: "host/mem",
+                title: "New acked warn",
+                summary: "Acked warn anomaly",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "live:snoozed:warn",
+                severity: "warn",
+                category: "resource",
+                host: "node-b",
+                entity_key: "host/swap",
+                title: "New snoozed warn",
+                summary: "Snoozed warn anomaly",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "live:suppressed:crit",
+                severity: "critical",
+                category: "outage",
+                host: "node-c",
+                entity_key: "service/maint",
+                title: "Maint suppressed critical",
+                summary: "Suppressed during maintenance",
+                evidence_json: "{}",
+            },
+        ]
+        reconcile_anomalies(mut store, live_findings, new_t)?
+        let live_rows = list_anomalies(mut store, AnomalyFilter { state: "active", limit: 10 })?
+        assert live_rows.len() == 5
+        for i in 0..live_rows.len() {
+            if live_rows[i].dedup_key == "live:acked:warn" {
+                assert ack_anomaly(mut store, live_rows[i].id, new_t + 1)? == true
+            } else if live_rows[i].dedup_key == "live:snoozed:warn" {
+                assert snooze_anomaly(mut store, live_rows[i].id, new_t + 3600)? == true
+            }
+        }
+        // Move node-c critical row to suppressed via an active maintenance window.
+        let maint_cfg = ThresholdsConfig {
+            maintenance_windows: [
+                MaintenanceWindowConfig {
+                    name: "node-c-maint",
+                    hosts: ["node-c"],
+                    start_ts: new_t - 60,
+                    end_ts: new_t + 3600,
+                },
+            ],
+        }
+        let _ = reconcile_anomalies_with_config(mut store, live_findings, new_t + 5, maint_cfg)?
+
+        // Default-limit (200) state="all" must return all open rows first, then suppressed, then newest resolved rows.
+        let all_default = list_anomalies(mut store, AnomalyFilter { state: "all" })?
+        assert all_default.len() == DEFAULT_QUERY_LIMIT.to_u64()
+        assert all_default[0].dedup_key == "live:active:warn"
+        assert all_default[0].state == "active"
+        assert all_default[1].dedup_key == "live:active:info"
+        assert all_default[1].state == "active"
+        assert all_default[2].dedup_key == "live:acked:warn"
+        assert all_default[2].state == "acked"
+        assert all_default[3].dedup_key == "live:snoozed:warn"
+        assert all_default[3].state == "snoozed"
+        assert all_default[4].dedup_key == "live:suppressed:crit"
+        assert all_default[4].state == "suppressed"
+
+        // Resolved rows after suppressed are ordered newest-first by resolved_at DESC.
+        assert all_default[5].state == "resolved"
+        assert all_default[5].resolved_at == hist_t + 100 + 219
+        assert all_default[6].state == "resolved"
+        assert all_default[6].resolved_at == hist_t + 100 + 218
+        assert all_default[199].state == "resolved"
+        assert all_default[199].resolved_at == hist_t + 100 + 25
+
+        // state="open" returns active before acked/snoozed and excludes suppressed/resolved.
+        let open_rows = list_anomalies(mut store, AnomalyFilter { state: "open", limit: 1000 })?
+        assert open_rows.len() == 4
+        assert open_rows[0].state == "active"
+        assert open_rows[1].state == "active"
+        assert open_rows[2].state == "acked"
+        assert open_rows[3].state == "snoozed"
+
+        // state="resolved" returns newest resolved history first.
+        let resolved_rows = list_anomalies(mut store, AnomalyFilter { state: "resolved", limit: 200 })?
+        assert resolved_rows.len() == 200
+        assert resolved_rows[0].resolved_at == hist_t + 100 + 219
+        assert resolved_rows[199].resolved_at == hist_t + 100 + 20
+    }
+}

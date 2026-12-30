@@ -1861,7 +1861,15 @@ pub fn list_anomalies(
     let safe_offset = clamp_query_offset(filter.offset)
     let lim_p = p
     let off_p = p + 1
-    sql.push(" ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, first_seen_at ASC, id ASC LIMIT ?$lim_p OFFSET ?$off_p")
+    if filter.state.is_empty() || filter.state == "all" {
+        sql.push(" ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'acked' THEN 1 WHEN 'snoozed' THEN 2 WHEN 'suppressed' THEN 3 WHEN 'resolved' THEN 4 ELSE 5 END ASC, CASE WHEN state = 'resolved' THEN resolved_at ELSE 0 END DESC, CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, CASE WHEN state = 'resolved' THEN 0 ELSE first_seen_at END ASC, CASE WHEN state = 'resolved' THEN id ELSE 0 END DESC, id ASC LIMIT ?$lim_p OFFSET ?$off_p")
+    } else if filter.state == "open" {
+        sql.push(" ORDER BY CASE state WHEN 'active' THEN 0 WHEN 'acked' THEN 1 WHEN 'snoozed' THEN 2 ELSE 3 END ASC, CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, first_seen_at ASC, id ASC LIMIT ?$lim_p OFFSET ?$off_p")
+    } else if filter.state == "resolved" {
+        sql.push(" ORDER BY resolved_at DESC, CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, id DESC LIMIT ?$lim_p OFFSET ?$off_p")
+    } else {
+        sql.push(" ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, first_seen_at ASC, id ASC LIMIT ?$lim_p OFFSET ?$off_p")
+    }
     params.push(bsqlite.OwnedVal.Int(safe_limit))
     params.push(bsqlite.OwnedVal.Int(safe_offset))
 
