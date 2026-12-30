@@ -1,0 +1,1683 @@
+namespace fleet_hub
+
+pub const QUERY_DEFAULT_LIMIT: i64 = 50
+pub const QUERY_MAX_LIMIT: i64 = 200
+pub const QUERY_DEFAULT_TRANSITIONS_LIMIT: i64 = 10
+pub const QUERY_MAX_TRANSITIONS_LIMIT: i64 = 50
+pub const QUERY_DEFAULT_MAX_BYTES: u64 = 32_768
+pub const QUERY_MIN_MAX_BYTES: u64 = 512
+pub const QUERY_HARD_MAX_BYTES: u64 = 262_144
+
+/// Error returned by read-only CLI or MCP queries.
+pub struct QueryError {
+    pub message: str,
+}
+
+/// Target backend for read-only CLI and MCP queries (local read-only SQLite or remote HTTP hub).
+pub struct QueryTarget {
+    pub db_path: str = "",
+    pub hub_url: str = "",
+    pub token_env: str = "",
+    pub stale_grace_secs: i64 = 30,
+}
+
+/// Compact anomaly view tailored for coding agents and daily review jobs.
+@derive(std.Json)
+pub struct CompactAnomaly {
+    pub id: i64,
+    pub severity: str,
+    pub category: str,
+    pub host: str,
+    pub entity_key: str,
+    pub state: str,
+    pub title: str,
+    pub summary: str,
+    @std.Json(omit_empty)
+    pub evidence: str = "",
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub age_secs: i64,
+}
+
+/// Bounded JSON envelope for `query anomalies` / `fleet_anomalies`.
+@derive(std.Json)
+pub struct AnomaliesQueryResult {
+    pub query: str = "anomalies",
+    pub state: str = "active",
+    pub count: u64 = 0,
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub truncated: bool = false,
+    pub omitted: u64 = 0,
+    pub critical: u64 = 0,
+    pub warn: u64 = 0,
+    pub info: u64 = 0,
+    pub items: Vec<CompactAnomaly> = [],
+}
+
+/// Compact tracked entity view.
+@derive(std.Json)
+pub struct CompactEntity {
+    pub host: str,
+    pub entity_key: str,
+    pub source_id: str,
+    pub kind: str,
+    pub payload_hash: str,
+    pub payload: str,
+    pub payload_truncated: bool = false,
+    pub updated_at: i64,
+    pub last_seen_at: i64,
+}
+
+/// Compact change-diff transition record.
+@derive(std.Json)
+pub struct CompactDiff {
+    pub id: i64,
+    pub host: str,
+    pub source_id: str,
+    pub entity_key: str,
+    pub kind: str,
+    pub changed_at: i64,
+    pub prev_hash: str,
+    pub next_hash: str,
+    @std.Json(omit_empty)
+    pub prev_payload: str = "",
+    @std.Json(omit_empty)
+    pub next_payload: str = "",
+    pub payload_truncated: bool = false,
+}
+
+/// Bounded JSON envelope for `query entity` / `fleet_entity`.
+@derive(std.Json)
+pub struct EntityQueryResult {
+    pub query: str = "entity",
+    pub mode: str = "list",
+    pub found: bool = false,
+    pub count: u64 = 0,
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub truncated: bool = false,
+    pub omitted: u64 = 0,
+    pub items: Vec<CompactEntity> = [],
+    pub transitions: Vec<CompactDiff> = [],
+}
+
+/// Bounded JSON envelope for `query diff` / `fleet_diff`.
+@derive(std.Json)
+pub struct DiffQueryResult {
+    pub query: str = "diff",
+    pub count: u64 = 0,
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub since_ts: i64 = 0,
+    pub truncated: bool = false,
+    pub omitted: u64 = 0,
+    pub items: Vec<CompactDiff> = [],
+}
+
+/// Compact collector source freshness view.
+@derive(std.Json)
+pub struct CompactSource {
+    pub source_id: str,
+    pub host: str,
+    pub expected_interval_secs: i64,
+    pub last_seen_at: i64,
+    pub age_secs: i64,
+    pub stale: bool,
+    pub last_status: str,
+}
+
+/// Bounded JSON envelope for `query sources` / `fleet_sources`.
+@derive(std.Json)
+pub struct SourcesQueryResult {
+    pub query: str = "sources",
+    pub total: u64 = 0,
+    pub stale_count: u64 = 0,
+    pub count: u64 = 0,
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub truncated: bool = false,
+    pub omitted: u64 = 0,
+    pub items: Vec<CompactSource> = [],
+}
+
+/// Options for `anomalies` queries.
+pub struct AnomaliesQueryOptions {
+    pub state: str = "active",
+    pub severity: str = "",
+    pub category: str = "",
+    pub host: str = "",
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub max_bytes: u64 = QUERY_DEFAULT_MAX_BYTES,
+}
+
+/// Options for `entity` queries (`host` + `key` = detail with transitions; otherwise list/search).
+pub struct EntityQueryOptions {
+    pub host: str = "",
+    pub key: str = "",
+    pub kind: str = "",
+    pub source_id: str = "",
+    pub query: str = "",
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub transitions_limit: i64 = QUERY_DEFAULT_TRANSITIONS_LIMIT,
+    pub max_bytes: u64 = QUERY_DEFAULT_MAX_BYTES,
+}
+
+/// Options for `diff` queries.
+pub struct DiffQueryOptions {
+    pub host: str = "",
+    pub key: str = "",
+    pub source_id: str = "",
+    pub kind: str = "",
+    pub since_secs: i64 = 0,
+    pub since_ts: i64 = 0,
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub max_bytes: u64 = QUERY_DEFAULT_MAX_BYTES,
+}
+
+/// Options for `sources` queries.
+pub struct SourcesQueryOptions {
+    pub host: str = "",
+    pub source_id: str = "",
+    pub stale_only: bool = false,
+    pub limit: i64 = QUERY_DEFAULT_LIMIT,
+    pub offset: i64 = 0,
+    pub max_bytes: u64 = QUERY_DEFAULT_MAX_BYTES,
+}
+
+@derive(std.Json)
+priv struct RemoteEntityDetail {
+    entity: EntityRecord,
+    transitions: Vec<TransitionRecord>,
+}
+
+/// Clamp `max_bytes` into `[QUERY_MIN_MAX_BYTES, QUERY_HARD_MAX_BYTES]`.
+pub fn clamp_query_max_bytes(raw: u64) -> u64 {
+    if raw == 0 {
+        QUERY_DEFAULT_MAX_BYTES
+    } else if raw < QUERY_MIN_MAX_BYTES {
+        QUERY_MIN_MAX_BYTES
+    } else if raw > QUERY_HARD_MAX_BYTES {
+        QUERY_HARD_MAX_BYTES
+    } else {
+        raw
+    }
+}
+
+/// Clamp an agent query limit into `[1, max_val]`, defaulting non-positive values to `default_val`.
+pub fn clamp_agent_limit(raw: i64, default_val: i64, max_val: i64) -> i64 {
+    if raw <= 0 {
+        default_val
+    } else if raw > max_val {
+        max_val
+    } else {
+        raw
+    }
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a valid char boundary, appending `"..."` if cut.
+pub fn truncate_utf8_bytes(s: str, max_bytes: u64) -> (str, bool) {
+    if s.len() <= max_bytes {
+        return (s.clone(), false)
+    }
+    if max_bytes <= 3 {
+        let cut = s.floor_char_boundary(max_bytes)
+        return (s[0..cut].clone(), true)
+    }
+    let cut = s.floor_char_boundary(max_bytes - 3)
+    let out = s[0..cut].clone()
+    out.push("...")
+    (out, true)
+}
+
+priv fn field_budget_for(max_bytes: u64, min_cap: u64, max_cap: u64) -> u64 {
+    let quarter = max_bytes / 4
+    if quarter < min_cap {
+        min_cap
+    } else if quarter > max_cap {
+        max_cap
+    } else {
+        quarter
+    }
+}
+
+priv fn normalize_anomaly_state(raw: str) -> str {
+    let trimmed = std.text.ascii_lower_str(raw.trim())
+    if trimmed.is_empty() { "active" } else { trimmed }
+}
+
+priv fn resolve_since_ts(opts: DiffQueryOptions, now_secs: i64) -> i64 {
+    if opts.since_ts > 0 {
+        return opts.since_ts
+    }
+    if opts.since_secs > 0 && now_secs > opts.since_secs {
+        return now_secs - opts.since_secs
+    }
+    0
+}
+
+priv fn compact_anomaly_row(a: AnomalyRecord, now_secs: i64, summary_cap: u64, evidence_cap: u64) -> CompactAnomaly {
+    let age = if now_secs > a.first_seen_at { now_secs - a.first_seen_at } else { 0 }
+    let (title, _) = truncate_utf8_bytes(a.title, 180)
+    let (summary, _) = truncate_utf8_bytes(a.summary, summary_cap)
+    let (evidence, _) = if a.evidence_json == "{}" || a.evidence_json.is_empty() {
+        ("", false)
+    } else {
+        truncate_utf8_bytes(a.evidence_json, evidence_cap)
+    }
+    CompactAnomaly {
+        id: a.id,
+        severity: a.severity.clone(),
+        category: a.category.clone(),
+        host: a.host.clone(),
+        entity_key: a.entity_key.clone(),
+        state: a.state.clone(),
+        title,
+        summary,
+        evidence,
+        first_seen_at: a.first_seen_at,
+        last_seen_at: a.last_seen_at,
+        age_secs: age,
+    }
+}
+
+/// Pack anomaly rows into a compact JSON result strictly bounded to `max_bytes`.
+pub fn pack_anomalies_result(
+    rows: [AnomalyRecord],
+    state: str,
+    limit: i64,
+    offset: i64,
+    has_more_beyond_limit: bool,
+    now_secs: i64,
+    max_bytes: u64,
+) -> AnomaliesQueryResult {
+    let budget = clamp_query_max_bytes(max_bytes)
+    let summary_cap = field_budget_for(budget, 96, 320)
+    let evidence_cap = field_budget_for(budget, 96, 512)
+
+    let kept = Vec.new<CompactAnomaly>()
+    let truncated = has_more_beyond_limit
+    let omitted: u64 = 0
+    let crit: u64 = 0
+    let warn: u64 = 0
+    let info: u64 = 0
+
+    let envelope_overhead = std.json.encode(AnomaliesQueryResult {
+        state: state.clone(),
+        limit,
+        offset,
+        truncated: true,
+        omitted: 999_999,
+        critical: 999_999,
+        warn: 999_999,
+        info: 999_999,
+        count: 999_999,
+    }).len()
+    let used_bytes = envelope_overhead
+
+    let capped_len = if rows.len > limit.to_u64() { limit.to_u64() } else { rows.len }
+    if rows.len > limit.to_u64() {
+        truncated = true
+    }
+
+    for i in 0..capped_len {
+        let item = compact_anomaly_row(rows[i], now_secs, summary_cap, evidence_cap)
+        let item_bytes = std.json.encode(item).len() + 1
+        if used_bytes + item_bytes > budget {
+            // Try shrinking evidence first if this is the very first item so we return at least 1 row when possible.
+            if kept.is_empty() && !item.evidence.is_empty() {
+                item.evidence = ""
+                let retry_bytes = std.json.encode(item).len() + 1
+                if used_bytes + retry_bytes <= budget {
+                    match item.severity {
+                        "critical" => crit += 1,
+                        "warn" => warn += 1,
+                        _ => info += 1,
+                    }
+                    used_bytes += retry_bytes
+                    kept.push(item)
+                    continue
+                }
+            }
+            truncated = true
+            omitted += capped_len - i
+            break
+        }
+        match item.severity {
+            "critical" => crit += 1,
+            "warn" => warn += 1,
+            _ => info += 1,
+        }
+        used_bytes += item_bytes
+        kept.push(item)
+    }
+
+    let result = AnomaliesQueryResult {
+        query: "anomalies",
+        state: state.clone(),
+        count: kept.len(),
+        limit,
+        offset,
+        truncated,
+        omitted,
+        critical: crit,
+        warn,
+        info,
+        items: kept,
+    }
+    // Final safety trim in the rare case serialized JSON still exceeds budget by a few bytes.
+    while result.items.len() > 0 && std.json.encode(result).len() > budget {
+        let popped = result.items.pop() catch {
+            NotFound => break,
+        }
+        match popped.severity {
+            "critical" => if result.critical > 0 { result.critical -= 1 },
+            "warn" => if result.warn > 0 { result.warn -= 1 },
+            _ => if result.info > 0 { result.info -= 1 },
+        }
+        result.count = result.items.len()
+        result.truncated = true
+        result.omitted += 1
+    }
+    result
+}
+
+priv fn compact_entity_row(e: EntityRecord, payload_cap: u64) -> CompactEntity {
+    let (payload, cut) = truncate_utf8_bytes(e.payload_json, payload_cap)
+    CompactEntity {
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        source_id: e.source_id.clone(),
+        kind: e.kind.clone(),
+        payload_hash: e.payload_hash.clone(),
+        payload,
+        payload_truncated: cut,
+        updated_at: e.updated_at,
+        last_seen_at: e.last_seen_at,
+    }
+}
+
+priv fn compact_diff_row(t: TransitionRecord, payload_cap: u64) -> CompactDiff {
+    let (prev_p, prev_cut) = truncate_utf8_bytes(t.prev_payload_json, payload_cap)
+    let (next_p, next_cut) = truncate_utf8_bytes(t.next_payload_json, payload_cap)
+    CompactDiff {
+        id: t.id,
+        host: t.host.clone(),
+        source_id: t.source_id.clone(),
+        entity_key: t.entity_key.clone(),
+        kind: t.kind.clone(),
+        changed_at: t.changed_at,
+        prev_hash: t.prev_hash.clone(),
+        next_hash: t.next_hash.clone(),
+        prev_payload: prev_p,
+        next_payload: next_p,
+        payload_truncated: prev_cut || next_cut,
+    }
+}
+
+/// Pack an entity list response strictly bounded to `max_bytes`.
+pub fn pack_entity_list_result(
+    rows: [EntityRecord],
+    limit: i64,
+    offset: i64,
+    has_more_beyond_limit: bool,
+    max_bytes: u64,
+) -> EntityQueryResult {
+    let budget = clamp_query_max_bytes(max_bytes)
+    let payload_cap = field_budget_for(budget, 96, 1024)
+
+    let kept = Vec.new<CompactEntity>()
+    let truncated = has_more_beyond_limit
+    let omitted: u64 = 0
+
+    let envelope_overhead = std.json.encode(EntityQueryResult {
+        mode: "list",
+        found: true,
+        count: 999_999,
+        limit,
+        offset,
+        truncated: true,
+        omitted: 999_999,
+    }).len()
+    let used_bytes = envelope_overhead
+
+    let capped_len = if rows.len > limit.to_u64() { limit.to_u64() } else { rows.len }
+    if rows.len > limit.to_u64() {
+        truncated = true
+    }
+
+    for i in 0..capped_len {
+        let item = compact_entity_row(rows[i], payload_cap)
+        let item_bytes = std.json.encode(item).len() + 1
+        if used_bytes + item_bytes > budget {
+            truncated = true
+            omitted += capped_len - i
+            break
+        }
+        used_bytes += item_bytes
+        kept.push(item)
+    }
+
+    let result = EntityQueryResult {
+        query: "entity",
+        mode: "list",
+        found: !kept.is_empty(),
+        count: kept.len(),
+        limit,
+        offset,
+        truncated,
+        omitted,
+        items: kept,
+        transitions: Vec.new<CompactDiff>(),
+    }
+    while result.items.len() > 0 && std.json.encode(result).len() > budget {
+        let _ = result.items.pop() catch {
+            NotFound => break,
+        }
+        result.count = result.items.len()
+        result.found = !result.items.is_empty()
+        result.truncated = true
+        result.omitted += 1
+    }
+    result
+}
+
+/// Pack a single entity detail + recent transitions strictly bounded to `max_bytes`.
+pub fn pack_entity_detail_result(
+    ent_opt: Option<EntityRecord>,
+    transitions_raw: [TransitionRecord],
+    transitions_limit: i64,
+    max_bytes: u64,
+) -> EntityQueryResult {
+    let budget = clamp_query_max_bytes(max_bytes)
+    let .Some(ent) = ent_opt else {
+        return EntityQueryResult {
+            query: "entity",
+            mode: "detail",
+            found: false,
+            count: 0,
+            limit: transitions_limit,
+            offset: 0,
+            truncated: false,
+            omitted: 0,
+            items: Vec.new<CompactEntity>(),
+            transitions: Vec.new<CompactDiff>(),
+        }
+    }
+
+    // Reserve up to half the budget for the entity's own payload, keeping room for metadata + transitions.
+    let entity_payload_cap = if budget > 512 {
+        let half = (budget - 256) / 2
+        if half > 8192 { 8192 } else { half }
+    } else {
+        128
+    }
+    let entity_item = compact_entity_row(ent, entity_payload_cap)
+    let truncated = entity_item.payload_truncated
+    let omitted: u64 = 0
+
+    let items = Vec.new<CompactEntity>()
+    items.push(entity_item)
+
+    let result = EntityQueryResult {
+        query: "entity",
+        mode: "detail",
+        found: true,
+        count: 1,
+        limit: transitions_limit,
+        offset: 0,
+        truncated,
+        omitted,
+        items,
+        transitions: Vec.new<CompactDiff>(),
+    }
+
+    // If the single entity payload still overflows a tiny budget, shrink it cleanly.
+    while std.json.encode(result).len() > budget && result.items[0].payload.len() > 16 {
+        let next_cap = result.items[0].payload.len() / 2
+        let (shrunk, _) = truncate_utf8_bytes(result.items[0].payload, next_cap)
+        result.items[0].payload = shrunk
+        result.items[0].payload_truncated = true
+        result.truncated = true
+    }
+
+    let diff_cap = field_budget_for(budget, 64, 512)
+    let capped_tr = if transitions_raw.len > transitions_limit.to_u64() {
+        result.truncated = true
+        transitions_limit.to_u64()
+    } else {
+        transitions_raw.len
+    }
+
+    let used_bytes = std.json.encode(result).len() + 16
+    for i in 0..capped_tr {
+        let diff = compact_diff_row(transitions_raw[i], diff_cap)
+        let diff_bytes = std.json.encode(diff).len() + 1
+        if used_bytes + diff_bytes > budget {
+            result.truncated = true
+            result.omitted += capped_tr - i
+            break
+        }
+        if diff.payload_truncated {
+            result.truncated = true
+        }
+        used_bytes += diff_bytes
+        result.transitions.push(diff)
+    }
+
+    while result.transitions.len() > 0 && std.json.encode(result).len() > budget {
+        let _ = result.transitions.pop() catch {
+            NotFound => break,
+        }
+        result.truncated = true
+        result.omitted += 1
+    }
+    result
+}
+
+/// Pack recent diff/transition records strictly bounded to `max_bytes`.
+pub fn pack_diff_result(
+    rows: [TransitionRecord],
+    limit: i64,
+    offset: i64,
+    since_ts: i64,
+    has_more_beyond_limit: bool,
+    max_bytes: u64,
+) -> DiffQueryResult {
+    let budget = clamp_query_max_bytes(max_bytes)
+    let payload_cap = field_budget_for(budget, 64, 512)
+
+    let kept = Vec.new<CompactDiff>()
+    let truncated = has_more_beyond_limit
+    let omitted: u64 = 0
+
+    let envelope_overhead = std.json.encode(DiffQueryResult {
+        count: 999_999,
+        limit,
+        offset,
+        since_ts,
+        truncated: true,
+        omitted: 999_999,
+    }).len()
+    let used_bytes = envelope_overhead
+
+    let capped_len = if rows.len > limit.to_u64() { limit.to_u64() } else { rows.len }
+    if rows.len > limit.to_u64() {
+        truncated = true
+    }
+
+    for i in 0..capped_len {
+        let item = compact_diff_row(rows[i], payload_cap)
+        let item_bytes = std.json.encode(item).len() + 1
+        if used_bytes + item_bytes > budget {
+            truncated = true
+            omitted += capped_len - i
+            break
+        }
+        if item.payload_truncated {
+            truncated = true
+        }
+        used_bytes += item_bytes
+        kept.push(item)
+    }
+
+    let result = DiffQueryResult {
+        query: "diff",
+        count: kept.len(),
+        limit,
+        offset,
+        since_ts,
+        truncated,
+        omitted,
+        items: kept,
+    }
+    while result.items.len() > 0 && std.json.encode(result).len() > budget {
+        let _ = result.items.pop() catch {
+            NotFound => break,
+        }
+        result.count = result.items.len()
+        result.truncated = true
+        result.omitted += 1
+    }
+    result
+}
+
+/// Filter and pack collector sources strictly bounded to `max_bytes`.
+pub fn pack_sources_result(
+    rows: [SourceRecord],
+    opts: SourcesQueryOptions,
+    now_secs: i64,
+    stale_grace_secs: i64,
+) -> SourcesQueryResult {
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let budget = clamp_query_max_bytes(opts.max_bytes)
+
+    let filtered = Vec.new<CompactSource>()
+    let stale_count: u64 = 0
+    for i in 0..rows.len {
+        let s = rows[i]
+        if !opts.host.is_empty() && s.host != opts.host {
+            continue
+        }
+        if !opts.source_id.is_empty() && s.source_id != opts.source_id {
+            continue
+        }
+        let age = if now_secs > s.last_seen_at { now_secs - s.last_seen_at } else { 0 }
+        let deadline = s.expected_interval_secs + stale_grace_secs
+        let is_stale = age > deadline
+        if is_stale {
+            stale_count += 1
+        }
+        if opts.stale_only && !is_stale {
+            continue
+        }
+        filtered.push(CompactSource {
+            source_id: s.source_id.clone(),
+            host: s.host.clone(),
+            expected_interval_secs: s.expected_interval_secs,
+            last_seen_at: s.last_seen_at,
+            age_secs: age,
+            stale: is_stale,
+            last_status: s.last_status.clone(),
+        })
+    }
+
+    let total = filtered.len()
+    let start = offset.to_u64()
+    let kept = Vec.new<CompactSource>()
+    let truncated = false
+    let omitted: u64 = 0
+
+    let envelope_overhead = std.json.encode(SourcesQueryResult {
+        total: 999_999,
+        stale_count: 999_999,
+        count: 999_999,
+        limit,
+        offset,
+        truncated: true,
+        omitted: 999_999,
+    }).len()
+    let used_bytes = envelope_overhead
+
+    if start < total {
+        let max_end = start + limit.to_u64()
+        let end = if max_end < total {
+            truncated = true
+            max_end
+        } else {
+            total
+        }
+        for i in start..end {
+            let item = filtered[i]
+            let item_bytes = std.json.encode(item).len() + 1
+            if used_bytes + item_bytes > budget {
+                truncated = true
+                omitted += end - i
+                break
+            }
+            used_bytes += item_bytes
+            kept.push(CompactSource {
+                source_id: item.source_id.clone(),
+                host: item.host.clone(),
+                expected_interval_secs: item.expected_interval_secs,
+                last_seen_at: item.last_seen_at,
+                age_secs: item.age_secs,
+                stale: item.stale,
+                last_status: item.last_status.clone(),
+            })
+        }
+    }
+
+    let result = SourcesQueryResult {
+        query: "sources",
+        total,
+        stale_count,
+        count: kept.len(),
+        limit,
+        offset,
+        truncated,
+        omitted,
+        items: kept,
+    }
+    while result.items.len() > 0 && std.json.encode(result).len() > budget {
+        let _ = result.items.pop() catch {
+            NotFound => break,
+        }
+        result.count = result.items.len()
+        result.truncated = true
+        result.omitted += 1
+    }
+    result
+}
+
+/// Read-only store query for anomalies.
+pub fn query_anomalies_store(
+    mut store: HubStore,
+    opts: AnomaliesQueryOptions,
+    now_secs: i64,
+) -> AnomaliesQueryResult needs { std.sys.Fs } fails { QueryError } {
+    let state = normalize_anomaly_state(opts.state)
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let rows = list_anomalies(mut store, AnomalyFilter {
+        state: state.clone(),
+        severity: opts.severity.clone(),
+        category: opts.category.clone(),
+        host: opts.host.clone(),
+        limit: limit + 1,
+        offset,
+    }) catch {
+        e => fail QueryError { message: e.message },
+    }
+    let has_more = rows.len() > limit.to_u64()
+    pack_anomalies_result(rows.view_of(), state, limit, offset, has_more, now_secs, opts.max_bytes)
+}
+
+/// Read-only store query for entity detail (`host` + `key`) or entity list/search.
+pub fn query_entity_store(
+    mut store: HubStore,
+    opts: EntityQueryOptions,
+) -> EntityQueryResult needs { std.sys.Fs } fails { QueryError } {
+    if !opts.key.is_empty() {
+        if opts.host.is_empty() {
+            fail QueryError { message: "entity detail query with --key also requires --host" }
+        }
+        let tr_limit = clamp_agent_limit(opts.transitions_limit, QUERY_DEFAULT_TRANSITIONS_LIMIT, QUERY_MAX_TRANSITIONS_LIMIT)
+        let ent = if !opts.source_id.is_empty() {
+            get_source_entity(mut store, opts.host, opts.source_id, opts.key) catch {
+                e => fail QueryError { message: e.message },
+            }
+        } else {
+            get_entity(mut store, opts.host, opts.key) catch {
+                e => fail QueryError { message: e.message },
+            }
+        }
+        let transitions = if ent is .Some(_) {
+            if !opts.source_id.is_empty() {
+                list_source_transitions(mut store, opts.host, opts.source_id, opts.key, tr_limit + 1) catch {
+                    e => fail QueryError { message: e.message },
+                }
+            } else {
+                list_transitions(mut store, opts.host, opts.key, tr_limit + 1) catch {
+                    e => fail QueryError { message: e.message },
+                }
+            }
+        } else {
+            Vec.new<TransitionRecord>()
+        }
+        return pack_entity_detail_result(ent, transitions.view_of(), tr_limit, opts.max_bytes)
+    }
+
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let rows = list_entities(mut store, EntityFilter {
+        host: opts.host.clone(),
+        kind: opts.kind.clone(),
+        source_id: opts.source_id.clone(),
+        query: opts.query.clone(),
+        limit: limit + 1,
+        offset,
+    }) catch {
+        e => fail QueryError { message: e.message },
+    }
+    let has_more = rows.len() > limit.to_u64()
+    pack_entity_list_result(rows.view_of(), limit, offset, has_more, opts.max_bytes)
+}
+
+/// Read-only store query for recent diffs (entity payload transitions).
+pub fn query_diff_store(
+    mut store: HubStore,
+    opts: DiffQueryOptions,
+    now_secs: i64,
+) -> DiffQueryResult needs { std.sys.Fs } fails { QueryError } {
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let since_ts = resolve_since_ts(opts, now_secs)
+    let rows = list_recent_transitions(mut store, TransitionFilter {
+        host: opts.host.clone(),
+        source_id: opts.source_id.clone(),
+        entity_key: opts.key.clone(),
+        kind: opts.kind.clone(),
+        since_ts,
+        limit: limit + 1,
+        offset,
+    }) catch {
+        e => fail QueryError { message: e.message },
+    }
+    let has_more = rows.len() > limit.to_u64()
+    pack_diff_result(rows.view_of(), limit, offset, since_ts, has_more, opts.max_bytes)
+}
+
+/// Read-only store query for collector sources & staleness.
+pub fn query_sources_store(
+    mut store: HubStore,
+    opts: SourcesQueryOptions,
+    now_secs: i64,
+    stale_grace_secs: i64,
+) -> SourcesQueryResult needs { std.sys.Fs } fails { QueryError } {
+    let rows = list_sources(mut store) catch {
+        e => fail QueryError { message: e.message },
+    }
+    pack_sources_result(rows.view_of(), opts, now_secs, stale_grace_secs)
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    if url.ends_with("/") && url.len() > 1 {
+        url[0..(url.len() - 1)].clone()
+    } else {
+        url.clone()
+    }
+}
+
+priv fn push_query_param(mut url: str, mut has_query: bool, name: str, val: str) {
+    if val.is_empty() {
+        return
+    }
+    if has_query {
+        url.push("&")
+    } else {
+        url.push("?")
+        has_query = true
+    }
+    url.push(name)
+    url.push("=")
+    std.url.encode_component(mut url, val)
+}
+
+/// Build the properly encoded `GET /v1/anomalies` URL for remote hub queries.
+pub fn build_anomalies_query_url(hub_url: str, opts: AnomaliesQueryOptions) -> str {
+    let state = normalize_anomaly_state(opts.state)
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let url = "${trim_trailing_slash(hub_url)}/v1/anomalies"
+    let has_q = false
+    push_query_param(mut url, mut has_q, "state", state)
+    push_query_param(mut url, mut has_q, "severity", opts.severity)
+    push_query_param(mut url, mut has_q, "category", opts.category)
+    push_query_param(mut url, mut has_q, "host", opts.host)
+    push_query_param(mut url, mut has_q, "limit", "${limit + 1}")
+    if offset > 0 {
+        push_query_param(mut url, mut has_q, "offset", "$offset")
+    }
+    url
+}
+
+/// Build the properly encoded `GET /v1/entities` URL for remote entity list/search.
+pub fn build_entities_query_url(hub_url: str, opts: EntityQueryOptions) -> str {
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let url = "${trim_trailing_slash(hub_url)}/v1/entities"
+    let has_q = false
+    push_query_param(mut url, mut has_q, "host", opts.host)
+    push_query_param(mut url, mut has_q, "kind", opts.kind)
+    push_query_param(mut url, mut has_q, "source_id", opts.source_id)
+    push_query_param(mut url, mut has_q, "q", opts.query)
+    push_query_param(mut url, mut has_q, "limit", "${limit + 1}")
+    if offset > 0 {
+        push_query_param(mut url, mut has_q, "offset", "$offset")
+    }
+    url
+}
+
+/// Target parameters for building a remote `GET /v1/entity` URL.
+pub struct EntityDetailTarget {
+    pub host: str,
+    pub key: str,
+    pub source_id: str = "",
+    pub transitions_limit: i64 = QUERY_DEFAULT_TRANSITIONS_LIMIT,
+}
+
+/// Build the properly encoded `GET /v1/entity` URL for remote single-entity inspection.
+pub fn build_entity_detail_url(hub_url: str, target: EntityDetailTarget) -> str {
+    let url = "${trim_trailing_slash(hub_url)}/v1/entity"
+    let has_q = false
+    push_query_param(mut url, mut has_q, "host", target.host)
+    push_query_param(mut url, mut has_q, "key", target.key)
+    push_query_param(mut url, mut has_q, "source_id", target.source_id)
+    push_query_param(mut url, mut has_q, "limit", "${target.transitions_limit}")
+    url
+}
+
+/// Build the `GET /v1/sources` URL for remote source freshness queries.
+pub fn build_sources_query_url(hub_url: str) -> str {
+    "${trim_trailing_slash(hub_url)}/v1/sources"
+}
+
+/// Build the properly encoded `GET /v1/diffs` URL for remote fleet-wide or scoped diff queries.
+pub fn build_diffs_query_url(hub_url: str, opts: DiffQueryOptions, now_secs: i64) -> str {
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let since_ts = resolve_since_ts(opts, now_secs)
+    let url = "${trim_trailing_slash(hub_url)}/v1/diffs"
+    let has_q = false
+    push_query_param(mut url, mut has_q, "host", opts.host)
+    push_query_param(mut url, mut has_q, "source_id", opts.source_id)
+    push_query_param(mut url, mut has_q, "key", opts.key)
+    push_query_param(mut url, mut has_q, "kind", opts.kind)
+    if since_ts > 0 {
+        push_query_param(mut url, mut has_q, "since_ts", "$since_ts")
+    }
+    push_query_param(mut url, mut has_q, "limit", "${limit + 1}")
+    if offset > 0 {
+        push_query_param(mut url, mut has_q, "offset", "$offset")
+    }
+    url
+}
+
+priv enum GetAttempt {
+    Success(i64, str),
+    Transient(str),
+    Permanent(str),
+}
+
+priv fn get_hub_once(url: str, stdin_cfg: str) -> GetAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "GET")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return GetAttempt.Permanent("failed to execute curl for $url"),
+    }
+    let cfg_bytes = std.bytes.of_str(stdin_cfg)
+    let write_res = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+    if write_res is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return GetAttempt.Transient("failed streaming curl config to stdin for $url")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return GetAttempt.Transient("curl I/O error calling GET $url"),
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => {
+            let (http_code, body) = parse_curl_http_response(out.stdout)
+            if (http_code >= 200 && http_code < 300) || http_code == 404 {
+                return GetAttempt.Success(http_code, body)
+            }
+            let detail = if !body.trim().is_empty() { body.trim() } else { out.stderr.trim() }
+            let msg = "GET $url returned HTTP $http_code: $detail"
+            if is_retryable_http_status(http_code) {
+                GetAttempt.Transient(msg)
+            } else {
+                GetAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Code { code } => {
+            let err_s = out.stderr.trim()
+            let msg = "GET $url failed (curl exit $code): $err_s"
+            if is_retryable_curl_exit(code) {
+                GetAttempt.Transient(msg)
+            } else {
+                GetAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Signal { .. } => GetAttempt.Transient("curl terminated by signal calling GET $url"),
+        _ => GetAttempt.Transient("curl terminated abnormally calling GET $url"),
+    }
+}
+
+priv fn get_hub_http(
+    url: str,
+    token: str,
+) -> (i64, str) needs { std.sys.Clock, std.sys.Process } fails { QueryError } {
+    let stdin_cfg = format_curl_config(token) catch {
+        e => fail QueryError { message: e.message },
+    }
+    let last_err = "GET $url failed"
+    let max_attempts: u64 = 2
+    for attempt in 0..max_attempts {
+        match get_hub_once(url, stdin_cfg) {
+            GetAttempt.Success(code, body) => return (code, body),
+            GetAttempt.Permanent(msg) => fail QueryError { message: msg },
+            GetAttempt.Transient(msg) => {
+                last_err = msg
+                if attempt + 1 < max_attempts {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+                }
+            },
+        }
+    }
+    fail QueryError { message: "$last_err (after $max_attempts attempts)" }
+}
+
+priv fn resolve_read_token(token_env: str) -> str needs { std.sys.Env } {
+    if !token_env.is_empty() {
+        return std.sys.Env.var(token_env) ?? ""
+    }
+    let read_tok = std.sys.Env.var("FLEET_HUB_READ_TOKEN") ?? ""
+    if !read_tok.is_empty() {
+        return read_tok
+    }
+    std.sys.Env.var("FLEET_HUB_INGEST_TOKEN") ?? ""
+}
+
+/// Decode a remote `/v1/anomalies` JSON payload and pack it into a bounded `AnomaliesQueryResult`.
+pub fn decode_remote_anomalies(
+    body: str,
+    opts: AnomaliesQueryOptions,
+    now_secs: i64,
+) -> AnomaliesQueryResult fails { QueryError } {
+    let rows = std.json.decode<Vec<AnomalyRecord>>(body) catch {
+        std.json.Bad { .. } => fail QueryError { message: "failed to decode /v1/anomalies JSON response" },
+    }
+    let state = normalize_anomaly_state(opts.state)
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let has_more = rows.len() > limit.to_u64()
+    pack_anomalies_result(rows.view_of(), state, limit, offset, has_more, now_secs, opts.max_bytes)
+}
+
+/// Decode a remote `/v1/entities` JSON payload and pack it into a bounded `EntityQueryResult`.
+pub fn decode_remote_entities(
+    body: str,
+    opts: EntityQueryOptions,
+) -> EntityQueryResult fails { QueryError } {
+    let rows = std.json.decode<Vec<EntityRecord>>(body) catch {
+        std.json.Bad { .. } => fail QueryError { message: "failed to decode /v1/entities JSON response" },
+    }
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let has_more = rows.len() > limit.to_u64()
+    pack_entity_list_result(rows.view_of(), limit, offset, has_more, opts.max_bytes)
+}
+
+/// Decode a remote `/v1/entity` JSON payload and pack it into a bounded `EntityQueryResult`.
+pub fn decode_remote_entity_detail(
+    status: i64,
+    body: str,
+    opts: EntityQueryOptions,
+) -> EntityQueryResult fails { QueryError } {
+    let tr_limit = clamp_agent_limit(opts.transitions_limit, QUERY_DEFAULT_TRANSITIONS_LIMIT, QUERY_MAX_TRANSITIONS_LIMIT)
+    if status == 404 {
+        let empty = Vec.new<TransitionRecord>()
+        return pack_entity_detail_result(.None, empty.view_of(), tr_limit, opts.max_bytes)
+    }
+    let detail = std.json.decode<RemoteEntityDetail>(body) catch {
+        std.json.Bad { .. } => fail QueryError { message: "failed to decode /v1/entity JSON response" },
+    }
+    pack_entity_detail_result(.Some(detail.entity), detail.transitions.view_of(), tr_limit, opts.max_bytes)
+}
+
+/// Decode a remote `/v1/entity` response into a filtered, bounded `DiffQueryResult`.
+pub fn decode_remote_entity_diffs(
+    status: i64,
+    body: str,
+    opts: DiffQueryOptions,
+    now_secs: i64,
+) -> DiffQueryResult fails { QueryError } {
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let since_ts = resolve_since_ts(opts, now_secs)
+    if status == 404 {
+        let empty = Vec.new<TransitionRecord>()
+        return pack_diff_result(empty.view_of(), limit, offset, since_ts, false, opts.max_bytes)
+    }
+    let detail = std.json.decode<RemoteEntityDetail>(body) catch {
+        std.json.Bad { .. } => fail QueryError { message: "failed to decode /v1/entity JSON response for diff" },
+    }
+    let filtered = Vec.new<TransitionRecord>()
+    for i in 0..detail.transitions.len() {
+        let t = detail.transitions[i]
+        if since_ts > 0 && t.changed_at < since_ts {
+            continue
+        }
+        if !opts.kind.is_empty() && t.kind != opts.kind {
+            continue
+        }
+        filtered.push(TransitionRecord {
+            id: t.id,
+            host: t.host.clone(),
+            source_id: t.source_id.clone(),
+            entity_key: t.entity_key.clone(),
+            kind: t.kind.clone(),
+            prev_hash: t.prev_hash.clone(),
+            next_hash: t.next_hash.clone(),
+            prev_payload_json: t.prev_payload_json.clone(),
+            next_payload_json: t.next_payload_json.clone(),
+            changed_at: t.changed_at,
+        })
+    }
+    let start = offset.to_u64()
+    let paged = Vec.new<TransitionRecord>()
+    if start < filtered.len() {
+        for i in start..filtered.len() {
+            let t = filtered[i]
+            paged.push(TransitionRecord {
+                id: t.id,
+                host: t.host.clone(),
+                source_id: t.source_id.clone(),
+                entity_key: t.entity_key.clone(),
+                kind: t.kind.clone(),
+                prev_hash: t.prev_hash.clone(),
+                next_hash: t.next_hash.clone(),
+                prev_payload_json: t.prev_payload_json.clone(),
+                next_payload_json: t.next_payload_json.clone(),
+                changed_at: t.changed_at,
+            })
+        }
+    }
+    let has_more = paged.len() > limit.to_u64()
+    pack_diff_result(paged.view_of(), limit, offset, since_ts, has_more, opts.max_bytes)
+}
+
+/// Decode a remote `/v1/diffs` JSON payload and pack it into a bounded `DiffQueryResult`.
+pub fn decode_remote_diffs(
+    body: str,
+    opts: DiffQueryOptions,
+    now_secs: i64,
+) -> DiffQueryResult fails { QueryError } {
+    let rows = std.json.decode<Vec<TransitionRecord>>(body) catch {
+        std.json.Bad { .. } => fail QueryError { message: "failed to decode /v1/diffs JSON response" },
+    }
+    let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let since_ts = resolve_since_ts(opts, now_secs)
+    let has_more = rows.len() > limit.to_u64()
+    pack_diff_result(rows.view_of(), limit, offset, since_ts, has_more, opts.max_bytes)
+}
+
+/// Decode a remote `/v1/sources` JSON payload and pack it into a bounded `SourcesQueryResult`.
+pub fn decode_remote_sources(
+    body: str,
+    opts: SourcesQueryOptions,
+    now_secs: i64,
+    stale_grace_secs: i64,
+) -> SourcesQueryResult fails { QueryError } {
+    let rows = std.json.decode<Vec<SourceRecord>>(body) catch {
+        std.json.Bad { .. } => fail QueryError { message: "failed to decode /v1/sources JSON response" },
+    }
+    pack_sources_result(rows.view_of(), opts, now_secs, stale_grace_secs)
+}
+
+/// Execute `anomalies` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_anomalies_query(
+    target: QueryTarget,
+    opts: AnomaliesQueryOptions,
+    now_secs: i64,
+) -> AnomaliesQueryResult needs { std.sys.Host } fails { QueryError } {
+    if !target.hub_url.is_empty() {
+        let url = build_anomalies_query_url(target.hub_url, opts)
+        let token = resolve_read_token(target.token_env)
+        let (status, body) = get_hub_http(url, token)?
+        if status == 404 {
+            fail QueryError { message: "hub endpoint /v1/anomalies returned HTTP 404" }
+        }
+        return decode_remote_anomalies(body, opts, now_secs)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_anomalies_store(mut store, opts, now_secs)?
+}
+
+/// Execute `entity` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_entity_query(
+    target: QueryTarget,
+    opts: EntityQueryOptions,
+) -> EntityQueryResult needs { std.sys.Host } fails { QueryError } {
+    if !target.hub_url.is_empty() {
+        let token = resolve_read_token(target.token_env)
+        if !opts.key.is_empty() {
+            if opts.host.is_empty() {
+                fail QueryError { message: "entity detail query with --key also requires --host" }
+            }
+            let tr_limit = clamp_agent_limit(opts.transitions_limit, QUERY_DEFAULT_TRANSITIONS_LIMIT, QUERY_MAX_TRANSITIONS_LIMIT)
+            let url = build_entity_detail_url(target.hub_url, EntityDetailTarget {
+                host: opts.host.clone(),
+                key: opts.key.clone(),
+                source_id: opts.source_id.clone(),
+                transitions_limit: tr_limit + 1,
+            })
+            let (status, body) = get_hub_http(url, token)?
+            return decode_remote_entity_detail(status, body, opts)?
+        }
+        let url = build_entities_query_url(target.hub_url, opts)
+        let (status, body) = get_hub_http(url, token)?
+        if status == 404 {
+            fail QueryError { message: "hub endpoint /v1/entities returned HTTP 404" }
+        }
+        return decode_remote_entities(body, opts)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_entity_store(mut store, opts)?
+}
+
+/// Execute `diff` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_diff_query(
+    target: QueryTarget,
+    opts: DiffQueryOptions,
+    now_secs: i64,
+) -> DiffQueryResult needs { std.sys.Host } fails { QueryError } {
+    if !target.hub_url.is_empty() {
+        let token = resolve_read_token(target.token_env)
+        let diffs_url = build_diffs_query_url(target.hub_url, opts, now_secs)
+        let (status, body) = get_hub_http(diffs_url, token)?
+        if status != 404 {
+            return decode_remote_diffs(body, opts, now_secs)?
+        }
+        // Fallback for older hub servers lacking /v1/diffs when host + key are provided.
+        if opts.host.is_empty() || opts.key.is_empty() {
+            fail QueryError {
+                message: "hub endpoint /v1/diffs returned HTTP 404 (upgrade hub or pass --host and --key)",
+            }
+        }
+        let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
+        let offset = if opts.offset < 0 { 0 } else { opts.offset }
+        let fetch_limit = if offset + limit + 1 > 500 { 500 } else { offset + limit + 1 }
+        let url = build_entity_detail_url(target.hub_url, EntityDetailTarget {
+            host: opts.host.clone(),
+            key: opts.key.clone(),
+            source_id: opts.source_id.clone(),
+            transitions_limit: fetch_limit,
+        })
+        let (ent_status, ent_body) = get_hub_http(url, token)?
+        return decode_remote_entity_diffs(ent_status, ent_body, opts, now_secs)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_diff_store(mut store, opts, now_secs)?
+}
+
+/// Execute `sources` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_sources_query(
+    target: QueryTarget,
+    opts: SourcesQueryOptions,
+    now_secs: i64,
+) -> SourcesQueryResult needs { std.sys.Host } fails { QueryError } {
+    if !target.hub_url.is_empty() {
+        let url = build_sources_query_url(target.hub_url)
+        let token = resolve_read_token(target.token_env)
+        let (status, body) = get_hub_http(url, token)?
+        if status == 404 {
+            fail QueryError { message: "hub endpoint /v1/sources returned HTTP 404" }
+        }
+        return decode_remote_sources(body, opts, now_secs, target.stale_grace_secs)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_sources_store(mut store, opts, now_secs, target.stale_grace_secs)?
+}
+
+/// Resolve a `QueryTarget` from CLI flags (`--db`, `--config`, `--hub`, `--token-env`)
+/// with environment fallback (`FLEET_HUB_URL`, `FLEET_HUB_DB`).
+pub fn resolve_query_target(
+    db_path: str,
+    config_path: str,
+    hub_url: str,
+    cli_token_env: Option<str>,
+) -> QueryTarget needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    if !hub_url.is_empty() && !db_path.is_empty() {
+        fail ConfigError { message: "specify either --hub <URL> or --db <PATH>, not both" }
+    }
+    if !hub_url.is_empty() && !config_path.is_empty() {
+        fail ConfigError { message: "specify either --hub <URL> or --config <PATH>, not both" }
+    }
+
+    let file_cfg = if !config_path.is_empty() {
+        load_config_file(config_path)?
+    } else {
+        default_file_config()
+    }
+
+    let resolved_hub = hub_url.clone()
+    let resolved_db = if !db_path.is_empty() {
+        db_path.clone()
+    } else if !config_path.is_empty() {
+        file_cfg.db_path.clone()
+    } else {
+        ""
+    }
+
+    if resolved_hub.is_empty() && resolved_db.is_empty() {
+        let env_url = std.sys.Env.var("FLEET_HUB_URL") ?? ""
+        let env_db = std.sys.Env.var("FLEET_HUB_DB") ?? ""
+        if !env_url.is_empty() {
+            resolved_hub = env_url
+        } else if !env_db.is_empty() {
+            resolved_db = env_db
+        } else {
+            fail ConfigError {
+                message: "query target required: pass --db <PATH>, --config <PATH>, or --hub <URL> (or set FLEET_HUB_DB / FLEET_HUB_URL)",
+            }
+        }
+    }
+
+    let token_env = if cli_token_env is .Some(env_name) {
+        env_name.clone()
+    } else {
+        ""
+    }
+
+    QueryTarget {
+        db_path: resolved_db,
+        hub_url: resolved_hub,
+        token_env,
+        stale_grace_secs: file_cfg.thresholds.stale_grace_secs,
+    }
+}
+
+pub enum QueryCommand {
+    Anomalies(AnomaliesQueryOptions),
+    Entity(EntityQueryOptions),
+    Diff(DiffQueryOptions),
+    Sources(SourcesQueryOptions),
+}
+
+pub struct ParsedQueryCli {
+    pub target: QueryTarget,
+    pub command: QueryCommand,
+    pub pretty: bool = false,
+}
+
+priv fn parse_cli_i64_strict(flag: str, raw: str) -> i64 fails { ConfigError } {
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid $flag '$raw' (expected integer)" },
+    }
+}
+
+priv fn parse_cli_u64_strict(flag: str, raw: str) -> u64 fails { ConfigError } {
+    std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid $flag '$raw' (expected non-negative integer)" },
+    }
+}
+
+/// Parse `fleet-hub query <anomalies|entity|diff|sources> [options]` (slice starting after `"query"`).
+pub fn parse_query_cli(
+    query_args: [str],
+) -> ParsedQueryCli needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    if query_args.len == 0 {
+        fail ConfigError { message: "query subcommand required: anomalies, entity, diff, or sources" }
+    }
+    let sub = query_args[0]
+    if sub != "anomalies" && sub != "entity" && sub != "diff" && sub != "sources" {
+        fail ConfigError { message: "unknown query subcommand: '$sub' (expected anomalies, entity, diff, or sources)" }
+    }
+
+    let db_path = ""
+    let config_path = ""
+    let hub_url = ""
+    let token_env: Option<str> = .None
+    let pretty = false
+
+    let state = "active"
+    let severity = ""
+    let category = ""
+    let host = ""
+    let key = ""
+    let kind = ""
+    let source_id = ""
+    let search_q = ""
+    let stale_only = false
+    let since_secs: i64 = 0
+    let since_ts: i64 = 0
+    let limit: i64 = QUERY_DEFAULT_LIMIT
+    let offset: i64 = 0
+    let transitions_limit: i64 = QUERY_DEFAULT_TRANSITIONS_LIMIT
+    let max_bytes: u64 = QUERY_DEFAULT_MAX_BYTES
+
+    let i: u64 = 1
+    while i < query_args.len {
+        let a = query_args[i]
+        if a == "--db" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--db requires a path" } }
+            db_path = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--config requires a path" } }
+            config_path = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--hub requires a URL" } }
+            hub_url = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--token-env" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--token-env requires an env var name" } }
+            token_env = .Some(query_args[i + 1].clone())
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--host requires a hostname" } }
+            host = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--limit" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--limit requires an integer" } }
+            let v = parse_cli_i64_strict("--limit", query_args[i + 1])?
+            if v < 1 || v > QUERY_MAX_LIMIT {
+                fail ConfigError { message: "--limit must be between 1 and $QUERY_MAX_LIMIT (got $v)" }
+            }
+            limit = v
+            i += 2
+        } else if a == "--offset" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--offset requires an integer" } }
+            let v = parse_cli_i64_strict("--offset", query_args[i + 1])?
+            if v < 0 {
+                fail ConfigError { message: "--offset must be >= 0 (got $v)" }
+            }
+            offset = v
+            i += 2
+        } else if a == "--max-bytes" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--max-bytes requires an integer" } }
+            let v = parse_cli_u64_strict("--max-bytes", query_args[i + 1])?
+            if v < QUERY_MIN_MAX_BYTES || v > QUERY_HARD_MAX_BYTES {
+                fail ConfigError {
+                    message: "--max-bytes must be between $QUERY_MIN_MAX_BYTES and $QUERY_HARD_MAX_BYTES (got $v)",
+                }
+            }
+            max_bytes = v
+            i += 2
+        } else if a == "--pretty" {
+            pretty = true
+            i += 1
+        } else if a == "--state" && sub == "anomalies" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--state requires a value" } }
+            state = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--severity" && sub == "anomalies" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--severity requires a value" } }
+            severity = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--category" && sub == "anomalies" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--category requires a value" } }
+            category = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--key" && (sub == "entity" || sub == "diff") {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--key requires an entity key" } }
+            key = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--kind" && (sub == "entity" || sub == "diff") {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--kind requires an entity kind" } }
+            kind = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--source-id" && (sub == "entity" || sub == "diff" || sub == "sources") {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--source-id requires a source id" } }
+            source_id = query_args[i + 1].clone()
+            i += 2
+        } else if (a == "--q" || a == "--query") && sub == "entity" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "$a requires a search substring" } }
+            search_q = query_args[i + 1].clone()
+            i += 2
+        } else if a == "--transitions-limit" && sub == "entity" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--transitions-limit requires an integer" } }
+            let v = parse_cli_i64_strict("--transitions-limit", query_args[i + 1])?
+            if v < 1 || v > QUERY_MAX_TRANSITIONS_LIMIT {
+                fail ConfigError { message: "--transitions-limit must be between 1 and $QUERY_MAX_TRANSITIONS_LIMIT (got $v)" }
+            }
+            transitions_limit = v
+            i += 2
+        } else if a == "--since" && sub == "diff" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--since requires seconds" } }
+            let v = parse_cli_i64_strict("--since", query_args[i + 1])?
+            if v < 0 {
+                fail ConfigError { message: "--since must be >= 0 (got $v)" }
+            }
+            since_secs = v
+            i += 2
+        } else if a == "--since-ts" && sub == "diff" {
+            if i + 1 >= query_args.len { fail ConfigError { message: "--since-ts requires a Unix epoch timestamp" } }
+            let v = parse_cli_i64_strict("--since-ts", query_args[i + 1])?
+            if v < 0 {
+                fail ConfigError { message: "--since-ts must be >= 0 (got $v)" }
+            }
+            since_ts = v
+            i += 2
+        } else if a == "--stale-only" && sub == "sources" {
+            stale_only = true
+            i += 1
+        } else {
+            fail ConfigError { message: "unknown query $sub option: '$a'" }
+        }
+    }
+
+    let target = resolve_query_target(db_path, config_path, hub_url, token_env)?
+    let command = match sub {
+        "anomalies" => QueryCommand.Anomalies(AnomaliesQueryOptions {
+            state,
+            severity,
+            category,
+            host,
+            limit,
+            offset,
+            max_bytes,
+        }),
+        "entity" => QueryCommand.Entity(EntityQueryOptions {
+            host,
+            key,
+            kind,
+            source_id,
+            query: search_q,
+            limit,
+            offset,
+            transitions_limit,
+            max_bytes,
+        }),
+        "diff" => QueryCommand.Diff(DiffQueryOptions {
+            host,
+            key,
+            source_id,
+            kind,
+            since_secs,
+            since_ts,
+            limit,
+            offset,
+            max_bytes,
+        }),
+        _ => QueryCommand.Sources(SourcesQueryOptions {
+            host,
+            source_id,
+            stale_only,
+            limit,
+            offset,
+            max_bytes,
+        }),
+    }
+
+    ParsedQueryCli { target, command, pretty }
+}
+
+priv fn query_usage_text() -> str {
+    """
+    Usage:
+      fleet-hub query anomalies [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--state active|open|acked|snoozed|resolved|all] [--severity critical|warn|info] [--category CAT] [--host HOST] [--limit N] [--offset N] [--max-bytes N] [--pretty]
+      fleet-hub query entity [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--host HOST] [--key KEY] [--kind KIND] [--source-id ID] [--q SUBSTR] [--limit N] [--offset N] [--transitions-limit N] [--max-bytes N] [--pretty]
+      fleet-hub query diff [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--host HOST] [--key KEY] [--source-id ID] [--kind KIND] [--since SECS] [--since-ts EPOCH] [--limit N] [--offset N] [--max-bytes N] [--pretty]
+      fleet-hub query sources [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--host HOST] [--source-id ID] [--stale-only] [--limit N] [--offset N] [--max-bytes N] [--pretty]
+    """
+}
+
+priv fn emit_query_json(compact: str, pretty: bool) -> u8 needs { std.sys.Stdio } {
+    let text = if pretty {
+        std.json.format_pretty(compact) catch {
+            std.json.Bad { .. } => compact,
+        }
+    } else {
+        compact
+    }
+    std.sys.Stdio.write_out("$text\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+/// Entrypoint for `fleet-hub query ...` (receives full `args` starting with `"query"`).
+pub fn run_query_cli(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.len < 2 || args[1] == "--help" || args[1] == "-h" {
+        std.sys.Stdio.write_out(query_usage_text()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return if args.len >= 2 { 0 } else { 2 }
+    }
+    let query_args = Vec.new<str>()
+    for i in 1..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.write_out(query_usage_text()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        query_args.push(args[i].clone())
+    }
+    let parsed = parse_query_cli(query_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let encoded = match parsed.command {
+        QueryCommand.Anomalies(opts) => {
+            let res = execute_anomalies_query(parsed.target, opts, now_secs) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+        QueryCommand.Entity(opts) => {
+            let res = execute_entity_query(parsed.target, opts) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+        QueryCommand.Diff(opts) => {
+            let res = execute_diff_query(parsed.target, opts, now_secs) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+        QueryCommand.Sources(opts) => {
+            let res = execute_sources_query(parsed.target, opts, now_secs) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+    }
+    emit_query_json(encoded, parsed.pretty)
+}

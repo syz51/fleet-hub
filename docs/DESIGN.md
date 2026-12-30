@@ -15,7 +15,17 @@
 ## 3. Security Boundary
 
 - Binds to `127.0.0.1` by default (loopback-only HTTP). External/tailnet TLS termination and identity enforcement are delegated to a battle-tested proxy (such as `tailscale serve`, nginx, or Traefik), avoiding unaudited pre-alpha TLS stacks.
-- Optional bearer token authentication (`FLEET_HUB_INGEST_TOKEN`) protects `POST /v1/ingest` and mutation endpoints (`ack`/`snooze`/`resolve`).
+- **Scoped Bearer Auth & Roles (`[auth]`):**
+  - `admin` tokens may ingest for any host/source, perform anomaly mutations (`ack`/`snooze`/`resolve`), retire sources (`DELETE /v1/sources`), and read all endpoints.
+  - `ingest` tokens may only call `POST /v1/ingest` and can be scoped to exact `hosts` (or trailing `*` wildcards), `host_prefixes`, and `source_prefixes`. Scoped ingest tokens are validated against top-level `host`, every per-fact `host`, existing `sources` ownership, and `replace_source = true` prune targets inside the write transaction, preventing cross-host writes or pruning as well as admin mutations.
+  - `read` tokens grant read-only access to protected `GET`/`HEAD` endpoints and cannot ingest or mutate state.
+  - Legacy single-token (`server.ingest_token_env`) and dual env-var (`server.ingest_token_envs`) configurations remain supported as `admin` tokens for smooth migration.
+- **Zero-Downtime Rotation (`SIGHUP` & File Reload):**
+  - Every token entry supports multiple simultaneous secrets (`tokens` / `token_envs`) for dual-token overlap.
+  - Setting `auth.tokens_file` loads token rules from a separate TOML file (e.g., rendered by Vault Agent) and reloads atomically both on `SIGHUP` (which also re-reads `[auth]` in `--config`) and automatically when the file changes on disk (atomic rename, content edit, or symlink swap). Reload failures preserve the last known good policy and never fail open.
+- **Optional Read Auth:**
+  - `auth.require_read_auth = true` requires a `read` or `admin` bearer token on `GET /v1/anomalies`, `/v1/entities`, `/v1/entity`, `/v1/entities/{host}/{key}`, and `/v1/sources` (rejecting unauthenticated requests with `401` and `ingest`-only tokens with `403`).
+  - `/v1/healthz` and `/metrics` remain independently configurable via `auth.protect_healthz` and `auth.protect_metrics` (default `false` for liveness/scrape probes), while `GET /` serves only the static HTML shell without opening SQLite.
 - Request bodies are strictly size-bounded (`max_body = 1 MiB`) and rejected cleanly on malformed JSON.
 
 ## 4. Storage Model (`bsqlite`)

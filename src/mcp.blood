@@ -1,0 +1,445 @@
+namespace fleet_hub
+
+/// Parsed configuration for `fleet-hub mcp`.
+pub struct McpCliConfig {
+    pub target: QueryTarget,
+    pub default_max_bytes: u64 = QUERY_DEFAULT_MAX_BYTES,
+}
+
+@derive(std.Json)
+priv struct McpAnomaliesArgs {
+    state: str = "active",
+    severity: str = "",
+    category: str = "",
+    host: str = "",
+    limit: i64 = QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    max_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct McpEntityArgs {
+    host: str = "",
+    key: str = "",
+    kind: str = "",
+    source_id: str = "",
+    q: str = "",
+    limit: i64 = QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    transitions_limit: i64 = QUERY_DEFAULT_TRANSITIONS_LIMIT,
+    max_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct McpDiffArgs {
+    host: str = "",
+    key: str = "",
+    source_id: str = "",
+    kind: str = "",
+    since_secs: i64 = 0,
+    since_ts: i64 = 0,
+    limit: i64 = QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    max_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct McpSourcesArgs {
+    host: str = "",
+    source_id: str = "",
+    stale_only: bool = false,
+    limit: i64 = QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    max_bytes: u64 = 0,
+}
+
+priv fn readonly_tool_annotations(title: str) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn anomalies_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"state":{"type":"string","description":"Anomaly state filter: active (default), open, acked, snoozed, resolved, or all"},"severity":{"type":"string","description":"Optional severity filter: critical, warn, or info"},"category":{"type":"string","description":"Optional category filter (e.g. resource_pressure, service_unhealthy, source_stale)"},"host":{"type":"string","description":"Optional host filter"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max rows returned (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+priv fn entity_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"host":{"type":"string","description":"Host name (required together with key for single-entity detail)"},"key":{"type":"string","description":"Exact entity_key to inspect with recent transitions; omit to list/search entities"},"kind":{"type":"string","description":"Optional kind filter for list mode (e.g. host_resources, service, tool_version, repo_state)"},"source_id":{"type":"string","description":"Optional source_id filter"},"q":{"type":"string","description":"Optional case-insensitive substring search across host, key, and payload"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max rows returned in list mode (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset in list mode"},"transitions_limit":{"type":"integer","minimum":1,"maximum":50,"description":"Max transitions returned in detail mode (default 10, max 50)"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+priv fn diff_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"host":{"type":"string","description":"Optional host filter"},"key":{"type":"string","description":"Optional entity_key filter"},"source_id":{"type":"string","description":"Optional source_id filter"},"kind":{"type":"string","description":"Optional entity kind filter"},"since_secs":{"type":"integer","minimum":0,"description":"Relative lookback window in seconds from now"},"since_ts":{"type":"integer","minimum":0,"description":"Absolute Unix epoch timestamp lower bound (seconds)"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max transitions returned (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+priv fn sources_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"host":{"type":"string","description":"Optional host filter"},"source_id":{"type":"string","description":"Optional source_id filter"},"stale_only":{"type":"boolean","description":"When true, return only stale collector sources"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max sources returned (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+/// Build the read-only MCP tool catalog exposing `fleet_anomalies`, `fleet_entity`, `fleet_diff`, and `fleet_sources`.
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let t_anomalies = mcp.Tool.new(
+        "fleet_anomalies",
+        "Query compact, bounded JSON of active (or filtered) fleet anomalies.",
+        mcp.Schema.parse(anomalies_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Query Fleet Anomalies"))
+
+    let t_entity = mcp.Tool.new(
+        "fleet_entity",
+        "Inspect one entity's latest payload and transitions (host + key), or list/search tracked entities.",
+        mcp.Schema.parse(entity_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Inspect Fleet Entities"))
+
+    let t_diff = mcp.Tool.new(
+        "fleet_diff",
+        "Query recent entity payload change diffs across the fleet or for a specific host/key.",
+        mcp.Schema.parse(diff_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Query Fleet Diffs"))
+
+    let t_sources = mcp.Tool.new(
+        "fleet_sources",
+        "Inspect collector heartbeat freshness and stale sources across the fleet.",
+        mcp.Schema.parse(sources_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Query Fleet Sources"))
+
+    let tools = [t_anomalies, t_entity, t_diff, t_sources].to_vec()
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+/// Create a pure, sans-I/O `mcp.Session` configured for read-only fleet-hub queries.
+pub fn create_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("fleet-hub", version())
+    cfg.instructions = .Some(
+        "Read-only fleet-hub query server. Use fleet_anomalies, fleet_entity, fleet_diff, and fleet_sources to inspect fleet state in bounded compact JSON.",
+    )
+    let catalog = build_mcp_catalog()?
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+priv fn effective_mcp_max_bytes(requested: u64, default_max_bytes: u64) -> u64 {
+    let base = clamp_query_max_bytes(default_max_bytes)
+    if requested == 0 {
+        return base
+    }
+    let clamped = clamp_query_max_bytes(requested)
+    if clamped > base { base } else { clamped }
+}
+
+priv fn structured_tool_result<T: std.Json>(value: T) -> mcp.Tool.Result {
+    mcp.Tool.Result.structured(value) catch {
+        e => mcp.Tool.Result.error("failed to encode tool result: $e"),
+    }
+}
+
+/// Dispatch one MCP `tools/call` against an open read-only `HubStore` (used by unit/integration tests).
+pub fn dispatch_mcp_tool_call_on_store(
+    mut store: HubStore,
+    stale_grace_secs: i64,
+    default_max_bytes: u64,
+    call: mcp.Tool.Call,
+    now_secs: i64,
+) -> mcp.Tool.Result needs { std.sys.Fs } {
+    match call.name {
+        "fleet_anomalies" => {
+            let args = call.decode<McpAnomaliesArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_anomalies"),
+            }
+            let opts = AnomaliesQueryOptions {
+                state: args.state,
+                severity: args.severity,
+                category: args.category,
+                host: args.host,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = query_anomalies_store(mut store, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_entity" => {
+            let args = call.decode<McpEntityArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_entity"),
+            }
+            let opts = EntityQueryOptions {
+                host: args.host,
+                key: args.key,
+                kind: args.kind,
+                source_id: args.source_id,
+                query: args.q,
+                limit: args.limit,
+                offset: args.offset,
+                transitions_limit: args.transitions_limit,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = query_entity_store(mut store, opts) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_diff" => {
+            let args = call.decode<McpDiffArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_diff"),
+            }
+            let opts = DiffQueryOptions {
+                host: args.host,
+                key: args.key,
+                source_id: args.source_id,
+                kind: args.kind,
+                since_secs: args.since_secs,
+                since_ts: args.since_ts,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = query_diff_store(mut store, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_sources" => {
+            let args = call.decode<McpSourcesArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_sources"),
+            }
+            let opts = SourcesQueryOptions {
+                host: args.host,
+                source_id: args.source_id,
+                stale_only: args.stale_only,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = query_sources_store(mut store, opts, now_secs, stale_grace_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        _ => mcp.Tool.Result.error("unknown tool: '${call.name}'"),
+    }
+}
+
+/// Dispatch one MCP `tools/call` against a configured `QueryTarget` (local read-only SQLite or remote HTTP hub).
+pub fn dispatch_mcp_tool_call(
+    target: QueryTarget,
+    default_max_bytes: u64,
+    call: mcp.Tool.Call,
+    now_secs: i64,
+) -> mcp.Tool.Result needs { std.sys.Host } {
+    match call.name {
+        "fleet_anomalies" => {
+            let args = call.decode<McpAnomaliesArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_anomalies"),
+            }
+            let opts = AnomaliesQueryOptions {
+                state: args.state,
+                severity: args.severity,
+                category: args.category,
+                host: args.host,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = execute_anomalies_query(target, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_entity" => {
+            let args = call.decode<McpEntityArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_entity"),
+            }
+            let opts = EntityQueryOptions {
+                host: args.host,
+                key: args.key,
+                kind: args.kind,
+                source_id: args.source_id,
+                query: args.q,
+                limit: args.limit,
+                offset: args.offset,
+                transitions_limit: args.transitions_limit,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = execute_entity_query(target, opts) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_diff" => {
+            let args = call.decode<McpDiffArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_diff"),
+            }
+            let opts = DiffQueryOptions {
+                host: args.host,
+                key: args.key,
+                source_id: args.source_id,
+                kind: args.kind,
+                since_secs: args.since_secs,
+                since_ts: args.since_ts,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = execute_diff_query(target, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_sources" => {
+            let args = call.decode<McpSourcesArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_sources"),
+            }
+            let opts = SourcesQueryOptions {
+                host: args.host,
+                source_id: args.source_id,
+                stale_only: args.stale_only,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = execute_sources_query(target, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        _ => mcp.Tool.Result.error("unknown tool: '${call.name}'"),
+    }
+}
+
+/// Parse `fleet-hub mcp [options]` CLI arguments (slice after `"mcp"`).
+pub fn parse_mcp_cli(
+    mcp_args: [str],
+) -> McpCliConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let db_path = ""
+    let config_path = ""
+    let hub_url = ""
+    let token_env: Option<str> = .None
+    let max_bytes: u64 = QUERY_DEFAULT_MAX_BYTES
+
+    let i: u64 = 0
+    while i < mcp_args.len {
+        let a = mcp_args[i]
+        if a == "--db" {
+            if i + 1 >= mcp_args.len { fail ConfigError { message: "--db requires a path" } }
+            db_path = mcp_args[i + 1].clone()
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= mcp_args.len { fail ConfigError { message: "--config requires a path" } }
+            config_path = mcp_args[i + 1].clone()
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= mcp_args.len { fail ConfigError { message: "--hub requires a URL" } }
+            hub_url = mcp_args[i + 1].clone()
+            i += 2
+        } else if a == "--token-env" {
+            if i + 1 >= mcp_args.len { fail ConfigError { message: "--token-env requires an env var name" } }
+            token_env = .Some(mcp_args[i + 1].clone())
+            i += 2
+        } else if a == "--max-bytes" {
+            if i + 1 >= mcp_args.len { fail ConfigError { message: "--max-bytes requires an integer" } }
+            let v = std.num.parse_u64(mcp_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --max-bytes '${mcp_args[i + 1]}'" },
+            }
+            if v < QUERY_MIN_MAX_BYTES || v > QUERY_HARD_MAX_BYTES {
+                fail ConfigError {
+                    message: "--max-bytes must be between $QUERY_MIN_MAX_BYTES and $QUERY_HARD_MAX_BYTES (got $v)",
+                }
+            }
+            max_bytes = v
+            i += 2
+        } else {
+            fail ConfigError { message: "unknown mcp option: '$a'" }
+        }
+    }
+
+    let target = resolve_query_target(db_path, config_path, hub_url, token_env)?
+    McpCliConfig { target, default_max_bytes: max_bytes }
+}
+
+priv fn mcp_usage_text() -> str {
+    """
+    Usage:
+      fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
+
+    Starts a read-only MCP (Model Context Protocol) server over stdio exposing:
+      fleet_anomalies   Query active/filtered fleet anomalies
+      fleet_entity      Inspect one entity + transitions, or list/search entities
+      fleet_diff        Query recent entity payload change diffs
+      fleet_sources     Inspect collector heartbeat freshness and stale sources
+    """
+}
+
+/// Run the read-only MCP stdio loop until stdin EOF or stdout broken pipe.
+pub fn run_mcp_stdio(cfg: McpCliConfig) -> u8 needs { std.sys.Host } {
+    let session = create_mcp_session() catch {
+        e => {
+            std.sys.Stdio.eprintln("fleet-hub mcp: failed to initialize session: $e")
+            return 1
+        },
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let ev_opt = runner.next(mut session) catch {
+            e => {
+                std.sys.Stdio.eprintln("fleet-hub mcp: stdio I/O error: $e")
+                return 1
+            },
+        }
+        let .Some(ev) = ev_opt else {
+            break
+        }
+        match ev {
+            mcp.Event.CallTool { call } => {
+                let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+                let res = dispatch_mcp_tool_call(cfg.target, cfg.default_max_bytes, call, now_secs)
+                let _ = session.reply_tool(call.id, move res)
+            },
+            _ => (),
+        }
+        let _ = runner.flush(mut session) catch {
+            e => {
+                std.sys.Stdio.eprintln("fleet-hub mcp: stdio flush error: $e")
+                return 1
+            },
+        }
+    }
+    let _ = runner.flush(mut session) catch {
+        e => {
+            std.sys.Stdio.eprintln("fleet-hub mcp: final stdio flush error: $e")
+            return 1
+        },
+    }
+    0
+}
+
+/// Entrypoint for `fleet-hub mcp ...` (receives full `args` starting with `"mcp"`).
+pub fn run_mcp_cli(args: [str]) -> u8 needs { std.sys.Host } {
+    let mcp_args = Vec.new<str>()
+    for i in 1..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.write_out(mcp_usage_text()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        mcp_args.push(args[i].clone())
+    }
+    let cfg = parse_mcp_cli(mcp_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    run_mcp_stdio(cfg)
+}

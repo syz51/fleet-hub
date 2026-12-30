@@ -7,9 +7,45 @@ port = 9490
 db_path = "./fleet-hub.db"
 # Optional: name of environment variable holding bearer token for POST /v1/ingest,
 # DELETE /v1/sources, and anomaly mutation endpoints (ack/snooze/resolve).
+# Set to "" when configuring tokens exclusively under [auth].
 ingest_token_env = "FLEET_HUB_INGEST_TOKEN"
+# Optional: multiple env var names for simple dual-token admin overlap during rotation.
+# ingest_token_envs = ["FLEET_HUB_INGEST_TOKEN", "FLEET_HUB_INGEST_TOKEN_NEXT"]
 # Background staleness, snooze expiry, and retention sweep cadence (seconds).
 tick_interval_secs = 15
+
+[auth]
+# Optional: require a valid `read` or `admin` bearer token on GET /v1/* endpoints
+# (/v1/anomalies, /v1/entities, /v1/entity, /v1/entities/{host}/{key}, /v1/sources).
+require_read_auth = false
+# Optional: also require `read` or `admin` bearer auth on GET/HEAD /v1/healthz.
+protect_healthz = false
+# Optional: also require `read` or `admin` bearer auth on GET/HEAD /metrics.
+protect_metrics = false
+# Optional: path to a separate reloadable TOML tokens file (ideal for Vault Agent or
+# zero-downtime secret rotation). Reloaded automatically on file change and on SIGHUP.
+# Relative paths resolve against this config file's parent directory.
+# tokens_file = "/etc/fleet-hub/tokens.toml"
+
+# Optional inline scoped token rules (roles: "admin", "ingest", "read").
+# Each entry accepts `token`, `tokens` (array for dual-token overlap), `token_env`, or `token_envs`.
+# [[auth.tokens]]
+# id = "admin-ops"
+# role = "admin"
+# token_envs = ["FLEET_HUB_ADMIN_TOKEN", "FLEET_HUB_ADMIN_TOKEN_NEXT"]
+#
+# [[auth.tokens]]
+# id = "node-a-collector"
+# role = "ingest"
+# hosts = ["node-a"]
+# host_prefixes = []
+# source_prefixes = ["host@node-a", "workstation@node-a"]
+# token_envs = ["FLEET_HUB_NODE_A_TOKEN", "FLEET_HUB_NODE_A_TOKEN_PREV"]
+#
+# [[auth.tokens]]
+# id = "dashboard-reader"
+# role = "read"
+# token_env = "FLEET_HUB_READ_TOKEN"
 
 [thresholds]
 disk_warn_pct = 85
