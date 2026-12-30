@@ -1379,12 +1379,12 @@ priv fn parse_one_storage_pool_obj(
     let free_critical_gib = ms_cur_opt_i64(obj, "free_critical_gib") ?? -1
 
     let sync_keys = ["last_sync_at", "last_updated_at", "synced_at", "checked_at", "timestamp"]
-    let has_sync_key = false
-    for sk in 0..sync_keys.len() {
+    let has_sync_key = for sk in 0..sync_keys.len() {
         if (obj.opt_field(sync_keys[sk]) catch { std.json.Bad { .. } => .None }).is_some() {
-            has_sync_key = true
-            break
+            break true
         }
+    } else {
+        false
     }
     let (last_sync_ts, last_sync_at) = ms_cur_first_timestamp(obj, sync_keys)
     let explicit_max_age = ms_cur_opt_i64(obj, "max_age_secs")
