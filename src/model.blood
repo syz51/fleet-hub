@@ -72,6 +72,16 @@ pub struct ThresholdsConfig {
     pub thermal_warn_c: i64 = 85,
     pub thermal_critical_c: i64 = 95,
     pub cpu_speed_limit_warn_pct: i64 = 95,
+    pub security_sshd_warn: i64 = 5,
+    pub security_sshd_critical: i64 = 25,
+    pub security_vault_denials_warn: i64 = 1,
+    pub security_vault_denials_critical: i64 = 10,
+    pub security_ci_guard_refusals_warn: i64 = 1,
+    pub security_ci_guard_refusals_critical: i64 = 10,
+    pub security_hub_auth_errors_warn: i64 = 3,
+    pub security_hub_auth_errors_critical: i64 = 20,
+    pub security_firewall_drop_warn: i64 = 10,
+    pub security_firewall_drop_critical: i64 = 100,
 }
 
 pub fn default_thresholds() -> ThresholdsConfig {

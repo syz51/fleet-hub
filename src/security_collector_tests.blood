@@ -1,0 +1,499 @@
+namespace fleet_hub
+
+test "sshd parser suppresses internet scanner noise while surfacing actionable anomalies" {
+    let sshd_log = """
+        2026-12-30T10:00:01Z node-a sshd[101]: Invalid user admin from 198.51.100.10 port 51234
+        2026-12-30T10:00:02Z node-a sshd[102]: Failed password for invalid user deploy from 198.51.100.11 port 51235 ssh2
+        2026-12-30T10:00:03Z node-a sshd[103]: Did not receive identification string from 198.51.100.12 port 51236
+        2026-12-30T10:00:04Z node-a sshd[104]: Connection closed by authenticating user root 198.51.100.13 port 51237 [preauth]
+        2026-12-30T10:00:05Z node-a sshd[105]: kex_exchange_identification: banner line contains invalid characters
+        2026-12-30T10:00:06Z node-a sshd[106]: Unable to negotiate with 198.51.100.14 port 51238: no matching key exchange method found
+        2026-12-30T10:00:07Z node-a sshd[107]: Bad protocol version identification '\\x16\\x03\\x01\\x00' from 198.51.100.15
+        2026-12-30T10:00:08Z node-a sshd[108]: Received disconnect from 198.51.100.16 port 51239:11: Bye Bye [preauth]
+        2026-12-30T10:01:00Z node-a sshd[201]: Accepted publickey for ops from 192.0.2.5 port 40000 ssh2
+        2026-12-30T10:01:05Z node-a sshd[202]: Failed password for root from 203.0.113.20 port 44321 ssh2
+        2026-12-30T10:01:06Z node-a sshd[203]: Accepted password for ops from 203.0.113.21 port 44322 ssh2
+        2026-12-30T10:01:07Z node-a sshd[204]: Failed publickey for ops from 203.0.113.22 port 44323 ssh2
+        2026-12-30T10:01:08Z node-a sshd[205]: error: maximum authentication attempts exceeded for ops from 203.0.113.23 port 44324 ssh2
+        2026-12-30T10:01:09Z node-a sshd[206]: Address 203.0.113.24 maps to bad.example, POSSIBLE BREAK-IN ATTEMPT!
+        2026-12-30T10:01:10Z node-a sshd[207]: fatal: Could not load host key: /etc/ssh/ssh_host_ed25519_key
+    """
+    let sum = parse_sshd_logs(sshd_log, 3, 180)
+    assert sum.scanner_noise_suppressed == 8
+    assert sum.anomalies == 6
+    assert sum.root_attempts == 1
+    assert sum.password_accepts == 1
+    assert sum.valid_user_failures == 1
+    assert sum.max_auth_exceeded == 1
+    assert sum.breakin_warnings == 1
+    assert sum.fatal_errors == 1
+    // Sample lines are strictly bounded to max_samples=3 and never contain scanner lines.
+    assert sum.samples.len() == 3
+    for i in 0..sum.samples.len() {
+        assert !sum.samples[i].contains("Invalid user")
+        assert !sum.samples[i].contains("kex_exchange")
+        assert sum.samples[i].len() <= 180
+    }
+
+    // Pure scanner-noise window produces zero actionable anomalies.
+    let noise_only = """
+        sshd[1]: Invalid user test from 198.51.100.1 port 1000
+        sshd[2]: Connection reset by 198.51.100.2 port 1001 [preauth]
+        sshd[3]: Did not receive identification string from 198.51.100.3 port 1002
+    """
+    let clean = parse_sshd_logs(noise_only, 5, 200)
+    assert clean.anomalies == 0
+    assert clean.scanner_noise_suppressed == 3
+    assert clean.samples.len() == 0
+}
+
+test "secret redactor scrubs tokens, headers, JSON secrets, private key headers, and hex payloads" {
+    let vault_tok = "hvs.CAESIFakeVaultTokenExample1234567890"
+    let gh_tok = "ghp"
+    gh_tok.push("_ExampleTokenValue1234567890abcd")
+    let aws_tok = "AKIA"
+    aws_tok.push("IOSFODNN7EXAMPLE")
+    let key_line = "-----BEGIN "
+    key_line.push("RSA PRIVATE KEY-----")
+
+    let line1 = "vault-agent: HTTP 403 permission denied X-Vault-Token: $vault_tok secret_id=super-secret-val \"client_token\":\"$vault_tok\""
+    let r1 = redact_security_line(line1, 200)
+    assert !r1.contains("CAESIFakeVaultToken")
+    assert !r1.contains("super-secret-val")
+    assert r1.contains("[REDACTED]")
+    assert r1.contains("403")
+
+    let line2 = "hub: POST /v1/ingest 401 Authorization: Bearer my-ingest-secret-999 api_key=abc123 $gh_tok $aws_tok"
+    let r2 = redact_security_line(line2, 200)
+    assert !r2.contains("my-ingest-secret-999")
+    assert !r2.contains("abc123")
+    assert !r2.contains("ExampleTokenValue")
+    assert !r2.contains("IOSFODNN7EXAMPLE")
+    assert r2.contains("[REDACTED]")
+    assert r2.contains("[REDACTED_TOKEN]")
+
+    let r_key = redact_security_line(key_line, 200)
+    assert r_key == "[REDACTED_PRIVATE_KEY]"
+
+    let scanner_hex = "sshd: probe payload \\x90\\x90\\x41\\x42\\x43\\x44 from 198.51.100.9"
+    let r_hex = redact_security_line(scanner_hex, 200)
+    assert !r_hex.contains("\\x90")
+    assert r_hex.contains("[REDACTED_PAYLOAD]")
+
+    // Long line truncation respects max_len cleanly.
+    let long_msg = "hub-auth: 401 unauthorized request repeated detail "
+    for _ in 0..10 {
+        long_msg.push("extra-context-segment ")
+    }
+    let truncated = redact_security_line(long_msg, 80)
+    assert truncated.len() <= 80
+    assert truncated.ends_with("...")
+}
+
+test "vault auth, ci guard, and hub auth parsers count denials and redact samples" {
+    let vault_log = """
+        2026-12-30T10:00:01Z vault[10]: request path=v1/secret/data/app status=200
+        2026-12-30T10:00:02Z vault-agent[11]: [ERROR] auth.handler: error authenticating: Code: 403. Errors: * permission denied token=hvs.SecretTokenAlpha999999
+        2026-12-30T10:00:03Z vault[10]: HTTP 401 Unauthorized invalid token X-Vault-Token: hvs.SecretTokenBeta888888
+        2026-12-30T10:00:04Z vault-agent[11]: approle login failed: secret_id=my-approle-secret-42
+    """
+    let v = parse_vault_auth_logs(vault_log, 5, 200)
+    assert v.denied_401 == 1
+    assert v.denied_403 == 1
+    assert v.other_errors == 1
+    assert v.total_denials == 3
+    assert v.samples.len() == 3
+    for i in 0..v.samples.len() {
+        assert !v.samples[i].contains("SecretTokenAlpha")
+        assert !v.samples[i].contains("SecretTokenBeta")
+        assert !v.samples[i].contains("my-approle-secret-42")
+    }
+
+    let ci_log = """
+        2026-12-30T10:01:00Z ci-runner[20]: job 44 started cleanly
+        2026-12-30T10:01:01Z ci-runner[20]: guard-pr-merge refused force-push with token=runner-secret-xyz
+        2026-12-30T10:01:02Z ci-runner[20]: policy denied disallowed command in untrusted checkout
+        2026-12-30T10:01:03Z ci-runner[20]: hook blocked credential access attempt
+    """
+    let ci = parse_ci_guard_logs(ci_log, 2, 160)
+    assert ci.refusals == 3
+    assert ci.samples.len() == 2
+    assert !ci.samples[0].contains("runner-secret-xyz")
+
+    let hub_log = """
+        2026-12-30T10:02:00Z fleet-hub[30]: POST /v1/ingest status=200 ok
+        2026-12-30T10:02:01Z fleet-hub[30]: POST /v1/ingest 401 Unauthorized missing or invalid bearer token Authorization: Bearer bad-ingest-tok-777
+        2026-12-30T10:02:02Z fleet-hub[30]: DELETE /v1/sources status=403 Forbidden
+        2026-12-30T10:02:03Z fleet-hub[30]: GET /v1/anomalies 401 invalid read token
+    """
+    let hub = parse_hub_auth_logs(hub_log, 5, 200)
+    assert hub.errors_401 == 2
+    assert hub.errors_403 == 1
+    assert hub.total_errors == 3
+    assert hub.samples.len() == 3
+    assert !hub.samples[0].contains("bad-ingest-tok-777")
+}
+
+test "nftables JSON and text parsers + delta evaluator separate expected scanner drops from unexpected drop deltas" {
+    let nft_json_t1 = """
+        {
+          "nftables": [
+            {"counter": {"family": "inet", "table": "filter", "name": "expected_wan_scanner", "packets": 1000, "bytes": 60000}},
+            {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 7, "comment": "unexpected-internal-drop", "expr": [
+              {"counter": {"packets": 10, "bytes": 600}},
+              {"drop": null}
+            ]}},
+            {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 8, "comment": "allow-https", "expr": [
+              {"counter": {"packets": 500, "bytes": 40000}},
+              {"accept": null}
+            ]}}
+          ]
+        }
+    """
+    let nft_json_t2 = """
+        {
+          "nftables": [
+            {"counter": {"family": "inet", "table": "filter", "name": "expected_wan_scanner", "packets": 1450, "bytes": 87000}},
+            {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 7, "comment": "unexpected-internal-drop", "expr": [
+              {"counter": {"packets": 27, "bytes": 1620}},
+              {"drop": null}
+            ]}}
+          ]
+        }
+    """
+    let nft_json_t3_reset = """
+        {
+          "nftables": [
+            {"counter": {"family": "inet", "table": "filter", "name": "expected_wan_scanner", "packets": 50, "bytes": 3000}},
+            {"rule": {"family": "inet", "table": "filter", "chain": "input", "handle": 7, "comment": "unexpected-internal-drop", "expr": [
+              {"counter": {"packets": 4, "bytes": 240}},
+              {"drop": null}
+            ]}}
+          ]
+        }
+    """
+
+    let cfg = default_security_config()
+    let c1 = parse_nftables_counters(nft_json_t1)
+    // Accept rule is ignored; only named counter + drop rule counter are tracked.
+    assert c1.len() == 2
+
+    // Tick 1: baseline establishment yields 0 unexpected delta.
+    let (p1, s1) = evaluate_firewall_drop_deltas(
+        c1.view_of(),
+        [],
+        SecurityCollectorState {},
+        cfg,
+        UfwStatusSummary {},
+        UfwLogDropSummary {},
+    )
+    assert p1.backend == "nftables"
+    assert !p1.baseline_initialized
+    assert p1.nft_unexpected_drop_delta == 0
+    assert p1.nft_expected_drop_delta == 0
+    assert s1.initialized
+
+    // Tick 2: scanner counter grew +450 (suppressed), unexpected rule grew +17 (flagged).
+    let c2 = parse_nftables_counters(nft_json_t2)
+    let (p2, s2) = evaluate_firewall_drop_deltas(
+        c2.view_of(),
+        [],
+        s1,
+        cfg,
+        UfwStatusSummary {},
+        UfwLogDropSummary {},
+    )
+    assert p2.baseline_initialized
+    assert p2.nft_expected_drop_delta == 450
+    assert p2.nft_unexpected_drop_delta == 17
+    assert p2.unexpected_drop_delta_total == 17
+    assert p2.unexpected_drops.len() == 1
+    assert p2.unexpected_drops[0].rule_key == "nft:inet/filter/input/unexpected-internal-drop"
+    assert p2.unexpected_drops[0].delta_packets == 17
+
+    // Tick 3: ruleset reload/reboot resets counters; unexpected counter at 4 reports delta=4.
+    let c3 = parse_nftables_counters(nft_json_t3_reset)
+    let (p3, _) = evaluate_firewall_drop_deltas(
+        c3.view_of(),
+        [],
+        s2,
+        cfg,
+        UfwStatusSummary {},
+        UfwLogDropSummary {},
+    )
+    assert p3.nft_expected_drop_delta == 50
+    assert p3.nft_unexpected_drop_delta == 4
+
+    // Text-format `nft list ruleset` parser matches inline drop/reject rules and named counters.
+    let nft_text = """
+        table inet filter {
+            counter wan_bogon_drops {
+                packets 300 bytes 18000
+            }
+            chain input {
+                type filter hook input priority 0; policy drop;
+                tcp dport 9490 counter packets 12 bytes 720 drop comment "hub-port-drop"
+                udp dport 53 counter packets 3 bytes 180 reject
+                tcp dport 443 counter packets 999 bytes 99900 accept
+            }
+        }
+    """
+    let ct = parse_nftables_counters(nft_text)
+    assert ct.len() == 3
+    assert ct[0].rule_key == "nft:counter/inet/filter/wan_bogon_drops"
+    assert ct[0].packets == 300
+    assert ct[1].rule_key == "nft:inet/filter/input/hub-port-drop"
+    assert ct[1].packets == 12
+    assert ct[2].packets == 3
+}
+
+test "UFW status, raw counter deltas, and kernel log scanner-noise suppression work alongside nftables" {
+    let ufw_active_txt = """
+        Status: active
+        Logging: on (low)
+        Default: deny (incoming), allow (outgoing), disabled (routed)
+    """
+    let st_ok = parse_ufw_status_summary(ufw_active_txt)
+    assert st_ok.checked
+    assert st_ok.active
+    assert st_ok.default_incoming == "deny"
+
+    let st_off = parse_ufw_status_summary("Status: inactive\n")
+    assert st_off.checked
+    assert !st_off.active
+
+    let ufw_raw_1 = """
+        Chain ufw-user-input (1 references)
+         pkts bytes target     prot opt in     out     source               destination
+           50  3000 DROP       tcp  --  eth0   *       0.0.0.0/0            0.0.0.0/0            /* expected-scanner */
+            5   300 REJECT     tcp  --  wg0    *       0.0.0.0/0            0.0.0.0/0            /* internal-reject */
+    """
+    let ufw_raw_2 = """
+        Chain ufw-user-input (1 references)
+         pkts bytes target     prot opt in     out     source               destination
+          250 15000 DROP       tcp  --  eth0   *       0.0.0.0/0            0.0.0.0/0            /* expected-scanner */
+           19  1140 REJECT     tcp  --  wg0    *       0.0.0.0/0            0.0.0.0/0            /* internal-reject */
+    """
+    let r1 = parse_ufw_raw_counters(ufw_raw_1)
+    let r2 = parse_ufw_raw_counters(ufw_raw_2)
+    assert r1.len() == 2
+    assert r2.len() == 2
+
+    let ufw_log = """
+        2026-12-30T10:00:01Z node-a kernel: [UFW BLOCK] IN=eth0 OUT= SRC=198.51.100.50 DST=192.0.2.10 PROTO=TCP SPT=40001 DPT=22
+        2026-12-30T10:00:02Z node-a kernel: [UFW BLOCK] IN=eth0 OUT= SRC=198.51.100.51 DST=192.0.2.10 PROTO=TCP SPT=40002 DPT=445
+        2026-12-30T10:00:03Z node-a kernel: [UFW BLOCK] IN=eth0 OUT= SRC=198.51.100.52 DST=192.0.2.10 PROTO=ICMP
+        2026-12-30T10:00:04Z node-a kernel: [UFW BLOCK] IN=wg0 OUT= SRC=192.0.2.20 DST=192.0.2.10 PROTO=TCP SPT=40003 DPT=9490
+        2026-12-30T10:00:05Z node-a kernel: [UFW BLOCK] IN= OUT=eth0 SRC=192.0.2.10 DST=203.0.113.5 PROTO=TCP SPT=50000 DPT=443
+        2026-12-30T10:00:06Z node-a kernel: [UFW BLOCK] IN=eth0 OUT= SRC=198.51.100.53 DST=192.0.2.10 PROTO=TCP SPT=40004 DPT=9490
+    """
+    let cfg = default_security_config()
+    cfg.protected_ports.push(9490)
+
+    let log_sum = parse_ufw_drop_logs(ufw_log, cfg, 5, 200)
+    // WAN ports 22, 445, and ICMP suppressed; wg0 internal drop + egress drop + protected port 9490 flagged.
+    assert log_sum.scanner_noise_suppressed == 3
+    assert log_sum.unexpected_drops == 3
+    assert log_sum.samples.len() == 3
+    for i in 0..log_sum.samples.len() {
+        assert !log_sum.samples[i].contains("198.51.100.")
+        assert log_sum.samples[i].contains("src=[redacted]")
+    }
+
+    let (_, s1) = evaluate_firewall_drop_deltas([], r1.view_of(), SecurityCollectorState {}, cfg, st_ok, UfwLogDropSummary {})
+    let (p2, _) = evaluate_firewall_drop_deltas([], r2.view_of(), s1, cfg, st_ok, log_sum)
+    assert p2.backend == "ufw"
+    assert p2.ufw_checked && p2.ufw_active
+    assert p2.ufw_expected_drop_delta == 200
+    // +14 from raw internal-reject counter + 3 from kernel UFW log unexpected drops.
+    assert p2.ufw_unexpected_drop_delta == 17
+    assert p2.ufw_scanner_noise_suppressed == 3
+    assert p2.unexpected_drop_delta_total == 17
+}
+
+test "zero-byte-open isolation rejects secret paths, traversal, symlinks, and ignores sibling secrets in snapshot-dir" {
+    // 1. Instrumented zero-byte-open check: forbidden secret paths cause 0 open calls and 0 bytes read.
+    let forbidden_paths = [
+        "/etc/shadow",
+        "/etc/gshadow",
+        "/etc/fleet-hub/env",
+        "/etc/vault/vault.hcl",
+        "/etc/vault.d/server.hcl",
+        "/etc/ssl/private/server.key",
+        "/run/secrets/db_password",
+        "/var/lib/vault/root.token",
+        "/home/ops/.ssh/id_ed25519",
+        "/tmp/snapshot/secret.key",
+        "/tmp/snapshot/cert.pem",
+        "/tmp/snapshot/.env",
+        "/tmp/snapshot/.env.prod",
+        "/tmp/snapshot/vault-token",
+        "/tmp/snapshot/credentials.json",
+        "/tmp/snapshot/../etc/shadow",
+    ]
+    let audit = SecurityReadAudit {}
+    for i in 0..forbidden_paths.len {
+        let p = forbidden_paths[i]
+        let res = read_security_file_with_reader(p, mut audit) { _ => .Ok("SECRET_CANARY_DO_NOT_READ") }
+        assert res.is_err()
+    }
+    assert audit.open_calls == 0
+    assert audit.bytes_opened == 0
+    assert audit.opened_paths.len() == 0
+    assert audit.rejected_paths.len() == forbidden_paths.len
+
+    // Safe helper snapshot path IS allowed and read normally.
+    let safe_res = read_security_file_with_reader("/run/fleet-hub-security/security.snapshot", mut audit) {
+        _ => .Ok("---SECTION:sshd---\n")
+    }
+    assert safe_res is .Ok(s) && s.contains("---SECTION:sshd---")
+    assert audit.open_calls == 1
+    assert audit.bytes_opened == 19
+
+    // 2. Real filesystem TempDir isolation test:
+    //    - Secret files placed in snapshot_dir are NEVER opened or leaked.
+    //    - Symlink pointing to a secret file is refused BEFORE open (0 bytes leaked).
+    //    - Direct forbidden secret path passed via config is refused with probe alert and 0 leakage.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sec-iso-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let canary = "TOP_SECRET_CANARY_VALUE_987654321"
+        let secret_key_path = tmp.join("server.key")?
+        let dot_env_path = tmp.join(".env")?
+        let safe_sshd = tmp.join("sshd.log")?
+        let symlink_log = tmp.join("sneaky.log")?
+        std.sys.write_text(secret_key_path, "vault_token=$canary\n")?
+        std.sys.write_text(dot_env_path, "FLEET_HUB_INGEST_TOKEN=$canary\n")?
+        std.sys.write_text(safe_sshd, "sshd[1]: Failed password for root from 203.0.113.9 port 2222 ssh2\n")?
+        std.sys.Fs.symlink(secret_key_path, symlink_log)?
+
+        // (a) Direct secret path fails before opening.
+        assert (try read_security_file_isolated(secret_key_path, 4096)).is_err()
+        assert (try read_security_file_isolated(dot_env_path, 4096)).is_err()
+        // (b) Symlink pointing to a secret file fails before opening.
+        assert (try read_security_file_isolated(symlink_log, 4096)).is_err()
+
+        // (c) Snapshot directory containing both safe `sshd.log` and secret `.env`/`server.key`:
+        //     collector reads only allowlisted files and never leaks the canary.
+        let cfg = default_security_config()
+        cfg.host = "node-iso"
+        cfg.snapshot_dir = std.path.parent(safe_sshd)?
+        let (facts, failed) = collect_security_facts(cfg)
+        assert !failed
+        assert facts.len() == 2
+        assert facts[0].payload_json.contains("\"sshd_root_attempts\":1")
+        assert !facts[0].payload_json.contains(canary)
+        assert !facts[1].payload_json.contains(canary)
+
+        // (d) Explicitly pointing --vault-log at a forbidden secret file refuses it and leaks 0 bytes.
+        let bad_cfg = default_security_config()
+        bad_cfg.host = "node-iso"
+        bad_cfg.vault_log = secret_key_path
+        let (bad_facts, bad_failed) = collect_security_facts(bad_cfg)
+        assert bad_failed
+        for i in 0..bad_facts.len() {
+            assert !bad_facts[i].payload_json.contains(canary)
+        }
+    }
+}
+
+test "end-to-end helper snapshot bundle collects across two ticks with persisted state file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sec-e2e-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let snap_path = tmp.join("security.snapshot")?
+        let state_path = tmp.join("security.state.json")?
+
+        let snap1 = """
+            ---SECTION:sshd---
+            sshd[1]: Invalid user scanner from 198.51.100.1 port 1000
+            sshd[2]: Failed password for root from 203.0.113.10 port 3000 ssh2
+            ---SECTION:vault---
+            vault-agent[3]: Code: 403 permission denied X-Vault-Token: hvs.LeakedVaultSecret123456
+            ---SECTION:ci_guard---
+            ci-runner[4]: guard refused force-push to main
+            ---SECTION:hub_auth---
+            fleet-hub[5]: POST /v1/ingest 401 missing or invalid bearer token Authorization: Bearer leaked-hub-tok
+            ---SECTION:nftables---
+            table inet filter {
+                counter expected_scanner { packets 200 bytes 12000 }
+                chain input {
+                    tcp dport 9490 counter packets 5 bytes 300 drop comment "hub-unexpected-drop"
+                }
+            }
+            ---SECTION:ufw_status---
+            Status: active
+            Default: deny (incoming), allow (outgoing), disabled (routed)
+            ---SECTION:ufw_log---
+            kernel: [UFW BLOCK] IN=eth0 OUT= SRC=198.51.100.8 DST=192.0.2.1 PROTO=TCP DPT=22
+        """
+        std.sys.write_text(snap_path, snap1)?
+
+        let cfg = default_security_config()
+        cfg.host = "node-a"
+        cfg.snapshot_file = snap_path.clone()
+        cfg.state_file = state_path.clone()
+
+        // First tick establishes firewall counter baseline (delta=0).
+        let (f1, err1) = collect_security_facts(cfg)
+        assert !err1
+        assert f1.len() == 2
+        assert f1[0].kind == "security_logs"
+        assert f1[0].payload_json.contains("\"sshd_anomalies\":1")
+        assert f1[0].payload_json.contains("\"sshd_scanner_noise_suppressed\":1")
+        assert f1[0].payload_json.contains("\"vault_auth_denials_403\":1")
+        assert f1[0].payload_json.contains("\"ci_guard_refusals\":1")
+        assert f1[0].payload_json.contains("\"hub_auth_errors_401\":1")
+        assert !f1[0].payload_json.contains("LeakedVaultSecret123456")
+        assert !f1[0].payload_json.contains("leaked-hub-tok")
+        assert f1[1].kind == "firewall_drops"
+        assert f1[1].payload_json.contains("\"backend\":\"nftables+ufw\"")
+        assert f1[1].payload_json.contains("\"nft_unexpected_drop_delta\":0")
+        assert f1[1].payload_json.contains("\"ufw_scanner_noise_suppressed\":1")
+
+        // Second tick increments expected scanner counter (+90) and unexpected hub drop (+14).
+        let snap2 = """
+            ---SECTION:nftables---
+            table inet filter {
+                counter expected_scanner { packets 290 bytes 17400 }
+                chain input {
+                    tcp dport 9490 counter packets 19 bytes 1140 drop comment "hub-unexpected-drop"
+                }
+            }
+            ---SECTION:ufw_status---
+            Status: active
+            Default: deny (incoming), allow (outgoing), disabled (routed)
+        """
+        std.sys.write_text(snap_path, snap2)?
+
+        let (f2, err2) = collect_security_facts(cfg)
+        assert !err2
+        assert f2[1].payload_json.contains("\"baseline_initialized\":true")
+        assert f2[1].payload_json.contains("\"nft_expected_drop_delta\":90")
+        assert f2[1].payload_json.contains("\"nft_unexpected_drop_delta\":14")
+        assert f2[1].payload_json.contains("\"unexpected_drop_delta_total\":14")
+    }
+}
+
+test "systemd deployment examples isolate CAP_NET_ADMIN to helper and keep main service unprivileged" {
+    provide { std.sys.Host } {
+        let main_unit = std.sys.Fs.read_text("deploy/fleet-hub.service.example")?
+        assert main_unit.contains("CapabilityBoundingSet=\n") || main_unit.contains("CapabilityBoundingSet=\r\n")
+        assert !main_unit.contains("CAP_NET_ADMIN")
+
+        let helper_unit = std.sys.Fs.read_text("deploy/fleet-hub-security-helper.service.example")?
+        assert helper_unit.contains("CapabilityBoundingSet=CAP_NET_ADMIN")
+        assert helper_unit.contains("InaccessiblePaths=")
+        assert helper_unit.contains("/etc/fleet-hub")
+        assert helper_unit.contains("/etc/vault")
+        assert helper_unit.contains("/run/secrets")
+    }
+}

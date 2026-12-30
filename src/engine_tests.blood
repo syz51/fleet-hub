@@ -389,3 +389,36 @@ test "eval_profiler respects target_host attribution when present in payload" {
     assert res[0].dedup_key == "profiler:node-b:profiler/watch_log_warns/node-b"
     assert res[0].title == "Profiler [yellow]: watch_log_warns (node-b)"
 }
+
+test "security_logs and firewall_drops rules ignore scanner noise and alert on actionable deltas" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+
+    // Heavy scanner noise + expected firewall drops produce ZERO anomalies.
+    let noisy_healthy = [
+        mk_entity("node-a", "security/logs", "security_logs", "{\"sshd_anomalies\":0,\"sshd_scanner_noise_suppressed\":420,\"vault_auth_total\":0,\"ci_guard_refusals\":0,\"hub_auth_total\":0}"),
+        mk_entity("node-a", "security/firewall", "firewall_drops", "{\"backend\":\"nftables+ufw\",\"ufw_checked\":true,\"ufw_active\":true,\"nft_expected_drop_delta\":900,\"nft_unexpected_drop_delta\":0,\"ufw_unexpected_drop_delta\":0,\"ufw_scanner_noise_suppressed\":300,\"unexpected_drop_delta_total\":0}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), noisy_healthy, 2000, cfg).len() == 0
+
+    // Actionable security events + unexpected drop delta + inactive UFW trigger distinct security anomalies.
+    let alerts = [
+        mk_entity("node-a", "security/logs", "security_logs", "{\"sshd_anomalies\":6,\"sshd_root_attempts\":2,\"sshd_breakin_warnings\":1,\"vault_auth_denials_401\":1,\"vault_auth_denials_403\":2,\"vault_auth_total\":3,\"ci_guard_refusals\":2,\"hub_auth_errors_401\":4,\"hub_auth_errors_403\":0,\"hub_auth_total\":4}"),
+        mk_entity("node-a", "security/firewall", "firewall_drops", "{\"backend\":\"nftables+ufw\",\"ufw_checked\":true,\"ufw_active\":false,\"nft_unexpected_drop_delta\":12,\"ufw_unexpected_drop_delta\":3,\"unexpected_drop_delta_total\":15}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), alerts, 2000, cfg)
+    assert res.len() == 6
+    assert res[0].dedup_key == "security_sshd:node-a"
+    assert res[0].severity == "critical"
+    assert res[0].category == "security"
+    assert res[1].dedup_key == "security_vault_auth:node-a"
+    assert res[1].severity == "warn"
+    assert res[2].dedup_key == "security_ci_guard:node-a"
+    assert res[2].severity == "warn"
+    assert res[3].dedup_key == "security_hub_auth:node-a"
+    assert res[3].severity == "warn"
+    assert res[4].dedup_key == "firewall_ufw_inactive:node-a"
+    assert res[4].severity == "critical"
+    assert res[5].dedup_key == "firewall_unexpected_drops:node-a"
+    assert res[5].severity == "warn"
+}
