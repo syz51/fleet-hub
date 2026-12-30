@@ -7,7 +7,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 ENV BLOOD_CPU=generic
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates clang curl tar gzip && \
+    apt-get install -y --no-install-recommends ca-certificates clang curl git tar gzip && \
     rm -rf /var/lib/apt/lists/* && \
     curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
 
