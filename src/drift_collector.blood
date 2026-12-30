@@ -1707,13 +1707,15 @@ pub fn deploy_versions_match(running: str, expected: str, compare_mode: str) -> 
         return run_s == exp_s
     }
 
-    let exp_hex = dr_strip_digest_prefix(exp_s)
-    if dr_is_hex_string(exp_hex) {
-        let run_hex = dr_extract_embedded_sha(run_s)
-        if run_hex.is_empty() {
-            return false
+    if mode != "version" {
+        let exp_hex = dr_strip_digest_prefix(exp_s)
+        if dr_is_hex_string(exp_hex) {
+            let run_hex = dr_extract_embedded_sha(run_s)
+            if run_hex.is_empty() {
+                return false
+            }
+            return run_hex == exp_hex || run_hex.starts_with(exp_hex) || exp_hex.starts_with(run_hex)
         }
-        return run_hex == exp_hex || run_hex.starts_with(exp_hex) || exp_hex.starts_with(run_hex)
     }
 
     if mode == "prefix" {
@@ -2631,7 +2633,17 @@ pub fn build_drift_collect_config(
     if cli_interval is .Some(iv) { cfg.interval_secs = iv }
     if cli_path_override is .Some(p) { cfg.path_override = p }
     if cli_shell is .Some(sh) { cfg.non_interactive_shell = sh }
-    if cli_config_sync_max_age is .Some(v) { cfg.config_sync_max_age_secs = v }
+    if cli_config_sync_max_age is .Some(v) {
+        cfg.config_sync_max_age_secs = v
+        if v == 0 {
+            cfg.config_sync_critical_age_secs = 0
+        } else {
+            let min_crit = v * 2
+            if cfg.config_sync_critical_age_secs < min_crit {
+                cfg.config_sync_critical_age_secs = min_crit
+            }
+        }
+    }
 
     for j in 0..cli_sqlite.len() {
         cfg.sqlite_targets.push(SqliteTargetSpec {
