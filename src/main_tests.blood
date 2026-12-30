@@ -38,6 +38,15 @@ test "load_config_file parses config.example.toml cleanly" {
         assert cfg.thresholds.vacuum_max_pages == 65536
         assert cfg.thresholds.skew_enabled == true
         assert cfg.thresholds.skew_severity == "warn"
+        assert cfg.thresholds.budget_token_spike_warn_pct == 200
+        assert cfg.thresholds.budget_token_spike_critical_pct == 400
+        assert cfg.thresholds.budget_daily_tokens_warn == 50_000_000
+        assert cfg.thresholds.budget_daily_cost_warn_cents == 5000
+        assert cfg.thresholds.budget_ai_429_warn_count == 5
+        assert cfg.thresholds.budget_ci_remaining_warn_pct == 20
+        assert cfg.thresholds.budget_cloud_warn_pct == 80
+        assert cfg.thresholds.budget_cloud_noncurrent_warn_pct == 30
+        assert cfg.thresholds.budget_telemetry_max_age_secs == 86_400
         assert cfg.thresholds.ignore_mounts.len() == 1
         assert cfg.thresholds.ignore_mounts[0] == "/boot/efi"
     }
@@ -564,4 +573,59 @@ test "build_agent_board_collect_config parses flags and rejects invalid inputs" 
     assert (try build_agent_board_collect_config(["--runs-limit", "0"])).is_err()
     assert (try build_agent_board_collect_config(["--unknown-flag"])).is_err()
     assert (try build_agent_board_collect_config(["--board-url"])).is_err()
+}
+
+test "parse_config_toml loads [budget] thresholds and rejects invalid bounds" {
+    let raw = """
+        [budget]
+        token_spike_warn_pct = 250
+        token_spike_critical_pct = 500
+        token_spike_min_tokens = 200000
+        cost_spike_min_cents = 250
+        daily_tokens_warn = 40000000
+        daily_tokens_critical = 100000000
+        daily_cost_warn_cents = 3000
+        daily_cost_critical_cents = 10000
+        ai_429_warn_count = 3
+        ai_429_critical_count = 15
+        ai_quota_warn_pct = 75
+        ai_quota_critical_pct = 90
+        ci_remaining_warn_pct = 25
+        ci_remaining_critical_pct = 10
+        cloud_warn_pct = 75
+        cloud_critical_pct = 92
+        cloud_noncurrent_warn_pct = 25
+        cloud_noncurrent_critical_pct = 55
+        telemetry_max_age_secs = 21600
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.budget_token_spike_warn_pct == 250
+    assert cfg.thresholds.budget_token_spike_critical_pct == 500
+    assert cfg.thresholds.budget_token_spike_min_tokens == 200_000
+    assert cfg.thresholds.budget_cost_spike_min_cents == 250
+    assert cfg.thresholds.budget_daily_tokens_warn == 40_000_000
+    assert cfg.thresholds.budget_daily_tokens_critical == 100_000_000
+    assert cfg.thresholds.budget_daily_cost_warn_cents == 3000
+    assert cfg.thresholds.budget_daily_cost_critical_cents == 10_000
+    assert cfg.thresholds.budget_ai_429_warn_count == 3
+    assert cfg.thresholds.budget_ai_429_critical_count == 15
+    assert cfg.thresholds.budget_ai_quota_warn_pct == 75
+    assert cfg.thresholds.budget_ai_quota_critical_pct == 90
+    assert cfg.thresholds.budget_ci_remaining_warn_pct == 25
+    assert cfg.thresholds.budget_ci_remaining_critical_pct == 10
+    assert cfg.thresholds.budget_cloud_warn_pct == 75
+    assert cfg.thresholds.budget_cloud_critical_pct == 92
+    assert cfg.thresholds.budget_cloud_noncurrent_warn_pct == 25
+    assert cfg.thresholds.budget_cloud_noncurrent_critical_pct == 55
+    assert cfg.thresholds.budget_telemetry_max_age_secs == 21_600
+
+    assert (try parse_config_toml("[budget]\ntoken_spike_warn_pct = 500\ntoken_spike_critical_pct = 200\n")).is_err()
+    assert (try parse_config_toml("[budget]\ndaily_tokens_warn = 200\ndaily_tokens_critical = 100\n")).is_err()
+    assert (try parse_config_toml("[budget]\ndaily_cost_warn_cents = 500\ndaily_cost_critical_cents = 200\n")).is_err()
+    assert (try parse_config_toml("[budget]\nai_429_warn_count = 20\nai_429_critical_count = 5\n")).is_err()
+    assert (try parse_config_toml("[budget]\nai_quota_warn_pct = 95\nai_quota_critical_pct = 80\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_remaining_warn_pct = 10\nci_remaining_critical_pct = 25\n")).is_err()
+    assert (try parse_config_toml("[budget]\ncloud_warn_pct = 95\ncloud_critical_pct = 80\n")).is_err()
+    assert (try parse_config_toml("[budget]\ncloud_noncurrent_warn_pct = 70\ncloud_noncurrent_critical_pct = 30\n")).is_err()
+    assert (try parse_config_toml("[budget]\ntelemetry_max_age_secs = -1\n")).is_err()
 }

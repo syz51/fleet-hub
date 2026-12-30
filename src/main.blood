@@ -25,6 +25,7 @@ priv fn usage_text() -> str {
       fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
       fleet-hub collect prometheus --host NAME [--alertmanager-url URL] [--prometheus-url URL] [--watchdog-name NAME] [--no-require-watchdog] [--ignore-job JOB]... [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect agent-board --host NAME [--hub URL] [--interval SECS] [--board-bin PATH | --board-url URL] [--board-token-env ENV] [--runs-limit N] [--run-window-secs SECS] [--stuck-run-secs SECS] [--stale-lease-secs SECS] [--device-stale-secs SECS] [--schedule-json PATH]... [--no-local-schedules] [--watch-log [HOST=]PATH]... [--log-window-secs SECS] [--log-warn-threshold N] [--log-error-threshold N] [--deploy-train-json PATH] [--deploy-train-max-age-secs SECS] [--no-check-blockers] [--dry-run]
+      fleet-hub collect budget [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]
       fleet-hub --version | -V
       fleet-hub --help | -h
 
@@ -418,7 +419,7 @@ pub fn build_agent_board_collect_config(
 
 priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     if args.len < 2 {
-        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|prometheus|agent-board> [options]")
+        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|prometheus|agent-board|budget> [options]")
         return 2
     }
     let sub = args[1]
@@ -475,6 +476,19 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
         }
         opts.token = token
         return run_collect_agent_board(opts)
+    }
+    if sub == "budget" {
+        let b_args = Vec.new<str>()
+        for k in 2..args.len {
+            b_args.push(args[k].clone())
+        }
+        let (cfg, dry_run) = build_budget_collect_config(b_args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 2
+            },
+        }
+        return run_collect_budget(cfg, token, dry_run)
     }
 
     let host = "localhost"
@@ -606,7 +620,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run,
         }),
         _ => {
-            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, prometheus, or agent-board)")
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, prometheus, agent-board, or budget)")
             2
         },
     }

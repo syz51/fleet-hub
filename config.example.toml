@@ -137,6 +137,35 @@ warn_c = 85
 critical_c = 95
 cpu_speed_limit_warn_pct = 95
 
+[budget]
+# Token/cost spike ratio thresholds (% of rolling baseline, e.g. 200 = 2.0x, 400 = 4.0x; 0 disables).
+token_spike_warn_pct = 200
+token_spike_critical_pct = 400
+# Optional minimum daily tokens / cost cents before ratio spike alerts trigger (0 = no floor).
+token_spike_min_tokens = 0
+cost_spike_min_cents = 0
+# Absolute daily token and cost ceilings (0 disables).
+daily_tokens_warn = 50000000
+daily_tokens_critical = 150000000
+daily_cost_warn_cents = 5000
+daily_cost_critical_cents = 15000
+# AI provider (e.g. Antigravity/Gemini) HTTP 429 rate-limit and quota utilization thresholds.
+ai_429_warn_count = 5
+ai_429_critical_count = 20
+ai_quota_warn_pct = 80
+ai_quota_critical_pct = 95
+# CI quota remaining headroom floors (% remaining for GitHub Actions minutes / CircleCI credits).
+ci_remaining_warn_pct = 20
+ci_remaining_critical_pct = 10
+# Cloud storage/egress/upload quota ceilings (%, e.g. COS egress or Google Drive 750 GB/day cap).
+cloud_warn_pct = 80
+cloud_critical_pct = 95
+# Cloud object storage noncurrent-version share thresholds (% of total bucket usage).
+cloud_noncurrent_warn_pct = 30
+cloud_noncurrent_critical_pct = 60
+# Maximum age (seconds) for budget telemetry sample timestamps before raising a stale-telemetry alert (0 disables).
+telemetry_max_age_secs = 86400
+
 [flapping]
 # Enable flapping dampening to hold rapidly oscillating anomalies open instead of churning open/resolve.
 enabled = false
