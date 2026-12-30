@@ -30,6 +30,11 @@ blood build -o ./fleet-hub
 ./fleet-hub collect host --host node-a --tool blood --tool restic --mount /var/lib/data --dry-run
 # Retire a decommissioned collector source (via API or local SQLite DB):
 ./fleet-hub source retire --host node-a --source-id host@node-a --hub http://127.0.0.1:9490
+# Query active anomalies, entity facts, recent diffs, or sources as compact bounded JSON:
+./fleet-hub query anomalies --db ./fleet-hub.db
+./fleet-hub query diff --db ./fleet-hub.db --since 3600 --limit 25
+# Or start the read-only MCP stdio server for coding agents:
+./fleet-hub mcp --db ./fleet-hub.db
 ```
 
 Then open `http://127.0.0.1:9490/`.
@@ -52,11 +57,22 @@ Then open `http://127.0.0.1:9490/`.
 | `POST /v1/anomalies/{id}/resolve` | Manually resolve an anomaly |
 | `GET /v1/entities` | List tracked entities across hosts (SQL-filtered by `host`, `kind`, `source_id`, `q`, `limit`, `offset`) |
 | `GET /v1/entity?host=H&key=K` | Inspect full granular payload + change-diff transition history for one entity (optional `source_id`, `limit`; also `/v1/entities/{host}/{key}` for slash-free keys) |
+| `GET /v1/diffs` | List recent fleet-wide or filtered change-diff transitions (`host`, `key`, `source_id`, `kind`, `since_ts`, `limit`, `offset`) |
 | `GET /v1/sources` | Inspect collector freshness and missed heartbeats |
 | `DELETE /v1/sources?host=H&source_id=S` | Atomically retire a source, prune its entities, and resolve its open anomalies (optional bearer auth) |
 | `GET /v1/healthz` | Liveness and store health check |
 | `GET /metrics` | Prometheus exposition metrics for self-monitoring |
 | `GET /` | Minimal anomaly-only web UI |
+
+## Agent Query CLI & MCP
+
+Coding agents and daily review jobs can inspect fleet state in a single read-only call (either directly against a local SQLite database opened read-only via `--db` / `--config`, or against a remote hub via `--hub` with optional `FLEET_HUB_READ_TOKEN`):
+
+- `fleet-hub query anomalies [--state active|open|acked|snoozed|resolved|all] [--severity ...] [--category ...] [--host ...] [--limit N] [--max-bytes N]`
+- `fleet-hub query entity [--host H --key K [--transitions-limit N] | --kind K --q SUBSTR] [--limit N] [--max-bytes N]`
+- `fleet-hub query diff [--host H] [--key K] [--kind K] [--source-id ID] [--since SECS | --since-ts EPOCH] [--limit N] [--max-bytes N]`
+- `fleet-hub query sources [--host H] [--source-id ID] [--stale-only] [--limit N] [--max-bytes N]`
+- `fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]` — Read-only stdio MCP server exposing `fleet_anomalies`, `fleet_entity`, `fleet_diff`, and `fleet_sources` with `structuredContent`, compact JSON fallback text, and strict `max_bytes` output bounds (default `32768`, hard cap `262144`).
 
 ## Public vs. private deployment split
 

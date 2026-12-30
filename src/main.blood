@@ -15,6 +15,8 @@ priv fn usage_text() -> str {
     Usage:
       fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS]
       fleet-hub init-db <PATH>
+      fleet-hub query <anomalies|entity|diff|sources> [--db PATH | --config PATH | --hub URL] [options]
+      fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
       fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--dry-run]
       fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
@@ -25,6 +27,9 @@ priv fn usage_text() -> str {
 
     Environment:
       FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest, DELETE /v1/sources, and anomaly mutations
+      FLEET_HUB_READ_TOKEN     Optional bearer token used by read-only `query` and `mcp` clients against `--hub`
+      FLEET_HUB_URL            Default remote hub URL for `query` and `mcp` when `--hub`/`--db`/`--config` are omitted
+      FLEET_HUB_DB             Default local SQLite DB path for `query` and `mcp` when `--hub`/`--db`/`--config` are omitted
     """
 }
 
@@ -712,6 +717,12 @@ pub fn main() -> u8 {
         }
         if args[0] == "source" {
             return dispatch_source(args.view_of())
+        }
+        if args[0] == "query" {
+            return run_query_cli(args.view_of())
+        }
+        if args[0] == "mcp" {
+            return run_mcp_cli(args.view_of())
         }
         std.sys.Stdio.eprintln("unknown command: ${args[0]}")
         2

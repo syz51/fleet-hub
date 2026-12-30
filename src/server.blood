@@ -633,6 +633,26 @@ pub fn dispatch_request_with_auth(
         return handle_entity_detail(mut store, host, source_id, key, limit)
     }
 
+    if method == http.Method.Get && path == "/v1/diffs" {
+        let r_auth = authorize_read(policy, auth_header, policy.require_read_auth)
+        if !(r_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(r_auth)
+        }
+        let filter = TransitionFilter {
+            host: query_param(query, "host"),
+            source_id: query_param(query, "source_id"),
+            entity_key: query_param(query, "key"),
+            kind: query_param(query, "kind"),
+            since_ts: query_i64(query, "since_ts", 0),
+            limit: query_i64(query, "limit", 50),
+            offset: query_i64(query, "offset", 0),
+        }
+        let rows = list_recent_transitions(mut store, filter) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        return http.Response.json(200, rows)
+    }
+
     http.Response.error_json(404, "not_found", "route not found")
 }
 
@@ -654,6 +674,7 @@ priv fn register_hub_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
     b.add(http.Method.Get, "/v1/entity", 11)?
     b.add(http.Method.Get, "/v1/entities/:host/:key", 12)?
     b.add(http.Method.Delete, "/v1/sources", 13)?
+    b.add(http.Method.Get, "/v1/diffs", 14)?
 }
 
 priv fn handle_http_request(
