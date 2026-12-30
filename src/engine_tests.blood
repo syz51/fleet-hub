@@ -809,3 +809,44 @@ test "probe evaluators flag failing HTTP, expiring TLS/mTLS certs, expired auth,
     assert findings[7].dedup_key == "secret_delivery_template:node-a:vault:tokens"
     assert findings[7].severity == "critical"
 }
+
+test "eval_security_advisory and eval_container_image_drift enforce severity floor, waivers, KEV/malware escalation, and image drift" {
+    let now: i64 = 1_760_200_000
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Gated advisory -> skipped
+        mk_entity("node-a", "security_advisory/app/foo/CVE-2024-0001", "security_advisory", "{\"advisory_id\":\"CVE-2024-0001\",\"target\":\"app\",\"ecosystem\":\"cargo\",\"package\":\"foo\",\"installed_version\":\"1.0.0\",\"severity\":\"warn\",\"gated\":true}"),
+        // Info severity below default min_severity ("warn") -> skipped
+        mk_entity("node-a", "security_advisory/app/bar/CVE-2024-0002", "security_advisory", "{\"advisory_id\":\"CVE-2024-0002\",\"target\":\"app\",\"ecosystem\":\"npm\",\"package\":\"bar\",\"installed_version\":\"1.0.0\",\"severity\":\"info\",\"gated\":false}"),
+        // Waived via alias -> skipped when hub ignore_advisories includes RUSTSEC alias
+        mk_entity("node-a", "security_advisory/app/baz/CVE-2024-0003", "security_advisory", "{\"advisory_id\":\"CVE-2024-0003\",\"aliases\":[\"RUSTSEC-2024-0099\"],\"target\":\"app\",\"ecosystem\":\"cargo\",\"package\":\"baz\",\"installed_version\":\"0.5.0\",\"severity\":\"warn\",\"gated\":false}"),
+        // KEV finding even if payload severity is "warn" -> escalates to critical
+        mk_entity("node-a", "security_advisory/app/openssl/CVE-2024-32650", "security_advisory", "{\"advisory_id\":\"CVE-2024-32650\",\"target\":\"app\",\"ecosystem\":\"cargo\",\"package\":\"openssl\",\"installed_version\":\"0.10.55\",\"fixed_version\":\"0.10.64\",\"severity\":\"warn\",\"exposure\":\"internal\",\"in_kev\":true,\"kev_ransomware\":\"Known\",\"title\":\"OpenSSL issue\"}"),
+        // Malware finding -> always critical
+        mk_entity("node-a", "security_advisory/web/evil/GHSA-mal1-2222-3333", "security_advisory", "{\"advisory_id\":\"GHSA-mal1-2222-3333\",\"target\":\"web\",\"ecosystem\":\"npm\",\"package\":\"evil\",\"installed_version\":\"1.0.0\",\"severity\":\"warn\",\"exposure\":\"dev\",\"is_malware\":true,\"title\":\"Malicious package\"}"),
+        // Healthy Docker image -> skipped
+        mk_entity("node-a", "container_image/healthy", "container_image_drift", "{\"container\":\"healthy\",\"image\":\"example/ok:1\",\"digest_drifted\":false,\"base_os_eol\":false,\"base_os_outdated\":false}"),
+        // Drifted EOL public Docker image -> critical
+        mk_entity("node-a", "container_image/edge-proxy", "container_image_drift", "{\"container\":\"edge-proxy\",\"image\":\"example/proxy:1\",\"digest_drifted\":true,\"base_os_eol\":true,\"exposure\":\"public\",\"severity\":\"critical\",\"detail\":\"image digest drift; base OS 'debian 10' is EOL\"}"),
+    ]
+
+    let cfg = default_thresholds()
+    cfg.security_audit_ignore_advisories = ["RUSTSEC-2024-0099"]
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, cfg)
+    assert findings.len() == 3
+
+    assert findings[0].dedup_key == "security_advisory:node-a:app:openssl:CVE-2024-32650"
+    assert findings[0].severity == "critical"
+    assert findings[0].category == "security"
+    assert findings[0].title.starts_with("[KEV] ")
+    assert findings[0].summary.contains("CISA KEV (ransomware=Known)")
+
+    assert findings[1].dedup_key == "security_advisory:node-a:web:evil:GHSA-mal1-2222-3333"
+    assert findings[1].severity == "critical"
+    assert findings[1].title.starts_with("[MALWARE] ")
+
+    assert findings[2].dedup_key == "container_image_drift:node-a:container_image/edge-proxy"
+    assert findings[2].severity == "critical"
+    assert findings[2].category == "security"
+    assert findings[2].summary.contains("debian 10")
+}

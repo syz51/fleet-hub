@@ -3738,6 +3738,116 @@ priv fn eval_secret_delivery(
     }
 }
 
+priv fn eval_security_advisory(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    if json_bool(e.payload_json, "gated", false) {
+        return
+    }
+    let adv_id = json_str(e.payload_json, "advisory_id", e.entity_key)
+    let target = json_str(e.payload_json, "target", e.host)
+    let pkg = json_str(e.payload_json, "package", "unknown")
+    let inst_ver = json_str(e.payload_json, "installed_version", "")
+    let fixed_ver = json_str(e.payload_json, "fixed_version", "")
+    let eco = json_str(e.payload_json, "ecosystem", "")
+    let exposure = json_str(e.payload_json, "exposure", "internal")
+    let in_kev = json_bool(e.payload_json, "in_kev", false)
+    let is_malware = json_bool(e.payload_json, "is_malware", false)
+    let title_detail = json_str(e.payload_json, "title", "")
+    let kev_ransomware = json_str(e.payload_json, "kev_ransomware", "")
+
+    // Check hub-side ignore_advisories against canonical ID and payload aliases.
+    if !cfg.security_audit_ignore_advisories.is_empty() {
+        if sa_list_contains_id(cfg.security_audit_ignore_advisories.view_of(), adv_id) {
+            return
+        }
+        let raw_bytes = std.bytes.of_str(e.payload_json)
+        let cur = std.json.Cursor.new(raw_bytes.view_of())
+        if (cur.opt_field("aliases") catch { std.json.Bad { .. } => .None }) is .Some(al_cur) {
+            let als = ms_read_str_array(al_cur, 32, false)
+            for ai in 0..als.len() {
+                if sa_list_contains_id(cfg.security_audit_ignore_advisories.view_of(), als[ai]) {
+                    return
+                }
+            }
+        }
+    }
+
+    let raw_sev = std.text.ascii_lower_str(json_str(e.payload_json, "severity", "warn"))
+    let eff_sev = if (is_malware && cfg.security_audit_malware_always_critical) || (in_kev && cfg.security_audit_kev_always_critical) {
+        "critical"
+    } else if raw_sev == "critical" || raw_sev == "warn" || raw_sev == "info" {
+        raw_sev
+    } else {
+        "warn"
+    }
+
+    let min_sev = if cfg.security_audit_min_severity.is_empty() { "warn" } else { cfg.security_audit_min_severity }
+    if !in_kev && !is_malware && severity_rank(eff_sev) < severity_rank(min_sev) {
+        return
+    }
+
+    let prefix = if is_malware {
+        "[MALWARE] "
+    } else if in_kev {
+        "[KEV] "
+    } else {
+        ""
+    }
+    let ver_tag = if inst_ver.is_empty() { pkg.clone() } else { "$pkg@$inst_ver" }
+    let fix_tag = if fixed_ver.is_empty() { "no fix listed" } else { "fix: $fixed_ver" }
+    let eco_tag = if eco.is_empty() { "" } else { "[$eco] " }
+    let kev_tag = if in_kev {
+        if !kev_ransomware.is_empty() { "; CISA KEV (ransomware=$kev_ransomware)" } else { "; CISA KEV" }
+    } else {
+        ""
+    }
+    let title_suffix = if title_detail.is_empty() { "" } else { " — $title_detail" }
+    out.push(AnomalyFinding {
+        dedup_key: "security_advisory:${e.host}:$target:$pkg:$adv_id",
+        severity: eff_sev,
+        category: "security",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "$prefix$adv_id in $ver_tag ($target)",
+        summary: "$eco_tag$ver_tag on $target (exposure=$exposure, $fix_tag$kev_tag)$title_suffix",
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_container_image_drift(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let digest_drifted = json_bool(e.payload_json, "digest_drifted", false)
+    let base_os_eol = json_bool(e.payload_json, "base_os_eol", false)
+    let base_os_outdated = json_bool(e.payload_json, "base_os_outdated", false)
+    if !digest_drifted && !base_os_eol && !base_os_outdated {
+        return
+    }
+    let container = json_str(e.payload_json, "container", e.entity_key)
+    let image = json_str(e.payload_json, "image", "")
+    let exposure = std.text.ascii_lower_str(json_str(e.payload_json, "exposure", "internal"))
+    let payload_sev = std.text.ascii_lower_str(json_str(e.payload_json, "severity", "warn"))
+    let detail = json_str(e.payload_json, "detail", "")
+    let sev = if payload_sev == "critical" || (base_os_eol && exposure == "public") {
+        "critical"
+    } else {
+        "warn"
+    }
+    let img_tag = if image.is_empty() { container.clone() } else { "$container ($image)" }
+    let summary = if !detail.is_empty() {
+        "Container $img_tag on ${e.host}: $detail"
+    } else {
+        "Container $img_tag on ${e.host} has image digest or base-OS drift"
+    }
+    out.push(AnomalyFinding {
+        dedup_key: "container_image_drift:${e.host}:${e.entity_key}",
+        severity: sev,
+        category: "security",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Container image drift: $img_tag on ${e.host}",
+        summary,
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
 /// Pure, deterministic fleet anomaly evaluator.
 /// Takes all sources, entities, an explicit Unix timestamp, and thresholds; performs zero I/O.
 pub fn evaluate_anomalies(
@@ -3767,6 +3877,8 @@ pub fn evaluate_anomalies(
             "health_hook" => eval_health_hook(e, mut out),
             "security_logs" => eval_security_logs(e, cfg, mut out),
             "firewall_drops" => eval_firewall_drops(e, cfg, mut out),
+            "security_advisory" => eval_security_advisory(e, cfg, mut out),
+            "container_image_drift" => eval_container_image_drift(e, mut out),
             "alert" => eval_external_alert(e, mut out),
             "agent_board_health" => eval_agent_board_health(e, mut out),
             "agent_board_run" => eval_agent_board_run(e, mut out),

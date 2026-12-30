@@ -735,3 +735,116 @@ test "detect_os_family_from_uname and build_tool_version_fact_with_os normalize 
     assert tv.payload_json.contains("\"version\":\"28.1.1 (4eba377)\"")
     assert tv.payload_json.contains("\"os_family\":\"macos\"")
 }
+
+test "compute_macos_jetsam_delta avoids false positives on report rotation and counts newly added reports" {
+    let empty: [str] = []
+    let r1 = "JetsamEvent-2026-12-28-010000.ips"
+    let r2 = "JetsamEvent-2026-12-29-020000.ips"
+    let r3 = "JetsamEvent-2026-12-30-030000.ips"
+    let r4 = "JetsamEvent-2026-12-30-040000.ips"
+    let r5 = "JetsamEvent-2026-12-30-050000.ips"
+
+    let s123 = [r1.clone(), r2.clone(), r3.clone()].to_vec()
+    let s23 = [r2.clone(), r3.clone()].to_vec()
+    let s3 = [r3.clone()].to_vec()
+    let s1234 = [r1.clone(), r2.clone(), r3.clone(), r4.clone()].to_vec()
+    let s12345 = [r1.clone(), r2.clone(), r3.clone(), r4.clone(), r5.clone()].to_vec()
+    let s234 = [r2.clone(), r3.clone(), r4.clone()].to_vec()
+    let s34 = [r3.clone(), r4.clone()].to_vec()
+    let s45 = [r4.clone(), r5.clone()].to_vec()
+    let s1 = [r1.clone()].to_vec()
+
+    // Initial baseline with pre-existing reports -> 0 delta.
+    assert compute_macos_jetsam_delta(false, empty, .None, s123.view_of()) == 0
+
+    // Unchanged report set -> 0 delta.
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s123.view_of()) == 0
+
+    // Rotating/deleting older report(s) while >=1 report remains (3 -> 2, 3 -> 1, 3 -> 0) -> 0 delta.
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s23.view_of()) == 0
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s3.view_of()) == 0
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), empty) == 0
+
+    // Newly added reports produce the exact positive delta.
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s1234.view_of()) == 1
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s12345.view_of()) == 2
+    assert compute_macos_jetsam_delta(true, empty, .Some(0), s1.view_of()) == 1
+
+    // Simultaneous rotation + new report (same total count 3 -> 3, or shrinking 3 -> 2) counts only new reports.
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s234.view_of()) == 1
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s34.view_of()) == 1
+    assert compute_macos_jetsam_delta(true, s123.view_of(), .Some(3), s45.view_of()) == 2
+
+    // Renaming a seen report with macOS `.synced` / `.ca.synced` suffix is not a new OOM kill.
+    assert compute_macos_jetsam_delta(true, s1.view_of(), .Some(1), ["JetsamEvent-2026-12-28-010000.ips.synced"]) == 0
+    assert compute_macos_jetsam_delta(true, s1.view_of(), .Some(1), ["JetsamEvent-2026-12-28-010000.ips.ca.synced"]) == 0
+
+    // Upgrade from legacy count-only HostCollectorState (has_prev_reports == false, legacy_prev_count == Some(3)):
+    // rotation (3 -> 2) clamps to 0 instead of reboot-resetting to 2, while increases (3 -> 4) still count.
+    assert compute_macos_jetsam_delta(false, empty, .Some(3), s23.view_of()) == 0
+    assert compute_macos_jetsam_delta(false, empty, .Some(3), s123.view_of()) == 0
+    assert compute_macos_jetsam_delta(false, empty, .Some(3), s1234.view_of()) == 1
+}
+
+test "list_macos_jetsam_reports_in tracks directory rotation, legacy state upgrade, and new reports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-jetsam-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let dir = tmp.join("reports")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "JetsamEvent-2026-12-28-010000.ips"), "{}")?
+        std.sys.write_text(std.path.join(dir, "JetsamEvent-2026-12-29-020000.ips"), "{}")?
+        std.sys.write_text(std.path.join(dir, "JetsamEvent-2026-12-30-030000.ips"), "{}")?
+        std.sys.write_text(std.path.join(dir, "CrashReport-2026-12-30.ips"), "{}")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "JetsamEvent-dir"))?
+
+        let snap1 = list_macos_jetsam_reports_in(dir)
+        assert snap1 is .Some(_)
+        let s1 = snap1 ?? Vec.new<str>()
+        assert s1.len() == 3
+
+        // Legacy count-only state JSON (from before jetsam_reports existed) decodes cleanly.
+        let state_path = tmp.join("host-state.json")?
+        std.sys.write_text(state_path, "{\"has_oom\":true,\"oom_total\":4,\"cgroup_counters\":[]}")?
+        let legacy = load_host_state(state_path)
+        assert legacy.has_oom == true
+        assert legacy.oom_total == 4
+        assert legacy.has_jetsam_reports == false
+        assert legacy.jetsam_reports.is_empty()
+        // Legacy count was 4, directory now has 3 (rotated) -> delta must be 0.
+        assert compute_macos_jetsam_delta(legacy.has_jetsam_reports, legacy.jetsam_reports.view_of(), .Some(legacy.oom_total), s1.view_of()) == 0
+
+        // Persist the new report-set state and reload it.
+        save_host_state(state_path, HostCollectorState {
+            has_oom: true,
+            oom_total: s1.len().to_i64(),
+            has_jetsam_reports: true,
+            jetsam_reports: s1,
+            cgroup_counters: Vec.new<CgroupCounterState>(),
+        })
+        let saved1 = load_host_state(state_path)
+        assert saved1.has_jetsam_reports == true
+        assert saved1.jetsam_reports.len() == 3
+
+        // Delete oldest JetsamEvent report (3 -> 2): delta must be 0.
+        std.sys.Fs.remove(std.path.join(dir, "JetsamEvent-2026-12-28-010000.ips"))?
+        let s2 = list_macos_jetsam_reports_in(dir) ?? Vec.new<str>()
+        assert s2.len() == 2
+        assert compute_macos_jetsam_delta(saved1.has_jetsam_reports, saved1.jetsam_reports.view_of(), .Some(saved1.oom_total), s2.view_of()) == 0
+
+        // Rotate another old report while adding two new reports (2 -> 3): delta must be exactly 2.
+        std.sys.Fs.remove(std.path.join(dir, "JetsamEvent-2026-12-29-020000.ips"))?
+        std.sys.write_text(std.path.join(dir, "JetsamEvent-2026-12-30-040000.ips"), "{}")?
+        std.sys.write_text(std.path.join(dir, "JetsamEvent-2026-12-30-050000.ips.synced"), "{}")?
+        let s3 = list_macos_jetsam_reports_in(dir) ?? Vec.new<str>()
+        assert s3.len() == 3
+        assert compute_macos_jetsam_delta(true, s2.view_of(), .Some(2), s3.view_of()) == 2
+
+        // Missing directory returns .None so callers preserve prior baseline.
+        assert list_macos_jetsam_reports_in(tmp.join("nonexistent-dir")?) is .None
+    }
+}
