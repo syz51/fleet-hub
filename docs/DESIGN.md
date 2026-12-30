@@ -20,16 +20,16 @@
 
 ## 4. Storage Model (`bsqlite`)
 
-Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package:
+Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package (`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, schema initialized/migrated once at startup, and read-only SQLite handles for `GET`/`HEAD` requests):
 
 - **`sources`**: `(source_id PRIMARY KEY, host, expected_interval_secs, last_seen_at, last_status, meta_json)`
   - Tracks every registered collector and its heartbeat deadline.
-- **`entities`**: `(host, entity_key, PRIMARY KEY (host, entity_key), source_id, kind, payload_json, payload_hash, first_seen_at, last_seen_at, updated_at)`
-  - Holds the latest full granular detail for every tracked object across the fleet.
-- **`transitions`**: `(id INTEGER PRIMARY KEY AUTOINCREMENT, host, entity_key, kind, prev_hash, next_hash, prev_payload_json, next_payload_json, changed_at)`
+- **`entities`**: `(host, source_id, entity_key, PRIMARY KEY (host, source_id, entity_key), kind, payload_json, payload_hash, first_seen_at, last_seen_at, updated_at)`
+  - Holds the latest full granular detail for every tracked object across the fleet, scoped by `source_id` so multiple collectors on the same host never overwrite or prune each other's entities on `replace_source: true`.
+- **`transitions`**: `(id INTEGER PRIMARY KEY AUTOINCREMENT, host, source_id, entity_key, kind, prev_hash, next_hash, prev_payload_json, next_payload_json, changed_at)`
   - Append-only diff history written **only** when `payload_hash` changes, keeping steady-state 60-second heartbeats nearly zero-cost in storage.
 - **`anomalies`**: `(id INTEGER PRIMARY KEY AUTOINCREMENT, dedup_key UNIQUE, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until)`
-  - Normalized lifecycle table (`active` | `acked` | `snoozed` | `resolved`).
+  - Normalized lifecycle table (`active` | `acked` | `snoozed` | `resolved`), queried with SQL-side `WHERE` predicates and bounded `LIMIT`/`OFFSET`.
 
 ## 5. Universal Ingest Envelope (`POST /v1/ingest`)
 
@@ -75,7 +75,7 @@ The evaluator is a pure Blood function taking `(snapshot_state, now_unix_secs, r
 - **Reconciliation:**
   - Findings present in the evaluated set upsert into `anomalies`: new `dedup_key` inserts as `active`; previously `resolved` reopens as `active`; `acked` stays `acked` unless severity escalates (`warn` -> `critical`); `snoozed` reactivates automatically once `now >= snoozed_until` or on severity escalation.
   - Previously `active`/`acked`/`snoozed` rows absent from the evaluated set transition to `resolved` with `resolved_at = now`.
-- **Staleness rule:** Any source where `now - last_seen_at > expected_interval_secs` emits `source_stale:<source_id>` automatically.
+- **Staleness & retention background tick:** Any source where `now - last_seen_at > expected_interval_secs + stale_grace_secs` emits `source_stale:<source_id>` automatically on the server's periodic maintenance tick inside a single atomic `BEGIN IMMEDIATE` transaction (alongside snooze expiry and retention sweeps), keeping `GET /v1/healthz`, `/metrics`, and `/v1/anomalies` strictly read-only.
 
 ## 7. Staged Collector Roadmap
 

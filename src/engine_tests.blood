@@ -126,3 +126,55 @@ test "profiler, deploy drift, repo hygiene, os updates, schedule warnings, and e
     // Expect: os_updates(1) + profiler RED(1) + repo ci/pr/hygiene(3) + deploy(1) + nightly warn(1) + backup failed+overdue(2) + active alert(1) = 10
     assert res.len() == 10
 }
+
+test "skew policy respects enabled flag, severity, ignore_tools, and require_tools" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.27\"}"),
+        mk_entity("node-b", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.26\"}"),
+        mk_entity("node-a", "tool/python3", "tool_version", "{\"tool\":\"python3\",\"version\":\"3.12.0\"}"),
+        mk_entity("node-b", "tool/python3", "tool_version", "{\"tool\":\"python3\",\"version\":\"3.11.9\"}"),
+    ]
+
+    let disabled = ThresholdsConfig { skew_enabled: false }
+    assert evaluate_anomalies(sources.view_of(), entities, 2000, disabled).len() == 0
+
+    let ignored = ThresholdsConfig {
+        skew_severity: "critical",
+        skew_ignore_tools: ["python3"].to_vec(),
+    }
+    let res1 = evaluate_anomalies(sources.view_of(), entities, 2000, ignored)
+    assert res1.len() == 1
+    assert res1[0].dedup_key == "version_skew:blood"
+    assert res1[0].severity == "critical"
+
+    let required = ThresholdsConfig {
+        skew_severity: "info",
+        skew_require_tools: ["python3"].to_vec(),
+    }
+    let res2 = evaluate_anomalies(sources.view_of(), entities, 2000, required)
+    assert res2.len() == 1
+    assert res2[0].dedup_key == "version_skew:python3"
+    assert res2[0].severity == "info"
+}
+
+test "mount rules ignore excluded mounts and apply per-mount disk overrides" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = ThresholdsConfig {
+        disk_warn_pct: 85,
+        disk_critical_pct: 92,
+        ignore_mounts: ["/boot/efi"].to_vec(),
+        mount_overrides: [
+            MountThresholdOverride { mount: "/var/lib/data", disk_warn_pct: 70, disk_critical_pct: 80 },
+        ].to_vec(),
+    }
+    let entities = [
+        mk_entity("node-a", "host/mount:boot", "host_resources", "{\"mount\":\"/boot/efi\",\"disk_used_pct\":99,\"mem_used_pct\":20}"),
+        mk_entity("node-a", "host/mount:data", "host_resources", "{\"mount\":\"/var/lib/data\",\"disk_used_pct\":75,\"mem_used_pct\":20}"),
+        mk_entity("node-a", "host/resources", "host_resources", "{\"disk_used_pct\":80,\"mem_used_pct\":20}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, cfg)
+    assert res.len() == 1
+    assert res[0].dedup_key == "resource_pressure:node-a:disk:/var/lib/data"
+    assert res[0].severity == "warn"
+}

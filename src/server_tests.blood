@@ -125,6 +125,10 @@ test "HubApp router compiles without conflicts and dispatches live routes" {
             }
         }
         let db_path = tmp.join("app.db")?
+        {
+            let init_db = init_store(db_path)?
+            close_store(move init_db)
+        }
         let cfg = ServerConfig {
             db_path,
             port: 9490,
@@ -195,5 +199,109 @@ test "ingest bounds timestamps, rejects overflow intervals, stays atomic on bad 
         assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/resolve", "", .None, "{}", 10070))?.starts_with("HTTP/1.1 200 ")
         let after_res = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 10080))?
         assert after_res.contains("\r\n\r\n[]")
+    }
+}
+
+test "GET endpoints perform zero SQLite writes and background tick updates staleness" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        let seed = "{\"source_id\":\"host@node-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"host/resources\",\"kind\":\"host_resources\",\"payload\":{\"disk_used_pct\":40}}]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, seed, 1000))?.starts_with("HTTP/1.1 200 ")
+
+        let writes_before = store_total_changes(store)
+        // Even well past staleness deadline (t=5000), GET endpoints must perform ZERO SQLite writes.
+        let hz = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/healthz", "", .None, "", 5000))?
+        assert hz.starts_with("HTTP/1.1 200 ")
+        let met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/metrics", "", .None, "", 5000))?
+        assert met.starts_with("HTTP/1.1 200 ")
+        let anoms = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 5000))?
+        assert anoms.starts_with("HTTP/1.1 200 ")
+        assert anoms.contains("\r\n\r\n[]")
+        let ents = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "", .None, "", 5000))?
+        assert ents.starts_with("HTTP/1.1 200 ")
+        let srcs = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/sources", "", .None, "", 5000))?
+        assert srcs.starts_with("HTTP/1.1 200 ")
+        assert store_total_changes(store) == writes_before
+
+        // Running the background maintenance tick records the stale anomaly atomically.
+        let tick = run_maintenance_tick(mut store, 5000, cfg.thresholds)?
+        assert tick.stale_findings == 1
+        let writes_after_tick = store_total_changes(store)
+        assert writes_after_tick > writes_before
+
+        // Subsequent GETs see the stale anomaly with zero additional writes.
+        let anoms2 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 5010))?
+        assert anoms2.contains("source_stale:host@node-a")
+        assert store_total_changes(store) == writes_after_tick
+    }
+}
+
+test "two sources on same host with replace_source=true stay isolated over HTTP and support pagination" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-iso-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("iso.db")?
+        {
+            let init_db = init_store(db_path)?
+            close_store(move init_db)
+        }
+        let cfg = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        provide { HubApp(cfg) } {
+            let body_a = "{\"source_id\":\"src-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"replace_source\":true,\"facts\":[{\"entity_key\":\"service/app\",\"kind\":\"service\",\"payload\":{\"name\":\"app\",\"status\":\"failed\",\"healthy\":false}},{\"entity_key\":\"service/only-a\",\"kind\":\"service\",\"payload\":{\"name\":\"only-a\",\"status\":\"running\",\"healthy\":true}}]}"
+            let body_b = "{\"source_id\":\"src-b\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"replace_source\":true,\"facts\":[{\"entity_key\":\"service/app\",\"kind\":\"service\",\"payload\":{\"name\":\"app\",\"status\":\"running\",\"healthy\":true}},{\"entity_key\":\"service/only-b\",\"kind\":\"service\",\"payload\":{\"name\":\"only-b\",\"status\":\"running\",\"healthy\":true}}]}"
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", body_a))?.starts_with("HTTP/1.1 200 ")
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", body_b))?.starts_with("HTTP/1.1 200 ")
+
+            // Query by source_id returns strictly that source's entities.
+            let ent_a = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-a"))?
+            assert ent_a.starts_with("HTTP/1.1 200 ")
+            assert ent_a.contains("failed")
+            assert !ent_a.contains("running")
+            let ent_b = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-b"))?
+            assert ent_b.starts_with("HTTP/1.1 200 ")
+            assert ent_b.contains("running")
+            assert !ent_b.contains("failed")
+
+            // Pagination via limit & offset works on /v1/entities.
+            let paged = resp_body_str(move http.call(http.Method.Get, "/v1/entities?host=node-a&limit=2&offset=1"))?
+            assert paged.starts_with("HTTP/1.1 200 ")
+
+            // src-b replacing with an empty fact list prunes ONLY src-b's entities; src-a's entities and outage stay.
+            let clear_b = "{\"source_id\":\"src-b\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1010,\"replace_source\":true,\"facts\":[]}"
+            let clear_wire = resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", clear_b))?
+            assert clear_wire.starts_with("HTTP/1.1 200 ")
+            assert clear_wire.contains("\"active_anomalies\":1")
+
+            let ent_a_after = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-a"))?
+            assert ent_a_after.starts_with("HTTP/1.1 200 ")
+            assert ent_a_after.contains("failed")
+            let ent_b_after = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-b"))?
+            assert ent_b_after.starts_with("HTTP/1.1 404 ")
+
+            // Background tick helper works against file-backed WAL DB and surfaces stale anomalies to read-only GETs.
+            assert run_background_tick_for_config(cfg, 9_000_000_000) == true
+            let stale_resp = resp_body_str(move http.call(http.Method.Get, "/v1/anomalies?state=active&category=stale&limit=5"))?
+            assert stale_resp.starts_with("HTTP/1.1 200 ")
+            assert stale_resp.contains("source_stale:src-a")
+            assert stale_resp.contains("source_stale:src-b")
+        }
     }
 }

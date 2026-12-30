@@ -170,3 +170,342 @@ test "file-backed bsqlite store persists entities and anomalies across reopen" {
         assert list_anomalies(mut s2, AnomalyFilter { state: "resolved" })?.len() == 1
     }
 }
+
+test "WAL mode enabled on startup, readonly handle enforces zero writes, and rw handle skips DDL" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-wal-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("wal.db")?
+
+        {
+            let init_s = init_store(db_path)?
+            defer { close_store(move init_s) }
+            assert store_journal_mode(mut init_s)? == "wal"
+        }
+
+        {
+            let rw = open_rw_store(db_path)?
+            defer { close_store(move rw) }
+            assert store_journal_mode(mut rw)? == "wal"
+            upsert_source(mut rw, "src-1", "node-a", 60, 1000, "ok", "{}")?
+            let fact = FactInput {
+                entity_key: "host/resources",
+                kind: "host_resources",
+                payload_json: "{\"disk_used_pct\":40}",
+            }
+            assert upsert_entity(mut rw, "node-a", "src-1", fact, 1000)? == true
+        }
+
+        {
+            let ro = open_readonly_store(db_path)?
+            defer { close_store(move ro) }
+            let before_changes = store_total_changes(ro)
+            assert list_sources(mut ro)?.len() == 1
+            assert list_entities(mut ro, EntityFilter {})?.len() == 1
+            let stats = get_store_stats(mut ro)?
+            assert stats.sources_count == 1
+            assert stats.entities_count == 1
+            assert store_total_changes(ro) == before_changes
+            // Writing on a read-only handle must fail cleanly.
+            assert (try upsert_source(mut ro, "src-ro", "node-a", 60, 1000, "ok", "{}")).is_err()
+        }
+    }
+}
+
+test "v0.1.0 database schema migrates losslessly to source-scoped v1 entities and transitions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-mig-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("v0.db")?
+
+        // Create a legacy v0.1.0 database (entities PK (host, entity_key), transitions without source_id).
+        {
+            let raw_db = bsqlite.Database.open_rw(db_path)?
+            defer { bsqlite.Database.close(move raw_db) }
+            let v0_ddl = """
+                CREATE TABLE sources (
+                    source_id TEXT PRIMARY KEY,
+                    host TEXT NOT NULL,
+                    expected_interval_secs INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    last_status TEXT NOT NULL,
+                    meta_json TEXT NOT NULL
+                );
+                CREATE TABLE entities (
+                    host TEXT NOT NULL,
+                    entity_key TEXT NOT NULL,
+                    source_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    payload_hash TEXT NOT NULL,
+                    first_seen_at INTEGER NOT NULL,
+                    last_seen_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (host, entity_key)
+                );
+                CREATE TABLE transitions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    host TEXT NOT NULL,
+                    entity_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    prev_hash TEXT NOT NULL,
+                    next_hash TEXT NOT NULL,
+                    prev_payload_json TEXT NOT NULL,
+                    next_payload_json TEXT NOT NULL,
+                    changed_at INTEGER NOT NULL
+                );
+                INSERT INTO sources VALUES ('src-a', 'node-a', 300, 1000, 'ok', '{}');
+                INSERT INTO entities VALUES ('node-a', 'service/app', 'src-a', 'service', '{"status":"running"}', 'aaaa', 1000, 1000, 1000);
+                INSERT INTO transitions (host, entity_key, kind, prev_hash, next_hash, prev_payload_json, next_payload_json, changed_at)
+                VALUES ('node-a', 'service/app', 'service', '', 'aaaa', '', '{"status":"running"}', 1000);
+            """
+            let _ = raw_db.exec(v0_ddl)?
+        }
+
+        // Upgrade via init_store and verify existing rows remain intact + second source can share entity_key.
+        let store = init_store(db_path)?
+        defer { close_store(move store) }
+        assert store_journal_mode(mut store)? == "wal"
+
+        let legacy = get_source_entity(mut store, "node-a", "src-a", "service/app")?
+        assert legacy is .Some(_)
+        assert list_transitions(mut store, "node-a", "service/app", 10)?.len() == 1
+
+        let f_other = FactInput {
+            entity_key: "service/app",
+            kind: "service",
+            payload_json: "{\"status\":\"failed\"}",
+        }
+        assert upsert_entity(mut store, "node-a", "src-b", f_other, 1100)? == true
+        assert list_entities(mut store, EntityFilter { host: "node-a" })?.len() == 2
+        let src_a_still = get_source_entity(mut store, "node-a", "src-a", "service/app")?
+        if src_a_still is .Some(e) {
+            assert e.payload_json == "{\"status\":\"running\"}"
+        } else {
+            assert false
+        }
+    }
+}
+
+test "source-scoped entities prevent overwrite and cross-source pruning on same host" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let fa1 = FactInput { entity_key: "service/shared", kind: "service", payload_json: "{\"from\":\"a\"}" }
+        let fa2 = FactInput { entity_key: "service/only-a", kind: "service", payload_json: "{\"from\":\"a\"}" }
+        let fb1 = FactInput { entity_key: "service/shared", kind: "service", payload_json: "{\"from\":\"b\"}" }
+        let fb2 = FactInput { entity_key: "service/only-b", kind: "service", payload_json: "{\"from\":\"b\"}" }
+
+        assert upsert_entity(mut store, "node-a", "src-a", fa1, 1000)? == true
+        assert upsert_entity(mut store, "node-a", "src-a", fa2, 1000)? == true
+        assert upsert_entity(mut store, "node-a", "src-b", fb1, 1005)? == true
+        assert upsert_entity(mut store, "node-a", "src-b", fb2, 1005)? == true
+
+        assert list_entities(mut store, EntityFilter { host: "node-a" })?.len() == 4
+        assert list_entities(mut store, EntityFilter { host: "node-a", source_id: "src-a" })?.len() == 2
+        assert list_entities(mut store, EntityFilter { host: "node-a", source_id: "src-b" })?.len() == 2
+
+        // Pruning src-b with an empty snapshot deletes ONLY src-b's rows, preserving src-a's identically keyed entity.
+        let empty_seen = Set.new<str>()
+        let pruned = prune_missing_source_entities(mut store, "node-a", "src-b", empty_seen)?
+        assert pruned == 2
+        assert list_entities(mut store, EntityFilter { host: "node-a" })?.len() == 2
+        let a_ent = get_source_entity(mut store, "node-a", "src-a", "service/shared")?
+        assert a_ent is .Some(_)
+        if a_ent is .Some(e) {
+            assert e.payload_json == "{\"from\":\"a\"}"
+        }
+        assert get_source_entity(mut store, "node-a", "src-b", "service/shared")?.is_none()
+    }
+}
+
+test "SQL-side filtering and bounded LIMIT/OFFSET handle large historical row counts" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        begin_tx(mut store)?
+        for i in 0i64..260i64 {
+            let host = if i % 2 == 0 { "node-a" } else { "node-b" }
+            let kind = if i % 3 == 0 { "service" } else { "tool_version" }
+            let payload = if i == 42 { "{\"tag\":\"100%_special_match\"}" } else { "{\"seq\":$i}" }
+            let f = FactInput {
+                entity_key: "item/$i",
+                kind,
+                payload_json: payload,
+            }
+            let _ = upsert_entity(mut store, host, "src-$host", f, 1000 + i)?
+        }
+        let findings = Vec.new<AnomalyFinding>()
+        for i in 0i64..240i64 {
+            let sev = if i % 3 == 0 { "critical" } else if i % 3 == 1 { "warn" } else { "info" }
+            let cat = if i % 2 == 0 { "outage" } else { "drift" }
+            let host = if i % 4 == 0 { "node-a" } else { "node-b" }
+            findings.push(AnomalyFinding {
+                dedup_key: "k:$i",
+                severity: sev,
+                category: cat,
+                host,
+                entity_key: "item/$i",
+                title: "Anomaly $i",
+                summary: "Summary $i",
+                evidence_json: "{}",
+            })
+        }
+        reconcile_anomalies(mut store, findings.view_of(), 2000)?
+        commit_tx(mut store)?
+
+        // Default limit caps memory at DEFAULT_QUERY_LIMIT (200) even when 260/240 rows exist.
+        assert list_entities(mut store, EntityFilter {})?.len() == DEFAULT_QUERY_LIMIT.to_u64()
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == DEFAULT_QUERY_LIMIT.to_u64()
+
+        // Explicit pagination and LIKE special-character escaping (`%` and `_`).
+        let page1 = list_entities(mut store, EntityFilter { host: "node-a", kind: "service", limit: 5, offset: 0 })?
+        let page2 = list_entities(mut store, EntityFilter { host: "node-a", kind: "service", limit: 5, offset: 5 })?
+        assert page1.len() == 5
+        assert page2.len() == 5
+        assert page1[0].entity_key != page2[0].entity_key
+
+        let special = list_entities(mut store, EntityFilter { query: "100%_special" })?
+        assert special.len() == 1
+        assert special[0].entity_key == "item/42"
+
+        // Multi-predicate SQL anomaly filtering + bounded page.
+        let filtered_a = list_anomalies(mut store, AnomalyFilter {
+            state: "active",
+            severity: "critical",
+            category: "outage",
+            host: "node-a",
+            limit: 10,
+            offset: 0,
+        })?
+        assert filtered_a.len() == 10
+        for i in 0..filtered_a.len() {
+            assert filtered_a[i].severity == "critical"
+            assert filtered_a[i].category == "outage"
+            assert filtered_a[i].host == "node-a"
+        }
+
+        // Aggregate stats report full counts accurately without loading all rows.
+        let stats = get_store_stats(mut store)?
+        assert stats.entities_count == 260
+        assert stats.active_anomalies == 240
+        assert stats.critical_anomalies == 80
+        assert stats.warn_anomalies == 80
+        assert stats.info_anomalies == 80
+    }
+}
+
+test "run_maintenance_tick atomically evaluates staleness, wakes expired snoozes, and prunes retention" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let now: i64 = 10_000_000
+        let old_ts: i64 = now - (40 * 86400)
+        let recent_ts: i64 = now - 3600
+
+        // Seed fresh and stale sources.
+        upsert_source(mut store, "src-fresh", "node-a", 300, now - 60, "ok", "{}")?
+        upsert_source(mut store, "src-stale", "node-b", 60, now - 500, "ok", "{}")?
+
+        // Seed an old and recent transition.
+        let f_old = FactInput { entity_key: "service/api", kind: "service", payload_json: "{\"v\":1}" }
+        let f_new = FactInput { entity_key: "service/api", kind: "service", payload_json: "{\"v\":2}" }
+        let _ = upsert_entity(mut store, "node-a", "src-fresh", f_old, old_ts)?
+        let _ = upsert_entity(mut store, "node-a", "src-fresh", f_new, recent_ts)?
+
+        // Seed active outage, snoozed anomaly (expired), old resolved anomaly, and recent resolved anomaly.
+        let initial = [
+            AnomalyFinding {
+                dedup_key: "service_unhealthy:node-a:service/api",
+                severity: "critical",
+                category: "outage",
+                host: "node-a",
+                entity_key: "service/api",
+                title: "API down",
+                summary: "Down",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "resource_pressure:node-a:disk",
+                severity: "warn",
+                category: "resource",
+                host: "node-a",
+                entity_key: "host/resources",
+                title: "Disk high",
+                summary: "88%",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "old_resolved:node-a",
+                severity: "warn",
+                category: "drift",
+                host: "node-a",
+                entity_key: "tool/x",
+                title: "Old",
+                summary: "Old",
+                evidence_json: "{}",
+            },
+            AnomalyFinding {
+                dedup_key: "recent_resolved:node-a",
+                severity: "warn",
+                category: "drift",
+                host: "node-a",
+                entity_key: "tool/y",
+                title: "Recent",
+                summary: "Recent",
+                evidence_json: "{}",
+            },
+        ]
+        reconcile_anomalies(mut store, initial, old_ts)?
+        let all = list_anomalies(mut store, AnomalyFilter { state: "all" })?
+        let disk_id: i64 = 0
+        let old_res_id: i64 = 0
+        let rec_res_id: i64 = 0
+        for i in 0..all.len() {
+            if all[i].dedup_key == "resource_pressure:node-a:disk" { disk_id = all[i].id }
+            if all[i].dedup_key == "old_resolved:node-a" { old_res_id = all[i].id }
+            if all[i].dedup_key == "recent_resolved:node-a" { rec_res_id = all[i].id }
+        }
+        assert snooze_anomaly(mut store, disk_id, now - 10)? == true
+        assert resolve_anomaly(mut store, old_res_id, old_ts)? == true
+        assert resolve_anomaly(mut store, rec_res_id, recent_ts)? == true
+
+        let cfg = ThresholdsConfig {
+            transition_retention_days: 30,
+            resolved_anomaly_retention_days: 30,
+        }
+        let tick = run_maintenance_tick(mut store, now, cfg)?
+        assert tick.stale_findings == 1
+        assert tick.snoozes_expired == 1
+        assert tick.transitions_pruned == 1
+        assert tick.resolved_anomalies_pruned == 1
+
+        // Non-stale outage remains active, expired snooze reactivated, stale source flagged.
+        let active = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active.len() == 3
+        // Recent resolved anomaly preserved, old resolved anomaly removed.
+        let resolved = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert resolved.len() == 1
+        assert resolved[0].dedup_key == "recent_resolved:node-a"
+        // Recent transition preserved.
+        assert list_transitions(mut store, "node-a", "service/api", 10)?.len() == 1
+
+        // Recovering src-stale auto-resolves source_stale on next tick without affecting service_unhealthy.
+        upsert_source(mut store, "src-stale", "node-b", 60, now + 5, "ok", "{}")?
+        let tick2 = run_maintenance_tick(mut store, now + 10, cfg)?
+        assert tick2.stale_findings == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "stale" })?.len() == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "outage" })?.len() == 1
+    }
+}

@@ -1,7 +1,15 @@
 namespace fleet_hub
 
-/// Threshold configuration for deterministic anomaly evaluation.
-@derive(Copy, std.Json)
+/// Per-mount disk threshold override configured under `[mounts.overrides."/path"]`.
+@derive(std.Json)
+pub struct MountThresholdOverride {
+    pub mount: str,
+    pub disk_warn_pct: i64 = 85,
+    pub disk_critical_pct: i64 = 92,
+}
+
+/// Threshold, skew, mount, and retention configuration for deterministic anomaly evaluation.
+@derive(std.Json)
 pub struct ThresholdsConfig {
     pub disk_warn_pct: i64 = 85,
     pub disk_critical_pct: i64 = 92,
@@ -10,6 +18,13 @@ pub struct ThresholdsConfig {
     pub stale_grace_secs: i64 = 30,
     pub pr_stalled_hours: i64 = 24,
     pub transition_retention_days: i64 = 30,
+    pub resolved_anomaly_retention_days: i64 = 90,
+    pub skew_enabled: bool = true,
+    pub skew_severity: str = "warn",
+    pub skew_ignore_tools: Vec<str> = [],
+    pub skew_require_tools: Vec<str> = [],
+    pub ignore_mounts: Vec<str> = [],
+    pub mount_overrides: Vec<MountThresholdOverride> = [],
 }
 
 pub fn default_thresholds() -> ThresholdsConfig {
@@ -53,6 +68,7 @@ pub struct EntityRecord {
 pub struct TransitionRecord {
     pub id: i64,
     pub host: str,
+    pub source_id: str = "",
     pub entity_key: str,
     pub kind: str,
     pub prev_hash: str,
@@ -75,19 +91,47 @@ pub struct AnomalyFinding {
     pub evidence_json: str,
 }
 
+pub const DEFAULT_QUERY_LIMIT: i64 = 200
+pub const MAX_QUERY_LIMIT: i64 = 1000
+
 /// Filter parameters for listing anomalies without positional string confusion.
 pub struct AnomalyFilter {
     pub state: str = "active",
     pub severity: str = "",
     pub category: str = "",
     pub host: str = "",
+    pub limit: i64 = DEFAULT_QUERY_LIMIT,
+    pub offset: i64 = 0,
 }
 
 /// Filter parameters for listing tracked entities.
 pub struct EntityFilter {
     pub host: str = "",
     pub kind: str = "",
+    pub source_id: str = "",
     pub query: str = "",
+    pub limit: i64 = DEFAULT_QUERY_LIMIT,
+    pub offset: i64 = 0,
+}
+
+/// O(1)-memory aggregate counts for `/v1/healthz` and `/metrics`.
+@derive(Copy)
+pub struct StoreStats {
+    pub sources_count: u64 = 0,
+    pub entities_count: u64 = 0,
+    pub active_anomalies: u64 = 0,
+    pub critical_anomalies: u64 = 0,
+    pub warn_anomalies: u64 = 0,
+    pub info_anomalies: u64 = 0,
+}
+
+/// Summary counters returned by `run_maintenance_tick`.
+@derive(Copy)
+pub struct MaintenanceTickResult {
+    pub stale_findings: u64 = 0,
+    pub snoozes_expired: i64 = 0,
+    pub transitions_pruned: i64 = 0,
+    pub resolved_anomalies_pruned: i64 = 0,
 }
 
 /// Persistent anomaly lifecycle record.

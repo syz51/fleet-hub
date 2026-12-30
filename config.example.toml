@@ -8,6 +8,8 @@ db_path = "./fleet-hub.db"
 # Optional: name of environment variable holding bearer token for POST /v1/ingest
 # and anomaly mutation endpoints (ack/snooze/resolve).
 ingest_token_env = "FLEET_HUB_INGEST_TOKEN"
+# Background staleness, snooze expiry, and retention sweep cadence (seconds).
+tick_interval_secs = 15
 
 [thresholds]
 disk_warn_pct = 85
@@ -17,3 +19,21 @@ memory_critical_pct = 96
 stale_grace_secs = 30
 pr_stalled_hours = 24
 transition_retention_days = 30
+resolved_anomaly_retention_days = 90
+
+[skew]
+enabled = true
+severity = "warn"
+# Tools excluded from cross-host version skew detection.
+ignore_tools = []
+# Optional allowlist: if non-empty, only listed tools are checked for version skew.
+require_tools = []
+
+[mounts]
+# Mount points excluded from disk pressure alerts (e.g. read-only or tiny boot partitions).
+ignore = ["/boot/efi"]
+
+# Optional per-mount disk threshold overrides:
+# [mounts.overrides."/var/lib/data"]
+# disk_warn_pct = 80
+# disk_critical_pct = 90
