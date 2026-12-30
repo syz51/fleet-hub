@@ -1,0 +1,544 @@
+namespace fleet_hub
+
+pub struct ServerConfig {
+    pub db_path: str,
+    pub port: u16 = 9490,
+    pub ingest_token: str = "",
+    pub thresholds: ThresholdsConfig = ThresholdsConfig {},
+}
+
+@derive(std.Json)
+priv struct HealthResponse {
+    ok: bool,
+    version: str,
+    sources_count: u64,
+    entities_count: u64,
+    active_anomalies: u64,
+    critical_anomalies: u64,
+}
+
+@derive(std.Json)
+priv struct IngestResponse {
+    ok: bool,
+    source_id: str,
+    facts_processed: u64,
+    transitions_recorded: u64,
+    active_anomalies: u64,
+}
+
+@derive(std.Json)
+priv struct ActionResponse {
+    ok: bool,
+    id: i64,
+    action: str,
+}
+
+@derive(std.Json)
+priv struct EntityDetailResponse {
+    entity: EntityRecord,
+    transitions: Vec<TransitionRecord>,
+}
+
+priv fn query_param(raw_query: str, name: str) -> str {
+    if raw_query.is_empty() {
+        return ""
+    }
+    let pairs = http.parse_query_pairs(raw_query) catch {
+        http.QueryError.MalformedQuery { .. } | http.QueryError.MissingField { .. } | http.QueryError.DuplicateField { .. } | http.QueryError.InvalidField { .. } => return "",
+    }
+    for i in 0..pairs.len() {
+        let (k, v) = pairs[i]
+        if k == name {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+priv fn pct_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// Constant-time string comparison for bearer tokens.
+priv fn secure_token_eq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..ab.len() {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0
+}
+
+priv fn check_auth(cfg: ServerConfig, auth_header: Option<str>) -> bool {
+    if cfg.ingest_token.is_empty() {
+        return true
+    }
+    if auth_header is .Some(hdr) {
+        let prefix = "Bearer "
+        if hdr.starts_with(prefix) {
+            let provided = hdr[prefix.len()..hdr.len()]
+            return secure_token_eq(provided, cfg.ingest_token)
+        }
+    }
+    false
+}
+
+priv fn parse_and_ingest(
+    mut store: HubStore,
+    body: str,
+    now_secs: i64,
+    thresholds: ThresholdsConfig,
+) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    let raw = std.bytes.of_str(body)
+    let root = std.json.Cursor.new(raw.view_of())
+    let source_id = root.str_or("source_id", "") catch {
+        std.json.Bad { .. } => return http.Response.error_json(400, "bad_json", "malformed JSON body"),
+    }
+    let host = root.str_or("host", "") catch {
+        std.json.Bad { .. } => return http.Response.error_json(400, "bad_json", "malformed host field"),
+    }
+    if source_id.is_empty() || host.is_empty() {
+        return http.Response.error_json(400, "missing_fields", "source_id and host are required")
+    }
+    let expected_interval = root.i64_or("expected_interval_secs", 300) catch {
+        std.json.Bad { .. } => 300,
+    }
+    let observed_at = root.i64_or("observed_at", now_secs) catch {
+        std.json.Bad { .. } => now_secs,
+    }
+    let status = root.str_or("status", "ok") catch {
+        std.json.Bad { .. } => "ok",
+    }
+
+    upsert_source(mut store, source_id, host, expected_interval, observed_at, status, "{}") catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+
+    let facts_processed: u64 = 0
+    let transitions_recorded: u64 = 0
+
+    let facts_opt = root.opt_field("facts") catch {
+        std.json.Bad { .. } => return http.Response.error_json(400, "bad_facts", "invalid facts field"),
+    }
+    if facts_opt is .Some(facts_cur_init) {
+        let facts_cur = facts_cur_init
+        loop {
+            let elem_opt = facts_cur.next_elem() catch {
+                std.json.Bad { .. } => return http.Response.error_json(400, "bad_facts", "facts must be a JSON array"),
+            }
+            if elem_opt is .Some(elem) {
+                let entity_key = elem.str_or("entity_key", "") catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400, "bad_fact", "invalid entity_key"),
+                }
+                let kind = elem.str_or("kind", "") catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400, "bad_fact", "invalid kind"),
+                }
+                if entity_key.is_empty() || kind.is_empty() {
+                    return http.Response.error_json(400, "bad_fact", "fact requires non-empty entity_key and kind")
+                }
+                let payload_cur = elem.opt_field("payload") catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400, "bad_fact", "invalid payload"),
+                }
+                let payload_json = if payload_cur is .Some(pc) {
+                    let pbytes = pc.raw() catch {
+                        std.json.Bad { .. } => return http.Response.error_json(400, "bad_fact", "invalid payload raw JSON"),
+                    }
+                    std.text.from_utf8_slice(pbytes) catch {
+                        std.Malformed { .. } => "{}",
+                    }
+                } else {
+                    "{}"
+                }
+                let fact = FactInput {
+                    entity_key,
+                    kind,
+                    payload_json,
+                }
+                let changed = upsert_entity(mut store, host, source_id, fact, observed_at) catch {
+                    e => return http.Response.error_json(500, "store_error", e.message),
+                }
+                facts_processed += 1
+                if changed {
+                    transitions_recorded += 1
+                }
+            } else {
+                break
+            }
+        }
+    }
+
+    // Re-evaluate all anomalies deterministically after every ingest.
+    let eval_now = if observed_at > now_secs { observed_at } else { now_secs }
+    let sources = list_sources(mut store) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    let entities = list_entities(mut store, EntityFilter {}) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), eval_now, thresholds)
+    reconcile_anomalies(mut store, findings.view_of(), eval_now) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    if thresholds.transition_retention_days > 0 {
+        let cutoff = eval_now - thresholds.transition_retention_days * 86400
+        if cutoff > 0 {
+            let _ = prune_transitions(mut store, cutoff) catch {
+                e => {
+                    std.sys.Stdio.eprintln("warn: prune_transitions failed: ${e.message}")
+                    0i64
+                },
+            }
+        }
+    }
+    let active = list_anomalies(mut store, AnomalyFilter { state: "active" }) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    http.Response.json(200, IngestResponse {
+        ok: true,
+        source_id,
+        facts_processed,
+        transitions_recorded,
+        active_anomalies: active.len(),
+    })
+}
+
+priv fn refresh_staleness(mut store: HubStore, now_secs: i64, thresholds: ThresholdsConfig) needs { std.sys.Fs } fails { StoreError } {
+    let sources = list_sources(mut store)?
+    let entities = list_entities(mut store, EntityFilter {})?
+    let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, thresholds)
+    reconcile_anomalies(mut store, findings.view_of(), now_secs)?
+}
+
+priv fn render_metrics(mut store: HubStore, now_secs: i64, thresholds: ThresholdsConfig) -> http.Response needs { std.sys.Fs } {
+    refresh_staleness(mut store, now_secs, thresholds) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    let sources = list_sources(mut store) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    let entities = list_entities(mut store, EntityFilter {}) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    let active = list_anomalies(mut store, AnomalyFilter { state: "active" }) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+    let crit: u64 = 0
+    let warn: u64 = 0
+    let info: u64 = 0
+    for i in 0..active.len() {
+        match active[i].severity {
+            "critical" => crit += 1,
+            "warn" => warn += 1,
+            _ => info += 1,
+        }
+    }
+    let body = "# HELP fleet_hub_up 1 when fleet-hub is serving requests.\n"
+    body.push("# TYPE fleet_hub_up gauge\n")
+    body.push("fleet_hub_up 1\n")
+    body.push("# HELP fleet_hub_sources_total Registered collector sources.\n")
+    body.push("# TYPE fleet_hub_sources_total gauge\n")
+    body.push("fleet_hub_sources_total ${sources.len()}\n")
+    body.push("# HELP fleet_hub_entities_total Tracked fleet entities.\n")
+    body.push("# TYPE fleet_hub_entities_total gauge\n")
+    body.push("fleet_hub_entities_total ${entities.len()}\n")
+    body.push("# HELP fleet_hub_anomalies_active Active anomalies by severity.\n")
+    body.push("# TYPE fleet_hub_anomalies_active gauge\n")
+    body.push("fleet_hub_anomalies_active{severity=\"critical\"} $crit\n")
+    body.push("fleet_hub_anomalies_active{severity=\"warn\"} $warn\n")
+    body.push("fleet_hub_anomalies_active{severity=\"info\"} $info\n")
+    http.Response.text(200, body).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}
+
+/// Core HTTP request dispatcher (testable directly without sockets).
+pub fn dispatch_request(
+    mut store: HubStore,
+    cfg: ServerConfig,
+    method: http.Method,
+    path: str,
+    query: str,
+    auth_header: Option<str>,
+    body: str,
+    now_secs: i64,
+) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    // 1. Minimal anomaly-only web UI
+    if (method == http.Method.Get || method == http.Method.Head) && path == "/" {
+        return http.Response.text(200, render_ui_html()).with_content_type("text/html; charset=utf-8")
+    }
+
+    // 2. Health & Prometheus metrics
+    if (method == http.Method.Get || method == http.Method.Head) && path == "/v1/healthz" {
+        refresh_staleness(mut store, now_secs, cfg.thresholds) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        let sources = list_sources(mut store) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        let entities = list_entities(mut store, EntityFilter {}) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        let active = list_anomalies(mut store, AnomalyFilter { state: "active" }) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        let crit: u64 = 0
+        for i in 0..active.len() {
+            if active[i].severity == "critical" {
+                crit += 1
+            }
+        }
+        return http.Response.json(200, HealthResponse {
+            ok: true,
+            version: version(),
+            sources_count: sources.len(),
+            entities_count: entities.len(),
+            active_anomalies: active.len(),
+            critical_anomalies: crit,
+        })
+    }
+
+    if (method == http.Method.Get || method == http.Method.Head) && path == "/metrics" {
+        return render_metrics(mut store, now_secs, cfg.thresholds)
+    }
+
+    // 3. Fact/event ingest
+    if method == http.Method.Post && path == "/v1/ingest" {
+        if !check_auth(cfg, auth_header) {
+            return http.Response.error_json(401, "unauthorized", "invalid or missing bearer token")
+        }
+        return parse_and_ingest(mut store, body, now_secs, cfg.thresholds)
+    }
+
+    // 4. Anomalies list & mutations
+    if method == http.Method.Get && path == "/v1/anomalies" {
+        refresh_staleness(mut store, now_secs, cfg.thresholds) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        let st = query_param(query, "state")
+        let filter = AnomalyFilter {
+            state: if st.is_empty() { "active" } else { st },
+            severity: query_param(query, "severity"),
+            category: query_param(query, "category"),
+            host: query_param(query, "host"),
+        }
+        let rows = list_anomalies(mut store, filter) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        return http.Response.json(200, rows)
+    }
+
+    if method == http.Method.Post && path.starts_with("/v1/anomalies/") {
+        if !check_auth(cfg, auth_header) {
+            return http.Response.error_json(401, "unauthorized", "invalid or missing bearer token")
+        }
+        let rest = path[14..path.len()].clone()
+        let parts = rest.split("/")
+        if parts.len() == 2 {
+            let id = std.num.parse_i64(parts[0]) catch {
+                std.Malformed { .. } | std.Overflow => return http.Response.error_json(400, "bad_id", "anomaly id must be an integer"),
+            }
+            let action = parts[1]
+            if action == "ack" {
+                let ok = ack_anomaly(mut store, id, now_secs) catch {
+                    e => return http.Response.error_json(500, "store_error", e.message),
+                }
+                if !ok {
+                    return http.Response.error_json(404, "not_found", "anomaly not found or already resolved")
+                }
+                return http.Response.json(200, ActionResponse { ok: true, id, action: "ack" })
+            }
+            if action == "snooze" {
+                let dur: i64 = if !body.is_empty() {
+                    let raw = std.bytes.of_str(body)
+                    let cur = std.json.Cursor.new(raw.view_of())
+                    cur.i64_or("duration_secs", 3600) catch {
+                        std.json.Bad { .. } => 3600,
+                    }
+                } else {
+                    3600
+                }
+                let clamped = if dur < 60 { 60 } else { dur }
+                let ok = snooze_anomaly(mut store, id, now_secs + clamped) catch {
+                    e => return http.Response.error_json(500, "store_error", e.message),
+                }
+                if !ok {
+                    return http.Response.error_json(404, "not_found", "anomaly not found or already resolved")
+                }
+                return http.Response.json(200, ActionResponse { ok: true, id, action: "snooze" })
+            }
+            if action == "resolve" {
+                let ok = resolve_anomaly(mut store, id, now_secs) catch {
+                    e => return http.Response.error_json(500, "store_error", e.message),
+                }
+                if !ok {
+                    return http.Response.error_json(404, "not_found", "anomaly not found")
+                }
+                return http.Response.json(200, ActionResponse { ok: true, id, action: "resolve" })
+            }
+        }
+    }
+
+    // 5. Sources & Entities inspector
+    if method == http.Method.Get && path == "/v1/sources" {
+        let rows = list_sources(mut store) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        return http.Response.json(200, rows)
+    }
+
+    if method == http.Method.Get && path == "/v1/entities" {
+        let filter = EntityFilter {
+            host: query_param(query, "host"),
+            kind: query_param(query, "kind"),
+            query: query_param(query, "q"),
+        }
+        let rows = list_entities(mut store, filter) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        return http.Response.json(200, rows)
+    }
+
+    if method == http.Method.Get && path == "/v1/entity" {
+        let host = query_param(query, "host")
+        let key = query_param(query, "key")
+        if host.is_empty() || key.is_empty() {
+            return http.Response.error_json(400, "missing_params", "host and key query parameters are required")
+        }
+        let ent = get_entity(mut store, host, key) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        if ent is .Some(entity) {
+            let transitions = list_transitions(mut store, host, key, 50) catch {
+                e => return http.Response.error_json(500, "store_error", e.message),
+            }
+            return http.Response.json(200, EntityDetailResponse { entity, transitions })
+        }
+        return http.Response.error_json(404, "not_found", "entity not found")
+    }
+
+    if method == http.Method.Get && path.starts_with("/v1/entities/") {
+        let rest = path[13..path.len()].clone()
+        let slash = rest.find("/") catch {
+            NotFound => return http.Response.error_json(400, "bad_path", "expected /v1/entities/{host}/{key}"),
+        }
+        let host = pct_decode(rest[0..slash])
+        let key = pct_decode(rest[(slash + 1)..rest.len()])
+        let ent = get_entity(mut store, host, key) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        if ent is .Some(entity) {
+            let transitions = list_transitions(mut store, host, key, 50) catch {
+                e => return http.Response.error_json(500, "store_error", e.message),
+            }
+            return http.Response.json(200, EntityDetailResponse { entity, transitions })
+        }
+        return http.Response.error_json(404, "not_found", "entity not found")
+    }
+
+    http.Response.error_json(404, "not_found", "route not found")
+}
+
+priv fn bytes_to_str(bytes: [u8]) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(bytes)?
+}
+
+priv layer HubApp(cfg: ServerConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 1)?
+        b.add(http.Method.Head, "/", 2)?
+        b.add(http.Method.Get, "/v1/healthz", 3)?
+        b.add(http.Method.Head, "/v1/healthz", 4)?
+        b.add(http.Method.Get, "/metrics", 5)?
+        b.add(http.Method.Post, "/v1/ingest", 6)?
+        b.add(http.Method.Get, "/v1/anomalies", 7)?
+        b.add(http.Method.Post, "/v1/anomalies/:id/:action", 8)?
+        b.add(http.Method.Get, "/v1/sources", 9)?
+        b.add(http.Method.Get, "/v1/entities", 10)?
+        b.add(http.Method.Get, "/v1/entity", 11)?
+        b.add(http.Method.Get, "/v1/entities/:host/:key", 12)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = req.method()
+        let path = bytes_to_str(req.path()) catch {
+            std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request path is not valid UTF-8"),
+        }
+        let query = bytes_to_str(req.query()) catch {
+            std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request query is not valid UTF-8"),
+        }
+        let auth = req.header("authorization")
+        let body = bytes_to_str(req.body_bytes()) catch {
+            std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request body is not valid UTF-8"),
+        }
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+        let store = open_store(cfg.db_path) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+        defer { close_store(move store) }
+        dispatch_request(mut store, cfg, method, path, query, auth, body, now_secs)
+    }
+}
+
+/// Start the loopback HTTP server until SIGINT/SIGTERM.
+pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Host } {
+    // Ensure database opens and schema initializes before binding socket.
+    {
+        let init_store = open_store(cfg.db_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("fleet-hub: failed to open store '${cfg.db_path}': ${e.message}")
+                return 1
+            },
+        }
+        close_store(move init_store)
+    }
+
+    let port = cfg.port
+    let listener = http.listen_on(http.LOOPBACK, port) catch {
+        e => {
+            std.sys.Stdio.eprintln("fleet-hub: failed to bind 127.0.0.1:$port: $e")
+            return 1
+        },
+    }
+    defer {
+        std.sys.Net.close_quiet(move listener)
+    }
+
+    let sigs = [std.sys.Signal.Int, std.sys.Signal.Term].to_vec()
+    let watcher = std.sys.Signals.open(sigs) catch {
+        e => {
+            std.sys.Stdio.eprintln("fleet-hub: failed to install signal watcher: $e")
+            return 1
+        },
+    }
+    defer {
+        std.sys.SignalWatcher.close(move watcher) catch {
+            e => std.sys.Stdio.eprintln("fleet-hub: signal watcher close failed: $e"),
+        }
+    }
+
+    std.sys.Stdio.eprintln("fleet-hub ${version()} listening on http://127.0.0.1:$port")
+    let options = http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config { max_body: 1_048_576 },
+        max_conns: 128,
+        tick_ms: .None,
+        drain_ms: 2000,
+    }
+    provide { HubApp(cfg) } {
+        http.serve_on_signals(listener, watcher, options, { _ => http.TickAction.Continue }) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("fleet-hub: server I/O error")
+                return 1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("fleet-hub: route conflict while starting server")
+                return 1
+            },
+        }
+    }
+    0
+}

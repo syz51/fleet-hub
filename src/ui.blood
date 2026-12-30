@@ -1,0 +1,556 @@
+namespace fleet_hub
+
+/// Minimal, zero-dependency, anomaly-only web UI served at `GET /`.
+/// Default view shows only active anomalies (or a calm "All clear" summary).
+/// Full granular entity facts, collector freshness, and change-diff history stay
+/// tucked behind the Inspector toggle / click-to-drill-down.
+pub fn render_ui_html() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>fleet-hub</title>
+<style>
+  :root {
+    --bg: #0c0f14;
+    --panel: #131821;
+    --panel-2: #1a212e;
+    --border: #252f40;
+    --text: #e6edf7;
+    --muted: #8b99b0;
+    --ok: #22c55e;
+    --ok-soft: rgba(34, 197, 94, 0.12);
+    --warn: #f59e0b;
+    --warn-soft: rgba(245, 158, 11, 0.14);
+    --crit: #ef4444;
+    --crit-soft: rgba(239, 68, 68, 0.15);
+    --info: #38bdf8;
+    --info-soft: rgba(56, 189, 248, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.45;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 20px;
+    background: rgba(12, 15, 20, 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    font-size: 16px;
+  }
+  .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--ok);
+    box-shadow: 0 0 0 4px var(--ok-soft);
+  }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 4px var(--warn-soft); }
+  .dot.crit { background: var(--crit); box-shadow: 0 0 0 4px var(--crit-soft); }
+  .header-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 12px;
+    font-family: var(--mono);
+  }
+  button {
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 6px 11px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  button:hover { background: var(--panel-2); border-color: #3a4963; }
+  button.active { background: #223047; border-color: #4c668f; }
+  main {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 22px 20px 64px;
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 16px;
+  }
+  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .filters { display: flex; gap: 8px; flex-wrap: wrap; }
+  input, select {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12.5px;
+  }
+  .all-clear {
+    margin-top: 36px;
+    padding: 40px 28px;
+    text-align: center;
+    border-radius: 14px;
+    border: 1px solid rgba(34, 197, 94, 0.28);
+    background: linear-gradient(180deg, rgba(34, 197, 94, 0.08), rgba(19, 24, 33, 0.9));
+  }
+  .all-clear h1 {
+    margin: 0 0 8px;
+    font-size: 24px;
+    color: #86efac;
+  }
+  .all-clear p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .list { display: flex; flex-direction: column; gap: 10px; }
+  .card {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--warn);
+    border-radius: 10px;
+    background: var(--panel);
+    padding: 14px 16px;
+  }
+  .card.critical { border-left-color: var(--crit); }
+  .card.info { border-left-color: var(--info); }
+  .card-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .card-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    padding: 2px 7px;
+    border-radius: 5px;
+  }
+  .badge.critical { background: var(--crit-soft); color: #fca5a5; }
+  .badge.warn { background: var(--warn-soft); color: #fcd34d; }
+  .badge.info { background: var(--info-soft); color: #7dd3fc; }
+  .tag {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--panel-2);
+    padding: 2px 7px;
+    border-radius: 5px;
+  }
+  .title { font-weight: 600; font-size: 14.5px; }
+  .summary { margin: 6px 0 0; color: #c7d2e3; font-size: 13.5px; }
+  .meta-line {
+    margin-top: 8px;
+    display: flex;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .evidence {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  pre {
+    margin: 6px 0 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #090c10;
+    border: 1px solid var(--border);
+    color: #cbd5e1;
+    font-family: var(--mono);
+    font-size: 12px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .inspector {
+    margin-top: 12px;
+    display: none;
+  }
+  .inspector.open { display: block; }
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  @media (max-width: 780px) { .grid-2 { grid-template-columns: 1fr; } }
+  .box {
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--panel);
+    padding: 14px;
+  }
+  .box h2 {
+    margin: 0 0 10px;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .row-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .row-item:hover { background: var(--panel-2); }
+  .err-banner {
+    display: none;
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: var(--crit-soft);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fecaca;
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="status-dot" class="dot"></span>
+    <span>fleet-hub</span>
+    <span id="status-label" class="pill">checking...</span>
+  </div>
+  <div class="header-meta">
+    <span id="sources-pill" class="pill">0 sources</span>
+    <span id="entities-pill" class="pill">0 entities</span>
+    <button id="toggle-inspector" type="button">Inspector</button>
+    <button id="refresh-btn" type="button">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <div id="err-banner" class="err-banner"></div>
+
+  <section id="anomalies-view">
+    <div class="toolbar">
+      <div class="tabs">
+        <button class="tab active" data-state="active" type="button">Active</button>
+        <button class="tab" data-state="acked" type="button">Acked</button>
+        <button class="tab" data-state="snoozed" type="button">Snoozed</button>
+        <button class="tab" data-state="resolved" type="button">Resolved</button>
+      </div>
+      <div class="filters">
+        <select id="sev-filter">
+          <option value="">All severities</option>
+          <option value="critical">Critical</option>
+          <option value="warn">Warn</option>
+          <option value="info">Info</option>
+        </select>
+        <input id="host-filter" type="search" placeholder="Filter host...">
+      </div>
+    </div>
+
+    <div id="anomaly-list" class="list"></div>
+  </section>
+
+  <section id="inspector-view" class="inspector">
+    <div class="toolbar">
+      <div class="brand" style="font-size:14px;">Granular Fleet Inspector</div>
+      <div class="filters">
+        <input id="entity-search" type="search" placeholder="Search host, entity key, or payload...">
+        <button id="close-inspector" type="button">Back to Anomalies</button>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="box">
+        <h2>Collector Sources</h2>
+        <div id="sources-list"></div>
+      </div>
+      <div class="box">
+        <h2>Tracked Entities</h2>
+        <div id="entities-list"></div>
+      </div>
+    </div>
+    <div id="entity-detail" class="box" style="margin-top:14px;display:none;"></div>
+  </section>
+</main>
+
+<script>
+const state = {
+  tab: "active",
+  severity: "",
+  host: "",
+  inspector: false,
+  expanded: new Set(),
+  sourcesCount: 0,
+  entitiesCount: 0,
+};
+
+function fmtAgo(unixSecs) {
+  if (!unixSecs) return "-";
+  const delta = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+  if (delta < 60) return delta + "s ago";
+  if (delta < 3600) return Math.floor(delta / 60) + "m ago";
+  if (delta < 86400) return Math.floor(delta / 3600) + "h ago";
+  return Math.floor(delta / 86400) + "d ago";
+}
+
+function prettyJson(raw) {
+  try { return JSON.stringify(JSON.parse(raw), null, 2); } catch (_) { return raw || "{}"; }
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  }[c]));
+}
+
+async function api(path, opts) {
+  const res = await fetch(path, opts);
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(res.status + " " + txt);
+  }
+  return res.json();
+}
+
+function showErr(msg) {
+  const el = document.getElementById("err-banner");
+  if (!msg) { el.style.display = "none"; el.textContent = ""; return; }
+  el.textContent = msg;
+  el.style.display = "block";
+}
+
+async function refresh() {
+  try {
+    showErr("");
+    const [health, activeAll, filtered] = await Promise.all([
+      api("/v1/healthz"),
+      api("/v1/anomalies?state=active"),
+      api("/v1/anomalies?state=" + encodeURIComponent(state.tab)
+        + (state.severity ? "&severity=" + encodeURIComponent(state.severity) : "")
+        + (state.host ? "&host=" + encodeURIComponent(state.host) : "")),
+    ]);
+
+    state.sourcesCount = health.sources_count || 0;
+    state.entitiesCount = health.entities_count || 0;
+    document.getElementById("sources-pill").textContent = state.sourcesCount + " sources";
+    document.getElementById("entities-pill").textContent = state.entitiesCount + " entities";
+
+    const dot = document.getElementById("status-dot");
+    const label = document.getElementById("status-label");
+    const hasCrit = activeAll.some(a => a.severity === "critical");
+    const hasAny = activeAll.length > 0;
+    dot.className = "dot" + (hasCrit ? " crit" : hasAny ? " warn" : "");
+    label.textContent = hasAny ? (activeAll.length + " active anomal" + (activeAll.length === 1 ? "y" : "ies")) : "all clear";
+
+    renderAnomalies(filtered);
+    if (state.inspector) await loadInspector();
+  } catch (e) {
+    showErr("Failed to refresh fleet-hub: " + e.message);
+  }
+}
+
+function renderAnomalies(items) {
+  const root = document.getElementById("anomaly-list");
+  if (items.length === 0) {
+    if (state.tab === "active" && !state.severity && !state.host) {
+      root.innerHTML = `<div class="all-clear">
+        <h1>All clear</h1>
+        <p>0 active anomalies across ${state.sourcesCount} collector source(s) and ${state.entitiesCount} tracked entit${state.entitiesCount === 1 ? "y" : "ies"}.</p>
+      </div>`;
+    } else {
+      root.innerHTML = `<div class="box" style="text-align:center;color:var(--muted);">No ${esc(state.tab)} anomalies match the current filter.</div>`;
+    }
+    return;
+  }
+
+  root.innerHTML = items.map(a => {
+    const isOpen = state.expanded.has(a.id);
+    return `<article class="card ${esc(a.severity)}">
+      <div class="card-top">
+        <div>
+          <div class="card-title-row">
+            <span class="badge ${esc(a.severity)}">${esc(a.severity)}</span>
+            <span class="tag">${esc(a.category)}</span>
+            <span class="tag">${esc(a.host)}</span>
+            <span class="title">${esc(a.title)}</span>
+          </div>
+          <p class="summary">${esc(a.summary)}</p>
+          <div class="meta-line">
+            <span>key: ${esc(a.entity_key)}</span>
+            <span>first: ${fmtAgo(a.first_seen_at)}</span>
+            <span>last: ${fmtAgo(a.last_seen_at)}</span>
+            <span>state: ${esc(a.state)}</span>
+          </div>
+        </div>
+        <div class="actions">
+          ${a.state === "active" ? `<button data-act="ack" data-id="${a.id}">Ack</button>` : ""}
+          ${a.state !== "resolved" ? `<button data-act="snooze" data-id="${a.id}">Snooze 1h</button>` : ""}
+          ${a.state !== "resolved" ? `<button data-act="resolve" data-id="${a.id}">Resolve</button>` : ""}
+          <button data-act="evidence" data-id="${a.id}">${isOpen ? "Hide evidence" : "Evidence"}</button>
+          <button data-act="inspect" data-host="${esc(a.host)}" data-key="${esc(a.entity_key)}">Inspect</button>
+        </div>
+      </div>
+      ${isOpen ? `<div class="evidence"><pre>${esc(prettyJson(a.evidence_json))}</pre></div>` : ""}
+    </article>`;
+  }).join("");
+}
+
+async function loadInspector() {
+  const q = document.getElementById("entity-search").value.trim();
+  const [sources, entities] = await Promise.all([
+    api("/v1/sources"),
+    api("/v1/entities" + (q ? "?q=" + encodeURIComponent(q) : "")),
+  ]);
+  const sEl = document.getElementById("sources-list");
+  sEl.innerHTML = sources.length === 0
+    ? `<div style="color:var(--muted);font-size:13px;">No sources registered yet.</div>`
+    : sources.map(s => `<div class="row-item"><span>${esc(s.source_id)} (${esc(s.host)})</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${fmtAgo(s.last_seen_at)}</span></div>`).join("");
+
+  const eEl = document.getElementById("entities-list");
+  eEl.innerHTML = entities.length === 0
+    ? `<div style="color:var(--muted);font-size:13px;">No entities match.</div>`
+    : entities.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}"><span>${esc(e.host)} / ${esc(e.entity_key)}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
+}
+
+async function inspectEntity(host, key) {
+  state.inspector = true;
+  document.getElementById("inspector-view").classList.add("open");
+  document.getElementById("anomalies-view").style.display = "none";
+  document.getElementById("toggle-inspector").classList.add("active");
+  await loadInspector();
+  const box = document.getElementById("entity-detail");
+  box.style.display = "block";
+  try {
+    const data = await api("/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key));
+    const trs = (data.transitions || []).map(t => `<div style="margin-top:8px;">
+      <div style="font-size:12px;color:var(--muted);font-family:var(--mono);">${fmtAgo(t.changed_at)} · ${esc(t.prev_hash || "(initial)")} → ${esc(t.next_hash)}</div>
+      <pre>${esc(prettyJson(t.next_payload_json))}</pre>
+    </div>`).join("");
+    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)} (${esc(data.entity.kind)})</h2>
+      <div class="meta-line"><span>source: ${esc(data.entity.source_id)}</span><span>hash: ${esc(data.entity.payload_hash)}</span><span>updated: ${fmtAgo(data.entity.updated_at)}</span></div>
+      <pre>${esc(prettyJson(data.entity.payload_json))}</pre>
+      <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
+      ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
+  } catch (e) {
+    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)}</h2><div style="color:#fca5a5;">${esc(e.message)}</div>`;
+  }
+}
+
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button");
+  if (btn && btn.classList.contains("tab")) {
+    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.tab = btn.dataset.state;
+    await refresh();
+    return;
+  }
+  if (btn && btn.dataset.act) {
+    const act = btn.dataset.act;
+    const id = Number(btn.dataset.id);
+    if (act === "evidence") {
+      if (state.expanded.has(id)) state.expanded.delete(id);
+      else state.expanded.add(id);
+      await refresh();
+      return;
+    }
+    if (act === "inspect") {
+      await inspectEntity(btn.dataset.host, btn.dataset.key);
+      return;
+    }
+    try {
+      const body = act === "snooze" ? JSON.stringify({ duration_secs: 3600 }) : "{}";
+      await api("/v1/anomalies/" + id + "/" + act, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+      await refresh();
+    } catch (e) {
+      showErr("Action failed: " + e.message);
+    }
+    return;
+  }
+  const row = ev.target.closest("[data-inspect-host]");
+  if (row) {
+    await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey);
+  }
+});
+
+document.getElementById("sev-filter").addEventListener("change", (e) => { state.severity = e.target.value; refresh(); });
+document.getElementById("host-filter").addEventListener("input", (e) => { state.host = e.target.value.trim(); refresh(); });
+document.getElementById("entity-search").addEventListener("input", () => { loadInspector(); });
+document.getElementById("refresh-btn").addEventListener("click", () => refresh());
+document.getElementById("toggle-inspector").addEventListener("click", async () => {
+  state.inspector = !state.inspector;
+  document.getElementById("inspector-view").classList.toggle("open", state.inspector);
+  document.getElementById("anomalies-view").style.display = state.inspector ? "none" : "block";
+  document.getElementById("toggle-inspector").classList.toggle("active", state.inspector);
+  if (state.inspector) await loadInspector();
+});
+document.getElementById("close-inspector").addEventListener("click", () => {
+  state.inspector = false;
+  document.getElementById("inspector-view").classList.remove("open");
+  document.getElementById("anomalies-view").style.display = "block";
+  document.getElementById("toggle-inspector").classList.remove("active");
+});
+
+refresh();
+setInterval(() => { if (!state.inspector) refresh(); }, 15000);
+</script>
+</body>
+</html>
+"#
+}

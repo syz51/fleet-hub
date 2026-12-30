@@ -1,0 +1,151 @@
+namespace fleet_hub
+
+priv fn resp_body_str(move resp: http.Response) -> str fails { std.Malformed } {
+    let tx = std.bytes.Bytes.new()
+    let date = std.bytes.of_str("Wed, 30 Dec 2026 00:00:00 GMT")
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    tx.to_str()?
+}
+
+test "HTTP ingest, auth check, anomaly lifecycle, entity inspector, healthz, and metrics" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "secret-test-token",
+            thresholds: default_thresholds(),
+        }
+
+        // Unauthenticated ingest is rejected with 401.
+        let unauth = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, "{}", 1000)
+        assert resp_body_str(move unauth)?.starts_with("HTTP/1.1 401 ")
+
+        // Wrong token is rejected with 401.
+        let bad_auth = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer wrong"), "{}", 1000)
+        assert resp_body_str(move bad_auth)?.starts_with("HTTP/1.1 401 ")
+
+        // Authenticated ingest with one unhealthy service creates an active anomaly.
+        let payload = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 300,
+                "observed_at": 1000,
+                "facts": [
+                    {
+                        "entity_key": "service/docker:api",
+                        "kind": "service",
+                        "payload": {"name": "api", "manager": "docker", "status": "restarting", "healthy": false}
+                    },
+                    {
+                        "entity_key": "host/resources",
+                        "kind": "host_resources",
+                        "payload": {"disk_used_pct": 42, "mem_used_pct": 50, "oom_kills_delta": 0}
+                    }
+                ]
+            }
+        """
+        let ing = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer secret-test-token"), payload, 1000)
+        let ing_wire = resp_body_str(move ing)?
+        assert ing_wire.starts_with("HTTP/1.1 200 ")
+        assert ing_wire.contains("\"facts_processed\":2")
+        assert ing_wire.contains("\"active_anomalies\":1")
+
+        // GET /v1/anomalies lists the active anomaly.
+        let anom_resp = dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 1010)
+        let anom_wire = resp_body_str(move anom_resp)?
+        assert anom_wire.starts_with("HTTP/1.1 200 ")
+        assert anom_wire.contains("service_unhealthy:node-a:service/docker:api")
+
+        // Ack the anomaly via POST /v1/anomalies/1/ack.
+        let ack_resp = dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/ack", "", .Some("Bearer secret-test-token"), "{}", 1020)
+        assert resp_body_str(move ack_resp)?.starts_with("HTTP/1.1 200 ")
+
+        let active_after_ack = dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 1030)
+        assert resp_body_str(move active_after_ack)?.contains("\r\n\r\n[]")
+
+        // Snooze anomaly via POST /v1/anomalies/1/snooze.
+        let snz_resp = dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/snooze", "", .Some("Bearer secret-test-token"), "{\"duration_secs\":600}", 1040)
+        assert resp_body_str(move snz_resp)?.starts_with("HTTP/1.1 200 ")
+
+        // Entity detail endpoint returns entity + transitions.
+        let det_resp = dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities/node-a/service%2Fdocker%3Aapi", "", .None, "", 1050)
+        let det_wire = resp_body_str(move det_resp)?
+        assert det_wire.starts_with("HTTP/1.1 200 ")
+        assert det_wire.contains("\"transitions\":[")
+
+        // Healthz, metrics, sources, and HTML UI all return 200 cleanly.
+        let hz = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/healthz", "", .None, "", 1050))?
+        assert hz.starts_with("HTTP/1.1 200 ")
+        assert hz.contains("\"sources_count\":1")
+        assert hz.contains("\"entities_count\":2")
+
+        let met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/metrics", "", .None, "", 1050))?
+        assert met.starts_with("HTTP/1.1 200 ")
+        assert met.contains("\r\n\r\n# HELP fleet_hub_up ")
+        assert met.contains("fleet_hub_entities_total 2\n")
+        assert met.ends_with("\n")
+
+        let ui = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/", "", .None, "", 1050))?
+        assert ui.starts_with("HTTP/1.1 200 ")
+        assert ui.contains("text/html")
+        assert ui.contains("fleet-hub")
+
+        // Healing the service auto-resolves the anomaly.
+        let heal = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 300,
+                "observed_at": 1100,
+                "facts": [
+                    {
+                        "entity_key": "service/docker:api",
+                        "kind": "service",
+                        "payload": {"name": "api", "manager": "docker", "status": "running", "healthy": true}
+                    }
+                ]
+            }
+        """
+        let heal_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer secret-test-token"), heal, 1100))?
+        assert heal_resp.starts_with("HTTP/1.1 200 ")
+        assert heal_resp.contains("\"active_anomalies\":0")
+    }
+}
+
+test "HubApp router compiles without conflicts and dispatches live routes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-app-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("app.db")?
+        let cfg = ServerConfig {
+            db_path,
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+        provide { HubApp(cfg) } {
+            let router = http.compile_app()?
+            assert router.len() == 12
+            let hz = http.call(http.Method.Get, "/v1/healthz")
+            let wire = resp_body_str(move hz)?
+            assert wire.starts_with("HTTP/1.1 200 ")
+            assert wire.contains("\"ok\":true")
+            // Slash-containing keys work through /v1/entity?host=...&key=... under strict path encoding.
+            let body = "{\"source_id\":\"s1\",\"host\":\"node-a\",\"expected_interval_secs\":300,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"service/docker:api\",\"kind\":\"service\",\"payload\":{\"name\":\"api\",\"status\":\"running\",\"healthy\":true}}]}"
+            let ing = http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", body)
+            assert resp_body_str(move ing)?.starts_with("HTTP/1.1 200 ")
+            let det = http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fdocker%3Aapi")
+            let det_wire = resp_body_str(move det)?
+            assert det_wire.starts_with("HTTP/1.1 200 ")
+            assert det_wire.contains("service/docker:api")
+        }
+    }
+}
