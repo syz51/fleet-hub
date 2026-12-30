@@ -1,0 +1,68 @@
+#!/usr/bin/env sh
+# Narrowly scoped Linux helper for fleet-hub host security telemetry.
+#
+# Runs from fleet-hub-security-helper.service (isolated CAP_NET_ADMIN + journal
+# read access) and writes a bounded read-only textfile snapshot consumable by
+# the unprivileged `fleet-hub collect security --snapshot-file ...` collector.
+#
+# Never reads /etc/shadow, /etc/vault*, /etc/fleet-hub/env, or key/token files.
+
+set -eu
+
+OUT_DIR="${FLEET_HUB_SECURITY_DIR:-/run/fleet-hub-security}"
+OUT_FILE="${OUT_DIR}/security.snapshot"
+WINDOW="${FLEET_HUB_SECURITY_WINDOW:--5 min}"
+MAX_LINES="${FLEET_HUB_SECURITY_MAX_LINES:-2000}"
+
+mkdir -p "$OUT_DIR"
+TMP_FILE="$(mktemp "${OUT_DIR}/.security.snapshot.XXXXXX")"
+cleanup() {
+    rm -f "$TMP_FILE"
+}
+trap cleanup EXIT
+
+{
+    printf '%s\n' '---SECTION:sshd---'
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -u ssh -u sshd --since "$WINDOW" -n "$MAX_LINES" --no-pager -o short-iso 2>/dev/null || true
+    fi
+
+    printf '%s\n' '---SECTION:vault---'
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -u vault -u vault-agent --since "$WINDOW" -n "$MAX_LINES" --no-pager -o short-iso 2>/dev/null || true
+    fi
+
+    printf '%s\n' '---SECTION:ci_guard---'
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -u ci-runner -u agent-runner --since "$WINDOW" -n "$MAX_LINES" --no-pager -o short-iso 2>/dev/null || true
+    fi
+
+    printf '%s\n' '---SECTION:hub_auth---'
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -u fleet-hub --since "$WINDOW" -n "$MAX_LINES" --no-pager -o short-iso 2>/dev/null || true
+    fi
+
+    printf '%s\n' '---SECTION:nftables---'
+    if command -v nft >/dev/null 2>&1; then
+        nft -j list ruleset 2>/dev/null || nft list ruleset 2>/dev/null || true
+    fi
+
+    printf '%s\n' '---SECTION:ufw_status---'
+    if command -v ufw >/dev/null 2>&1; then
+        ufw status verbose 2>/dev/null || true
+    fi
+
+    printf '%s\n' '---SECTION:ufw_raw---'
+    if command -v ufw >/dev/null 2>&1; then
+        ufw show raw 2>/dev/null || true
+    fi
+
+    printf '%s\n' '---SECTION:ufw_log---'
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -k --grep='\[UFW ' --since "$WINDOW" -n "$MAX_LINES" --no-pager -o short-iso 2>/dev/null || true
+    fi
+} >"$TMP_FILE"
+
+chmod 0640 "$TMP_FILE"
+mv -f "$TMP_FILE" "$OUT_FILE"
+trap - EXIT

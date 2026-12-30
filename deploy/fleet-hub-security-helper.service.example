@@ -1,0 +1,29 @@
+[Unit]
+Description=fleet-hub narrowly scoped read-only host security snapshot helper
+Documentation=https://github.com/syz51/fleet-hub
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Isolate CAP_NET_ADMIN strictly to this short-lived helper so fleet-hub.service
+# keeps CapabilityBoundingSet= empty and never opens privileged firewall sockets
+# or secret paths.
+User=root
+Group=fleethub
+RuntimeDirectory=fleet-hub-security
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/libexec/fleet-hub-security-helper.sh
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/
+ReadWritePaths=/run/fleet-hub-security
+InaccessiblePaths=/etc/shadow /etc/gshadow /etc/vault /etc/vault.d /etc/fleet-hub /etc/ssl/private /etc/letsencrypt /run/secrets /var/lib/vault /root
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+MemoryMax=64M
+CPUQuota=20%
+TimeoutStartSec=20s

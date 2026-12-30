@@ -201,6 +201,16 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let thermal_warn_c: i64 = 85
     let thermal_critical_c: i64 = 95
     let cpu_speed_limit_warn_pct: i64 = 95
+    let security_sshd_warn: i64 = 5
+    let security_sshd_critical: i64 = 25
+    let security_vault_denials_warn: i64 = 1
+    let security_vault_denials_critical: i64 = 10
+    let security_ci_guard_refusals_warn: i64 = 1
+    let security_ci_guard_refusals_critical: i64 = 10
+    let security_hub_auth_errors_warn: i64 = 3
+    let security_hub_auth_errors_critical: i64 = 20
+    let security_firewall_drop_warn: i64 = 10
+    let security_firewall_drop_critical: i64 = 100
     let flapping = FlappingConfig {}
     let maintenance_windows = Vec.new<MaintenanceWindowConfig>()
     let notifications = NotificationsConfig {}
@@ -582,6 +592,55 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "thermal.warn_c ($thermal_warn_c) must not exceed thermal.critical_c ($thermal_critical_c)" }
     }
 
+    if opt_table_field(doc, "root", "security")? is .Some(sec) {
+        if opt_i64_field(sec, "security", "sshd_warn")? is .Some(v) {
+            security_sshd_warn = validate_range("security", "sshd_warn", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "sshd_critical")? is .Some(v) {
+            security_sshd_critical = validate_range("security", "sshd_critical", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "vault_denials_warn")? is .Some(v) {
+            security_vault_denials_warn = validate_range("security", "vault_denials_warn", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "vault_denials_critical")? is .Some(v) {
+            security_vault_denials_critical = validate_range("security", "vault_denials_critical", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "ci_guard_refusals_warn")? is .Some(v) {
+            security_ci_guard_refusals_warn = validate_range("security", "ci_guard_refusals_warn", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "ci_guard_refusals_critical")? is .Some(v) {
+            security_ci_guard_refusals_critical = validate_range("security", "ci_guard_refusals_critical", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "hub_auth_errors_warn")? is .Some(v) {
+            security_hub_auth_errors_warn = validate_range("security", "hub_auth_errors_warn", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "hub_auth_errors_critical")? is .Some(v) {
+            security_hub_auth_errors_critical = validate_range("security", "hub_auth_errors_critical", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "firewall_drop_warn")? is .Some(v) {
+            security_firewall_drop_warn = validate_range("security", "firewall_drop_warn", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(sec, "security", "firewall_drop_critical")? is .Some(v) {
+            security_firewall_drop_critical = validate_range("security", "firewall_drop_critical", v, 0, 1_000_000)?
+        }
+    }
+
+    if security_sshd_warn > 0 && security_sshd_critical > 0 && security_sshd_warn > security_sshd_critical {
+        fail ConfigError { message: "security.sshd_warn ($security_sshd_warn) must not exceed security.sshd_critical ($security_sshd_critical)" }
+    }
+    if security_vault_denials_warn > 0 && security_vault_denials_critical > 0 && security_vault_denials_warn > security_vault_denials_critical {
+        fail ConfigError { message: "security.vault_denials_warn ($security_vault_denials_warn) must not exceed security.vault_denials_critical ($security_vault_denials_critical)" }
+    }
+    if security_ci_guard_refusals_warn > 0 && security_ci_guard_refusals_critical > 0 && security_ci_guard_refusals_warn > security_ci_guard_refusals_critical {
+        fail ConfigError { message: "security.ci_guard_refusals_warn ($security_ci_guard_refusals_warn) must not exceed security.ci_guard_refusals_critical ($security_ci_guard_refusals_critical)" }
+    }
+    if security_hub_auth_errors_warn > 0 && security_hub_auth_errors_critical > 0 && security_hub_auth_errors_warn > security_hub_auth_errors_critical {
+        fail ConfigError { message: "security.hub_auth_errors_warn ($security_hub_auth_errors_warn) must not exceed security.hub_auth_errors_critical ($security_hub_auth_errors_critical)" }
+    }
+    if security_firewall_drop_warn > 0 && security_firewall_drop_critical > 0 && security_firewall_drop_warn > security_firewall_drop_critical {
+        fail ConfigError { message: "security.firewall_drop_warn ($security_firewall_drop_warn) must not exceed security.firewall_drop_critical ($security_firewall_drop_critical)" }
+    }
+
     if opt_table_field(doc, "root", "flapping")? is .Some(flp) {
         if opt_bool_field(flp, "flapping", "enabled")? is .Some(v) {
             flapping.enabled = v
@@ -882,6 +941,16 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             thermal_warn_c,
             thermal_critical_c,
             cpu_speed_limit_warn_pct,
+            security_sshd_warn,
+            security_sshd_critical,
+            security_vault_denials_warn,
+            security_vault_denials_critical,
+            security_ci_guard_refusals_warn,
+            security_ci_guard_refusals_critical,
+            security_hub_auth_errors_warn,
+            security_hub_auth_errors_critical,
+            security_firewall_drop_warn,
+            security_firewall_drop_critical,
             flapping,
             maintenance_windows,
         },
