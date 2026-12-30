@@ -489,3 +489,53 @@ test "unreachable agent-board emits critical outage anomaly and end-to-end snaps
     }
     assert saw_fail && saw_orphan && saw_ask && saw_lease && saw_sched
 }
+
+test "agent-board ingest envelope opens critical outage anomaly and resolves on recovery through SQLite" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ab-ingest-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("ab.db")?
+        let store = init_store(db_path)?
+        defer { close_store(move store) }
+
+        let cfg = ServerConfig { db_path: db_path.clone() }
+        let policy = AuthPolicy {}
+        let t1: i64 = 1_798_624_800
+
+        // 1. Ingest unreachable agent-board envelope -> critical outage anomaly becomes active.
+        let down_fact = build_unreachable_agent_board_fact("http://127.0.0.1:8787", "http", "dial tcp: connection refused")
+        let down_body = build_ingest_json("agent-board@node-a", "node-a", 300, t1, false, [down_fact])
+        let r1 = dispatch_request_with_auth(mut store, cfg, policy, http.Method.Post, "/v1/ingest", "", .None, down_body, t1)
+        assert r1.status == 200
+        let active1 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active1.len() == 1
+        assert active1[0].dedup_key == "agent_board_unreachable:node-a"
+        assert active1[0].severity == "critical"
+
+        // 2. Ingest healthy recovery envelope -> outage anomaly automatically resolves.
+        let t2 = t1 + 60
+        let ok_facts = assemble_agent_board_snapshot_facts(AgentBoardSnapshotInputs {
+            host: "node-a",
+            endpoint: "http://127.0.0.1:8787",
+            mode: "http",
+            boards_json: "[{\"slug\":\"ops\",\"status\":\"active\"}]",
+            runs_json: "[]",
+            asks_json: "[]",
+            leases_json: "[]",
+            devices_json: "[{\"name\":\"runner-a\",\"status\":\"online\",\"free_units\":4,\"capacity\":{\"weight_units\":4},\"heartbeat_at\":\"2026-12-30T10:00:30Z\"}]",
+            now_secs: t2,
+        })?
+        let ok_body = build_ingest_json("agent-board@node-a", "node-a", 300, t2, true, ok_facts.view_of())
+        let r2 = dispatch_request_with_auth(mut store, cfg, policy, http.Method.Post, "/v1/ingest", "", .None, ok_body, t2)
+        assert r2.status == 200
+        let active2 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active2.len() == 0
+        let resolved2 = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert resolved2.len() == 1
+        assert resolved2[0].dedup_key == "agent_board_unreachable:node-a"
+    }
+}
