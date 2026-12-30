@@ -1,0 +1,1263 @@
+namespace fleet_hub
+
+/// Maximum size read from a single meta-process input file (2 MiB).
+pub const MAX_META_PROCESS_INPUT_BYTES: u64 = 2_097_152
+
+/// Maximum unpinned workflow action samples included in a compliance payload.
+pub const MAX_UNPINNED_ACTION_SAMPLES: u64 = 16
+
+/// Typed payload emitted for `kind: "meta_process_compliance"`.
+@derive(std.Json)
+pub struct MetaProcessCompliancePayload {
+    pub repo: str,
+    pub board: str = "",
+    pub board_backed: bool = false,
+    pub board_status: str = "active",
+    pub board_kind: str = "project",
+    pub autopilot: bool = false,
+    pub governance: str = "",
+    pub owner_paced: bool = false,
+    pub no_autonomous_proposals: bool = false,
+    pub repo_retired: bool = false,
+    pub is_local_only: bool = false,
+    pub checkout_path: str = "",
+    pub is_public: bool = false,
+    pub has_agent_instructions: bool = true,
+    pub agent_instructions_file: str = "",
+    pub has_pr_ci: bool = true,
+    pub ci_sha_pinned: bool = true,
+    pub unpinned_ci_actions: Vec<str> = [],
+    pub has_research_toml: bool = false,
+    pub lab_loop_home: str = "",
+    pub lab_loop_home_valid: bool = true,
+    pub lab_loop_home_reason: str = "",
+    pub config_sync_repos_checked: bool = false,
+    pub in_config_sync_repos: bool = true,
+    pub config_sync_repos_reason: str = "",
+    pub has_public_hygiene_ci: bool = true,
+    pub public_hygiene_reason: str = "",
+    pub error: str = "",
+}
+
+/// Parsed board entry from `board boards --json` used for active-board compliance scoping.
+pub struct MetaProcessBoardEntry {
+    pub slug: str,
+    pub status: str = "active",
+    pub paused_at: str = "",
+    pub autopilot: bool = false,
+    pub kind: str = "project",
+    pub repos: Vec<str> = [],
+    pub governance: str = "",
+    pub owner_paced: bool = false,
+    pub no_autonomous_proposals: bool = false,
+}
+
+/// Explicit per-repo checkout/visibility mapping in `fleet-hub collect meta-process` config.
+pub struct MetaProcessRepoMapping {
+    pub repo: str,
+    pub checkout_path: str = "",
+    pub is_public: bool = false,
+    pub retired: bool = false,
+    pub owner_paced: bool = false,
+}
+
+/// Configuration for `fleet-hub collect meta-process`.
+pub struct MetaProcessCollectConfig {
+    pub host: str = "localhost",
+    pub source_id: str = "",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 900,
+    pub boards_file: str = "",
+    pub board_bin: str = "board",
+    pub repos_txt_path: str = "",
+    pub home_dir: str = "",
+    pub repo_roots: Vec<str> = [],
+    pub public_repos: Vec<str> = [],
+    pub retired_repos: Vec<str> = [],
+    pub owner_paced_boards: Vec<str> = [],
+    pub exclude_boards: Vec<str> = [],
+    pub exclude_repos: Vec<str> = [],
+    pub repos: Vec<MetaProcessRepoMapping> = [],
+}
+
+pub fn default_meta_process_config() -> MetaProcessCollectConfig {
+    MetaProcessCollectConfig {}
+}
+
+/// Result of inspecting one GitHub Actions workflow YAML file.
+pub struct WorkflowCiInspection {
+    pub has_pull_request_trigger: bool = false,
+    pub unpinned_actions: Vec<str> = [],
+    pub has_public_hygiene_gate: bool = false,
+}
+
+/// Result of inspecting a repository's `research.toml` file.
+pub struct ResearchTomlInspection {
+    pub valid_toml: bool = true,
+    pub owner_paced: bool = false,
+    pub governance: str = "",
+    pub lab_loop_home: str = "",
+    pub lab_loop_home_valid: bool = true,
+    pub lab_loop_home_reason: str = "",
+}
+
+priv fn mp_list_contains_ci(items: [str], needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle.trim())
+    if want.is_empty() {
+        return false
+    }
+    for i in 0..items.len {
+        if std.text.ascii_lower_str(items[i].trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mp_push_unique(mut items: Vec<str>, value: str) {
+    let clean = value.trim()
+    if clean.is_empty() {
+        return
+    }
+    if !mp_list_contains_ci(items.view_of(), clean) {
+        items.push(clean)
+    }
+}
+
+priv fn mp_strip_trailing_slashes(path: str) -> str {
+    let clean = path.trim()
+    let end = clean.len()
+    while end > 1 && clean.byte(end - 1) == '/' {
+        end -= 1
+    }
+    clean[0..end].clone()
+}
+
+priv fn mp_repo_basename(repo: str) -> str {
+    let clean = mp_strip_trailing_slashes(repo)
+    let stripped = if clean.ends_with(".git") && clean.len() > 4 {
+        clean[0..(clean.len() - 4)].clone()
+    } else {
+        clean
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..stripped.len() {
+        if stripped.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        if idx + 1 < stripped.len() {
+            return stripped[(idx + 1)..stripped.len()].clone()
+        }
+    }
+    stripped
+}
+
+/// Returns `true` when `repo` represents a local-only personal repository (such as `local://...`,
+/// `file://...`, empty, or lacking a remote host/owner slash).
+pub fn is_local_only_repo_slug(repo: str) -> bool {
+    let clean = repo.trim()
+    if clean.is_empty() {
+        return true
+    }
+    let low = std.text.ascii_lower_str(clean)
+    if low.starts_with("local://") || low.starts_with("file://") || low.starts_with("/") || low.starts_with("~/") {
+        return true
+    }
+    !clean.contains("/")
+}
+
+/// Returns `true` when `[lab.loop] home` is unset (empty) or does not embed a non-portable
+/// user-specific or stale cockpit checkout path.
+pub fn is_portable_lab_loop_home(raw_home: str) -> bool {
+    let clean = raw_home.trim()
+    if clean.is_empty() {
+        return true
+    }
+    let low = std.text.ascii_lower_str(clean)
+    if clean.starts_with("/Users/") || clean.starts_with("/home/") {
+        return false
+    }
+    if low.starts_with("~/.t3/projects/") || low.contains("/.t3/projects/") {
+        return false
+    }
+    if low.contains(":\\users\\") || low.starts_with("\\users\\") {
+        return false
+    }
+    true
+}
+
+/// Returns `true` iff `ref_str` is an exact 40-character hexadecimal Git commit SHA.
+pub fn is_hex_sha40(ref_str: str) -> bool {
+    let clean = ref_str.trim()
+    if clean.len() != 40 {
+        return false
+    }
+    for i in 0..40 {
+        let b = clean.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mp_indent_len(line: str) -> u64 {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn mp_strip_yaml_comment(raw: str) -> str {
+    let in_single = false
+    let in_double = false
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '#' && !in_single && !in_double {
+            if i == 0 || raw.byte(i - 1) == ' ' || raw.byte(i - 1) == '\t' {
+                return raw[0..i].trim()
+            }
+        }
+    }
+    raw.trim()
+}
+
+priv fn mp_unquote_yaml_scalar(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 {
+        let first = s.byte(0)
+        let last = s.byte(s.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return s[1..(s.len() - 1)].trim()
+        }
+    }
+    s
+}
+
+priv fn mp_is_uses_pinned(uses_ref: str) -> bool {
+    let clean = mp_unquote_yaml_scalar(uses_ref)
+    if clean.is_empty() || clean.starts_with("./") {
+        return true
+    }
+    if clean.starts_with("docker://") {
+        return clean.contains("@sha256:")
+    }
+    let at_idx = clean.find("@") catch {
+        NotFound => return false,
+    }
+    if at_idx + 1 >= clean.len() {
+        return false
+    }
+    let ref_part = clean[(at_idx + 1)..clean.len()].trim()
+    is_hex_sha40(ref_part)
+}
+
+/// Inspect a GitHub Actions workflow YAML document for pull_request triggers,
+/// 40-char SHA-pinned `uses:` references, and Tier-1 public hygiene CI checks.
+pub fn inspect_workflow_ci_yaml(filename: str, yaml_text: str) -> WorkflowCiInspection {
+    let res = WorkflowCiInspection {}
+    let lines = yaml_text.lines()
+    let in_on_block = false
+    let on_indent: u64 = 0
+
+    for i in 0..lines.len() {
+        let raw_line = lines[i]
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let indent = mp_indent_len(raw_line)
+        let no_comment = mp_strip_yaml_comment(trimmed)
+        let low = std.text.ascii_lower_str(no_comment)
+
+        if in_on_block && indent <= on_indent && !no_comment.starts_with("-") {
+            in_on_block = false
+        }
+
+        if low == "on:" || low.starts_with("on: ") || low.starts_with("\"on\":") || low.starts_with("'on':") {
+            let colon = no_comment.find(":") catch { NotFound => 0 }
+            let rest = if colon + 1 < no_comment.len() {
+                std.text.ascii_lower_str(no_comment[(colon + 1)..no_comment.len()].trim())
+            } else {
+                ""
+            }
+            if rest.is_empty() {
+                in_on_block = true
+                on_indent = indent
+            } else if rest.contains("pull_request") {
+                res.has_pull_request_trigger = true
+            }
+        } else if in_on_block {
+            if low == "pull_request:" || low.starts_with("pull_request:") || low == "- pull_request" || low == "pull_request" {
+                res.has_pull_request_trigger = true
+            }
+        }
+
+        // Check `uses:` directives (including `- uses: ...`).
+        let uses_body = if no_comment.starts_with("uses:") {
+            no_comment[5..no_comment.len()].trim()
+        } else if no_comment.starts_with("- uses:") {
+            no_comment[7..no_comment.len()].trim()
+        } else {
+            ""
+        }
+        if !uses_body.is_empty() {
+            let cleaned_ref = mp_unquote_yaml_scalar(uses_body)
+            if !mp_is_uses_pinned(cleaned_ref) && res.unpinned_actions.len() < MAX_UNPINNED_ACTION_SAMPLES {
+                let sample = if filename.trim().is_empty() {
+                    cleaned_ref
+                } else {
+                    "${filename.trim()}:$cleaned_ref"
+                }
+                mp_push_unique(mut res.unpinned_actions, sample)
+            }
+        }
+
+        // Check for Tier-1 public hygiene CI gate invocations.
+        if low.contains("check_public_hygiene") ||
+            low.contains("check-public-hygiene") ||
+            low.contains("public_hygiene") ||
+            low.contains("public-hygiene") ||
+            low.contains("repo_contracts") {
+            res.has_public_hygiene_gate = true
+        }
+    }
+    res
+}
+
+/// Inspect a `research.toml` file for `[governance]` owner-paced opt-out and `[lab.loop] home` validity.
+pub fn inspect_research_toml(raw_toml: str) -> ResearchTomlInspection {
+    let doc = toml.parse(raw_toml) catch {
+        e => return ResearchTomlInspection {
+            valid_toml: false,
+            lab_loop_home_valid: false,
+            lab_loop_home_reason: "invalid research.toml at line ${e.line}: ${e.msg}",
+        },
+    }
+    let out = ResearchTomlInspection {}
+
+    if doc.get("governance") is .Some(gov_val) {
+        if gov_val is toml.Value.Table { .. } {
+            if gov_val.get("mode") is .Some(toml.Value.Str { v }) {
+                let g = std.text.ascii_lower_str(v.trim())
+                out.governance = g.clone()
+                if g == "owner-paced" || g == "owner_paced" {
+                    out.owner_paced = true
+                }
+            }
+            if gov_val.get("no_autonomous_proposals") is .Some(toml.Value.Bool { v }) {
+                if v {
+                    out.owner_paced = true
+                    if out.governance.is_empty() {
+                        out.governance = "owner-paced"
+                    }
+                }
+            }
+        }
+    }
+
+    if doc.get("project") is .Some(prj_val) {
+        if prj_val is toml.Value.Table { .. } {
+            if prj_val.get("profile") is .Some(toml.Value.Str { v }) {
+                let p = std.text.ascii_lower_str(v.trim())
+                if p == "owner-paced" || p == "owner_paced" {
+                    out.owner_paced = true
+                    if out.governance.is_empty() {
+                        out.governance = "owner-paced"
+                    }
+                }
+            }
+        }
+    }
+
+    if doc.get("lab") is .Some(lab_val) {
+        if lab_val is toml.Value.Table { .. } {
+            if lab_val.get("loop") is .Some(loop_val) {
+                if loop_val is toml.Value.Table { .. } {
+                    if loop_val.get("home") is .Some(home_val) {
+                        match home_val {
+                            toml.Value.Str { v } => {
+                                let trimmed = v.trim()
+                                out.lab_loop_home = trimmed.clone()
+                                if !is_portable_lab_loop_home(trimmed) {
+                                    out.lab_loop_home_valid = false
+                                    out.lab_loop_home_reason = "non-portable hardcoded [lab.loop] home '$trimmed' (leave unset)"
+                                }
+                            },
+                            _ => {
+                                out.lab_loop_home_valid = false
+                                out.lab_loop_home_reason = "[lab.loop] home must be a string or unset"
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Expand a leading `~/` against `home_dir` and strip trailing slashes.
+pub fn normalize_config_sync_path(raw_path: str, home_dir: str) -> str {
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let expanded = if trimmed == "~" && !home_dir.trim().is_empty() {
+        home_dir.trim()
+    } else if trimmed.starts_with("~/") && !home_dir.trim().is_empty() {
+        let base = mp_strip_trailing_slashes(home_dir)
+        "$base/${trimmed[2..trimmed.len()]}"
+    } else {
+        trimmed
+    }
+    mp_strip_trailing_slashes(expanded)
+}
+
+/// Parse `config-sync` `repos.txt` into normalized checkout paths (ignoring comments and blank lines).
+pub fn parse_config_sync_repos_txt(raw_text: str, home_dir: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = raw_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let norm = normalize_config_sync_path(line, home_dir)
+        if !norm.is_empty() {
+            mp_push_unique(mut out, norm)
+        }
+    }
+    out
+}
+
+priv fn mp_cur_str(obj: std.json.Cursor, key: str, fallback: str) -> str {
+    let v = obj.opt_str(key) catch {
+        std.json.Bad { .. } => return fallback.clone(),
+    }
+    if v is .Some(s) { s } else { fallback.clone() }
+}
+
+priv fn mp_cur_bool(obj: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let v = obj.opt_bool(key) catch {
+        std.json.Bad { .. } => return fallback,
+    }
+    if v is .Some(b) { b } else { fallback }
+}
+
+priv fn mp_parse_one_board(obj: std.json.Cursor) -> Option<MetaProcessBoardEntry> {
+    let k = obj.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if k != std.json.Kind.Object {
+        return .None
+    }
+    let slug = mp_cur_str(obj, "slug", "").trim()
+    let eff_slug = if !slug.is_empty() { slug } else { mp_cur_str(obj, "name", "").trim() }
+    if eff_slug.is_empty() {
+        return .None
+    }
+    let paused_at = mp_cur_str(obj, "paused_at", "").trim()
+    let raw_status = std.text.ascii_lower_str(mp_cur_str(obj, "status", "").trim())
+    let status = if !raw_status.is_empty() {
+        raw_status
+    } else if !paused_at.is_empty() {
+        "paused"
+    } else {
+        "active"
+    }
+    let autopilot = mp_cur_bool(obj, "autopilot", false)
+    let raw_kind = std.text.ascii_lower_str(mp_cur_str(obj, "kind", "project").trim())
+    let bkind = if raw_kind.is_empty() { "project" } else { raw_kind }
+    let gov = std.text.ascii_lower_str(mp_cur_str(obj, "governance", "").trim())
+    let owner_paced = mp_cur_bool(obj, "owner_paced", false) ||
+        gov == "owner-paced" || gov == "owner_paced"
+    let no_auto_props = mp_cur_bool(obj, "no_autonomous_proposals", false)
+
+    let repos = Vec.new<str>()
+    let repos_opt = obj.opt_field("repos") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if repos_opt is .Some(rc_init) {
+        let rc = rc_init
+        if (try rc.kind()) is .Ok(std.json.Kind.Array) {
+            loop {
+                let elem_opt = rc.next_elem() catch {
+                    std.json.Bad { .. } => break,
+                }
+                let .Some(elem) = elem_opt else { break }
+                let s = (try elem.as_str()).ok() ?? ""
+                let clean = s.trim()
+                if !clean.is_empty() {
+                    repos.push(clean)
+                }
+            }
+        }
+    }
+    if repos.is_empty() {
+        let single_repo = mp_cur_str(obj, "repo", "").trim()
+        if !single_repo.is_empty() {
+            repos.push(single_repo)
+        }
+    }
+
+    .Some(MetaProcessBoardEntry {
+        slug: eff_slug,
+        status,
+        paused_at,
+        autopilot,
+        kind: bkind,
+        repos,
+        governance: gov,
+        owner_paced,
+        no_autonomous_proposals: no_auto_props,
+    })
+}
+
+/// Parse `board boards --json` (array or `{"boards": [...]}`) for meta-process compliance collection.
+pub fn parse_meta_process_boards_json(raw_json: str) -> Vec<MetaProcessBoardEntry> fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        fail CollectorError { message: "empty boards JSON input" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind = root.kind() catch {
+        e => fail CollectorError { message: "invalid boards JSON: $e" },
+    }
+    let arr = match kind {
+        std.json.Kind.Array => root,
+        std.json.Kind.Object => {
+            let f_opt = root.opt_field("boards") catch {
+                e => fail CollectorError { message: "invalid boards wrapper JSON: $e" },
+            }
+            let .Some(fc) = f_opt else {
+                fail CollectorError { message: "boards JSON object missing 'boards' array" }
+            }
+            let ak = fc.kind() catch {
+                e => fail CollectorError { message: "invalid 'boards' array: $e" },
+            }
+            if ak != std.json.Kind.Array {
+                fail CollectorError { message: "'boards' field must be an array" }
+            }
+            fc
+        },
+        _ => fail CollectorError { message: "boards JSON must be an array or object with 'boards'" },
+    }
+    let out = Vec.new<MetaProcessBoardEntry>()
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            e => fail CollectorError { message: "malformed boards JSON element: $e" },
+        }
+        let .Some(elem) = elem_opt else { break }
+        if mp_parse_one_board(elem) is .Some(entry) {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+/// Returns `true` iff a `(board, repo)` pair is eligible for meta-process compliance checking.
+/// Explicitly excludes paused/closed/retired/inbox boards, owner-paced boards, `local://` and
+/// other local-only repos, and configured exclusions.
+pub fn is_board_repo_eligible_for_meta_process(
+    board: MetaProcessBoardEntry,
+    repo: str,
+    owner_paced_boards: [str],
+    retired_repos: [str],
+    exclude_boards: [str],
+    exclude_repos: [str],
+) -> bool {
+    if board.slug.trim().is_empty() {
+        return false
+    }
+    if std.text.ascii_lower_str(board.status.trim()) != "active" || !board.paused_at.trim().is_empty() {
+        return false
+    }
+    if std.text.ascii_lower_str(board.kind.trim()) == "inbox" {
+        return false
+    }
+    let gov_low = std.text.ascii_lower_str(board.governance.trim())
+    if board.owner_paced || board.no_autonomous_proposals || gov_low == "owner-paced" || gov_low == "owner_paced" {
+        return false
+    }
+    if mp_list_contains_ci(owner_paced_boards, board.slug) {
+        return false
+    }
+    if is_local_only_repo_slug(repo) {
+        return false
+    }
+    if mp_list_contains_ci(retired_repos, repo) || mp_list_contains_ci(retired_repos, mp_repo_basename(repo)) {
+        return false
+    }
+    if mp_list_contains_ci(exclude_boards, board.slug) {
+        return false
+    }
+    if mp_list_contains_ci(exclude_repos, repo) || mp_list_contains_ci(exclude_repos, mp_repo_basename(repo)) {
+        return false
+    }
+    true
+}
+
+priv fn mp_read_bounded_text(path: str) -> str needs { std.sys.Fs } fails { CollectorError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_META_PROCESS_INPUT_BYTES) catch {
+        std.sys.IoError { .. } => fail CollectorError { message: "unable to read '$path'" },
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail CollectorError { message: "'$path' is not valid UTF-8" },
+    }
+}
+
+priv fn mp_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == std.sys.FileKind.File || st.kind == std.sys.FileKind.Dir
+}
+
+priv fn mp_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == std.sys.FileKind.File
+}
+
+priv fn mp_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == std.sys.FileKind.Dir
+}
+
+priv fn mp_checkout_in_repos_txt(
+    checkout_path: str,
+    repos_txt_entries: [str],
+    home_dir: str,
+) -> bool needs { std.sys.Fs } {
+    let norm_checkout = normalize_config_sync_path(checkout_path, home_dir)
+    let resolved_checkout = (try std.sys.Fs.resolve(norm_checkout)).ok() ?? norm_checkout.clone()
+    let norm_resolved = mp_strip_trailing_slashes(resolved_checkout)
+    for i in 0..repos_txt_entries.len {
+        let entry = normalize_config_sync_path(repos_txt_entries[i], home_dir)
+        if entry == norm_checkout || entry == norm_resolved {
+            return true
+        }
+        if (try std.sys.Fs.resolve(entry)) is .Ok(res_entry) {
+            if mp_strip_trailing_slashes(res_entry) == norm_resolved {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Options controlling single-repo meta-process compliance probing.
+pub struct MetaProcessProbeOptions {
+    pub is_public: bool = false,
+    pub repos_txt_checked: bool = false,
+    pub home_dir: str = "",
+}
+
+/// Probe one active board-backed repository checkout on disk for all 5 meta-process compliance checks.
+pub fn probe_repo_meta_process_compliance(
+    board: MetaProcessBoardEntry,
+    repo: str,
+    checkout_path: str,
+    repos_txt_entries: [str],
+    opts: MetaProcessProbeOptions,
+) -> MetaProcessCompliancePayload needs { std.sys.Fs } {
+    let is_public = opts.is_public
+    let repos_txt_checked = opts.repos_txt_checked
+    let home_dir = opts.home_dir
+    let payload = MetaProcessCompliancePayload {
+        repo: repo.clone(),
+        board: board.slug.clone(),
+        board_backed: true,
+        board_status: board.status.clone(),
+        board_kind: board.kind.clone(),
+        autopilot: board.autopilot,
+        governance: board.governance.clone(),
+        owner_paced: board.owner_paced,
+        no_autonomous_proposals: board.no_autonomous_proposals,
+        checkout_path: checkout_path.clone(),
+        is_public,
+        config_sync_repos_checked: repos_txt_checked,
+    }
+
+    if checkout_path.trim().is_empty() || !mp_is_dir(checkout_path) {
+        payload.error = if checkout_path.trim().is_empty() {
+            "checkout path not configured or found for '$repo'"
+        } else {
+            "checkout directory not found at '$checkout_path'"
+        }
+        if repos_txt_checked && !checkout_path.trim().is_empty() {
+            payload.in_config_sync_repos = mp_checkout_in_repos_txt(checkout_path, repos_txt_entries, home_dir)
+            if !payload.in_config_sync_repos {
+                payload.config_sync_repos_reason = "checkout '$checkout_path' missing from config-sync repos.txt"
+            }
+        }
+        return payload
+    }
+
+    // Check 1: AGENTS.md or GEMINI.md presence.
+    let agents_path = std.path.join(checkout_path, "AGENTS.md")
+    let gemini_path = std.path.join(checkout_path, "GEMINI.md")
+    if mp_is_file(agents_path) {
+        payload.has_agent_instructions = true
+        payload.agent_instructions_file = "AGENTS.md"
+    } else if mp_is_file(gemini_path) {
+        payload.has_agent_instructions = true
+        payload.agent_instructions_file = "GEMINI.md"
+    } else {
+        payload.has_agent_instructions = false
+        payload.agent_instructions_file = ""
+    }
+
+    // Check 2 & Check 5: Active SHA-pinned PR CI + public-repo Tier-1 hygiene CI gate.
+    let wf_dir = std.path.join(checkout_path, ".github/workflows")
+    let has_pr_ci = false
+    let has_public_hygiene_in_ci = false
+    let unpinned = Vec.new<str>()
+    if mp_is_dir(wf_dir) {
+        let entries = std.sys.Fs.list(wf_dir) catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        }
+        for i in 0..entries.len() {
+            let name = entries[i].name
+            let low_name = std.text.ascii_lower_str(name)
+            if !low_name.ends_with(".yml") && !low_name.ends_with(".yaml") {
+                continue
+            }
+            let wf_path = std.path.join(wf_dir, name)
+            if !mp_is_file(wf_path) {
+                continue
+            }
+            let wf_text = mp_read_bounded_text(wf_path) catch {
+                CollectorError { .. } => continue,
+            }
+            let insp = inspect_workflow_ci_yaml(name, wf_text)
+            if insp.has_pull_request_trigger {
+                has_pr_ci = true
+                if insp.has_public_hygiene_gate {
+                    has_public_hygiene_in_ci = true
+                }
+            }
+            for j in 0..insp.unpinned_actions.len() {
+                if unpinned.len() < MAX_UNPINNED_ACTION_SAMPLES {
+                    mp_push_unique(mut unpinned, insp.unpinned_actions[j])
+                }
+            }
+        }
+    }
+    payload.has_pr_ci = has_pr_ci
+    payload.ci_sha_pinned = unpinned.is_empty()
+    payload.unpinned_ci_actions = unpinned
+
+    if is_public {
+        if has_public_hygiene_in_ci {
+            payload.has_public_hygiene_ci = true
+        } else {
+            payload.has_public_hygiene_ci = false
+            payload.public_hygiene_reason = "public repo PR CI missing Tier-1 public hygiene gate"
+        }
+    } else {
+        payload.has_public_hygiene_ci = true
+    }
+
+    // Check 3: Valid `[lab.loop] home` (or unset) and `research.toml` owner-paced governance opt-out.
+    let research_path = std.path.join(checkout_path, "research.toml")
+    if mp_is_file(research_path) {
+        payload.has_research_toml = true
+        let raw_rt = mp_read_bounded_text(research_path) catch {
+            e => {
+                payload.lab_loop_home_valid = false
+                payload.lab_loop_home_reason = e.message
+                ""
+            },
+        }
+        if !raw_rt.is_empty() {
+            let r_insp = inspect_research_toml(raw_rt)
+            if r_insp.owner_paced {
+                payload.owner_paced = true
+                if payload.governance.is_empty() {
+                    payload.governance = r_insp.governance
+                }
+            }
+            payload.lab_loop_home = r_insp.lab_loop_home.clone()
+            payload.lab_loop_home_valid = r_insp.lab_loop_home_valid
+            payload.lab_loop_home_reason = r_insp.lab_loop_home_reason
+            if payload.lab_loop_home_valid && !payload.lab_loop_home.is_empty() {
+                let expanded_home = normalize_config_sync_path(payload.lab_loop_home, home_dir)
+                if !mp_path_exists(expanded_home) {
+                    payload.lab_loop_home_valid = false
+                    payload.lab_loop_home_reason = "[lab.loop] home '${payload.lab_loop_home}' does not exist"
+                }
+            }
+        }
+    }
+
+    // Check 4: `config-sync` `repos.txt` parity.
+    if repos_txt_checked {
+        payload.in_config_sync_repos = mp_checkout_in_repos_txt(checkout_path, repos_txt_entries, home_dir)
+        if !payload.in_config_sync_repos {
+            payload.config_sync_repos_reason = "checkout '$checkout_path' missing from config-sync repos.txt"
+        }
+    }
+
+    payload
+}
+
+priv fn find_repo_mapping(mappings: [MetaProcessRepoMapping], repo: str) -> Option<MetaProcessRepoMapping> {
+    let want = std.text.ascii_lower_str(repo.trim())
+    let want_base = std.text.ascii_lower_str(mp_repo_basename(repo))
+    for i in 0..mappings.len {
+        let m = mappings[i]
+        let m_low = std.text.ascii_lower_str(m.repo.trim())
+        if m_low == want || m_low == want_base {
+            return .Some(MetaProcessRepoMapping {
+                repo: m.repo.clone(),
+                checkout_path: m.checkout_path.clone(),
+                is_public: m.is_public,
+                retired: m.retired,
+                owner_paced: m.owner_paced,
+            })
+        }
+    }
+    .None
+}
+
+priv fn resolve_repo_checkout_path(
+    repo: str,
+    mapping_opt: Option<MetaProcessRepoMapping>,
+    repo_roots: [str],
+    home_dir: str,
+) -> str needs { std.sys.Fs } {
+    if mapping_opt is .Some(m) {
+        if !m.checkout_path.trim().is_empty() {
+            return normalize_config_sync_path(m.checkout_path, home_dir)
+        }
+    }
+    let base = mp_repo_basename(repo)
+    for i in 0..repo_roots.len {
+        let root = normalize_config_sync_path(repo_roots[i], home_dir)
+        if root.is_empty() {
+            continue
+        }
+        let cand = std.path.join(root, base)
+        if mp_is_dir(cand) {
+            return cand
+        }
+    }
+    ""
+}
+
+/// Collect `meta_process_compliance` facts across eligible active board-backed repositories only.
+/// Excludes paused, closed, inbox, retired, owner-paced, `local://`, and unboarded repositories.
+pub fn collect_meta_process_facts(
+    cfg: MetaProcessCollectConfig,
+    boards: [MetaProcessBoardEntry],
+) -> (Vec<FactInput>, bool) needs { std.sys.Fs } {
+    let facts = Vec.new<FactInput>()
+    let any_probe_failed = false
+
+    let repos_txt_checked = false
+    let repos_txt_entries = Vec.new<str>()
+    if !cfg.repos_txt_path.trim().is_empty() {
+        let rt_path = normalize_config_sync_path(cfg.repos_txt_path, cfg.home_dir)
+        let rt_res = try mp_read_bounded_text(rt_path)
+        if rt_res is .Ok(raw_rt) {
+            repos_txt_checked = true
+            repos_txt_entries = parse_config_sync_repos_txt(raw_rt, cfg.home_dir)
+        } else {
+            any_probe_failed = true
+        }
+    }
+
+    for bi in 0..boards.len {
+        let b = boards[bi]
+        for ri in 0..b.repos.len() {
+            let repo = b.repos[ri].trim()
+            if !is_board_repo_eligible_for_meta_process(
+                b,
+                repo,
+                cfg.owner_paced_boards.view_of(),
+                cfg.retired_repos.view_of(),
+                cfg.exclude_boards.view_of(),
+                cfg.exclude_repos.view_of(),
+            ) {
+                continue
+            }
+
+            let map_opt = find_repo_mapping(cfg.repos.view_of(), repo)
+            if map_opt is .Some(m) {
+                if m.retired || m.owner_paced {
+                    continue
+                }
+            }
+
+            let is_public = (if map_opt is .Some(m) { m.is_public } else { false }) ||
+                mp_list_contains_ci(cfg.public_repos.view_of(), repo) ||
+                mp_list_contains_ci(cfg.public_repos.view_of(), mp_repo_basename(repo))
+
+            let checkout_path = resolve_repo_checkout_path(
+                repo,
+                map_opt,
+                cfg.repo_roots.view_of(),
+                cfg.home_dir,
+            )
+
+            let payload = probe_repo_meta_process_compliance(
+                b,
+                repo,
+                checkout_path,
+                repos_txt_entries.view_of(),
+                MetaProcessProbeOptions {
+                    is_public,
+                    repos_txt_checked,
+                    home_dir: cfg.home_dir.clone(),
+                },
+            )
+
+            // If `research.toml` on disk declares `owner-paced`, skip tracking/emitting it.
+            if payload.owner_paced {
+                continue
+            }
+            if !payload.error.is_empty() {
+                any_probe_failed = true
+            }
+
+            let key_slug = sanitize_entity_segment(b.slug)
+            let key_repo = sanitize_entity_segment(mp_repo_basename(repo))
+            facts.push(FactInput {
+                entity_key: "meta_process/$key_slug:$key_repo",
+                kind: "meta_process_compliance",
+                payload_json: std.json.encode(payload),
+            })
+        }
+    }
+
+    (facts, any_probe_failed)
+}
+
+priv fn mp_toml_table(tbl: toml.Value, section: str, key: str) -> Option<toml.Value> fails { ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Table { .. } => .Some(v),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a table" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn mp_toml_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Str { v: s } => .Some(s),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn mp_toml_i64(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Int { v: n } => .Some(n),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn mp_toml_bool(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Bool { v: b } => .Some(b),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn mp_toml_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v: s } => out.push(s.clone()),
+                        _ => fail ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parse a `fleet-hub collect meta-process` TOML configuration file.
+pub fn parse_meta_process_collector_toml(raw_toml: str) -> MetaProcessCollectConfig fails { ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail ConfigError { message: "meta-process collector TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let cfg = default_meta_process_config()
+
+    if mp_toml_table(doc, "root", "collector")? is .Some(col) {
+        if mp_toml_str(col, "collector", "host")? is .Some(v) {
+            if v.trim().is_empty() { fail ConfigError { message: "collector.host must not be empty" } }
+            cfg.host = v.trim()
+        }
+        if mp_toml_str(col, "collector", "source_id")? is .Some(v) { cfg.source_id = v.trim() }
+        if mp_toml_str(col, "collector", "hub_url")? is .Some(v) { cfg.hub_url = v.trim() }
+        if mp_toml_i64(col, "collector", "interval_secs")? is .Some(v) {
+            if v < 10 || v > 86_400 {
+                fail ConfigError { message: "collector.interval_secs must be between 10 and 86400 (got $v)" }
+            }
+            cfg.interval_secs = v
+        }
+    }
+
+    if mp_toml_table(doc, "root", "meta_process")? is .Some(mp) {
+        if mp_toml_str(mp, "meta_process", "boards_file")? is .Some(v) { cfg.boards_file = v.trim() }
+        if mp_toml_str(mp, "meta_process", "board_bin")? is .Some(v) { cfg.board_bin = v.trim() }
+        if mp_toml_str(mp, "meta_process", "repos_txt")? is .Some(v) { cfg.repos_txt_path = v.trim() }
+        if mp_toml_str(mp, "meta_process", "home_dir")? is .Some(v) { cfg.home_dir = v.trim() }
+        if mp_toml_str_list(mp, "meta_process", "repo_roots")? is .Some(l) { cfg.repo_roots = l }
+        if mp_toml_str_list(mp, "meta_process", "public_repos")? is .Some(l) { cfg.public_repos = l }
+        if mp_toml_str_list(mp, "meta_process", "retired_repos")? is .Some(l) { cfg.retired_repos = l }
+        if mp_toml_str_list(mp, "meta_process", "owner_paced_boards")? is .Some(l) { cfg.owner_paced_boards = l }
+        if mp_toml_str_list(mp, "meta_process", "exclude_boards")? is .Some(l) { cfg.exclude_boards = l }
+        if mp_toml_str_list(mp, "meta_process", "exclude_repos")? is .Some(l) { cfg.exclude_repos = l }
+
+        if mp.get("repos") is .Some(r_val) {
+            let toml.Value.Array { items } = r_val else {
+                fail ConfigError { message: "config field 'meta_process.repos' must be an array of tables" }
+            }
+            for i in 0..items.len() {
+                let sec = "meta_process.repos[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let repo = (mp_toml_str(ent, sec, "repo")? ?? "").trim()
+                if repo.is_empty() {
+                    fail ConfigError { message: "config field '${sec}.repo' is required" }
+                }
+                cfg.repos.push(MetaProcessRepoMapping {
+                    repo,
+                    checkout_path: (mp_toml_str(ent, sec, "checkout_path")? ?? "").trim(),
+                    is_public: mp_toml_bool(ent, sec, "is_public")? ?? false,
+                    retired: mp_toml_bool(ent, sec, "retired")? ?? false,
+                    owner_paced: mp_toml_bool(ent, sec, "owner_paced")? ?? false,
+                })
+            }
+        }
+    }
+
+    cfg
+}
+
+/// Load a `fleet-hub collect meta-process` TOML config file from disk.
+pub fn load_meta_process_collector_config(path: str) -> MetaProcessCollectConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "unable to read meta-process collector config '$path'" },
+        std.Malformed { .. } => fail ConfigError { message: "meta-process collector config '$path' is not valid UTF-8" },
+    }
+    parse_meta_process_collector_toml(text)?
+}
+
+/// Parse `fleet-hub collect meta-process` CLI arguments (slice after `"meta-process"`).
+pub fn build_meta_process_collect_config(
+    mp_args: [str],
+) -> (MetaProcessCollectConfig, bool) needs { std.sys.Fs } fails { ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_source_id: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_boards_file: Option<str> = .None
+    let cli_board_bin: Option<str> = .None
+    let cli_repos_txt: Option<str> = .None
+    let cli_roots = Vec.new<str>()
+    let cli_public = Vec.new<str>()
+    let cli_exclude_boards = Vec.new<str>()
+    let cli_exclude_repos = Vec.new<str>()
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < mp_args.len {
+        let a = mp_args[i]
+        if a == "--config" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--config requires a file path" } }
+            config_path = mp_args[i + 1].clone()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--host requires a hostname" } }
+            cli_host = .Some(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--source-id requires a source id" } }
+            cli_source_id = .Some(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--hub requires a URL" } }
+            cli_hub = .Some(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--interval requires an integer" } }
+            let n = std.num.parse_i64(mp_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --interval '${mp_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 {
+                fail ConfigError { message: "--interval must be between 10 and 86400 (got $n)" }
+            }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--boards-file" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--boards-file requires a file path" } }
+            cli_boards_file = .Some(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--board-bin" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--board-bin requires a binary path" } }
+            cli_board_bin = .Some(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--repos-txt" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--repos-txt requires a file path" } }
+            cli_repos_txt = .Some(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--repo-root" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--repo-root requires a directory path" } }
+            cli_roots.push(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--public-repo" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--public-repo requires a repo slug" } }
+            cli_public.push(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--exclude-board" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--exclude-board requires a board slug" } }
+            cli_exclude_boards.push(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--exclude-repo" {
+            if i + 1 >= mp_args.len { fail ConfigError { message: "--exclude-repo requires a repo slug" } }
+            cli_exclude_repos.push(mp_args[i + 1].trim())
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail ConfigError { message: "unknown collect meta-process option: '$a'" }
+        }
+    }
+
+    let cfg = if !config_path.is_empty() {
+        load_meta_process_collector_config(config_path)?
+    } else {
+        default_meta_process_config()
+    }
+    if cli_host is .Some(h) {
+        if h.is_empty() { fail ConfigError { message: "--host must not be empty" } }
+        cfg.host = h
+    }
+    if cli_source_id is .Some(s) { cfg.source_id = s }
+    if cli_hub is .Some(u) { cfg.hub_url = u }
+    if cli_interval is .Some(iv) { cfg.interval_secs = iv }
+    if cli_boards_file is .Some(bf) { cfg.boards_file = bf }
+    if cli_board_bin is .Some(bb) { cfg.board_bin = bb }
+    if cli_repos_txt is .Some(rt) { cfg.repos_txt_path = rt }
+    for j in 0..cli_roots.len() { mp_push_unique(mut cfg.repo_roots, cli_roots[j]) }
+    for j in 0..cli_public.len() { mp_push_unique(mut cfg.public_repos, cli_public[j]) }
+    for j in 0..cli_exclude_boards.len() { mp_push_unique(mut cfg.exclude_boards, cli_exclude_boards[j]) }
+    for j in 0..cli_exclude_repos.len() { mp_push_unique(mut cfg.exclude_repos, cli_exclude_repos[j]) }
+    (cfg, dry_run)
+}
+
+/// CLI entry point for `fleet-hub collect meta-process`.
+pub fn run_collect_meta_process(
+    mut cfg: MetaProcessCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    if cfg.home_dir.trim().is_empty() {
+        cfg.home_dir = std.sys.Env.var("HOME") ?? ""
+    }
+    let boards_json = if !cfg.boards_file.trim().is_empty() {
+        let bf_path = normalize_config_sync_path(cfg.boards_file, cfg.home_dir)
+        mp_read_bounded_text(bf_path) catch {
+            e => {
+                std.sys.Stdio.eprintln("collect meta-process error: ${e.message}")
+                return 1
+            },
+        }
+    } else {
+        let bin = if cfg.board_bin.trim().is_empty() { "board" } else { cfg.board_bin.trim() }
+        match run_cmd_exec(bin, ["boards", "--json"]) {
+            CmdExecResult.Ok { stdout, .. } => stdout,
+            CmdExecResult.Nonzero { exit_code, stderr, .. } => {
+                std.sys.Stdio.eprintln("collect meta-process error: '$bin boards --json' exited $exit_code: $stderr")
+                return 1
+            },
+            CmdExecResult.Missing => {
+                std.sys.Stdio.eprintln("collect meta-process error: '$bin' executable not found")
+                return 1
+            },
+        }
+    }
+
+    let boards = parse_meta_process_boards_json(boards_json) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect meta-process error: ${e.message}")
+            return 1
+        },
+    }
+
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let (facts, any_probe_failed) = collect_meta_process_facts(cfg, boards.view_of())
+    let source_id = if cfg.source_id.is_empty() {
+        "meta-process@${cfg.host}"
+    } else {
+        cfg.source_id.clone()
+    }
+    let envelope = build_ingest_json(
+        source_id,
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !any_probe_failed,
+        facts.view_of(),
+    )
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(cfg.hub_url, token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect meta-process error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

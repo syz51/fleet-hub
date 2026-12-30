@@ -174,6 +174,19 @@ priv fn str_list_contains(items: [str], needle: str) -> bool {
     false
 }
 
+priv fn str_list_contains_ci(items: [str], needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle.trim())
+    if want.is_empty() {
+        return false
+    }
+    for i in 0..items.len {
+        if std.text.ascii_lower_str(items[i].trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
 @derive(Copy)
 priv struct EffectiveMountThresholds {
     disk_warn_pct: i64,
@@ -3850,6 +3863,266 @@ priv fn eval_container_image_drift(e: EntityRecord, mut out: Vec<AnomalyFinding>
     })
 }
 
+priv struct BoardMetaState {
+    status: str,
+    paused_at: str,
+    autopilot: bool,
+    kind: str,
+    governance: str,
+}
+
+@derive(std.Json)
+priv struct MetaProcessEvidence {
+    repo: str,
+    board: str,
+    board_status: str,
+    autopilot: bool,
+    tier: str,
+    enforcement: str,
+    mode: str,
+    is_public: bool,
+    failed_checks: Vec<str>,
+    unpinned_ci_actions: Vec<str>,
+    lab_loop_home: str,
+    details: Vec<str>,
+}
+
+priv fn build_board_state_map(entities: [EntityRecord]) -> Map<str, BoardMetaState> {
+    let map = Map.new<str, BoardMetaState>()
+    for i in 0..entities.len {
+        let e = entities[i]
+        if e.kind != "agent_board_board" {
+            continue
+        }
+        let slug = std.text.ascii_lower_str(json_str(e.payload_json, "slug", "").trim())
+        if slug.is_empty() {
+            continue
+        }
+        let paused_at = json_str(e.payload_json, "paused_at", "").trim()
+        let raw_status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "").trim())
+        let status = if !raw_status.is_empty() {
+            raw_status
+        } else if !paused_at.is_empty() {
+            "paused"
+        } else {
+            "active"
+        }
+        let autopilot = json_bool(e.payload_json, "autopilot", false)
+        let bkind = std.text.ascii_lower_str(json_str(e.payload_json, "kind", "project").trim())
+        let governance = std.text.ascii_lower_str(json_str(e.payload_json, "governance", "").trim())
+        map.insert(slug, BoardMetaState {
+            status,
+            paused_at,
+            autopilot,
+            kind: if bkind.is_empty() { "project" } else { bkind },
+            governance,
+        })
+    }
+    map
+}
+
+priv fn json_opt_bool(payload: str, key: str) -> Option<bool> {
+    let raw = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(raw.view_of())
+    cur.opt_bool(key) catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn eval_meta_process_compliance_with_boards(
+    e: EntityRecord,
+    board_map: Map<str, BoardMetaState>,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let raw_mode = std.text.ascii_lower_str(cfg.meta_process_mode.trim()).replace("-", "_")
+    let mode = if raw_mode.is_empty() { "warn_only" } else { raw_mode }
+    if mode == "off" {
+        return
+    }
+
+    let repo = json_str(e.payload_json, "repo", "").trim()
+    let board = json_str(e.payload_json, "board", "").trim()
+    let board_backed = json_bool(e.payload_json, "board_backed", !board.is_empty())
+    if !board_backed || board.is_empty() {
+        return
+    }
+
+    let is_local_only = json_bool(e.payload_json, "is_local_only", false)
+    if is_local_only || is_local_only_repo_slug(repo) {
+        return
+    }
+
+    let eff_status = std.text.ascii_lower_str(json_str(e.payload_json, "board_status", "").trim())
+    let eff_paused_at = json_str(e.payload_json, "paused_at", "").trim()
+    let eff_kind = std.text.ascii_lower_str(json_str(e.payload_json, "board_kind", "project").trim())
+    let eff_gov = std.text.ascii_lower_str(json_str(e.payload_json, "governance", "").trim())
+    let payload_auto = json_opt_bool(e.payload_json, "autopilot")
+    let eff_autopilot = payload_auto ?? false
+
+    let board_key = std.text.ascii_lower_str(board)
+    if board_map.lookup(board_key) is .Some(bm) {
+        if !bm.status.is_empty() && bm.status != "active" {
+            eff_status = bm.status.clone()
+        } else if eff_status.is_empty() && !bm.status.is_empty() {
+            eff_status = bm.status.clone()
+        }
+        if !bm.paused_at.is_empty() {
+            eff_paused_at = bm.paused_at.clone()
+        }
+        if bm.kind == "inbox" {
+            eff_kind = "inbox"
+        }
+        if eff_gov.is_empty() && !bm.governance.is_empty() {
+            eff_gov = bm.governance.clone()
+        }
+        if payload_auto.is_none() {
+            eff_autopilot = bm.autopilot
+        }
+    }
+    if eff_status.is_empty() {
+        eff_status = if eff_paused_at.is_empty() { "active" } else { "paused" }
+    }
+    if eff_kind.is_empty() {
+        eff_kind = "project"
+    }
+
+    let repo_retired = json_bool(e.payload_json, "repo_retired", false)
+    let owner_paced = json_bool(e.payload_json, "owner_paced", false) ||
+        json_bool(e.payload_json, "no_autonomous_proposals", false) ||
+        eff_gov == "owner-paced" || eff_gov == "owner_paced"
+
+    // Explicit exclusions: inbox boards, non-active (paused/closed/retired/archived) boards,
+    // retired repos, owner-paced opt-outs, and configured board/repo exclusions.
+    if eff_kind == "inbox" || repo_retired || eff_status != "active" || !eff_paused_at.is_empty() || owner_paced {
+        return
+    }
+    if str_list_contains_ci(cfg.meta_process_exclude_boards.view_of(), board) ||
+        str_list_contains_ci(cfg.meta_process_exclude_repos.view_of(), repo) {
+        return
+    }
+
+    let failed_checks = Vec.new<str>()
+    let details = Vec.new<str>()
+
+    // 1. AGENTS.md / GEMINI.md presence.
+    let has_agent_instructions = json_bool(e.payload_json, "has_agent_instructions", true)
+    if !has_agent_instructions {
+        failed_checks.push("agent_instructions")
+        details.push("missing AGENTS.md or GEMINI.md")
+    }
+
+    // 2. Active SHA-pinned PR CI.
+    let has_pr_ci = json_bool(e.payload_json, "has_pr_ci", true)
+    if !has_pr_ci {
+        failed_checks.push("pr_ci")
+        details.push("missing active pull_request CI workflow")
+    }
+    let ci_sha_pinned = json_bool(e.payload_json, "ci_sha_pinned", true)
+    let unpinned_actions = json_str_list(e.payload_json, "unpinned_ci_actions")
+    if !ci_sha_pinned || !unpinned_actions.is_empty() {
+        failed_checks.push("ci_sha_pinned")
+        if !unpinned_actions.is_empty() {
+            details.push("unpinned GitHub Actions: ${std.text.join(unpinned_actions, ", ")}")
+        } else {
+            details.push("GitHub Actions workflows are not fully SHA-pinned")
+        }
+    }
+
+    // 3. Valid `[lab.loop] home` (or unset).
+    let lab_loop_home = json_str(e.payload_json, "lab_loop_home", "").trim()
+    let lab_loop_home_valid = json_bool(e.payload_json, "lab_loop_home_valid", true)
+    let lab_loop_home_reason = json_str(e.payload_json, "lab_loop_home_reason", "").trim()
+    let portable_home = is_portable_lab_loop_home(lab_loop_home)
+    if !lab_loop_home_valid || !portable_home {
+        failed_checks.push("lab_loop_home")
+        if !lab_loop_home_reason.is_empty() {
+            details.push(lab_loop_home_reason)
+        } else if !lab_loop_home.is_empty() {
+            details.push("non-portable [lab.loop] home '$lab_loop_home' (leave unset)")
+        } else {
+            details.push("invalid [lab.loop] home configuration")
+        }
+    }
+
+    // 4. `config-sync` `repos.txt` parity.
+    let cs_checked = json_bool(e.payload_json, "config_sync_repos_checked", false)
+    let in_cs_repos = json_bool(e.payload_json, "in_config_sync_repos", true)
+    let cs_reason = json_str(e.payload_json, "config_sync_repos_reason", "").trim()
+    if cs_checked && !in_cs_repos {
+        failed_checks.push("config_sync_repos")
+        details.push(if !cs_reason.is_empty() { cs_reason } else { "missing from config-sync repos.txt" })
+    }
+
+    // 5. Public-repo Tier-1 hygiene CI gate.
+    let is_public = json_bool(e.payload_json, "is_public", false)
+    let has_public_hygiene_ci = json_bool(e.payload_json, "has_public_hygiene_ci", true)
+    let pub_reason = json_str(e.payload_json, "public_hygiene_reason", "").trim()
+    if is_public && !has_public_hygiene_ci {
+        failed_checks.push("public_hygiene_ci")
+        details.push(if !pub_reason.is_empty() { pub_reason } else { "public repo missing Tier-1 hygiene CI gate" })
+    }
+
+    let probe_err = json_str(e.payload_json, "error", "").trim()
+    if !probe_err.is_empty() {
+        failed_checks.push("probe_error")
+        details.push(probe_err)
+    }
+
+    if failed_checks.is_empty() {
+        return
+    }
+
+    let tier = if eff_autopilot { "autopilot" } else { "manual" }
+    let enforced = mode == "enforce_autopilot" && eff_autopilot
+    let enforcement = if enforced { "enforced" } else { "warn-only" }
+    let warn_sev = if cfg.meta_process_warn_only_severity.is_empty() { "info" } else { cfg.meta_process_warn_only_severity.clone() }
+    let enforce_sev = if cfg.meta_process_enforce_severity.is_empty() { "warn" } else { cfg.meta_process_enforce_severity.clone() }
+    let sev = if enforced { enforce_sev } else { warn_sev }
+
+    let title = if enforced {
+        "Meta-process compliance drift: $repo ($board, $tier)"
+    } else {
+        "[warn-only] Meta-process compliance drift: $repo ($board, $tier)"
+    }
+    let summary = "[$enforcement/$tier] $repo ($board): ${std.text.join(details, "; ")}"
+    let ev = std.json.encode(MetaProcessEvidence {
+        repo: repo.clone(),
+        board: board.clone(),
+        board_status: eff_status,
+        autopilot: eff_autopilot,
+        tier,
+        enforcement,
+        mode,
+        is_public,
+        failed_checks,
+        unpinned_ci_actions: unpinned_actions,
+        lab_loop_home,
+        details,
+    })
+    out.push(AnomalyFinding {
+        dedup_key: "meta_process_compliance:$board:$repo",
+        severity: sev,
+        category: "compliance",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title,
+        summary,
+        evidence_json: ev,
+    })
+}
+
+/// Evaluate one `meta_process_compliance` entity in isolation with deterministic exclusion and
+/// two-tier (`active+autopilot` vs `active+manual`) enforcement rules.
+pub fn eval_meta_process_compliance(
+    e: EntityRecord,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let empty_boards = Map.new<str, BoardMetaState>()
+    eval_meta_process_compliance_with_boards(e, empty_boards, cfg, mut out)
+}
+
 /// Pure, deterministic fleet anomaly evaluator.
 /// Takes all sources, entities, an explicit Unix timestamp, and thresholds; performs zero I/O.
 pub fn evaluate_anomalies(
@@ -3861,6 +4134,7 @@ pub fn evaluate_anomalies(
     let out = Vec.new<AnomalyFinding>()
     eval_sources(sources, now_secs, cfg, mut out)
     let live_hosts = build_live_host_heartbeats(sources, now_secs, cfg)
+    let board_map = build_board_state_map(entities)
     for i in 0..entities.len {
         let e = entities[i]
         match e.kind {
@@ -3908,6 +4182,7 @@ pub fn evaluate_anomalies(
             "cert_expiry" => eval_cert_expiry(e, now_secs, cfg, mut out),
             "auth_probe" => eval_auth_probe(e, now_secs, cfg, mut out),
             "secret_delivery" => eval_secret_delivery(e, now_secs, cfg, mut out),
+            "meta_process_compliance" => eval_meta_process_compliance_with_boards(e, board_map, cfg, mut out),
             _ => (),
         }
     }

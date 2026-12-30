@@ -57,6 +57,9 @@ pub struct AgentBoardBoardPayload {
     pub status: str = "active",
     pub paused_at: str = "",
     pub autopilot: bool = false,
+    pub kind: str = "project",
+    pub governance: str = "",
+    pub repos: Vec<str> = [],
     pub dispatch: str = "",
     pub open: i64 = 0,
     pub ready: i64 = 0,
@@ -404,6 +407,29 @@ priv fn ab_parse_one_board(obj: std.json.Cursor) -> Option<AgentBoardBoardPayloa
         "active"
     }
     let autopilot = ab_cur_bool(obj, "autopilot", false)
+    let bkind = std.text.ascii_lower_str(ab_cur_str(obj, "kind", "project").trim())
+    let kind = if bkind.is_empty() { "project" } else { bkind }
+    let governance = std.text.ascii_lower_str(ab_cur_str(obj, "governance", "").trim())
+    let repos = Vec.new<str>()
+    let repos_opt = obj.opt_field("repos") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if repos_opt is .Some(rc_init) {
+        let rc = rc_init
+        if (try rc.kind()) is .Ok(std.json.Kind.Array) {
+            loop {
+                let elem_opt = rc.next_elem() catch {
+                    std.json.Bad { .. } => break,
+                }
+                let .Some(elem) = elem_opt else { break }
+                let s = (try elem.as_str()).ok() ?? ""
+                let clean = s.trim()
+                if !clean.is_empty() {
+                    repos.push(clean)
+                }
+            }
+        }
+    }
     let dispatch = ab_cur_str(obj, "dispatch", "")
     let open_asks = ab_cur_i64(obj, "open_asks", 0)
     let usage_stop_at = ab_cur_i64(obj, "usage_stop_at", 0)
@@ -436,6 +462,9 @@ priv fn ab_parse_one_board(obj: std.json.Cursor) -> Option<AgentBoardBoardPayloa
         status,
         paused_at,
         autopilot,
+        kind,
+        governance,
+        repos,
         dispatch,
         open,
         ready,

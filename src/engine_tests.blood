@@ -898,3 +898,257 @@ test "eval_thermal_health honors cpu_speed_limit_warn_pct and omits Linux pkg/co
     assert strict_findings[0].summary.contains("cpu_scheduler_limit=97%")
     assert !strict_findings[0].summary.contains("pkg=")
 }
+
+test "eval_meta_process_compliance runs warn-only by default and enforces all 5 compliance checks" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    assert cfg.meta_process_mode == "warn_only"
+
+    let compliant_payload = std.json.encode(MetaProcessCompliancePayload {
+        repo: "github.com/example/clean-app",
+        board: "clean-app",
+        board_backed: true,
+        board_status: "active",
+        autopilot: true,
+        is_public: true,
+        has_agent_instructions: true,
+        agent_instructions_file: "AGENTS.md",
+        has_pr_ci: true,
+        ci_sha_pinned: true,
+        has_research_toml: true,
+        lab_loop_home: "",
+        lab_loop_home_valid: true,
+        config_sync_repos_checked: true,
+        in_config_sync_repos: true,
+        has_public_hygiene_ci: true,
+    })
+
+    let drifting_payload = std.json.encode(MetaProcessCompliancePayload {
+        repo: "github.com/example/drifting-pub",
+        board: "drifting-pub",
+        board_backed: true,
+        board_status: "active",
+        autopilot: true,
+        is_public: true,
+        has_agent_instructions: false,
+        has_pr_ci: false,
+        ci_sha_pinned: false,
+        unpinned_ci_actions: ["ci.yml:actions/checkout@v4"].to_vec(),
+        has_research_toml: true,
+        lab_loop_home: "~/.t3/projects/drifting-pub",
+        lab_loop_home_valid: false,
+        lab_loop_home_reason: "non-portable hardcoded [lab.loop] home",
+        config_sync_repos_checked: true,
+        in_config_sync_repos: false,
+        config_sync_repos_reason: "checkout missing from config-sync repos.txt",
+        has_public_hygiene_ci: false,
+        public_hygiene_reason: "public repo PR CI missing Tier-1 public hygiene gate",
+    })
+
+    // Private repo with has_public_hygiene_ci=false must NOT trigger public_hygiene_ci check.
+    let private_ok_payload = std.json.encode(MetaProcessCompliancePayload {
+        repo: "github.com/example/private-app",
+        board: "private-app",
+        board_backed: true,
+        board_status: "active",
+        autopilot: true,
+        is_public: false,
+        has_agent_instructions: true,
+        has_pr_ci: true,
+        ci_sha_pinned: true,
+        has_public_hygiene_ci: false,
+    })
+
+    let entities = [
+        mk_entity("node-a", "meta_process/clean-app:clean-app", "meta_process_compliance", compliant_payload),
+        mk_entity("node-a", "meta_process/drifting-pub:drifting-pub", "meta_process_compliance", drifting_payload),
+        mk_entity("node-a", "meta_process/private-app:private-app", "meta_process_compliance", private_ok_payload),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, 2000, cfg)
+    assert findings.len() == 1
+    assert findings[0].dedup_key == "meta_process_compliance:drifting-pub:github.com/example/drifting-pub"
+    assert findings[0].severity == "info"
+    assert findings[0].category == "compliance"
+    assert findings[0].title.starts_with("[warn-only] ")
+    assert findings[0].summary.contains("[warn-only/autopilot]")
+    assert findings[0].summary.contains("AGENTS.md or GEMINI.md")
+    assert findings[0].summary.contains("pull_request CI")
+    assert findings[0].summary.contains("ci.yml:actions/checkout@v4")
+    assert findings[0].summary.contains("[lab.loop] home")
+    assert findings[0].summary.contains("repos.txt")
+    assert findings[0].summary.contains("Tier-1 public hygiene")
+    assert findings[0].evidence_json.contains("\"tier\":\"autopilot\"")
+    assert findings[0].evidence_json.contains("\"enforcement\":\"warn-only\"")
+}
+
+priv fn mk_failing_meta_process_payload(
+    repo: str,
+    board: str,
+    board_backed: bool,
+    status: str,
+    kind: str,
+    auto: bool,
+    gov: str,
+    owner_paced: bool,
+    retired: bool,
+    local_only: bool,
+) -> str {
+    std.json.encode(MetaProcessCompliancePayload {
+        repo: repo.clone(),
+        board: board.clone(),
+        board_backed,
+        board_status: status.clone(),
+        board_kind: kind.clone(),
+        autopilot: auto,
+        governance: gov.clone(),
+        owner_paced,
+        repo_retired: retired,
+        is_local_only: local_only,
+        is_public: true,
+        has_agent_instructions: false,
+        has_pr_ci: false,
+        ci_sha_pinned: false,
+        has_public_hygiene_ci: false,
+    })
+}
+
+test "eval_meta_process_compliance excludes paused, closed, retired, owner-paced, inbox, unboarded, and local:// repos" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    cfg.meta_process_mode = "enforce_autopilot"
+
+    let entities = [
+        // 1. Paused board directly flagged in payload
+        mk_entity("node-a", "meta_process/paused-b:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/paused-repo", "paused-b", true, "paused", "project", true, "", false, false, false)),
+        // 2. Paused board discovered via live agent_board_board entity cross-reference
+        mk_entity("node-a", "agent_board/board/live-paused", "agent_board_board",
+            "{\"slug\":\"live-paused\",\"status\":\"paused\",\"autopilot\":true,\"kind\":\"project\"}"),
+        mk_entity("node-a", "meta_process/live-paused:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/live-paused-repo", "live-paused", true, "active", "project", true, "", false, false, false)),
+        // 3. Closed board
+        mk_entity("node-a", "meta_process/closed-b:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/closed-repo", "closed-b", true, "closed", "project", false, "", false, false, false)),
+        // 4. Retired repo on an active board
+        mk_entity("node-a", "meta_process/active-b:retired", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/retired-repo", "active-b", true, "active", "project", true, "", false, true, false)),
+        // 5. Owner-paced opt-out via governance field
+        mk_entity("node-a", "meta_process/owner-b:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/owner-repo", "owner-b", true, "active", "project", false, "owner-paced", false, false, false)),
+        // 6. Owner-paced opt-out via boolean flag
+        mk_entity("node-a", "meta_process/owner-flag:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/owner-flag-repo", "owner-flag", true, "active", "project", true, "", true, false, false)),
+        // 7. Inbox board (non-project)
+        mk_entity("node-a", "meta_process/inbox-b:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/inbox-repo", "inbox-b", true, "active", "inbox", true, "", false, false, false)),
+        // 8. Unboarded local-only personal repo (board_backed=false, empty board)
+        mk_entity("node-a", "meta_process/unboarded:local", "meta_process_compliance",
+            mk_failing_meta_process_payload("local-scratch", "", false, "", "project", false, "", false, false, true)),
+        // 9. Active manual personal board backed by local:// repo (must remain excluded from warnings & alerts)
+        mk_entity("node-a", "meta_process/personal-bench:personal-bench", "meta_process_compliance",
+            mk_failing_meta_process_payload("local://personal-bench", "personal-bench", true, "active", "project", false, "", false, false, false)),
+        // 10. Even an active autopilot=true board with local:// repo must remain excluded
+        mk_entity("node-a", "meta_process/local-auto:local-auto", "meta_process_compliance",
+            mk_failing_meta_process_payload("local://local-auto", "local-auto", true, "active", "project", true, "", false, false, false)),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, 2000, cfg)
+    assert findings.len() == 0
+}
+
+test "eval_meta_process_compliance distinguishes active+autopilot vs active+manual tiers across warn_only and enforce_autopilot modes" {
+    let sources: Vec<SourceRecord> = []
+    let autopilot_entity = mk_entity(
+        "node-a",
+        "meta_process/auto-board:auto-app",
+        "meta_process_compliance",
+        std.json.encode(MetaProcessCompliancePayload {
+            repo: "github.com/example/auto-app",
+            board: "auto-board",
+            board_backed: true,
+            board_status: "active",
+            autopilot: true,
+            has_agent_instructions: false,
+        }),
+    )
+    let manual_entity = mk_entity(
+        "node-a",
+        "meta_process/manual-board:manual-app",
+        "meta_process_compliance",
+        std.json.encode(MetaProcessCompliancePayload {
+            repo: "github.com/example/manual-app",
+            board: "manual-board",
+            board_backed: true,
+            board_status: "active",
+            autopilot: false,
+            has_agent_instructions: false,
+        }),
+    )
+    let entities = [autopilot_entity, manual_entity]
+
+    // Track 3E-1 default (`warn_only`): both active tiers stay warn-only (`info`), tagged by tier.
+    let warn_cfg = default_thresholds()
+    let warn_res = evaluate_anomalies(sources.view_of(), entities, 2000, warn_cfg)
+    assert warn_res.len() == 2
+    assert warn_res[0].severity == "info"
+    assert warn_res[0].title.starts_with("[warn-only] ")
+    assert warn_res[0].evidence_json.contains("\"tier\":\"autopilot\"")
+    assert warn_res[0].evidence_json.contains("\"enforcement\":\"warn-only\"")
+    assert warn_res[1].severity == "info"
+    assert warn_res[1].title.starts_with("[warn-only] ")
+    assert warn_res[1].evidence_json.contains("\"tier\":\"manual\"")
+    assert warn_res[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
+
+    // Track 3E-2 readiness (`enforce_autopilot`): active+autopilot promotes to `warn` (`enforced`),
+    // while active+manual stays warn-only (`info`) to prevent alert storms.
+    let enforce_cfg = default_thresholds()
+    enforce_cfg.meta_process_mode = "enforce_autopilot"
+    let enf_res = evaluate_anomalies(sources.view_of(), entities, 2000, enforce_cfg)
+    assert enf_res.len() == 2
+    assert enf_res[0].severity == "warn"
+    assert !enf_res[0].title.starts_with("[warn-only] ")
+    assert enf_res[0].summary.starts_with("[enforced/autopilot]")
+    assert enf_res[0].evidence_json.contains("\"tier\":\"autopilot\"")
+    assert enf_res[0].evidence_json.contains("\"enforcement\":\"enforced\"")
+
+    assert enf_res[1].severity == "info"
+    assert enf_res[1].title.starts_with("[warn-only] ")
+    assert enf_res[1].summary.starts_with("[warn-only/manual]")
+    assert enf_res[1].evidence_json.contains("\"tier\":\"manual\"")
+    assert enf_res[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
+
+    // Mode `off` disables all compliance evaluation.
+    let off_cfg = default_thresholds()
+    off_cfg.meta_process_mode = "off"
+    assert evaluate_anomalies(sources.view_of(), entities, 2000, off_cfg).len() == 0
+}
+
+test "parse_config_toml parses and validates [meta_process] settings" {
+    let raw = """
+    [meta_process]
+    mode = "enforce-autopilot"
+    warn_only_severity = "info"
+    enforce_severity = "warn"
+    exclude_boards = ["sandbox-board"]
+    exclude_repos = ["github.com/example/legacy"]
+    """
+    let cfg = parse_config_toml(raw) catch {
+        e => {
+            assert false
+            default_file_config()
+        },
+    }
+    assert cfg.thresholds.meta_process_mode == "enforce_autopilot"
+    assert cfg.thresholds.meta_process_warn_only_severity == "info"
+    assert cfg.thresholds.meta_process_enforce_severity == "warn"
+    assert cfg.thresholds.meta_process_exclude_boards.len() == 1
+    assert cfg.thresholds.meta_process_exclude_boards[0] == "sandbox-board"
+    assert cfg.thresholds.meta_process_exclude_repos.len() == 1
+
+    let bad = """
+    [meta_process]
+    mode = "invalid_mode"
+    """
+    assert (try parse_config_toml(bad)).is_err()
+}
