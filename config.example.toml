@@ -202,6 +202,19 @@ pool_warn_pct = 80
 pool_critical_pct = 92
 pool_max_age_secs = 86400
 
+[drift]
+# SQLite database and -wal file bloat thresholds (MiB; measured via stat()/lstat() only; 0 disables).
+sqlite_db_warn_mb = 512
+sqlite_db_critical_mb = 2048
+sqlite_wal_warn_mb = 64
+sqlite_wal_critical_mb = 256
+# Temp/state directory entry/inode bloat thresholds (0 disables).
+state_dir_entries_warn = 500
+state_dir_entries_critical = 2000
+# Managed dotfiles / config-sync freshness thresholds (seconds; 0 disables).
+config_sync_max_age_secs = 86400
+config_sync_critical_age_secs = 172800
+
 [flapping]
 # Enable flapping dampening to hold rapidly oscillating anomalies open instead of churning open/resolve.
 enabled = false

@@ -96,6 +96,9 @@ pub struct WorkstationCollectConfig {
     pub check_thermal: bool = true,
     pub rapl_min_power_uw: i64 = 0,
     pub softwareupdate_full_scan: bool = false,
+    pub state_file: str = "",
+    pub runaway_cpu_pct: i64 = 90,
+    pub runaway_min_secs: i64 = 300,
     pub vms: Vec<VmWatchSpec> = [],
     pub hooks: Vec<HealthHookSpec> = [],
 }
@@ -1079,6 +1082,21 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
         if ws_opt_bool(col_val, "collector", "softwareupdate_full_scan")? is .Some(v) {
             cfg.softwareupdate_full_scan = v
         }
+        if ws_opt_str(col_val, "collector", "state_file")? is .Some(v) {
+            cfg.state_file = v
+        }
+        if ws_opt_i64(col_val, "collector", "runaway_cpu_pct")? is .Some(v) {
+            if v < 1 || v > 10_000 {
+                fail ConfigError { message: "collector config 'collector.runaway_cpu_pct' must be between 1 and 10000 (got $v)" }
+            }
+            cfg.runaway_cpu_pct = v
+        }
+        if ws_opt_i64(col_val, "collector", "runaway_min_secs")? is .Some(v) {
+            if v < 0 || v > 604_800 {
+                fail ConfigError { message: "collector config 'collector.runaway_min_secs' must be between 0 and 604800 (got $v)" }
+            }
+            cfg.runaway_min_secs = v
+        }
     }
 
     if doc.get("vms") is .Some(vms_val) {
@@ -1600,37 +1618,38 @@ pub fn probe_health_hooks_facts(
     }
 }
 
-/// Run the full workstation/VM/desktop collector and return `(facts, any_probe_failed)`.
+priv fn resolve_workstation_state_path(cfg: WorkstationCollectConfig) -> str needs { std.sys.Env } {
+    if cfg.state_file.is_empty() {
+        default_collector_state_path("workstation-state", cfg.host)
+    } else {
+        cfg.state_file.clone()
+    }
+}
+
+/// Run the full workstation/VM/desktop collector and return `(facts, next_state, any_probe_failed)`.
+/// Does not mutate `state_file`; callers persist `next_state` via `save_host_state` only after
+/// ingest succeeds.
 pub fn collect_workstation_facts(
     cfg: WorkstationCollectConfig,
     now_secs: i64,
-) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+) -> (Vec<FactInput>, HostCollectorState, bool) needs { std.sys.Host } {
     let facts = Vec.new<FactInput>()
     let any_probe_failed = false
 
-    let kernel = match run_cmd_exec("uname", ["-r"]) {
-        CmdExecResult.Ok { stdout, .. } => stdout.trim(),
-        CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "unknown",
+    let state_path = resolve_workstation_state_path(cfg)
+    let prev_state = load_host_state(state_path)
+    let prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
+
+    let host_res = probe_host_resources_fact(HostResourcesProbeOptions {
+        host: cfg.host.clone(),
+        prev_oom,
+        runaway_cpu_pct: cfg.runaway_cpu_pct,
+        runaway_min_secs: cfg.runaway_min_secs,
+    }, mut facts)
+    if host_res.failed {
+        any_probe_failed = true
     }
-    let os_family = match run_cmd_exec("uname", ["-s"]) {
-        CmdExecResult.Ok { stdout, .. } => detect_os_family_from_uname(stdout),
-        CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
-    }
-    let disk_pct: i64 = match run_cmd_exec("df", ["-P", "/"]) {
-        CmdExecResult.Ok { stdout, .. } => parse_df_root_pct(stdout),
-        CmdExecResult.Nonzero { stderr, .. } => {
-            any_probe_failed = true
-            let err = if stderr.trim().is_empty() { "df -P / failed" } else { stderr.trim() }
-            facts.push(build_probe_alert_fact("df", cfg.host, err))
-            0
-        },
-        CmdExecResult.Missing => 0,
-    }
-    facts.push(FactInput {
-        entity_key: "host/resources",
-        kind: "host_resources",
-        payload_json: "{\"kernel\":${std.json.encode(kernel)},\"os_family\":${std.json.encode(os_family)},\"disk_used_pct\":$disk_pct,\"mem_used_pct\":0,\"oom_kills_delta\":0}",
-    })
+    let os_family = host_res.os_family
 
     // Automatically allowlist configured on-demand Docker VMs as expected-stopped containers
     // so idle VM containers never false-positive `service_unhealthy`.
@@ -1710,14 +1729,16 @@ pub fn collect_workstation_facts(
 
     probe_health_hooks_facts(cfg.hooks.view_of(), mut facts)
 
-    for i in 0..cfg.tools.len() {
-        let tool = cfg.tools[i]
-        if run_cmd_exec(tool, ["--version"]) is CmdExecResult.Ok { stdout, .. } {
-            facts.push(build_tool_version_fact_with_os(tool, stdout, os_family))
-        }
+    if probe_tool_versions_facts(cfg.host, os_family, cfg.tools.view_of(), mut facts) {
+        any_probe_failed = true
     }
 
-    (facts, any_probe_failed)
+    let next_state = HostCollectorState {
+        has_oom: true,
+        oom_total: host_res.oom_total,
+        cgroup_counters: Vec.new<CgroupCounterState>(),
+    }
+    (facts, next_state, any_probe_failed)
 }
 
 /// CLI entry point for `fleet-hub collect workstation`.
@@ -1727,7 +1748,8 @@ pub fn run_collect_workstation(
     dry_run: bool,
 ) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-    let (facts, any_probe_failed) = collect_workstation_facts(cfg, now_secs)
+    let state_path = resolve_workstation_state_path(cfg)
+    let (facts, next_state, any_probe_failed) = collect_workstation_facts(cfg, now_secs)
     let envelope = build_ingest_json(
         "host-workstation@${cfg.host}",
         cfg.host,
@@ -1748,6 +1770,7 @@ pub fn run_collect_workstation(
             return 1
         },
     }
+    save_host_state(state_path, next_state)
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,
     }

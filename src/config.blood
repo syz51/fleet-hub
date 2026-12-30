@@ -241,6 +241,14 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let storage_pool_warn_pct: i64 = 80
     let storage_pool_critical_pct: i64 = 92
     let storage_pool_max_age_secs: i64 = 86_400
+    let sqlite_db_warn_mb: i64 = 512
+    let sqlite_db_critical_mb: i64 = 2048
+    let sqlite_wal_warn_mb: i64 = 64
+    let sqlite_wal_critical_mb: i64 = 256
+    let state_dir_entries_warn: i64 = 500
+    let state_dir_entries_critical: i64 = 2000
+    let config_sync_max_age_secs: i64 = 86_400
+    let config_sync_critical_age_secs: i64 = 172_800
     let flapping = FlappingConfig {}
     let maintenance_windows = Vec.new<MaintenanceWindowConfig>()
     let notifications = NotificationsConfig {}
@@ -722,6 +730,45 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "storage.pool_warn_pct ($storage_pool_warn_pct) must not exceed storage.pool_critical_pct ($storage_pool_critical_pct)" }
     }
 
+    if opt_table_field(doc, "root", "drift")? is .Some(drf) {
+        if opt_i64_field(drf, "drift", "sqlite_db_warn_mb")? is .Some(v) {
+            sqlite_db_warn_mb = validate_range("drift", "sqlite_db_warn_mb", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(drf, "drift", "sqlite_db_critical_mb")? is .Some(v) {
+            sqlite_db_critical_mb = validate_range("drift", "sqlite_db_critical_mb", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(drf, "drift", "sqlite_wal_warn_mb")? is .Some(v) {
+            sqlite_wal_warn_mb = validate_range("drift", "sqlite_wal_warn_mb", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(drf, "drift", "sqlite_wal_critical_mb")? is .Some(v) {
+            sqlite_wal_critical_mb = validate_range("drift", "sqlite_wal_critical_mb", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(drf, "drift", "state_dir_entries_warn")? is .Some(v) {
+            state_dir_entries_warn = validate_range("drift", "state_dir_entries_warn", v, 0, 10_000_000)?
+        }
+        if opt_i64_field(drf, "drift", "state_dir_entries_critical")? is .Some(v) {
+            state_dir_entries_critical = validate_range("drift", "state_dir_entries_critical", v, 0, 10_000_000)?
+        }
+        if opt_i64_field(drf, "drift", "config_sync_max_age_secs")? is .Some(v) {
+            config_sync_max_age_secs = validate_range("drift", "config_sync_max_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(drf, "drift", "config_sync_critical_age_secs")? is .Some(v) {
+            config_sync_critical_age_secs = validate_range("drift", "config_sync_critical_age_secs", v, 0, 31_536_000)?
+        }
+    }
+    if sqlite_db_warn_mb > 0 && sqlite_db_critical_mb > 0 && sqlite_db_warn_mb > sqlite_db_critical_mb {
+        fail ConfigError { message: "drift.sqlite_db_warn_mb ($sqlite_db_warn_mb) must not exceed drift.sqlite_db_critical_mb ($sqlite_db_critical_mb)" }
+    }
+    if sqlite_wal_warn_mb > 0 && sqlite_wal_critical_mb > 0 && sqlite_wal_warn_mb > sqlite_wal_critical_mb {
+        fail ConfigError { message: "drift.sqlite_wal_warn_mb ($sqlite_wal_warn_mb) must not exceed drift.sqlite_wal_critical_mb ($sqlite_wal_critical_mb)" }
+    }
+    if state_dir_entries_warn > 0 && state_dir_entries_critical > 0 && state_dir_entries_warn > state_dir_entries_critical {
+        fail ConfigError { message: "drift.state_dir_entries_warn ($state_dir_entries_warn) must not exceed drift.state_dir_entries_critical ($state_dir_entries_critical)" }
+    }
+    if config_sync_max_age_secs > 0 && config_sync_critical_age_secs > 0 && config_sync_critical_age_secs < config_sync_max_age_secs {
+        fail ConfigError { message: "drift.config_sync_critical_age_secs ($config_sync_critical_age_secs) must not be less than drift.config_sync_max_age_secs ($config_sync_max_age_secs)" }
+    }
+
     if opt_table_field(doc, "root", "budget")? is .Some(bdg) {
         if opt_i64_field(bdg, "budget", "token_spike_warn_pct")? is .Some(v) {
             budget_token_spike_warn_pct = validate_range("budget", "token_spike_warn_pct", v, 0, 100_000)?
@@ -1147,6 +1194,14 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             storage_pool_warn_pct,
             storage_pool_critical_pct,
             storage_pool_max_age_secs,
+            sqlite_db_warn_mb,
+            sqlite_db_critical_mb,
+            sqlite_wal_warn_mb,
+            sqlite_wal_critical_mb,
+            state_dir_entries_warn,
+            state_dir_entries_critical,
+            config_sync_max_age_secs,
+            config_sync_critical_age_secs,
             flapping,
             maintenance_windows,
         },
