@@ -1,0 +1,422 @@
+namespace fleet_hub
+
+priv fn json_str(payload: str, key: str, fallback: str) -> str {
+    let raw = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(raw.view_of())
+    cur.str_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn json_i64(payload: str, key: str, fallback: i64) -> i64 {
+    let raw = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(raw.view_of())
+    cur.i64_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn json_bool(payload: str, key: str, fallback: bool) -> bool {
+    let raw = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(raw.view_of())
+    cur.bool_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn is_unhealthy_status(status: str) -> bool {
+    let low = std.text.ascii_lower_str(status)
+    match low {
+        "failed" | "inactive" | "dead" | "restarting" | "exited" | "unhealthy" | "degraded" | "stopped" | "down" => true,
+        _ => false,
+    }
+}
+
+@derive(std.Json)
+priv struct StaleEvidence {
+    source_id: str,
+    lag_secs: i64,
+    expected_interval_secs: i64,
+    last_seen_at: i64,
+}
+
+@derive(std.Json)
+priv struct SkewEvidence {
+    tool: str,
+    versions: str,
+}
+
+priv fn eval_sources(
+    sources: [SourceRecord],
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    for i in 0..sources.len {
+        let s = sources[i]
+        if s.expected_interval_secs <= 0 {
+            continue
+        }
+        let deadline = s.last_seen_at + s.expected_interval_secs + cfg.stale_grace_secs
+        if now_secs > deadline {
+            let lag = now_secs - s.last_seen_at
+            let sev = if lag >= s.expected_interval_secs * 3 { "critical" } else { "warn" }
+            let ev = std.json.encode(StaleEvidence {
+                source_id: s.source_id.clone(),
+                lag_secs: lag,
+                expected_interval_secs: s.expected_interval_secs,
+                last_seen_at: s.last_seen_at,
+            })
+            out.push(AnomalyFinding {
+                dedup_key: "source_stale:${s.source_id}",
+                severity: sev,
+                category: "stale",
+                host: s.host.clone(),
+                entity_key: "source/${s.source_id}",
+                title: "Collector stale: ${s.source_id}",
+                summary: "No heartbeat from ${s.source_id} on ${s.host} for ${lag}s (expected every ${s.expected_interval_secs}s)",
+                evidence_json: ev,
+            })
+        }
+    }
+}
+
+priv fn eval_service(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let manager = json_str(e.payload_json, "manager", "service")
+    let status = json_str(e.payload_json, "status", "unknown")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    if !healthy || is_unhealthy_status(status) {
+        let low = std.text.ascii_lower_str(status)
+        let sev = if low == "degraded" { "warn" } else { "critical" }
+        out.push(AnomalyFinding {
+            dedup_key: "service_unhealthy:${e.host}:${e.entity_key}",
+            severity: sev,
+            category: "outage",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Service unhealthy: $name ($manager) on ${e.host}",
+            summary: "$manager unit '$name' reported status='$status', healthy=$healthy",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let disk_pct = json_i64(e.payload_json, "disk_used_pct", 0)
+    if disk_pct >= cfg.disk_warn_pct {
+        let sev = if disk_pct >= cfg.disk_critical_pct { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:disk",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Disk pressure on ${e.host} (${disk_pct}%)",
+            summary: "Root filesystem usage is ${disk_pct}% (warn >= ${cfg.disk_warn_pct}%, critical >= ${cfg.disk_critical_pct}%)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let mem_pct = json_i64(e.payload_json, "mem_used_pct", 0)
+    if mem_pct >= cfg.memory_warn_pct {
+        let sev = if mem_pct >= cfg.memory_critical_pct { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:memory",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Memory pressure on ${e.host} (${mem_pct}%)",
+            summary: "Memory usage is ${mem_pct}% (warn >= ${cfg.memory_warn_pct}%, critical >= ${cfg.memory_critical_pct}%)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let oom_delta = json_i64(e.payload_json, "oom_kills_delta", 0)
+    if oom_delta > 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:oom",
+            severity: "critical",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "OOM kills detected on ${e.host} (+$oom_delta)",
+            summary: "Detected $oom_delta OOM kill event(s) on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_os_updates(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let sec_count = json_i64(e.payload_json, "security_count", 0)
+    let crit_count = json_i64(e.payload_json, "critical_count", 0)
+    if sec_count > 0 || crit_count > 0 {
+        let sev = if crit_count > 0 { "critical" } else { "warn" }
+        let total = if sec_count > crit_count { sec_count } else { crit_count }
+        out.push(AnomalyFinding {
+            dedup_key: "security_updates:${e.host}",
+            severity: sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Pending OS security updates on ${e.host} ($total)",
+            summary: "${e.host} has $sec_count security update(s) ($crit_count critical) awaiting upgrade",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_profiler(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let level = std.text.ascii_lower_str(json_str(e.payload_json, "level", "green"))
+    if level != "red" && level != "yellow" {
+        return
+    }
+    let sev = if level == "red" { "critical" } else { "warn" }
+    let code = json_str(e.payload_json, "code", e.entity_key)
+    let subject = json_str(e.payload_json, "subject", e.host)
+    let message = json_str(e.payload_json, "message", "Profiler flagged $code on $subject")
+    out.push(AnomalyFinding {
+        dedup_key: "profiler:${e.host}:${e.entity_key}",
+        severity: sev,
+        category: "agent",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Profiler [$level]: $code ($subject)",
+        summary: message,
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_repo_state(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let repo = json_str(e.payload_json, "repo", e.entity_key)
+    let failing_ci = json_i64(e.payload_json, "failing_ci", 0)
+    if failing_ci > 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "ci_failing:$repo",
+            severity: "warn",
+            category: "ci",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "CI failing on $repo ($failing_ci)",
+            summary: "$repo has $failing_ci failing CI check(s) or workflow run(s)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let stalled_prs = json_i64(e.payload_json, "stalled_prs", 0)
+    if stalled_prs > 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "pr_stalled:$repo",
+            severity: "warn",
+            category: "ci",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Stalled PRs on $repo ($stalled_prs)",
+            summary: "$repo has $stalled_prs PR(s) open past the stall threshold",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let dirty_main = json_bool(e.payload_json, "dirty_main", false)
+    let stranded = json_i64(e.payload_json, "stranded_worktrees", 0)
+    if dirty_main || stranded > 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "worktree_hygiene:${e.host}:$repo",
+            severity: "warn",
+            category: "hygiene",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Checkout/worktree hygiene drift on $repo (${e.host})",
+            summary: "dirty_main=$dirty_main, stranded_worktrees=$stranded on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_deploy_target(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let service = json_str(e.payload_json, "service", e.entity_key)
+    let repo = json_str(e.payload_json, "repo", "")
+    let expected = json_str(e.payload_json, "expected_sha", "")
+    let deployed = json_str(e.payload_json, "deployed_sha", "")
+    if !expected.is_empty() && !deployed.is_empty() && expected != deployed {
+        let label = if repo.is_empty() { service.clone() } else { "$service ($repo)" }
+        out.push(AnomalyFinding {
+            dedup_key: "deploy_drift:${e.host}:$service",
+            severity: "warn",
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Deploy drift: $label on ${e.host}",
+            summary: "Live revision '$deployed' lags expected '$expected'",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let job = json_str(e.payload_json, "job", e.entity_key)
+    let exit_code = json_i64(e.payload_json, "exit_code", 0)
+    let overdue = json_bool(e.payload_json, "overdue", false)
+    let warn_count = json_i64(e.payload_json, "warnings_count", 0)
+    let warn_summary = json_str(e.payload_json, "warning_summary", "")
+
+    if exit_code != 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "schedule_failed:${e.host}:$job",
+            severity: "critical",
+            category: "schedule",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Scheduled job failed: $job on ${e.host}",
+            summary: "Job '$job' exited with code $exit_code",
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if warn_count > 0 {
+        let detail = if warn_summary.is_empty() {
+            "Job '$job' exited 0 but emitted $warn_count warning(s)"
+        } else {
+            "Job '$job' exited 0 with $warn_count warning(s): $warn_summary"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "schedule_warning:${e.host}:$job",
+            severity: "warn",
+            category: "schedule",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Scheduled job warnings: $job on ${e.host}",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if overdue {
+        out.push(AnomalyFinding {
+            dedup_key: "schedule_overdue:${e.host}:$job",
+            severity: "warn",
+            category: "schedule",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Scheduled job overdue: $job on ${e.host}",
+            summary: "Job '$job' missed its scheduled run window on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_external_alert(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let active = json_bool(e.payload_json, "active", false)
+    if !active {
+        return
+    }
+    let sev = json_str(e.payload_json, "severity", "warn")
+    let cat = json_str(e.payload_json, "category", "alert")
+    let title = json_str(e.payload_json, "title", "Alert: ${e.entity_key}")
+    let summary = json_str(e.payload_json, "summary", "External alert active on ${e.host}")
+    out.push(AnomalyFinding {
+        dedup_key: "external_alert:${e.host}:${e.entity_key}",
+        severity: sev,
+        category: cat,
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title,
+        summary,
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv struct ToolHostVersion {
+    host: str,
+    version: str,
+}
+
+priv fn eval_version_skew(entities: [EntityRecord], mut out: Vec<AnomalyFinding>) {
+    let tool_names = Vec.new<str>()
+    let by_tool = Map.new<str, Vec<ToolHostVersion>>()
+
+    for i in 0..entities.len {
+        let e = entities[i]
+        if e.kind != "tool_version" {
+            continue
+        }
+        let tool = json_str(e.payload_json, "tool", "")
+        let ver = json_str(e.payload_json, "version", "")
+        if tool.is_empty() || ver.is_empty() {
+            continue
+        }
+        if by_tool.remove(tool) is .Some(existing) {
+            existing.push(ToolHostVersion { host: e.host.clone(), version: ver })
+            by_tool.insert(tool, move existing)
+        } else {
+            tool_names.push(tool.clone())
+            let list = Vec.new<ToolHostVersion>()
+            list.push(ToolHostVersion { host: e.host.clone(), version: ver })
+            by_tool.insert(tool, move list)
+        }
+    }
+
+    for ti in 0..tool_names.len() {
+        let tool = tool_names[ti]
+        if by_tool.lookup(tool) is .Some(entries) {
+            if entries.len() < 2 {
+                continue
+            }
+            let first_ver = entries[0].version
+            let skewed = false
+            for ei in 1..entries.len() {
+                if entries[ei].version != first_ver {
+                    skewed = true
+                }
+            }
+            if skewed {
+                let parts = Vec.new<str>()
+                for ei in 0..entries.len() {
+                    parts.push("${entries[ei].host}=${entries[ei].version}")
+                }
+                let joined = std.text.join(parts, ", ")
+                let ev = std.json.encode(SkewEvidence {
+                    tool: tool.clone(),
+                    versions: joined.clone(),
+                })
+                out.push(AnomalyFinding {
+                    dedup_key: "version_skew:$tool",
+                    severity: "warn",
+                    category: "drift",
+                    host: "fleet",
+                    entity_key: "tool/$tool",
+                    title: "Version skew across fleet: $tool",
+                    summary: "Hosts disagree on $tool version: $joined",
+                    evidence_json: ev,
+                })
+            }
+        }
+    }
+}
+
+/// Pure, deterministic fleet anomaly evaluator.
+/// Takes all sources, entities, an explicit Unix timestamp, and thresholds; performs zero I/O.
+pub fn evaluate_anomalies(
+    sources: [SourceRecord],
+    entities: [EntityRecord],
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+) -> Vec<AnomalyFinding> {
+    let out = Vec.new<AnomalyFinding>()
+    eval_sources(sources, now_secs, cfg, mut out)
+    for i in 0..entities.len {
+        let e = entities[i]
+        match e.kind {
+            "service" => eval_service(e, mut out),
+            "host_resources" => eval_host_resources(e, cfg, mut out),
+            "os_updates" => eval_os_updates(e, mut out),
+            "profiler_finding" => eval_profiler(e, mut out),
+            "repo_state" => eval_repo_state(e, mut out),
+            "deploy_target" => eval_deploy_target(e, mut out),
+            "schedule_run" => eval_schedule_run(e, mut out),
+            "alert" => eval_external_alert(e, mut out),
+            _ => (),
+        }
+    }
+    eval_version_skew(entities, mut out)
+    out
+}
