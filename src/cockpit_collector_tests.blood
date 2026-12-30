@@ -666,3 +666,188 @@ test "parse_cockpit_collector_toml and since_spec_to_rfc3339 parse valid inputs 
     assert iso.starts_with("2026-12-29T10:00:00")
     assert since_spec_to_rfc3339("2026-12-28T00:00:00Z", now_secs) == "2026-12-28T00:00:00Z"
 }
+
+test "scan_worktree_root enforces exclude_paths on level-1 and level-2 nested subdirectories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-wt-ex-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+
+        // Level-1 allowed worktree and level-1 excluded worktree.
+        let allowed_l1 = tmp.join("allowed-wt")?
+        let excluded_l1 = tmp.join("excluded-wt")?
+        std.sys.Fs.make_dir_all(allowed_l1)?
+        std.sys.Fs.make_dir_all(excluded_l1)?
+        std.sys.write_text(std.path.join(allowed_l1, ".git"), "gitdir: /nonexistent/path/allowed-l1\n")?
+        std.sys.write_text(std.path.join(excluded_l1, ".git"), "gitdir: /nonexistent/path/excluded-l1\n")?
+
+        // Level-1 excluded repo container whose child worktree must never be entered.
+        let excluded_repo = tmp.join("excluded-repo")?
+        let hidden_child = std.path.join(excluded_repo, "run-hidden")
+        std.sys.Fs.make_dir_all(hidden_child)?
+        std.sys.write_text(std.path.join(hidden_child, ".git"), "gitdir: /nonexistent/path/hidden-child\n")?
+
+        // Unexcluded level-1 repo container with one allowed and one excluded level-2 worktree.
+        let shared_repo = tmp.join("example-repo")?
+        let allowed_l2 = std.path.join(shared_repo, "run-allowed")
+        let excluded_l2 = std.path.join(shared_repo, "run-excluded")
+        std.sys.Fs.make_dir_all(allowed_l2)?
+        std.sys.Fs.make_dir_all(excluded_l2)?
+        std.sys.write_text(std.path.join(allowed_l2, ".git"), "gitdir: /nonexistent/path/allowed-l2\n")?
+        std.sys.write_text(std.path.join(excluded_l2, ".git"), "gitdir: /nonexistent/path/excluded-l2\n")?
+
+        // Built-in off-limits directory name under an unexcluded root.
+        let secrets_dir = tmp.join("secrets")?
+        std.sys.Fs.make_dir_all(secrets_dir)?
+        std.sys.write_text(std.path.join(secrets_dir, ".git"), "gitdir: /nonexistent/path/secrets\n")?
+
+        let excludes = [excluded_l1, excluded_repo, excluded_l2]
+        let found = scan_worktree_root(tmp.path(), 50, excludes)
+        assert found.len() == 2
+        let saw_l1 = false
+        let saw_l2 = false
+        for i in 0..found.len() {
+            let n = found[i].name
+            if n == "allowed-wt" { saw_l1 = true }
+            if n == "example-repo/run-allowed" { saw_l2 = true }
+            assert !n.contains("excluded")
+            assert !n.contains("hidden")
+            assert !n.contains("secrets")
+        }
+        assert saw_l1 && saw_l2
+    }
+}
+
+test "build_orca_facts redacts degraded_roots home paths and secrets in both enabled and disabled payloads" {
+    let cfg = default_cockpit_config()
+
+    // Enabled degraded status with home paths and an inline secret token in degraded_roots.
+    let deg_enabled = OrcaIndexStatus {
+        ok: true,
+        enabled: true,
+        phase: "ready",
+        files_indexed: 42,
+        files_failed: 1,
+        degraded_roots: [
+            "/Users/alice/dev/example-app",
+            "/home/bob/work/repo Bearer orca-secret-9876",
+        ],
+    }
+    let facts_en = build_orca_facts("node-a", .Some(deg_enabled), [], cfg)
+    assert facts_en.len() == 1
+    let p_en = facts_en[0].payload_json
+    assert p_en.contains("\"active\":true")
+    assert !p_en.contains("/Users/alice/")
+    assert !p_en.contains("/home/bob/")
+    assert !p_en.contains("orca-secret-9876")
+    assert p_en.contains("~/dev/example-app")
+    assert p_en.contains("~/work/repo")
+    assert p_en.contains("Bearer [REDACTED]")
+
+    // Disabled status also redacts degraded_roots if present.
+    let deg_disabled = OrcaIndexStatus {
+        ok: true,
+        enabled: false,
+        phase: "idle",
+        degraded_roots: ["/Users/alice/Library/Application Support/example"],
+    }
+    let facts_dis = build_orca_facts("node-a", .Some(deg_disabled), [], cfg)
+    assert facts_dis.len() == 1
+    let p_dis = facts_dis[0].payload_json
+    assert p_dis.contains("\"active\":false")
+    assert !p_dis.contains("/Users/alice/")
+    assert p_dis.contains("~/Library/Application Support/example")
+}
+
+test "analyze_transcript_jsonl parses board ACP JSON-RPC frames for healthy, failed, stuck, and loop sessions" {
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:15:00Z")?.ns / 1_000_000_000
+
+    // 1. Healthy board ACP session: prompt mentions guard-main-checkout, transient tool error recovers, ends with end_turn.
+    let acp_healthy = """
+        {"at":"2026-12-30T09:55:00.100Z","dir":"client","payload":{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"Respect guard-main-checkout rules"}]}}}
+        {"at":"2026-12-30T09:56:00.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:56:05.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"failed","rawOutput":{"exit_code":1,"output":"compile error on line 42"}}}}}
+        {"at":"2026-12-30T09:57:00.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":0,"output":"all tests passed"}}}}}
+        {"at":"2026-12-30T09:57:10.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixed and verified."}}}}}
+        {"at":"2026-12-30T09:57:11.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1024,"size":4096}}}}
+        {"at":"2026-12-30T09:57:12.000Z","dir":"agent","payload":{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_ok = analyze_transcript_jsonl(acp_healthy, now_secs, 1800, 3)
+    assert a_ok.failed == false
+    assert a_ok.stuck == false
+    assert a_ok.has_error_loop == false
+    assert a_ok.error_event_count == 1
+
+    // 2. Failed board ACP session ending on JSON-RPC payload.error with a secret token.
+    let acp_rpc_err = """
+        {"at":"2026-12-30T09:49:00.000Z","dir":"client","payload":{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"Run job"}]}}}
+        {"at":"2026-12-30T09:50:00.000Z","dir":"agent","payload":{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Upstream rejected Authorization: Bearer acp-leak-tok-999","data":{"details":"expired in /Users/alice/config"}}}}
+    """
+    let a_err = analyze_transcript_jsonl(acp_rpc_err, now_secs, 1800, 3)
+    assert a_err.failed == true
+    assert a_err.stuck == false
+    assert a_err.error_event_count == 1
+    assert !a_err.failure_reason.contains("acp-leak-tok-999")
+    assert !a_err.failure_reason.contains("/Users/alice/")
+    assert a_err.failure_reason.contains("Bearer [REDACTED]")
+    assert a_err.failure_reason.contains("~/config")
+
+    // 3. Repeated JSON-RPC payload.error hook loop -> has_error_loop=true, loop_kind=hook.
+    let acp_hook_loop = """
+        {"at":"2026-12-30T09:51:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":10,"error":{"code":-32001,"message":"Pre-tool hook blocked edit at /Users/alice/repo line 11"}}}
+        {"at":"2026-12-30T09:52:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":11,"error":{"code":-32001,"message":"Pre-tool hook blocked edit at /Users/alice/repo line 27"}}}
+        {"at":"2026-12-30T09:53:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":12,"error":{"code":-32001,"message":"Pre-tool hook blocked edit at /Users/alice/repo line 44"}}}
+    """
+    let a_hloop = analyze_transcript_jsonl(acp_hook_loop, now_secs, 1800, 3)
+    assert a_hloop.failed == true
+    assert a_hloop.has_error_loop == true
+    assert a_hloop.loop_kind == "hook"
+    assert a_hloop.loop_count == 3
+    assert !a_hloop.redacted_sample.contains("/Users/alice/")
+    assert a_hloop.redacted_sample.contains("~/repo")
+
+    // 4. Repeated ACP tool_call_update non-zero failures followed by clean end_turn -> loop detected, not failed.
+    let acp_tool_loop = """
+        {"at":"2026-12-30T09:51:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:51:05Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":1,"output":"permission denied on /Users/alice/app port 8081"}}}}}
+        {"at":"2026-12-30T09:52:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:52:05Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":1,"output":"permission denied on /Users/alice/app port 8082"}}}}}
+        {"at":"2026-12-30T09:53:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:53:05Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":1,"output":"permission denied on /Users/alice/app port 8083"}}}}}
+        {"at":"2026-12-30T09:54:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Stopped retrying."}}}}}
+        {"at":"2026-12-30T09:54:01Z","dir":"agent","payload":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_tloop = analyze_transcript_jsonl(acp_tool_loop, now_secs, 1800, 3)
+    assert a_tloop.failed == false
+    assert a_tloop.has_error_loop == true
+    assert a_tloop.loop_kind == "tool"
+    assert a_tloop.loop_count == 3
+    assert !a_tloop.redacted_sample.contains("/Users/alice/")
+    assert a_tloop.redacted_sample.contains("~/app")
+
+    // 5. Direct JSON-RPC params error notification (`payload.method` + `payload.params.error`).
+    let acp_params_err = """
+        {"at":"2026-12-30T09:55:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/error","params":{"error":"rate limit exceeded in /Users/alice/project"}}}
+    """
+    let a_perr = analyze_transcript_jsonl(acp_params_err, now_secs, 1800, 3)
+    assert a_perr.failed == true
+    assert !a_perr.failure_reason.contains("/Users/alice/")
+    assert a_perr.failure_reason.contains("~/project")
+
+    // 6. Stuck board ACP session waiting on in_progress tool_call (even if followed by usage_update).
+    let acp_stuck = """
+        {"at":"2026-12-30T08:00:00Z","dir":"client","payload":{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"Check host"}]}}}
+        {"at":"2026-12-30T08:01:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T08:01:01Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":512,"size":4096}}}}
+    """
+    let a_stuck = analyze_transcript_jsonl(acp_stuck, now_secs, 1800, 3)
+    assert a_stuck.failed == false
+    assert a_stuck.stuck == true
+
+    let young_now = std.time.parse_rfc3339("2026-12-30T08:05:00Z")?.ns / 1_000_000_000
+    let a_young = analyze_transcript_jsonl(acp_stuck, young_now, 1800, 3)
+    assert a_young.stuck == false
+}
