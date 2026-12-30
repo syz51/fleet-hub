@@ -187,6 +187,10 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Store
         CREATE INDEX IF NOT EXISTS idx_anomalies_category_state ON anomalies (category, state);
         CREATE INDEX IF NOT EXISTS idx_anomalies_state_resolved ON anomalies (state, resolved_at);
         CREATE INDEX IF NOT EXISTS idx_anomalies_snoozed ON anomalies (state, snoozed_until);
+        CREATE TABLE IF NOT EXISTS hub_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
         PRAGMA user_version = 1;
     """
     let _ = db.exec(ddl) catch {
@@ -203,6 +207,9 @@ priv fn configure_rw_connection(mut db: bsqlite.Database, enable_wal: bool) need
     }
     let _ = db.exec("PRAGMA synchronous = NORMAL") catch {
         e => fail db_err("set synchronous=NORMAL", e),
+    }
+    let _ = db.exec("PRAGMA wal_autocheckpoint = 1000") catch {
+        e => fail db_err("set wal_autocheckpoint", e),
     }
 }
 
@@ -689,6 +696,27 @@ pub fn prune_transitions(mut store: HubStore, before_ts: i64) -> i64 needs { std
     }
 }
 
+/// Delete up to `batch_limit` expired transition rows (`0` = unbounded).
+pub fn prune_transitions_bounded(
+    mut store: HubStore,
+    before_ts: i64,
+    batch_limit: i64,
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    if batch_limit <= 0 {
+        return prune_transitions(mut store, before_ts)?
+    }
+    let params = [
+        bsqlite.OwnedVal.Int(before_ts),
+        bsqlite.OwnedVal.Int(batch_limit),
+    ]
+    store.db.exec_params(
+        "DELETE FROM transitions WHERE id IN (SELECT id FROM transitions WHERE changed_at < ?1 ORDER BY changed_at ASC, id ASC LIMIT ?2)",
+        params,
+    ) catch {
+        e => fail db_err("prune transitions bounded", e),
+    }
+}
+
 pub fn prune_resolved_anomalies(mut store: HubStore, before_ts: i64) -> i64 needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.Int(before_ts)]
     store.db.exec_params(
@@ -696,6 +724,294 @@ pub fn prune_resolved_anomalies(mut store: HubStore, before_ts: i64) -> i64 need
         params,
     ) catch {
         e => fail db_err("prune resolved anomalies", e),
+    }
+}
+
+/// Delete up to `batch_limit` expired resolved anomaly rows (`0` = unbounded).
+/// Active, acked, snoozed, and recent resolved anomalies are preserved.
+pub fn prune_resolved_anomalies_bounded(
+    mut store: HubStore,
+    before_ts: i64,
+    batch_limit: i64,
+) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    if batch_limit <= 0 {
+        return prune_resolved_anomalies(mut store, before_ts)?
+    }
+    let params = [
+        bsqlite.OwnedVal.Int(before_ts),
+        bsqlite.OwnedVal.Int(batch_limit),
+    ]
+    store.db.exec_params(
+        "DELETE FROM anomalies WHERE id IN (SELECT id FROM anomalies WHERE state = 'resolved' AND resolved_at > 0 AND resolved_at < ?1 ORDER BY resolved_at ASC, id ASC LIMIT ?2)",
+        params,
+    ) catch {
+        e => fail db_err("prune resolved anomalies bounded", e),
+    }
+}
+
+priv fn get_meta_i64(mut store: HubStore, key: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let params = [bsqlite.OwnedVal.text(key)]
+    let rs = store.db.query_params("SELECT value FROM hub_meta WHERE key = ?1", params) catch {
+        e => fail db_err("read hub_meta '$key'", e),
+    }
+    if rs.is_empty() {
+        return 0
+    }
+    std.num.parse_i64(cell_str(rs, 0, 0)) catch {
+        std.Malformed { .. } | std.Overflow => 0,
+    }
+}
+
+priv fn set_meta_i64(mut store: HubStore, key: str, value: i64) needs { std.sys.Fs } fails { StoreError } {
+    let params = [
+        bsqlite.OwnedVal.text(key),
+        bsqlite.OwnedVal.text("$value"),
+    ]
+    let _ = store.db.exec_params(
+        "INSERT INTO hub_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params,
+    ) catch {
+        e => fail db_err("write hub_meta '$key'", e),
+    }
+}
+
+priv fn query_pragma_i64(mut store: HubStore, pragma_sql: str, ctx: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let rs = store.db.query(pragma_sql) catch {
+        e => fail db_err(ctx, e),
+    }
+    if rs.is_empty() { 0 } else { cell_i64(rs, 0, 0) }
+}
+
+/// Return current SQLite `(page_count, freelist_count)` for storage health and compaction checks.
+pub fn store_page_stats(mut store: HubStore) -> (i64, i64) needs { std.sys.Fs } fails { StoreError } {
+    let page_count = query_pragma_i64(mut store, "PRAGMA page_count", "query page_count")?
+    let freelist_count = query_pragma_i64(mut store, "PRAGMA freelist_count", "query freelist_count")?
+    (page_count, freelist_count)
+}
+
+/// Run a bounded SQLite WAL checkpoint (`PASSIVE`, then best-effort `TRUNCATE` when unblocked)
+/// and conditional freelist compaction (`VACUUM` when freelist pages exceed the configured floor
+/// and total DB pages stay within `vacuum_max_pages`). Must be called outside any transaction.
+pub fn compact_store(
+    mut store: HubStore,
+    thresholds: ThresholdsConfig,
+) -> CompactionResult needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    if store.db.is_in_transaction() {
+        fail StoreError { message: "compact_store cannot run inside an active transaction" }
+    }
+    if thresholds.wal_autocheckpoint_pages >= 0 {
+        let _ = store.db.exec("PRAGMA wal_autocheckpoint = ${thresholds.wal_autocheckpoint_pages}") catch {
+            e => fail db_err("set wal_autocheckpoint", e),
+        }
+    }
+
+    let (page_count_before, freelist_before) = store_page_stats(mut store)?
+    let wal_busy: i64 = 0
+    let wal_log_pages: i64 = 0
+    let wal_checkpointed_pages: i64 = 0
+
+    let ckpt_rs = store.db.query("PRAGMA wal_checkpoint(PASSIVE)") catch {
+        e => fail db_err("wal_checkpoint(PASSIVE)", e),
+    }
+    if !ckpt_rs.is_empty() {
+        wal_busy = cell_i64(ckpt_rs, 0, 0)
+        let raw_log = cell_i64(ckpt_rs, 0, 1)
+        let raw_ckpt = cell_i64(ckpt_rs, 0, 2)
+        if raw_log > 0 { wal_log_pages = raw_log }
+        if raw_ckpt > 0 { wal_checkpointed_pages = raw_ckpt }
+    }
+
+    if wal_busy == 0 && wal_log_pages > 0 && wal_checkpointed_pages >= wal_log_pages {
+        let trunc_res = try store.db.query("PRAGMA wal_checkpoint(TRUNCATE)")
+        if trunc_res is .Ok(trunc_rs) && !trunc_rs.is_empty() {
+            let t_ckpt = cell_i64(trunc_rs, 0, 2)
+            if t_ckpt > wal_checkpointed_pages {
+                wal_checkpointed_pages = t_ckpt
+            }
+        }
+    }
+
+    let vacuumed = false
+    let within_page_cap = thresholds.vacuum_max_pages <= 0 || page_count_before <= thresholds.vacuum_max_pages
+    if thresholds.vacuum_freelist_pages > 0 && freelist_before >= thresholds.vacuum_freelist_pages && within_page_cap {
+        let _ = store.db.exec("VACUUM") catch {
+            e => fail db_err("vacuum database", e),
+        }
+        vacuumed = true
+        if store_journal_mode(mut store)? == "wal" {
+            let _ = try store.db.query("PRAGMA wal_checkpoint(TRUNCATE)")
+        }
+    }
+
+    let (page_count_after, freelist_after) = store_page_stats(mut store)?
+    CompactionResult {
+        ran: true,
+        wal_busy,
+        wal_log_pages,
+        wal_checkpointed_pages,
+        freelist_before,
+        freelist_after,
+        page_count_before,
+        page_count_after,
+        vacuumed,
+    }
+}
+
+/// Atomically retire `(host, source_id)` in ONE `BEGIN IMMEDIATE` transaction:
+/// removes the source row, prunes all entities owned by `(host, source_id)`,
+/// and reconciles/resolves open anomalies caused by that source while keeping
+/// unrelated sources, entities, and anomalies intact.
+pub fn retire_source(
+    mut store: HubStore,
+    host: str,
+    source_id: str,
+    now_secs: i64,
+    thresholds: ThresholdsConfig,
+) -> RetireSourceResult needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    begin_tx(mut store)?
+
+    let key_params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(source_id),
+    ]
+    let src_cnt_rs = store.db.query_params(
+        "SELECT COUNT(*) FROM sources WHERE host = ?1 AND source_id = ?2",
+        key_params,
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("check source existence", e)
+        },
+    }
+    let src_exists = !src_cnt_rs.is_empty() && cell_i64(src_cnt_rs, 0, 0) > 0
+
+    let ent_cnt_rs = store.db.query_params(
+        "SELECT COUNT(*) FROM entities WHERE host = ?1 AND source_id = ?2",
+        key_params,
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("check source entities existence", e)
+        },
+    }
+    let ent_exists = !ent_cnt_rs.is_empty() && cell_i64(ent_cnt_rs, 0, 0) > 0
+
+    let stale_key = "source_stale:$source_id"
+    let stale_params = [
+        bsqlite.OwnedVal.text(host),
+        bsqlite.OwnedVal.text(stale_key),
+    ]
+    let stale_cnt_rs = store.db.query_params(
+        "SELECT COUNT(*) FROM anomalies WHERE host = ?1 AND dedup_key = ?2 AND state != 'resolved'",
+        stale_params,
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("check stale anomaly existence", e)
+        },
+    }
+    let stale_exists = !stale_cnt_rs.is_empty() && cell_i64(stale_cnt_rs, 0, 0) > 0
+
+    if !src_exists && !ent_exists && !stale_exists {
+        commit_tx(mut store) catch {
+            e => {
+                rollback_tx(mut store)
+                fail e
+            },
+        }
+        return RetireSourceResult {
+            found: false,
+            host: host.clone(),
+            source_id: source_id.clone(),
+        }
+    }
+
+    let open_before_rs = store.db.query("SELECT id FROM anomalies WHERE state != 'resolved'") catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("snapshot open anomalies before retirement", e)
+        },
+    }
+    let open_before = Set.new<i64>()
+    for i in 0..open_before_rs.len() {
+        let _ = open_before.insert(cell_i64(open_before_rs, i, 0))
+    }
+
+    let src_deleted = store.db.exec_params(
+        "DELETE FROM sources WHERE host = ?1 AND source_id = ?2",
+        key_params,
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("delete retired source", e)
+        },
+    }
+    let entities_pruned = store.db.exec_params(
+        "DELETE FROM entities WHERE host = ?1 AND source_id = ?2",
+        key_params,
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("prune retired source entities", e)
+        },
+    }
+
+    let remaining_sources = list_sources(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+    let remaining_entities = list_all_entities(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+    let findings = evaluate_anomalies(remaining_sources.view_of(), remaining_entities.view_of(), now_secs, thresholds)
+    reconcile_anomalies(mut store, findings.view_of(), now_secs) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+
+    let resolved_after_rs = store.db.query("SELECT id FROM anomalies WHERE state = 'resolved'") catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("count resolved anomalies after retirement", e)
+        },
+    }
+    let anomalies_resolved: i64 = 0
+    for i in 0..resolved_after_rs.len() {
+        let aid = cell_i64(resolved_after_rs, i, 0)
+        if open_before.contains(aid) {
+            anomalies_resolved += 1
+        }
+    }
+
+    let active_anomalies = count_active_anomalies(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+
+    commit_tx(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+
+    RetireSourceResult {
+        found: true,
+        host: host.clone(),
+        source_id: source_id.clone(),
+        source_removed: src_deleted > 0,
+        entities_pruned,
+        anomalies_resolved,
+        active_anomalies,
     }
 }
 
@@ -937,7 +1253,8 @@ pub fn expire_snoozed_anomalies(mut store: HubStore, now: i64) -> i64 needs { st
     }
 }
 
-/// Execute periodic staleness reconciliation, snooze expiry, and retention sweeps inside ONE atomic transaction.
+/// Execute periodic staleness reconciliation, snooze expiry, and bounded retention sweeps inside
+/// ONE atomic transaction, followed by periodic bounded WAL checkpoint / vacuum compaction when due.
 pub fn run_maintenance_tick(
     mut store: HubStore,
     now_secs: i64,
@@ -967,7 +1284,11 @@ pub fn run_maintenance_tick(
     if thresholds.transition_retention_days > 0 && thresholds.transition_retention_days <= 3650 {
         let retention_secs = thresholds.transition_retention_days * 86400
         if now_secs > retention_secs {
-            transitions_pruned = prune_transitions(mut store, now_secs - retention_secs) catch {
+            transitions_pruned = prune_transitions_bounded(
+                mut store,
+                now_secs - retention_secs,
+                thresholds.retention_prune_batch_size,
+            ) catch {
                 e => {
                     rollback_tx(mut store)
                     fail e
@@ -979,7 +1300,11 @@ pub fn run_maintenance_tick(
     if thresholds.resolved_anomaly_retention_days > 0 && thresholds.resolved_anomaly_retention_days <= 3650 {
         let retention_secs = thresholds.resolved_anomaly_retention_days * 86400
         if now_secs > retention_secs {
-            resolved_anomalies_pruned = prune_resolved_anomalies(mut store, now_secs - retention_secs) catch {
+            resolved_anomalies_pruned = prune_resolved_anomalies_bounded(
+                mut store,
+                now_secs - retention_secs,
+                thresholds.retention_prune_batch_size,
+            ) catch {
                 e => {
                     rollback_tx(mut store)
                     fail e
@@ -987,17 +1312,51 @@ pub fn run_maintenance_tick(
             }
         }
     }
+
+    let compaction_due = false
+    if thresholds.compaction_interval_secs > 0 {
+        let last_compact = get_meta_i64(mut store, "last_compaction_at") catch {
+            e => {
+                rollback_tx(mut store)
+                fail e
+            },
+        }
+        if last_compact <= 0 || now_secs < last_compact || (now_secs - last_compact) >= thresholds.compaction_interval_secs {
+            compaction_due = true
+            set_meta_i64(mut store, "last_compaction_at", now_secs) catch {
+                e => {
+                    rollback_tx(mut store)
+                    fail e
+                },
+            }
+        }
+    }
+
     commit_tx(mut store) catch {
         e => {
             rollback_tx(mut store)
             fail e
         },
     }
+
+    let compaction_ran = false
+    let wal_checkpointed_pages: i64 = 0
+    let vacuumed = false
+    if compaction_due {
+        let c = compact_store(mut store, thresholds)?
+        compaction_ran = c.ran
+        wal_checkpointed_pages = c.wal_checkpointed_pages
+        vacuumed = c.vacuumed
+    }
+
     MaintenanceTickResult {
         stale_findings: stale_findings.len(),
         snoozes_expired,
         transitions_pruned,
         resolved_anomalies_pruned,
+        compaction_ran,
+        wal_checkpointed_pages,
+        vacuumed,
     }
 }
 

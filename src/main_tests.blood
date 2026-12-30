@@ -31,6 +31,11 @@ test "load_config_file parses config.example.toml cleanly" {
         assert cfg.thresholds.pr_stalled_hours == 24
         assert cfg.thresholds.transition_retention_days == 30
         assert cfg.thresholds.resolved_anomaly_retention_days == 90
+        assert cfg.thresholds.retention_prune_batch_size == 5000
+        assert cfg.thresholds.wal_autocheckpoint_pages == 1000
+        assert cfg.thresholds.compaction_interval_secs == 3600
+        assert cfg.thresholds.vacuum_freelist_pages == 256
+        assert cfg.thresholds.vacuum_max_pages == 65536
         assert cfg.thresholds.skew_enabled == true
         assert cfg.thresholds.skew_severity == "warn"
         assert cfg.thresholds.ignore_mounts.len() == 1
@@ -75,6 +80,11 @@ test "parse_config_toml loads custom thresholds, skew, mounts, retention, and re
         [retention]
         transition_retention_days = 21
         resolved_anomaly_retention_days = 60
+        prune_batch_size = 2500
+        wal_autocheckpoint_pages = 500
+        compaction_interval_secs = 1800
+        vacuum_freelist_pages = 128
+        vacuum_max_pages = 32768
 
         [skew]
         enabled = true
@@ -117,6 +127,11 @@ test "parse_config_toml loads custom thresholds, skew, mounts, retention, and re
     assert cfg.thresholds.pr_stalled_hours == 48
     assert cfg.thresholds.transition_retention_days == 21
     assert cfg.thresholds.resolved_anomaly_retention_days == 60
+    assert cfg.thresholds.retention_prune_batch_size == 2500
+    assert cfg.thresholds.wal_autocheckpoint_pages == 500
+    assert cfg.thresholds.compaction_interval_secs == 1800
+    assert cfg.thresholds.vacuum_freelist_pages == 128
+    assert cfg.thresholds.vacuum_max_pages == 32768
     assert cfg.thresholds.skew_severity == "critical"
     assert cfg.thresholds.skew_ignore_tools.len() == 1
     assert cfg.thresholds.skew_require_tools.len() == 2
@@ -138,6 +153,8 @@ test "parse_config_toml loads custom thresholds, skew, mounts, retention, and re
     assert (try parse_config_toml("[thresholds]\ninode_warn_pct = 95\ninode_critical_pct = 80\n")).is_err()
     assert (try parse_config_toml("[skew]\nseverity = \"urgent\"\n")).is_err()
     assert (try parse_config_toml("[thresholds]\ndisk_warn_pct = \"bad\"\n")).is_err()
+    assert (try parse_config_toml("[retention]\ncompaction_interval_secs = -1\n")).is_err()
+    assert (try parse_config_toml("[retention]\nprune_batch_size = -5\n")).is_err()
     assert (try parse_config_toml("this is = [not valid toml")).is_err()
 }
 
@@ -253,5 +270,85 @@ test "build_workstation_collect_config loads TOML and merges CLI overrides" {
         assert ws.watch_user_units.len() == 1
         assert ws.check_ufw == true
         assert ws.check_thermal == false
+    }
+}
+
+test "build_source_retire_config, build_retire_source_url, and local run_source_retire work end-to-end" {
+    provide { std.sys.Host } {
+        // URL builder percent-encodes host and source_id cleanly.
+        let u = build_retire_source_url("http://127.0.0.1:9490/", "node-a", "repo:example/app@node-a")
+        assert u == "http://127.0.0.1:9490/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a"
+
+        // Remote hub CLI parsing + custom token env.
+        let remote = build_source_retire_config([
+            "--host", "node-a",
+            "--source-id", "host@node-a",
+            "--hub", "http://127.0.0.1:9490",
+            "--token-env", "CUSTOM_TOKEN",
+        ])?
+        assert remote.host == "node-a"
+        assert remote.source_id == "host@node-a"
+        assert remote.hub_url == "http://127.0.0.1:9490"
+        assert remote.db_path == ""
+        assert remote.token_env == "CUSTOM_TOKEN"
+
+        // Invalid CLI invocations fail fast with ConfigError.
+        assert (try build_source_retire_config(["--host", "node-a"])).is_err()
+        assert (try build_source_retire_config(["--host", "node-a", "--source-id", "s1"])).is_err()
+        assert (try build_source_retire_config([
+            "--host", "node-a",
+            "--source-id", "s1",
+            "--hub", "http://127.0.0.1:9490",
+            "--db", "/tmp/a.db",
+        ])).is_err()
+
+        // Local DB CLI path retires a source atomically end-to-end.
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-cli-retire-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("cli-retire.db")?
+        {
+            let store = init_store(db_path.clone())?
+            defer { close_store(move store) }
+            upsert_source(mut store, "host@node-old", "node-old", 60, 1000, "ok", "{}")?
+            let _ = upsert_entity(mut store, "node-old", "host@node-old", FactInput {
+                entity_key: "service/old-api",
+                kind: "service",
+                payload_json: "{\"name\":\"old-api\",\"status\":\"failed\",\"healthy\":false}",
+            }, 1000)?
+            let srcs = list_sources(mut store)?
+            let ents = list_all_entities(mut store)?
+            let findings = evaluate_anomalies(srcs.view_of(), ents.view_of(), 5000, default_thresholds())
+            reconcile_anomalies(mut store, findings.view_of(), 5000)?
+            assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 2
+        }
+
+        let local_cfg = build_source_retire_config([
+            "--host", "node-old",
+            "--source-id", "host@node-old",
+            "--db", db_path.clone(),
+        ])?
+        assert run_source_retire(local_cfg) == 0
+
+        // Verify post-retirement DB state directly.
+        {
+            let check_store = open_readonly_store(db_path.clone())?
+            defer { close_store(move check_store) }
+            assert list_sources(mut check_store)?.len() == 0
+            assert list_entities(mut check_store, EntityFilter { host: "node-old" })?.len() == 0
+            assert list_anomalies(mut check_store, AnomalyFilter { state: "active" })?.len() == 0
+            assert list_anomalies(mut check_store, AnomalyFilter { state: "resolved" })?.len() == 2
+        }
+
+        // Retiring the already-retired source via CLI exits non-zero (1).
+        let local_cfg2 = build_source_retire_config([
+            "--host", "node-old",
+            "--source-id", "host@node-old",
+            "--db", db_path,
+        ])?
+        assert run_source_retire(local_cfg2) == 1
     }
 }

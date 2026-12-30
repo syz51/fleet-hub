@@ -15,6 +15,7 @@ priv fn usage_text() -> str {
     Usage:
       fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS]
       fleet-hub init-db <PATH>
+      fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--dry-run]
       fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
@@ -23,7 +24,7 @@ priv fn usage_text() -> str {
       fleet-hub --help | -h
 
     Environment:
-      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest and anomaly mutations
+      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest, DELETE /v1/sources, and anomaly mutations
     """
 }
 
@@ -366,6 +367,285 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     }
 }
 
+/// Parsed options for `fleet-hub source retire`.
+pub struct SourceRetireConfig {
+    pub host: str,
+    pub source_id: str,
+    pub hub_url: str = "",
+    pub db_path: str = "",
+    pub token_env: str = "FLEET_HUB_INGEST_TOKEN",
+    pub thresholds: ThresholdsConfig = ThresholdsConfig {},
+}
+
+/// Build the properly percent-encoded `DELETE /v1/sources?host=...&source_id=...` URL.
+pub fn build_retire_source_url(hub_url: str, host: str, source_id: str) -> str {
+    let base = if hub_url.ends_with("/") { hub_url[0..(hub_url.len() - 1)].clone() } else { hub_url.clone() }
+    let url = "$base/v1/sources?host="
+    std.url.encode_component(mut url, host)
+    url.push("&source_id=")
+    std.url.encode_component(mut url, source_id)
+    url
+}
+
+/// Parse `fleet-hub source retire` CLI arguments (slice after `"retire"`).
+pub fn build_source_retire_config(
+    retire_args: [str],
+) -> SourceRetireConfig needs { std.sys.Fs } fails { ConfigError } {
+    let host = ""
+    let source_id = ""
+    let hub_url = ""
+    let db_path = ""
+    let config_path = ""
+    let cli_token_env: Option<str> = .None
+
+    let i: u64 = 0
+    while i < retire_args.len {
+        let a = retire_args[i]
+        if a == "--host" {
+            if i + 1 >= retire_args.len {
+                fail ConfigError { message: "--host requires a hostname" }
+            }
+            host = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= retire_args.len {
+                fail ConfigError { message: "--source-id requires a source id" }
+            }
+            source_id = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= retire_args.len {
+                fail ConfigError { message: "--hub requires a URL" }
+            }
+            hub_url = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--db" {
+            if i + 1 >= retire_args.len {
+                fail ConfigError { message: "--db requires a database path" }
+            }
+            db_path = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= retire_args.len {
+                fail ConfigError { message: "--config requires a file path" }
+            }
+            config_path = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--token-env" {
+            if i + 1 >= retire_args.len {
+                fail ConfigError { message: "--token-env requires an environment variable name" }
+            }
+            cli_token_env = .Some(retire_args[i + 1].clone())
+            i += 2
+        } else {
+            fail ConfigError { message: "unknown source retire option: '$a'" }
+        }
+    }
+
+    if host.trim().is_empty() || source_id.trim().is_empty() {
+        fail ConfigError { message: "source retire requires --host <NAME> and --source-id <ID>" }
+    }
+    if !hub_url.is_empty() && !db_path.is_empty() {
+        fail ConfigError { message: "specify either --hub <URL> or --db <PATH>, not both" }
+    }
+    if hub_url.is_empty() && db_path.is_empty() && config_path.is_empty() {
+        fail ConfigError { message: "source retire requires --hub <URL>, --db <PATH>, or --config <PATH>" }
+    }
+
+    let file_cfg = if !config_path.is_empty() {
+        load_config_file(config_path)?
+    } else {
+        default_file_config()
+    }
+    let resolved_db = if !hub_url.is_empty() {
+        ""
+    } else if !db_path.is_empty() {
+        db_path
+    } else {
+        file_cfg.db_path.clone()
+    }
+    let token_env = if cli_token_env is .Some(env_name) {
+        env_name
+    } else {
+        file_cfg.ingest_token_env.clone()
+    }
+
+    SourceRetireConfig {
+        host,
+        source_id,
+        hub_url,
+        db_path: resolved_db,
+        token_env,
+        thresholds: file_cfg.thresholds,
+    }
+}
+
+priv enum DeleteAttempt {
+    Success(str),
+    Transient(str),
+    Permanent(str),
+}
+
+priv fn delete_source_once(url: str, stdin_cfg: str) -> DeleteAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "DELETE")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return DeleteAttempt.Permanent("failed to execute curl for $url"),
+    }
+    let cfg_bytes = std.bytes.of_str(stdin_cfg)
+    let write_res = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+    if write_res is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return DeleteAttempt.Transient("failed streaming curl config to stdin for $url")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return DeleteAttempt.Transient("curl I/O error calling DELETE $url"),
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => {
+            let (http_code, body) = parse_curl_http_response(out.stdout)
+            if http_code >= 200 && http_code < 300 {
+                return DeleteAttempt.Success(body)
+            }
+            let detail = if !body.trim().is_empty() { body.trim() } else { out.stderr.trim() }
+            let msg = "DELETE $url returned HTTP $http_code: $detail"
+            if is_retryable_http_status(http_code) {
+                DeleteAttempt.Transient(msg)
+            } else {
+                DeleteAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Code { code } => {
+            let err_s = out.stderr.trim()
+            let msg = "DELETE $url failed (curl exit $code): $err_s"
+            if is_retryable_curl_exit(code) {
+                DeleteAttempt.Transient(msg)
+            } else {
+                DeleteAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Signal { .. } => DeleteAttempt.Transient("curl terminated by signal calling DELETE $url"),
+        _ => DeleteAttempt.Transient("curl terminated abnormally calling DELETE $url"),
+    }
+}
+
+/// Send an authenticated `DELETE /v1/sources?host=H&source_id=S` request via `curl -K -` over stdin.
+pub fn delete_source_http(
+    hub_url: str,
+    token: str,
+    host: str,
+    source_id: str,
+) -> str needs { std.sys.Clock, std.sys.Process } fails { CollectorError } {
+    let stdin_cfg = format_curl_config(token)?
+    let url = build_retire_source_url(hub_url, host, source_id)
+    let last_err = "DELETE $url failed"
+    let max_attempts: u64 = 3
+
+    for attempt in 0..max_attempts {
+        match delete_source_once(url, stdin_cfg) {
+            DeleteAttempt.Success(body) => return body,
+            DeleteAttempt.Permanent(msg) => fail CollectorError { message: msg },
+            DeleteAttempt.Transient(msg) => {
+                last_err = msg
+                if attempt + 1 < max_attempts {
+                    let delay_ms = retry_backoff_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ms * 1_000_000 })
+                }
+            },
+        }
+    }
+    fail CollectorError { message: "$last_err (after $max_attempts attempts)" }
+}
+
+/// Execute `fleet-hub source retire` against either a remote hub (`--hub`) or a local SQLite DB (`--db`/`--config`).
+pub fn run_source_retire(cfg: SourceRetireConfig) -> u8 needs { std.sys.Host } {
+    if !cfg.hub_url.is_empty() {
+        let token = if cfg.token_env.is_empty() {
+            ""
+        } else {
+            std.sys.Env.var(cfg.token_env) ?? ""
+        }
+        let body = delete_source_http(cfg.hub_url, token, cfg.host, cfg.source_id) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 1
+            },
+        }
+        std.sys.Stdio.write_out("$body\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+
+    let store = init_store(cfg.db_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    defer { close_store(move store) }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let res = retire_source(mut store, cfg.host, cfg.source_id, now_secs, cfg.thresholds) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    if !res.found {
+        std.sys.Stdio.eprintln("error: source '${cfg.source_id}' on host '${cfg.host}' not found")
+        return 1
+    }
+    let out = std.json.encode(RetireSourceResponse {
+        ok: true,
+        host: res.host,
+        source_id: res.source_id,
+        source_removed: res.source_removed,
+        entities_pruned: res.entities_pruned,
+        anomalies_resolved: res.anomalies_resolved,
+        active_anomalies: res.active_anomalies,
+    })
+    std.sys.Stdio.write_out("$out\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn dispatch_source(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.len < 2 || args[1] == "--help" || args[1] == "-h" {
+        std.sys.Stdio.eprintln("usage: fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]")
+        return if args.len >= 2 { 0 } else { 2 }
+    }
+    if args[1] != "retire" {
+        std.sys.Stdio.eprintln("unknown source subcommand: ${args[1]} (expected retire)")
+        return 2
+    }
+    let retire_args = Vec.new<str>()
+    for i in 2..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.eprintln("usage: fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]")
+            return 0
+        }
+        retire_args.push(args[i].clone())
+    }
+    let cfg = build_source_retire_config(retire_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    run_source_retire(cfg)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -426,6 +706,9 @@ pub fn main() -> u8 {
         }
         if args[0] == "collect" {
             return dispatch_collect(args.view_of())
+        }
+        if args[0] == "source" {
+            return dispatch_source(args.view_of())
         }
         std.sys.Stdio.eprintln("unknown command: ${args[0]}")
         2

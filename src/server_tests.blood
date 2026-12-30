@@ -137,7 +137,7 @@ test "HubApp router compiles without conflicts and dispatches live routes" {
         }
         provide { HubApp(cfg) } {
             let router = http.compile_app()?
-            assert router.len() == 12
+            assert router.len() == 13
             let hz = http.call(http.Method.Get, "/v1/healthz")
             let wire = resp_body_str(move hz)?
             assert wire.starts_with("HTTP/1.1 200 ")
@@ -302,6 +302,85 @@ test "two sources on same host with replace_source=true stay isolated over HTTP 
             assert stale_resp.starts_with("HTTP/1.1 200 ")
             assert stale_resp.contains("source_stale:src-a")
             assert stale_resp.contains("source_stale:src-b")
+        }
+    }
+}
+
+test "DELETE /v1/sources enforces bearer auth, validates params, and atomically retires source over HTTP" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-retire-http-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("retire.db")?
+        {
+            let init_db = init_store(db_path)?
+            close_store(move init_db)
+        }
+        let cfg = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            ingest_token: "retire-secret-token",
+            thresholds: default_thresholds(),
+        }
+        let auth_hdr = "Authorization: Bearer retire-secret-token\r\n"
+
+        provide { HubApp(cfg) } {
+            // Seed two sources on node-a: one to retire (with special chars) and one to keep.
+            let body_retire = "{\"source_id\":\"repo:example/app@node-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"service/legacy\",\"kind\":\"service\",\"payload\":{\"name\":\"legacy\",\"status\":\"failed\",\"healthy\":false}}]}"
+            let body_keep = "{\"source_id\":\"host@node-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"service/core\",\"kind\":\"service\",\"payload\":{\"name\":\"core\",\"status\":\"failed\",\"healthy\":false}}]}"
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n$auth_hdr", body_retire))?.starts_with("HTTP/1.1 200 ")
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n$auth_hdr", body_keep))?.starts_with("HTTP/1.1 200 ")
+
+            // Backdate repo:example/app@node-a so it is genuinely stale at current wall clock while host@node-a stays fresh.
+            {
+                let rw = open_rw_store(db_path.clone())?
+                defer { close_store(move rw) }
+                upsert_source(mut rw, "repo:example/app@node-a", "node-a", 60, 1000, "ok", "{}")?
+            }
+            let now_wall = std.sys.Clock.wall().ns / 1_000_000_000
+            assert run_background_tick_for_config(cfg, now_wall) == true
+
+            // Unauthenticated and wrong-token DELETE requests are rejected with 401.
+            let no_auth = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a"))?
+            assert no_auth.starts_with("HTTP/1.1 401 ")
+            let bad_auth = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a", "Authorization: Bearer wrong\r\n", ""))?
+            assert bad_auth.starts_with("HTTP/1.1 401 ")
+
+            // Missing query parameters return 400.
+            let missing_q = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a", auth_hdr, ""))?
+            assert missing_q.starts_with("HTTP/1.1 400 ")
+
+            // Host mismatch returns 404 without touching the source on node-a.
+            let wrong_host = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-z&source_id=repo%3Aexample%2Fapp%40node-a", auth_hdr, ""))?
+            assert wrong_host.starts_with("HTTP/1.1 404 ")
+
+            // Authenticated DELETE atomically retires repo:example/app@node-a, pruning its entity and resolving its anomalies.
+            let del_resp = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a", auth_hdr, ""))?
+            assert del_resp.starts_with("HTTP/1.1 200 ")
+            assert del_resp.contains("\"ok\":true")
+            assert del_resp.contains("\"source_removed\":true")
+            assert del_resp.contains("\"entities_pruned\":1")
+            assert del_resp.contains("\"anomalies_resolved\":2")
+
+            // Retired source and its entity are gone; peer source and its entity remain.
+            let srcs = resp_body_str(move http.call(http.Method.Get, "/v1/sources"))?
+            assert !srcs.contains("repo:example/app@node-a")
+            assert srcs.contains("host@node-a")
+
+            let ent_gone = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Flegacy&source_id=repo%3Aexample%2Fapp%40node-a"))?
+            assert ent_gone.starts_with("HTTP/1.1 404 ")
+
+            let active = resp_body_str(move http.call(http.Method.Get, "/v1/anomalies?state=active"))?
+            assert !active.contains("repo:example/app@node-a")
+            assert !active.contains("service/legacy")
+            assert active.contains("service_unhealthy:node-a:service/core")
+
+            // Second DELETE for the same source returns 404.
+            let del_again = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a", auth_hdr, ""))?
+            assert del_again.starts_with("HTTP/1.1 404 ")
         }
     }
 }

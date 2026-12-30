@@ -5,8 +5,8 @@
 bind = "127.0.0.1"
 port = 9490
 db_path = "./fleet-hub.db"
-# Optional: name of environment variable holding bearer token for POST /v1/ingest
-# and anomaly mutation endpoints (ack/snooze/resolve).
+# Optional: name of environment variable holding bearer token for POST /v1/ingest,
+# DELETE /v1/sources, and anomaly mutation endpoints (ack/snooze/resolve).
 ingest_token_env = "FLEET_HUB_INGEST_TOKEN"
 # Background staleness, snooze expiry, and retention sweep cadence (seconds).
 tick_interval_secs = 15
@@ -34,8 +34,21 @@ psi_mem_warn_pct = 15
 psi_mem_critical_pct = 40
 stale_grace_secs = 30
 pr_stalled_hours = 24
+
+[retention]
+# Retention window (days) for change-diff transitions and resolved anomalies (0 disables).
 transition_retention_days = 30
 resolved_anomaly_retention_days = 90
+# Max expired rows pruned per table on each maintenance tick (0 = unbounded).
+prune_batch_size = 5000
+# SQLite WAL auto-checkpoint threshold in pages (0 disables auto-checkpoint).
+wal_autocheckpoint_pages = 1000
+# Minimum interval (seconds) between periodic WAL checkpoints and vacuum checks (0 disables).
+compaction_interval_secs = 3600
+# Minimum SQLite freelist pages required to run VACUUM during compaction (0 disables).
+vacuum_freelist_pages = 256
+# Skip automatic background VACUUM when total database page count exceeds this cap (0 = unbounded).
+vacuum_max_pages = 65536
 
 [skew]
 enabled = true

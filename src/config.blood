@@ -134,6 +134,11 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let pr_stalled_hours: i64 = 24
     let transition_retention_days: i64 = 30
     let resolved_anomaly_retention_days: i64 = 90
+    let retention_prune_batch_size: i64 = 5000
+    let wal_autocheckpoint_pages: i64 = 1000
+    let compaction_interval_secs: i64 = 3600
+    let vacuum_freelist_pages: i64 = 256
+    let vacuum_max_pages: i64 = 65536
 
     let skew_enabled = true
     let skew_severity = "warn"
@@ -270,6 +275,21 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         }
         if opt_i64_field(ret, "retention", "resolved_anomaly_retention_days")? is .Some(v) {
             resolved_anomaly_retention_days = validate_range("retention", "resolved_anomaly_retention_days", v, 0, 3650)?
+        }
+        if opt_i64_field(ret, "retention", "prune_batch_size")? is .Some(v) {
+            retention_prune_batch_size = validate_range("retention", "prune_batch_size", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(ret, "retention", "wal_autocheckpoint_pages")? is .Some(v) {
+            wal_autocheckpoint_pages = validate_range("retention", "wal_autocheckpoint_pages", v, 0, 100_000)?
+        }
+        if opt_i64_field(ret, "retention", "compaction_interval_secs")? is .Some(v) {
+            compaction_interval_secs = validate_range("retention", "compaction_interval_secs", v, 0, 604_800)?
+        }
+        if opt_i64_field(ret, "retention", "vacuum_freelist_pages")? is .Some(v) {
+            vacuum_freelist_pages = validate_range("retention", "vacuum_freelist_pages", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(ret, "retention", "vacuum_max_pages")? is .Some(v) {
+            vacuum_max_pages = validate_range("retention", "vacuum_max_pages", v, 0, 10_000_000)?
         }
     }
 
@@ -448,6 +468,11 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             pr_stalled_hours,
             transition_retention_days,
             resolved_anomaly_retention_days,
+            retention_prune_batch_size,
+            wal_autocheckpoint_pages,
+            compaction_interval_secs,
+            vacuum_freelist_pages,
+            vacuum_max_pages,
             skew_enabled,
             skew_severity,
             skew_ignore_tools,
