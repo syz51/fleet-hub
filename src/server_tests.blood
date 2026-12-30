@@ -137,7 +137,7 @@ test "HubApp router compiles without conflicts and dispatches live routes" {
         }
         provide { HubApp(cfg) } {
             let router = http.compile_app()?
-            assert router.len() == 13
+            assert router.len() == 14
             let hz = http.call(http.Method.Get, "/v1/healthz")
             let wire = resp_body_str(move hz)?
             assert wire.starts_with("HTTP/1.1 200 ")
@@ -150,6 +150,10 @@ test "HubApp router compiles without conflicts and dispatches live routes" {
             let det_wire = resp_body_str(move det)?
             assert det_wire.starts_with("HTTP/1.1 200 ")
             assert det_wire.contains("service/docker:api")
+            let diffs = http.call(http.Method.Get, "/v1/diffs?host=node-a&limit=5")
+            let diffs_wire = resp_body_str(move diffs)?
+            assert diffs_wire.starts_with("HTTP/1.1 200 ")
+            assert diffs_wire.contains("service/docker:api")
         }
     }
 }

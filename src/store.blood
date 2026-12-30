@@ -689,6 +689,72 @@ pub fn list_source_transitions(
     decode_transition_rows(rs)
 }
 
+/// Filter parameters for fleet-wide or scoped recent transition/diff queries.
+pub struct TransitionFilter {
+    pub host: str = "",
+    pub source_id: str = "",
+    pub entity_key: str = "",
+    pub kind: str = "",
+    pub since_ts: i64 = 0,
+    pub limit: i64 = 50,
+    pub offset: i64 = 0,
+}
+
+/// SQL-filtered, LIMIT/OFFSET-bounded recent change-diff query ordered newest-first.
+pub fn list_recent_transitions(
+    mut store: HubStore,
+    filter: TransitionFilter,
+) -> Vec<TransitionRecord> needs { std.sys.Fs } fails { StoreError } {
+    let sql = "SELECT id, host, source_id, entity_key, kind, prev_hash, next_hash, prev_payload_json, next_payload_json, changed_at FROM transitions"
+    let conds = Vec.new<str>()
+    let params = Vec.new<bsqlite.OwnedVal>()
+    let p: i64 = 1
+
+    if !filter.host.is_empty() {
+        conds.push("host = ?$p")
+        params.push(bsqlite.OwnedVal.text(filter.host))
+        p += 1
+    }
+    if !filter.source_id.is_empty() {
+        conds.push("source_id = ?$p")
+        params.push(bsqlite.OwnedVal.text(filter.source_id))
+        p += 1
+    }
+    if !filter.entity_key.is_empty() {
+        conds.push("entity_key = ?$p")
+        params.push(bsqlite.OwnedVal.text(filter.entity_key))
+        p += 1
+    }
+    if !filter.kind.is_empty() {
+        conds.push("kind = ?$p")
+        params.push(bsqlite.OwnedVal.text(filter.kind))
+        p += 1
+    }
+    if filter.since_ts > 0 {
+        conds.push("changed_at >= ?$p")
+        params.push(bsqlite.OwnedVal.Int(filter.since_ts))
+        p += 1
+    }
+
+    if !conds.is_empty() {
+        sql.push(" WHERE ")
+        sql.push(std.text.join(conds, " AND "))
+    }
+
+    let safe_limit = clamp_transition_limit(filter.limit)
+    let safe_offset = clamp_query_offset(filter.offset)
+    let lim_p = p
+    let off_p = p + 1
+    sql.push(" ORDER BY changed_at DESC, id DESC LIMIT ?$lim_p OFFSET ?$off_p")
+    params.push(bsqlite.OwnedVal.Int(safe_limit))
+    params.push(bsqlite.OwnedVal.Int(safe_offset))
+
+    let rs = store.db.query_params(sql, params.view_of()) catch {
+        e => fail db_err("list recent transitions", e),
+    }
+    decode_transition_rows(rs)
+}
+
 pub fn prune_transitions(mut store: HubStore, before_ts: i64) -> i64 needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.Int(before_ts)]
     store.db.exec_params("DELETE FROM transitions WHERE changed_at < ?1", params) catch {
