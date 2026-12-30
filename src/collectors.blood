@@ -7,6 +7,7 @@ pub struct CollectorError {
 @derive(std.Json)
 priv struct HostResourcesPayload {
     kernel: str,
+    os_family: str = "",
     mount: str,
     fstype: str,
     disk_used_pct: i64,
@@ -79,6 +80,7 @@ pub struct ServicePayload {
 priv struct ToolVersionPayload {
     tool: str,
     version: str,
+    os_family: str = "",
 }
 
 @derive(std.Json)
@@ -96,16 +98,20 @@ priv struct ProfilerFindingPayload {
     level: str,
     code: str,
     subject: str,
+    target_host: str = "",
+    owner_board: str = "",
     message: str,
 }
 
 @derive(std.Json)
 priv struct RepoStatePayload {
     repo: str,
+    default_branch: str = "",
     default_sha: str,
     open_prs: i64,
     stalled_prs: i64,
     failing_ci: i64,
+    failing_checks: Vec<str> = [],
     dirty_main: bool,
     stranded_worktrees: i64,
 }
@@ -245,6 +251,10 @@ pub fn build_ingest_json(
         out.push(std.json.encode(f.entity_key))
         out.push(",\"kind\":")
         out.push(std.json.encode(f.kind))
+        if !f.host.is_empty() {
+            out.push(",\"host\":")
+            out.push(std.json.encode(f.host))
+        }
         out.push(",\"payload\":")
         out.push(if f.payload_json.is_empty() { "{}" } else { f.payload_json })
         out.push("}")
@@ -1221,7 +1231,30 @@ pub fn extract_version_token(raw_output: str) -> str {
     ver
 }
 
-pub fn build_tool_version_fact(tool: str, raw_version_output: str) -> FactInput {
+/// Map `uname -s` output into a normalized OS family (`linux`, `macos`, `freebsd`, `windows`, ...).
+pub fn detect_os_family_from_uname(uname_s: str) -> str {
+    let low = std.text.ascii_lower_str(uname_s.trim())
+    if low.is_empty() || low == "unknown" {
+        return ""
+    }
+    if low == "darwin" || low == "macos" || low == "osx" {
+        "macos"
+    } else if low == "linux" {
+        "linux"
+    } else if low == "freebsd" {
+        "freebsd"
+    } else if low == "openbsd" {
+        "openbsd"
+    } else if low == "netbsd" {
+        "netbsd"
+    } else if low.starts_with("mingw") || low.starts_with("cygwin") || low.starts_with("msys") || low.starts_with("windows") {
+        "windows"
+    } else {
+        low
+    }
+}
+
+pub fn build_tool_version_fact_with_os(tool: str, raw_version_output: str, os_family: str) -> FactInput {
     let ver = extract_version_token(raw_version_output)
     FactInput {
         entity_key: "tool/$tool",
@@ -1229,59 +1262,731 @@ pub fn build_tool_version_fact(tool: str, raw_version_output: str) -> FactInput 
         payload_json: std.json.encode(ToolVersionPayload {
             tool: tool.clone(),
             version: ver,
+            os_family: os_family.clone(),
         }),
     }
 }
 
-/// Parse deterministic fleet profiler Markdown (`latest.md`) into typed `profiler_finding` facts.
-/// Always emits a `profiler/summary` entity (`GREEN` when 0 findings) so resolved issues auto-clear.
-pub fn parse_profiler_markdown(host: str, markdown: str) -> Vec<FactInput> {
-    let out = Vec.new<FactInput>()
+pub fn build_tool_version_fact(tool: str, raw_version_output: str) -> FactInput {
+    build_tool_version_fact_with_os(tool, raw_version_output, "")
+}
+
+priv struct RawProfilerItem {
+    level: str,
+    code: str,
+    subject: str,
+    owner_board: str,
+    target_host: str,
+    message: str,
+    disambiguator: str,
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_code_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-' || b == '.'
+}
+
+priv fn slugify_segment(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    let out = std.bytes.Bytes.with_capacity(64)
+    let prev_dash = true
+    for i in 0..low.len() {
+        if out.len() >= 64 {
+            break
+        }
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == ':' {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b == '-' {
+            if !prev_dash {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        } else {
+            if !prev_dash {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        }
+    }
+    let s = out.to_str() catch {
+        std.Malformed { .. } => "finding",
+    }
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '-' {
+        end -= 1
+    }
+    if end == 0 { "" } else { s[0..end].clone() }
+}
+
+priv fn is_plausible_hostname(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 63 {
+        return false
+    }
+    let b0 = s.byte(0)
+    if !is_ascii_alnum(b0) {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(is_ascii_alnum(b) || b == '-' || b == '.') {
+            return false
+        }
+    }
+    let low = std.text.ascii_lower_str(s)
+    if low == "http" || low == "https" || low == "file" || low == "ssh" || low == "tcp" || low == "udp" || low == "fleet" {
+        return false
+    }
+    if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") ||
+        low.ends_with(".log") || low.ends_with(".json") || low.ends_with(".jsonl") ||
+        low.ends_with(".md") || low.ends_with(".toml") || low.ends_with(".yaml") ||
+        low.ends_with(".yml") || low.ends_with(".txt") || low.ends_with(".pid") ||
+        low.ends_with(".lock") || low.ends_with(".sock") {
+        return false
+    }
+    true
+}
+
+priv fn is_fleet_level_profiler_code(code: str) -> bool {
+    let low = std.text.ascii_lower_str(code.trim())
+    low.starts_with("heavy_worker") ||
+        low.starts_with("task_") ||
+        low.starts_with("merge_poll") ||
+        low.starts_with("board_")
+}
+
+priv fn normalize_profiler_level(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "red" | "critical" | "crit" | "error" | "err" | "high" | "fatal" => "RED",
+        "yellow" | "warn" | "warning" | "medium" | "med" | "low" => "YELLOW",
+        "green" | "ok" | "pass" | "none" | "clear" | "info" => "GREEN",
+        _ => "",
+    }
+}
+
+priv struct ProfilerHostCtx {
+    explicit_host: str,
+    subject: str,
+    code: str,
+    owner_board: str,
+    has_structured_subject: bool,
+    collector_host: str,
+}
+
+priv fn resolve_profiler_target_host(
+    ctx: ProfilerHostCtx,
+    known_hosts: [str],
+) -> str {
+    let exp = ctx.explicit_host.trim()
+    if !exp.is_empty() {
+        return exp
+    }
+    let subj = ctx.subject.trim()
+    for i in 0..known_hosts.len {
+        let kh = known_hosts[i]
+        if subj == kh || subj.starts_with("$kh:") || subj.starts_with("$kh/") {
+            return kh.clone()
+        }
+    }
+    if (try subj.find(":")) is .Ok(colon_idx) {
+        if colon_idx > 0 {
+            let prefix = subj[0..colon_idx].clone()
+            if is_plausible_hostname(prefix) {
+                return prefix
+            }
+        }
+    }
+    if known_hosts.len > 0 {
+        if ctx.has_structured_subject && !subj.is_empty() {
+            return "fleet"
+        }
+        return ctx.collector_host.clone()
+    }
+    if !ctx.has_structured_subject || subj.is_empty() {
+        return ctx.collector_host.clone()
+    }
+    let low = std.text.ascii_lower_str(subj)
+    if low.ends_with(".db") || low.ends_with(".sqlite") || low.ends_with(".sqlite3") || low.contains("/") {
+        return "fleet"
+    }
+    if is_fleet_level_profiler_code(ctx.code) {
+        return "fleet"
+    }
+    if is_plausible_hostname(subj) {
+        return subj
+    }
+    if !ctx.owner_board.is_empty() {
+        return "fleet"
+    }
+    ctx.collector_host.clone()
+}
+
+priv fn extract_markdown_known_hosts(markdown: str) -> Vec<str> {
+    let out = Vec.new<str>()
     let lines = markdown.lines()
-    let idx: u64 = 0
+    let in_hosts = false
     for i in 0..lines.len() {
         let line = lines[i].trim()
-        if line.is_empty() {
+        if line.starts_with("#") {
+            let low = std.text.ascii_lower_str(line)
+            in_hosts = low == "## hosts" || low == "# hosts" || low == "### hosts"
             continue
         }
-        let upper = line.replace("`", "").replace("*", "")
-        let level = if upper.contains("[RED]") || upper.starts_with("- RED") || upper.starts_with("RED:") {
-            "RED"
-        } else if upper.contains("[YELLOW]") || upper.starts_with("- YELLOW") || upper.starts_with("YELLOW:") {
-            "YELLOW"
-        } else {
-            ""
-        }
-        if level.is_empty() {
+        if !in_hosts || !line.starts_with("|") {
             continue
         }
-        idx += 1
-        let code = "FINDING_$idx"
-        let payload = std.json.encode(ProfilerFindingPayload {
-            level,
-            code: code.clone(),
-            subject: host.clone(),
-            message: line,
-        })
-        out.push(FactInput {
-            entity_key: "profiler/finding-$idx",
-            kind: "profiler_finding",
-            payload_json: payload,
-        })
+        let cols = line.split("|")
+        if cols.len() < 3 {
+            continue
+        }
+        let cell = cols[1].trim().replace("`", "")
+        if cell.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(cell)
+        if low == "host" || low.starts_with("-") || low.starts_with(":") {
+            continue
+        }
+        if is_plausible_hostname(cell) {
+            let exists = for j in 0..out.len() {
+                if out[j] == cell {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                out.push(cell)
+            }
+        }
     }
-    if out.is_empty() {
+    out
+}
+
+priv fn strip_profiler_level_prefix(raw_line: str) -> Option<(str, str)> {
+    let line = raw_line.trim()
+    if line.is_empty() || line.starts_with("#") || line.starts_with(">") || line.starts_with("|") {
+        return .None
+    }
+    let bulleted = false
+    let rest = if line.starts_with("- ") || line.starts_with("* ") {
+        bulleted = true
+        line[2..line.len()].trim()
+    } else if line.starts_with("-") && line.len() > 1 && line.byte(1) == '[' {
+        bulleted = true
+        line[1..line.len()].trim()
+    } else {
+        line.clone()
+    }
+    let prefixes = [
+        ("**[RED]**", "RED"),
+        ("*[RED]*", "RED"),
+        ("[RED]", "RED"),
+        ("RED:", "RED"),
+        ("**[YELLOW]**", "YELLOW"),
+        ("*[YELLOW]*", "YELLOW"),
+        ("[YELLOW]", "YELLOW"),
+        ("YELLOW:", "YELLOW"),
+    ]
+    for i in 0..prefixes.len {
+        let (tag, lvl) = prefixes[i]
+        if rest.starts_with(tag) {
+            let after = rest[tag.len()..rest.len()].trim()
+            return .Some((lvl.clone(), after))
+        }
+    }
+    if bulleted {
+        if rest.starts_with("RED ") {
+            return .Some(("RED", rest[4..rest.len()].trim()))
+        }
+        if rest.starts_with("YELLOW ") {
+            return .Some(("YELLOW", rest[7..rest.len()].trim()))
+        }
+    }
+    .None
+}
+
+priv fn parse_subject_and_board(inner: str) -> (str, str) {
+    let cleaned = inner.trim()
+    if (try cleaned.find("→")) is .Ok(pos) {
+        let left = cleaned[0..pos].trim().replace("`", "").trim()
+        let right = cleaned[(pos + 3)..cleaned.len()].trim().replace("`", "").trim()
+        return (left, right)
+    }
+    if (try cleaned.find("->")) is .Ok(pos) {
+        let left = cleaned[0..pos].trim().replace("`", "").trim()
+        let right = cleaned[(pos + 2)..cleaned.len()].trim().replace("`", "").trim()
+        return (left, right)
+    }
+    (cleaned.replace("`", "").trim(), "")
+}
+
+priv fn derive_fallback_code(text: str) -> str {
+    let words = text.trim().split(" ")
+    let parts = Vec.new<str>()
+    for i in 0..words.len() {
+        let slug = slugify_segment(words[i])
+        if !slug.is_empty() {
+            parts.push(slug)
+            if parts.len() >= 4 {
+                break
+            }
+        }
+    }
+    if parts.is_empty() {
+        "finding"
+    } else {
+        std.text.join(parts, "_")
+    }
+}
+
+priv fn parse_markdown_profiler_line(
+    line: str,
+    collector_host: str,
+    known_hosts: [str],
+) -> Option<RawProfilerItem> {
+    let .Some((level, after_tag)) = strip_profiler_level_prefix(line) else {
+        return .None
+    }
+    let work = after_tag.trim()
+    if work.starts_with(":") {
+        work = work[1..work.len()].trim()
+    }
+    let code = ""
+    let subject = ""
+    let owner_board = ""
+    let message = ""
+    let has_structured_subject = false
+
+    if work.starts_with("`") && work.len() > 2 {
+        if (try work.find_from("`", 1)) is .Ok(end_bt) {
+            code = work[1..end_bt].trim()
+            let rem = work[(end_bt + 1)..work.len()].trim()
+            if rem.starts_with("(") {
+                if (try rem.find(")")) is .Ok(close_p) {
+                    let (s, b) = parse_subject_and_board(rem[1..close_p].clone())
+                    subject = s
+                    owner_board = b
+                    has_structured_subject = !subject.is_empty()
+                    rem = rem[(close_p + 1)..rem.len()].trim()
+                }
+            }
+            if rem.starts_with(":") {
+                rem = rem[1..rem.len()].trim()
+            }
+            message = rem
+        }
+    }
+
+    if code.is_empty() {
+        // Parse `CODE (subject -> board): message` or `CODE: message`
+        let tok_end: u64 = 0
+        while tok_end < work.len() && is_code_char(work.byte(tok_end)) {
+            tok_end += 1
+        }
+        if tok_end > 0 && tok_end <= 64 {
+            let candidate = work[0..tok_end].clone()
+            let rem = work[tok_end..work.len()].trim()
+            if rem.starts_with("(") {
+                if (try rem.find(")")) is .Ok(close_p) {
+                    code = candidate
+                    let (s, b) = parse_subject_and_board(rem[1..close_p].clone())
+                    subject = s
+                    owner_board = b
+                    has_structured_subject = !subject.is_empty()
+                    let tail = rem[(close_p + 1)..rem.len()].trim()
+                    message = if tail.starts_with(":") { tail[1..tail.len()].trim() } else { tail }
+                }
+            } else if rem.starts_with(":") {
+                code = candidate
+                message = rem[1..rem.len()].trim()
+            }
+        }
+    }
+
+    if code.is_empty() {
+        code = derive_fallback_code(work)
+        message = work
+    }
+    if subject.is_empty() {
+        subject = collector_host.clone()
+    }
+    if message.is_empty() {
+        message = line.trim()
+    }
+    let target_host = resolve_profiler_target_host(
+        ProfilerHostCtx {
+            explicit_host: "",
+            subject: subject.clone(),
+            code: code.clone(),
+            owner_board: owner_board.clone(),
+            has_structured_subject,
+            collector_host: collector_host.clone(),
+        },
+        known_hosts,
+    )
+    .Some(RawProfilerItem {
+        level,
+        code,
+        subject,
+        owner_board,
+        target_host,
+        message,
+        disambiguator: "",
+    })
+}
+
+priv fn finalize_profiler_facts(collector_host: str, items: [RawProfilerItem]) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    if items.len == 0 {
         out.push(FactInput {
             entity_key: "profiler/summary",
             kind: "profiler_finding",
             payload_json: std.json.encode(ProfilerFindingPayload {
                 level: "GREEN",
                 code: "OVERALL_OK",
-                subject: host.clone(),
+                subject: collector_host.clone(),
+                target_host: collector_host.clone(),
+                owner_board: "",
                 message: "Fleet profiler reported GREEN (0 RED, 0 YELLOW)",
             }),
+            host: collector_host.clone(),
+        })
+        return out
+    }
+
+    // First pass: count base-key occurrences per attributed host to detect (code, subject) collisions.
+    let base_keys = Vec.with_capacity<str>(items.len)
+    let counts = Map.new<str, u64>()
+    for i in 0..items.len {
+        let item = items[i]
+        let code_slug = slugify_segment(item.code)
+        let eff_code = if code_slug.is_empty() { "finding" } else { code_slug }
+        let subj_slug = slugify_segment(item.subject)
+        let base_key = if subj_slug.is_empty() {
+            "profiler/$eff_code"
+        } else {
+            "profiler/$eff_code/$subj_slug"
+        }
+        let composite = "${item.target_host}\n$base_key"
+        let prev = counts.lookup(composite) ?? 0u64
+        let _ = counts.remove(composite)
+        counts.insert(composite, prev + 1)
+        base_keys.push(base_key)
+    }
+
+    // Second pass: emit semantic keys; disambiguate collisions deterministically without shifting siblings.
+    let used_keys = Set.new<str>()
+    for i in 0..items.len {
+        let item = items[i]
+        let base_key = base_keys[i]
+        let composite = "${item.target_host}\n$base_key"
+        let occ = counts.lookup(composite) ?? 1u64
+        let entity_key = if occ <= 1 {
+            base_key.clone()
+        } else {
+            let disamb = slugify_segment(item.disambiguator)
+            let suffix = if !disamb.is_empty() {
+                disamb
+            } else {
+                let fp = hash_payload("${item.level}|${item.code}|${item.subject}|${item.owner_board}|${item.message}")
+                if fp.len() >= 8 { fp[0..8].clone() } else { fp }
+            }
+            "${base_key}~$suffix"
+        }
+        if used_keys.contains("${item.target_host}\n$entity_key") {
+            let n: u64 = 2
+            loop {
+                let alt = "${entity_key}-$n"
+                if !used_keys.contains("${item.target_host}\n$alt") {
+                    entity_key = alt
+                    break
+                }
+                n += 1
+            }
+        }
+        let _ = used_keys.insert("${item.target_host}\n$entity_key")
+        out.push(FactInput {
+            entity_key,
+            kind: "profiler_finding",
+            payload_json: std.json.encode(ProfilerFindingPayload {
+                level: item.level.clone(),
+                code: item.code.clone(),
+                subject: item.subject.clone(),
+                target_host: item.target_host.clone(),
+                owner_board: item.owner_board.clone(),
+                message: item.message.clone(),
+            }),
+            host: item.target_host.clone(),
         })
     }
     out
+}
+
+priv fn json_first_str(obj: std.json.Cursor, keys: [str]) -> str {
+    for i in 0..keys.len {
+        let val = obj.opt_str(keys[i]) catch {
+            std.json.Bad { .. } => .None,
+        }
+        if val is .Some(s) {
+            let t = s.trim()
+            if !t.is_empty() {
+                return t
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_json_known_hosts(root: std.json.Cursor) -> Vec<str> {
+    let out = Vec.new<str>()
+    let hosts_opt = root.opt_field("hosts") catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(hosts_cur_init) = hosts_opt else {
+        return out
+    }
+    let hosts_cur = hosts_cur_init
+    let kind = hosts_cur.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    match kind {
+        std.json.Kind.Object => {
+            loop {
+                let fld_opt = hosts_cur.next_field() catch {
+                    std.json.Bad { .. } => break,
+                }
+                if fld_opt is .Some(fld) {
+                    let key_s = std.text.from_utf8_slice(fld.key_raw) catch {
+                        std.Malformed { .. } => continue,
+                    }
+                    let name = key_s.trim()
+                    if is_plausible_hostname(name) {
+                        out.push(name)
+                    }
+                } else {
+                    break
+                }
+            }
+        },
+        std.json.Kind.Array => {
+            loop {
+                let elem_opt = hosts_cur.next_elem() catch {
+                    std.json.Bad { .. } => break,
+                }
+                if elem_opt is .Some(elem) {
+                    let k = elem.kind() catch {
+                        std.json.Bad { .. } => continue,
+                    }
+                    let name = match k {
+                        std.json.Kind.Str => {
+                            if (try elem.as_str()) is .Ok(s) {
+                                s
+                            } else {
+                                continue
+                            }
+                        },
+                        std.json.Kind.Object => json_first_str(elem, ["host", "name", "hostname"]),
+                        _ => continue,
+                    }
+                    if is_plausible_hostname(name) {
+                        out.push(name)
+                    }
+                } else {
+                    break
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn parse_profiler_json_item(
+    obj: std.json.Cursor,
+    collector_host: str,
+    known_hosts: [str],
+) -> Option<RawProfilerItem> {
+    let k = obj.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if k != std.json.Kind.Object {
+        return .None
+    }
+    let raw_code = json_first_str(obj, ["code", "rule", "check", "type", "name"])
+    let code = if !raw_code.is_empty() {
+        raw_code
+    } else {
+        let kind_s = json_first_str(obj, ["kind"])
+        if kind_s == "profiler_finding" { "" } else { kind_s }
+    }
+    if code.is_empty() {
+        return .None
+    }
+    let raw_lvl = json_first_str(obj, ["severity", "level"])
+    let level = if raw_lvl.is_empty() {
+        "YELLOW"
+    } else {
+        normalize_profiler_level(raw_lvl)
+    }
+    if level != "RED" && level != "YELLOW" {
+        return .None
+    }
+    let explicit_host = json_first_str(obj, ["host", "node", "machine"])
+    let raw_subject = json_first_str(obj, ["target", "subject", "entity", "task_id", "task", "session_id", "session", "path"])
+    let owner_board = json_first_str(obj, ["owner_board", "board", "project", "repo"])
+    let raw_msg = json_first_str(obj, ["summary", "message", "detail", "description", "title"])
+    let raw_disamb = json_first_str(obj, ["run_id", "finding_id", "id"])
+    let sess_disamb = json_first_str(obj, ["session_id", "session"])
+    let disambiguator = if !raw_disamb.is_empty() {
+        raw_disamb
+    } else if !sess_disamb.is_empty() && sess_disamb != raw_subject {
+        sess_disamb
+    } else {
+        ""
+    }
+    let has_structured_subject = !raw_subject.is_empty()
+    let subject = if !raw_subject.is_empty() {
+        raw_subject
+    } else if !explicit_host.is_empty() {
+        explicit_host.clone()
+    } else {
+        collector_host.clone()
+    }
+    let message = if !raw_msg.is_empty() {
+        raw_msg
+    } else {
+        "Profiler flagged $code ($subject)"
+    }
+    let target_host = resolve_profiler_target_host(
+        ProfilerHostCtx {
+            explicit_host,
+            subject: subject.clone(),
+            code: code.clone(),
+            owner_board: owner_board.clone(),
+            has_structured_subject,
+            collector_host: collector_host.clone(),
+        },
+        known_hosts,
+    )
+    .Some(RawProfilerItem {
+        level,
+        code,
+        subject,
+        owner_board,
+        target_host,
+        message,
+        disambiguator,
+    })
+}
+
+/// Parse structured profiler JSON (`latest.json` object with `anomalies`/`findings`, a JSON array,
+/// or `agentprof` JSONL / `rf.finding/1` stream) into semantic `profiler_finding` facts.
+pub fn parse_profiler_json(host: str, raw_json: str) -> Vec<FactInput> {
+    let items = Vec.new<RawProfilerItem>()
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return finalize_profiler_facts(host, items.view_of())
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let top_kind = cur.kind() catch {
+        std.json.Bad { .. } => return finalize_profiler_facts(host, items.view_of()),
+    }
+    let empty_hosts = Vec.new<str>()
+    match top_kind {
+        std.json.Kind.Array => {
+            loop {
+                let elem_opt = cur.next_elem() catch {
+                    std.json.Bad { .. } => break,
+                }
+                if elem_opt is .Some(elem) {
+                    if parse_profiler_json_item(elem, host, empty_hosts.view_of()) is .Some(item) {
+                        items.push(move item)
+                    }
+                } else {
+                    break
+                }
+            }
+        },
+        std.json.Kind.Object => {
+            let arr_opt = cur.opt_field("anomalies") catch {
+                std.json.Bad { .. } => .None,
+            }
+            let findings_arr: Option<std.json.Cursor> = if arr_opt is .Some(a) {
+                Option.Some(a)
+            } else {
+                cur.opt_field("findings") catch {
+                    std.json.Bad { .. } => Option.None,
+                }
+            }
+            if findings_arr is .Some(arr_init) {
+                let known_hosts = extract_json_known_hosts(cur)
+                let arr = arr_init
+                loop {
+                    let elem_opt = arr.next_elem() catch {
+                        std.json.Bad { .. } => break,
+                    }
+                    if elem_opt is .Some(elem) {
+                        if parse_profiler_json_item(elem, host, known_hosts.view_of()) is .Some(item) {
+                            items.push(move item)
+                        }
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                // JSONL / NDJSON stream (one finding JSON object per document, e.g. `agentprof` `findings.jsonl`).
+                let stream_cur = std.json.Cursor.new(bytes.view_of())
+                loop {
+                    let doc_opt = stream_cur.next_doc() catch {
+                        std.json.Bad { .. } => break,
+                    }
+                    if doc_opt is .Some(doc) {
+                        if parse_profiler_json_item(doc, host, empty_hosts.view_of()) is .Some(item) {
+                            items.push(move item)
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        },
+        _ => (),
+    }
+    finalize_profiler_facts(host, items.view_of())
+}
+
+/// Parse deterministic fleet profiler Markdown (`latest.md`) into typed `profiler_finding` facts
+/// with stable semantic entity keys (`profiler/<code>/<subject>`), deterministic collision
+/// disambiguation, and real target-host attribution.
+/// Always emits a `profiler/summary` entity (`GREEN` when 0 findings) so resolved issues auto-clear.
+pub fn parse_profiler_markdown(host: str, markdown: str) -> Vec<FactInput> {
+    let known_hosts = extract_markdown_known_hosts(markdown)
+    let items = Vec.new<RawProfilerItem>()
+    let lines = markdown.lines()
+    for i in 0..lines.len() {
+        if parse_markdown_profiler_line(lines[i], host, known_hosts.view_of()) is .Some(item) {
+            items.push(move item)
+        }
+    }
+    finalize_profiler_facts(host, items.view_of())
+}
+
+/// Auto-detect and parse either structured profiler JSON/JSONL or Markdown digest input.
+pub fn parse_profiler_input(host: str, raw: str) -> Vec<FactInput> {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        parse_profiler_json(host, raw)
+    } else {
+        parse_profiler_markdown(host, raw)
+    }
 }
 
 /// Parse `git status --porcelain` output: non-empty means dirty checkout.
@@ -1289,31 +1994,478 @@ pub fn parse_git_status_dirty(porcelain: str) -> bool {
     !porcelain.trim().is_empty()
 }
 
-/// Parse GitHub Actions JSON run list (`[{"status":"completed","conclusion":"failure"}]`)
-/// and count failing completed runs.
-pub fn count_failing_ci_json(runs_json: str) -> i64 {
-    let raw = std.bytes.of_str(runs_json)
+/// Result of evaluating default-branch HEAD CI from Check Runs, Commit Statuses, and workflow runs.
+pub struct RepoCiEvaluation {
+    pub failing_ci: i64 = 0,
+    pub failing_checks: Vec<str> = [],
+    pub head_sha: str = "",
+    pub fallback_covered: bool = false,
+    pub evaluated_signals: i64 = 0,
+}
+
+/// Parse `gh repo view --json defaultBranchRef` or REST `repos/<repo>` JSON for the default branch name.
+pub fn parse_default_branch_json(repo_json: str) -> str {
+    let raw = std.bytes.of_str(repo_json)
     let cur = std.json.Cursor.new(raw.view_of())
-    let count: i64 = 0
-    loop {
-        let elem_opt = cur.next_elem() catch {
-            std.json.Bad { .. } => break,
-        }
-        if elem_opt is .Some(elem) {
-            let concl_opt = elem.opt_str("conclusion") catch {
-                std.json.Bad { .. } => continue,
-            }
-            if concl_opt is .Some(raw_concl) {
-                let concl = std.text.ascii_lower_str(raw_concl)
-                if concl == "failure" || concl == "timed_out" || concl == "startup_failure" {
-                    count += 1
-                }
-            }
-        } else {
-            break
+    let direct = cur.opt_str("default_branch") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if direct is .Some(b) {
+        if !b.trim().is_empty() {
+            return b.trim()
         }
     }
-    count
+    let ref_opt = cur.opt_field("defaultBranchRef") catch {
+        std.json.Bad { .. } => .None,
+    }
+    if ref_opt is .Some(ref_cur) {
+        let name_opt = ref_cur.opt_str("name") catch {
+            std.json.Bad { .. } => .None,
+        }
+        if name_opt is .Some(b) {
+            return b.trim()
+        }
+    }
+    ""
+}
+
+priv fn parse_rfc3339_secs(ts_str: str) -> i64 {
+    let t = ts_str.trim()
+    if t.is_empty() {
+        return 0
+    }
+    let parsed = try std.time.parse_rfc3339(t)
+    if parsed is .Ok(ts) {
+        ts.ns / 1_000_000_000
+    } else {
+        0
+    }
+}
+
+priv fn is_failing_conclusion(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    low == "failure" || low == "timed_out" || low == "startup_failure"
+}
+
+priv fn is_passing_conclusion(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    low == "success" || low == "neutral" || low == "skipped"
+}
+
+priv struct GhaFailureCheck {
+    conclusion: str,
+    started_at: str,
+    completed_at: str,
+    output_title: str,
+    output_summary: str,
+}
+
+priv fn is_billing_or_startup_gha_failure(chk: GhaFailureCheck) -> bool {
+    let low_c = std.text.ascii_lower_str(chk.conclusion.trim())
+    if low_c == "startup_failure" {
+        return true
+    }
+    let msg_low = std.text.ascii_lower_str("${chk.output_title} ${chk.output_summary}")
+    if msg_low.contains("billing") ||
+        msg_low.contains("spending limit") ||
+        msg_low.contains("payments have failed") ||
+        msg_low.contains("account payments") ||
+        msg_low.contains("quota") ||
+        msg_low.contains("not started") {
+        return true
+    }
+    let s = chk.started_at.trim()
+    let c = chk.completed_at.trim()
+    if !s.is_empty() && !c.is_empty() {
+        if s == c {
+            return true
+        }
+        let s_ts = parse_rfc3339_secs(s)
+        let c_ts = parse_rfc3339_secs(c)
+        if s_ts > 0 && c_ts >= s_ts && (c_ts - s_ts) <= 2 {
+            return true
+        }
+    }
+    false
+}
+
+priv struct LatestWorkflowRun {
+    workflow: str,
+    conclusion: str,
+    ts_secs: i64,
+    run_id: i64,
+}
+
+/// Evaluate GitHub Actions workflow runs JSON, filtering to `default_branch` (when non-empty)
+/// and keeping only the latest completed run per workflow so superseded failures never false-positive.
+pub fn count_failing_workflow_runs_json(runs_json: str, default_branch: str) -> (i64, Vec<str>) {
+    let failing_names = Vec.new<str>()
+    let trimmed = runs_json.trim()
+    if trimmed.is_empty() {
+        return (0, failing_names)
+    }
+    let raw = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(raw.view_of())
+    let arr_cur = if (try root.opt_field("workflow_runs")) is .Ok(.Some(wf_arr)) {
+        wf_arr
+    } else {
+        std.json.Cursor.new(raw.view_of())
+    }
+
+    let wf_order = Vec.new<str>()
+    let latest_by_wf = Map.new<str, LatestWorkflowRun>()
+    let has_workflow_keys = false
+    let anonymous_failures: i64 = 0
+
+    loop {
+        let elem_opt = arr_cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let status = std.text.ascii_lower_str(json_first_str(elem, ["status"]))
+        if !status.is_empty() && status != "completed" {
+            continue
+        }
+        let branch = json_first_str(elem, ["headBranch", "head_branch"])
+        if !default_branch.is_empty() && !branch.is_empty() && branch != default_branch {
+            continue
+        }
+        let event = std.text.ascii_lower_str(json_first_str(elem, ["event"]))
+        if !default_branch.is_empty() && (event == "pull_request" || event == "pull_request_target") {
+            continue
+        }
+        let concl = json_first_str(elem, ["conclusion"])
+        if concl.is_empty() {
+            continue
+        }
+        let wf_name = json_first_str(elem, ["workflowName", "name"])
+        let wf_id = elem.i64_or("workflowDatabaseId", 0) catch {
+            std.json.Bad { .. } => 0,
+        }
+        let wf_key = if !wf_name.is_empty() {
+            wf_name
+        } else if wf_id > 0 {
+            "workflow-$wf_id"
+        } else {
+            ""
+        }
+        if wf_key.is_empty() {
+            if is_failing_conclusion(concl) {
+                anonymous_failures += 1
+            }
+            continue
+        }
+        has_workflow_keys = true
+        let ts_str = json_first_str(elem, ["createdAt", "created_at", "updatedAt", "updated_at"])
+        let ts_secs = parse_rfc3339_secs(ts_str)
+        let run_id = elem.i64_or("databaseId", 0) catch {
+            std.json.Bad { .. } => 0,
+        }
+        if latest_by_wf.lookup(wf_key) is .Some(prev) {
+            let is_newer = (ts_secs > prev.ts_secs) ||
+                (ts_secs == prev.ts_secs && run_id > prev.run_id)
+            if is_newer {
+                let _ = latest_by_wf.remove(wf_key)
+                latest_by_wf.insert(wf_key.clone(), LatestWorkflowRun {
+                    workflow: wf_key,
+                    conclusion: concl,
+                    ts_secs,
+                    run_id,
+                })
+            }
+        } else {
+            wf_order.push(wf_key.clone())
+            latest_by_wf.insert(wf_key.clone(), LatestWorkflowRun {
+                workflow: wf_key,
+                conclusion: concl,
+                ts_secs,
+                run_id,
+            })
+        }
+    }
+
+    if !has_workflow_keys {
+        return (anonymous_failures, failing_names)
+    }
+    let count: i64 = 0
+    for i in 0..wf_order.len() {
+        let wf = wf_order[i]
+        if latest_by_wf.lookup(wf) is .Some(run) {
+            if is_failing_conclusion(run.conclusion) {
+                count += 1
+                failing_names.push(run.workflow.clone())
+            }
+        }
+    }
+    (count, failing_names)
+}
+
+/// Inputs for evaluating default-branch HEAD CI across Check Runs, Commit Statuses, and workflow runs.
+pub struct CommitCiInputs {
+    pub check_runs_json: str = "",
+    pub commit_status_json: str = "",
+    pub workflow_runs_json: str = "",
+    pub default_branch: str = "",
+}
+
+priv struct DedupCheckRun {
+    name: str,
+    completed: bool,
+    conclusion: str,
+    is_gha: bool,
+    is_billing_startup: bool,
+    ts_secs: i64,
+    check_id: i64,
+}
+
+priv struct DedupCommitStatus {
+    context: str,
+    state: str,
+    ts_secs: i64,
+    status_id: i64,
+}
+
+/// Evaluate default-branch HEAD CI by combining GitHub Check Runs, legacy Commit Statuses
+/// (e.g. `ci/circleci:*`), and (when neither is present) latest workflow runs on `default_branch`.
+/// Avoids false positives on superseded branch failures and fallback-CI-covered billing skips.
+pub fn evaluate_commit_ci_json(inputs: CommitCiInputs) -> RepoCiEvaluation {
+    let head_sha = ""
+    let check_order = Vec.new<str>()
+    let checks_by_name = Map.new<str, DedupCheckRun>()
+
+    let cr_trim = inputs.check_runs_json.trim()
+    if !cr_trim.is_empty() {
+        let raw = std.bytes.of_str(cr_trim)
+        let root = std.json.Cursor.new(raw.view_of())
+        let arr_cur = if (try root.opt_field("check_runs")) is .Ok(.Some(arr)) {
+            arr
+        } else {
+            std.json.Cursor.new(raw.view_of())
+        }
+        loop {
+            let elem_opt = arr_cur.next_elem() catch {
+                std.json.Bad { .. } => break,
+            }
+            let .Some(elem) = elem_opt else {
+                break
+            }
+            if head_sha.is_empty() {
+                let s = json_first_str(elem, ["head_sha", "headSha"])
+                if !s.is_empty() {
+                    head_sha = s
+                }
+            }
+            let name = json_first_str(elem, ["name"])
+            if name.is_empty() {
+                continue
+            }
+            let status = std.text.ascii_lower_str(json_first_str(elem, ["status"]))
+            let completed = status.is_empty() || status == "completed"
+            let conclusion = json_first_str(elem, ["conclusion"])
+            let started_at = json_first_str(elem, ["started_at", "startedAt"])
+            let completed_at = json_first_str(elem, ["completed_at", "completedAt"])
+            let ts_secs = if !completed_at.is_empty() {
+                parse_rfc3339_secs(completed_at)
+            } else {
+                parse_rfc3339_secs(started_at)
+            }
+            let check_id = elem.i64_or("id", 0) catch {
+                std.json.Bad { .. } => 0,
+            }
+            let app_slug = if (try elem.opt_field("app")) is .Ok(.Some(app_cur)) {
+                std.text.ascii_lower_str(json_first_str(app_cur, ["slug", "name"]))
+            } else {
+                ""
+            }
+            let is_gha = app_slug.is_empty() || app_slug == "github-actions"
+            let out_title = ""
+            let out_summary = ""
+            if (try elem.opt_field("output")) is .Ok(.Some(out_cur)) {
+                out_title = json_first_str(out_cur, ["title"])
+                out_summary = json_first_str(out_cur, ["summary", "text"])
+            }
+            let is_billing_startup = is_gha && is_billing_or_startup_gha_failure(GhaFailureCheck {
+                conclusion: conclusion.clone(),
+                started_at,
+                completed_at,
+                output_title: out_title,
+                output_summary: out_summary,
+            })
+            if checks_by_name.lookup(name) is .Some(prev) {
+                let replace = (completed && !prev.completed) ||
+                    (completed == prev.completed && (ts_secs > prev.ts_secs || (ts_secs == prev.ts_secs && check_id > prev.check_id)))
+                if replace {
+                    let _ = checks_by_name.remove(name)
+                    checks_by_name.insert(name.clone(), DedupCheckRun {
+                        name,
+                        completed,
+                        conclusion,
+                        is_gha,
+                        is_billing_startup,
+                        ts_secs,
+                        check_id,
+                    })
+                }
+            } else {
+                check_order.push(name.clone())
+                checks_by_name.insert(name.clone(), DedupCheckRun {
+                    name,
+                    completed,
+                    conclusion,
+                    is_gha,
+                    is_billing_startup,
+                    ts_secs,
+                    check_id,
+                })
+            }
+        }
+    }
+
+    let status_order = Vec.new<str>()
+    let statuses_by_ctx = Map.new<str, DedupCommitStatus>()
+    let st_trim = inputs.commit_status_json.trim()
+    if !st_trim.is_empty() {
+        let raw = std.bytes.of_str(st_trim)
+        let root = std.json.Cursor.new(raw.view_of())
+        if head_sha.is_empty() {
+            let s = json_first_str(root, ["sha"])
+            if !s.is_empty() {
+                head_sha = s
+            }
+        }
+        let arr_cur = if (try root.opt_field("statuses")) is .Ok(.Some(arr)) {
+            arr
+        } else {
+            std.json.Cursor.new(raw.view_of())
+        }
+        loop {
+            let elem_opt = arr_cur.next_elem() catch {
+                std.json.Bad { .. } => break,
+            }
+            let .Some(elem) = elem_opt else {
+                break
+            }
+            let ctx = json_first_str(elem, ["context"])
+            if ctx.is_empty() {
+                continue
+            }
+            let state = std.text.ascii_lower_str(json_first_str(elem, ["state"]))
+            if state.is_empty() {
+                continue
+            }
+            let ts_str = json_first_str(elem, ["updated_at", "created_at"])
+            let ts_secs = parse_rfc3339_secs(ts_str)
+            let status_id = elem.i64_or("id", 0) catch {
+                std.json.Bad { .. } => 0,
+            }
+            if statuses_by_ctx.lookup(ctx) is .Some(prev) {
+                let is_newer = (ts_secs > prev.ts_secs) ||
+                    (ts_secs == prev.ts_secs && status_id > prev.status_id)
+                if is_newer {
+                    let _ = statuses_by_ctx.remove(ctx)
+                    statuses_by_ctx.insert(ctx.clone(), DedupCommitStatus {
+                        context: ctx,
+                        state,
+                        ts_secs,
+                        status_id,
+                    })
+                }
+            } else {
+                status_order.push(ctx.clone())
+                statuses_by_ctx.insert(ctx.clone(), DedupCommitStatus {
+                    context: ctx,
+                    state,
+                    ts_secs,
+                    status_id,
+                })
+            }
+        }
+    }
+
+    let evaluated_signals: i64 = 0
+    let passing_external: i64 = 0
+    let failing_external = Vec.new<str>()
+    let failing_gha = Vec.new<DedupCheckRun>()
+
+    for i in 0..check_order.len() {
+        if checks_by_name.lookup(check_order[i]) is .Some(cr) {
+            evaluated_signals += 1
+            if !cr.completed {
+                continue
+            }
+            if is_failing_conclusion(cr.conclusion) {
+                if cr.is_gha {
+                    failing_gha.push(DedupCheckRun {
+                        name: cr.name.clone(),
+                        completed: cr.completed,
+                        conclusion: cr.conclusion.clone(),
+                        is_gha: cr.is_gha,
+                        is_billing_startup: cr.is_billing_startup,
+                        ts_secs: cr.ts_secs,
+                        check_id: cr.check_id,
+                    })
+                } else {
+                    failing_external.push(cr.name.clone())
+                }
+            } else if is_passing_conclusion(cr.conclusion) && !cr.is_gha {
+                passing_external += 1
+            }
+        }
+    }
+
+    let passing_statuses: i64 = 0
+    let failing_statuses = Vec.new<str>()
+    for i in 0..status_order.len() {
+        if statuses_by_ctx.lookup(status_order[i]) is .Some(st) {
+            evaluated_signals += 1
+            if st.state == "success" {
+                passing_statuses += 1
+            } else if st.state == "failure" || st.state == "error" {
+                failing_statuses.push(st.context.clone())
+            }
+        }
+    }
+
+    if evaluated_signals > 0 {
+        let has_external_pass = (passing_statuses > 0 || passing_external > 0) &&
+            failing_statuses.is_empty() &&
+            failing_external.is_empty()
+        let failing_checks = Vec.new<str>()
+        for i in 0..failing_statuses.len() {
+            failing_checks.push(failing_statuses[i].clone())
+        }
+        for i in 0..failing_external.len() {
+            failing_checks.push(failing_external[i].clone())
+        }
+        let fallback_covered = false
+        for i in 0..failing_gha.len() {
+            if has_external_pass && failing_gha[i].is_billing_startup {
+                fallback_covered = true
+            } else {
+                failing_checks.push(failing_gha[i].name.clone())
+            }
+        }
+        return RepoCiEvaluation {
+            failing_ci: failing_checks.len().to_i64(),
+            failing_checks,
+            head_sha,
+            fallback_covered,
+            evaluated_signals,
+        }
+    }
+
+    // No commit-level Check Runs or Commit Statuses present on HEAD: fall back to latest run per
+    // active workflow on the default branch.
+    let (wf_fail, wf_names) = count_failing_workflow_runs_json(inputs.workflow_runs_json, inputs.default_branch)
+    RepoCiEvaluation {
+        failing_ci: wf_fail,
+        failing_checks: wf_names,
+        head_sha,
+        fallback_covered: false,
+        evaluated_signals: wf_fail,
+    }
 }
 
 /// Parse GitHub PR JSON array (`[{"number":1,"updatedAt":"2026-12-28T00:00:00Z"}]`,
@@ -1364,26 +2516,32 @@ pub fn count_prs_json(prs_json: str, now_secs: i64, stall_hours: i64) -> (i64, i
     (open, stalled)
 }
 
-pub fn build_repo_state_fact(
-    repo: str,
-    default_sha: str,
-    open_prs: i64,
-    stalled_prs: i64,
-    failing_ci: i64,
-    dirty_main: bool,
-    stranded_worktrees: i64,
-) -> FactInput {
+pub struct RepoStateSpec {
+    pub repo: str,
+    pub default_branch: str = "",
+    pub default_sha: str = "",
+    pub open_prs: i64 = 0,
+    pub stalled_prs: i64 = 0,
+    pub failing_ci: i64 = 0,
+    pub failing_checks: Vec<str> = [],
+    pub dirty_main: bool = false,
+    pub stranded_worktrees: i64 = 0,
+}
+
+pub fn build_repo_state_fact(move spec: RepoStateSpec) -> FactInput {
     FactInput {
-        entity_key: "repo/$repo",
+        entity_key: "repo/${spec.repo}",
         kind: "repo_state",
         payload_json: std.json.encode(RepoStatePayload {
-            repo: repo.clone(),
-            default_sha: default_sha.clone(),
-            open_prs,
-            stalled_prs,
-            failing_ci,
-            dirty_main,
-            stranded_worktrees,
+            repo: spec.repo,
+            default_branch: spec.default_branch,
+            default_sha: spec.default_sha,
+            open_prs: spec.open_prs,
+            stalled_prs: spec.stalled_prs,
+            failing_ci: spec.failing_ci,
+            failing_checks: spec.failing_checks,
+            dirty_main: spec.dirty_main,
+            stranded_worktrees: spec.stranded_worktrees,
         }),
     }
 }
@@ -1961,6 +3119,7 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         CmdProbe.Ok(s) => s.trim(),
         CmdProbe.Failed(_) | CmdProbe.Missing => "unknown",
     }
+    let os_family = detect_os_family_from_uname(os_name)
 
     let proc_mounts = if is_linux {
         read_optional_proc_file("/proc/mounts") ?? ""
@@ -2088,6 +3247,7 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         kind: "host_resources",
         payload_json: std.json.encode(HostResourcesPayload {
             kernel,
+            os_family: os_family.clone(),
             mount: primary_mount.clone(),
             fstype: primary_disk.fstype,
             disk_used_pct: primary_disk.used_pct,
@@ -2301,7 +3461,13 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     for i in 0..opts.tools.len() {
         let tool = opts.tools[i]
         match probe_tool_version(tool) {
-            CmdProbe.Ok(v_out) => facts.push(build_tool_version_fact(tool, v_out)),
+            CmdProbe.Ok(v_out) => {
+                if os_family.is_empty() {
+                    facts.push(build_tool_version_fact(tool, v_out))
+                } else {
+                    facts.push(build_tool_version_fact_with_os(tool, v_out, os_family))
+                }
+            },
             CmdProbe.Failed(err) => {
                 any_probe_failed = true
                 facts.push(build_probe_alert_fact("tool:$tool", opts.host, err))
@@ -2348,10 +3514,10 @@ pub struct ProfilerCollectOptions {
     pub dry_run: bool = false,
 }
 
-/// Live profiler digest bridge: reads a Markdown profiler digest file and pushes findings.
+/// Live profiler digest bridge: reads a Markdown, JSON, or JSONL profiler digest and pushes findings.
 pub fn run_collect_profiler(opts: ProfilerCollectOptions) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-    let md = std.sys.Fs.read_text(opts.input_path) catch {
+    let raw = std.sys.Fs.read_text(opts.input_path) catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("collect profiler error: unable to read '${opts.input_path}'")
             return 1
@@ -2361,7 +3527,7 @@ pub fn run_collect_profiler(opts: ProfilerCollectOptions) -> u8 needs { std.sys.
             return 1
         },
     }
-    let facts = parse_profiler_markdown(opts.host, md)
+    let facts = parse_profiler_input(opts.host, raw)
     let envelope = build_ingest_json("profiler@${opts.host}", opts.host, opts.interval_secs, now_secs, true, facts.view_of())
     if opts.dry_run || opts.hub_url.is_empty() {
         std.sys.Stdio.write_out("$envelope\n") catch {
@@ -2385,6 +3551,7 @@ pub fn run_collect_profiler(opts: ProfilerCollectOptions) -> u8 needs { std.sys.
 pub struct RepoCollectOptions {
     pub host: str,
     pub repo: str,
+    pub branch: str = "",
     pub checkout_path: str = "",
     pub service: str = "",
     pub deployed_sha: str = "",
@@ -2427,15 +3594,81 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
     let open_prs: i64 = 0
     let stalled_prs: i64 = 0
     let failing_ci: i64 = 0
+    let failing_checks = Vec.new<str>()
+    let default_branch = opts.branch.trim()
     if !opts.repo.is_empty() {
-        match run_cmd_probe("gh", ["run", "list", "-R", opts.repo.clone(), "--limit", "5", "--json", "status,conclusion"]) {
-            CmdProbe.Ok(runs_out) => failing_ci = count_failing_ci_json(runs_out),
+        if default_branch.is_empty() {
+            match run_cmd_probe("gh", ["repo", "view", opts.repo.clone(), "--json", "defaultBranchRef"]) {
+                CmdProbe.Ok(view_out) => {
+                    let parsed_b = parse_default_branch_json(view_out)
+                    default_branch = if parsed_b.is_empty() { "main" } else { parsed_b }
+                },
+                CmdProbe.Failed(err) => {
+                    any_probe_failed = true
+                    facts.push(build_probe_alert_fact("gh-repo-view", opts.host, err))
+                    default_branch = "main"
+                },
+                CmdProbe.Missing => default_branch = "main",
+            }
+        }
+
+        let check_runs_json = ""
+        let commit_status_json = ""
+        let workflow_runs_json = ""
+        match run_cmd_probe("gh", ["api", "repos/${opts.repo}/commits/$default_branch/check-runs?per_page=100"]) {
+            CmdProbe.Ok(out) => check_runs_json = out,
             CmdProbe.Failed(err) => {
                 any_probe_failed = true
-                facts.push(build_probe_alert_fact("gh-run-list", opts.host, err))
+                facts.push(build_probe_alert_fact("gh-check-runs", opts.host, err))
             },
             CmdProbe.Missing => (),
         }
+        match run_cmd_probe("gh", ["api", "repos/${opts.repo}/commits/$default_branch/status"]) {
+            CmdProbe.Ok(out) => commit_status_json = out,
+            CmdProbe.Failed(err) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("gh-commit-status", opts.host, err))
+            },
+            CmdProbe.Missing => (),
+        }
+
+        let ci_eval = evaluate_commit_ci_json(CommitCiInputs {
+            check_runs_json: check_runs_json.clone(),
+            commit_status_json: commit_status_json.clone(),
+            workflow_runs_json: "",
+            default_branch: default_branch.clone(),
+        })
+        if ci_eval.evaluated_signals == 0 {
+            match run_cmd_probe("gh", [
+                "run", "list", "-R", opts.repo.clone(),
+                "--branch", default_branch.clone(),
+                "--limit", "20",
+                "--json", "workflowName,headBranch,headSha,status,conclusion,createdAt,event",
+            ]) {
+                CmdProbe.Ok(runs_out) => workflow_runs_json = runs_out,
+                CmdProbe.Failed(err) => {
+                    any_probe_failed = true
+                    facts.push(build_probe_alert_fact("gh-run-list", opts.host, err))
+                },
+                CmdProbe.Missing => (),
+            }
+            ci_eval = evaluate_commit_ci_json(CommitCiInputs {
+                check_runs_json,
+                commit_status_json,
+                workflow_runs_json,
+                default_branch: default_branch.clone(),
+            })
+        }
+        failing_ci = ci_eval.failing_ci
+        failing_checks = ci_eval.failing_checks
+        if head_sha.is_empty() && !ci_eval.head_sha.is_empty() {
+            head_sha = if ci_eval.head_sha.len() > 12 {
+                ci_eval.head_sha[0..12].clone()
+            } else {
+                ci_eval.head_sha
+            }
+        }
+
         match run_cmd_probe("gh", ["pr", "list", "-R", opts.repo.clone(), "--state", "open", "--json", "number,updatedAt"]) {
             CmdProbe.Ok(prs_out) => {
                 let (op, st) = count_prs_json(prs_out, now_secs, 24)
@@ -2452,7 +3685,17 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
 
     let repo_label = if opts.repo.is_empty() { opts.checkout_path.clone() } else { opts.repo.clone() }
     if !any_probe_failed {
-        facts.push(build_repo_state_fact(repo_label, head_sha, open_prs, stalled_prs, failing_ci, dirty_main, 0))
+        facts.push(build_repo_state_fact(move RepoStateSpec {
+            repo: repo_label.clone(),
+            default_branch,
+            default_sha: head_sha.clone(),
+            open_prs,
+            stalled_prs,
+            failing_ci,
+            failing_checks: move failing_checks,
+            dirty_main,
+            stranded_worktrees: 0,
+        }))
     }
 
     if !opts.service.is_empty() && !opts.deployed_sha.is_empty() {

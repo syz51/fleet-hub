@@ -173,7 +173,7 @@ priv fn parse_and_ingest(
 
     // Validate the entire fact batch before touching SQLite so malformed input never partially commits.
     let parsed_facts = Vec.new<FactInput>()
-    let seen_keys = Set.new<str>()
+    let seen_host_keys = Set.new<str>()
     let facts_opt = root.opt_field("facts") catch {
         std.json.Bad { .. } => return http.Response.error_json(400, "bad_facts", "invalid facts field"),
     }
@@ -193,6 +193,10 @@ priv fn parse_and_ingest(
                 if entity_key.is_empty() || kind.is_empty() {
                     return http.Response.error_json(400, "bad_fact", "fact requires non-empty entity_key and kind")
                 }
+                let raw_fact_host = elem.str_or("host", "") catch {
+                    std.json.Bad { .. } => return http.Response.error_json(400, "bad_fact", "invalid fact host"),
+                }
+                let fact_host = if raw_fact_host.trim().is_empty() { host.clone() } else { raw_fact_host.trim() }
                 let payload_cur = elem.opt_field("payload") catch {
                     std.json.Bad { .. } => return http.Response.error_json(400, "bad_fact", "invalid payload"),
                 }
@@ -206,11 +210,12 @@ priv fn parse_and_ingest(
                 } else {
                     "{}"
                 }
-                let _ = seen_keys.insert(entity_key.clone())
+                let _ = seen_host_keys.insert("$fact_host\n$entity_key")
                 parsed_facts.push(FactInput {
                     entity_key,
                     kind,
                     payload_json,
+                    host: fact_host,
                 })
             } else {
                 break
@@ -233,7 +238,8 @@ priv fn parse_and_ingest(
     let facts_processed: u64 = 0
     let transitions_recorded: u64 = 0
     for i in 0..parsed_facts.len() {
-        let changed = upsert_entity(mut store, host, source_id, parsed_facts[i], observed_at) catch {
+        let f_host = if parsed_facts[i].host.is_empty() { host } else { parsed_facts[i].host }
+        let changed = upsert_entity(mut store, f_host, source_id, parsed_facts[i], observed_at) catch {
             e => {
                 rollback_tx(mut store)
                 return http.Response.error_json(500, "store_error", e.message)
@@ -246,7 +252,7 @@ priv fn parse_and_ingest(
     }
 
     if replace_source {
-        let _ = prune_missing_source_entities(mut store, host, source_id, seen_keys) catch {
+        let _ = prune_missing_source_entities(mut store, host, source_id, seen_host_keys) catch {
             e => {
                 rollback_tx(mut store)
                 return http.Response.error_json(500, "store_error", e.message)
