@@ -7,6 +7,7 @@ pub struct ServerConfig {
     pub ingest_token: str = "",
     pub tick_interval_secs: i64 = 15,
     pub thresholds: ThresholdsConfig = ThresholdsConfig {},
+    pub notifications: NotificationsConfig = NotificationsConfig {},
     pub auth: AuthConfig = AuthConfig {},
 }
 
@@ -311,7 +312,7 @@ priv fn parse_and_ingest(
         },
     }
     let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, thresholds)
-    reconcile_anomalies(mut store, findings.view_of(), now_secs) catch {
+    let _ = reconcile_anomalies_with_config(mut store, findings.view_of(), now_secs, thresholds) catch {
         e => {
             rollback_tx(mut store)
             return http.Response.error_json(500, "store_error", e.message)
@@ -752,7 +753,7 @@ priv fn run_startup_reconcile(mut store: HubStore, now_secs: i64, thresholds: Th
         },
     }
     let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, thresholds)
-    reconcile_anomalies(mut store, findings.view_of(), now_secs) catch {
+    let _ = reconcile_anomalies_with_config(mut store, findings.view_of(), now_secs, thresholds) catch {
         e => {
             rollback_tx(mut store)
             fail e
@@ -777,8 +778,9 @@ priv fn clamp_tick_ms(tick_secs: i64) -> u64 {
     (clamped * 1000).to_u64()
 }
 
-/// Run one background maintenance tick against `cfg.db_path` (staleness, snooze expiry, retention).
-pub fn run_background_tick_for_config(cfg: ServerConfig, now_secs: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+/// Run one background maintenance tick against `cfg.db_path` (staleness, snooze expiry, retention,
+/// maintenance-window wakeups, flapping cooldowns, and optional critical anomaly digest delivery).
+pub fn run_background_tick_for_config(cfg: ServerConfig, now_secs: i64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let store = open_rw_store(cfg.db_path) catch {
         e => {
             std.sys.Stdio.eprintln("warn: background tick failed to open store: ${e.message}")
@@ -791,6 +793,20 @@ pub fn run_background_tick_for_config(cfg: ServerConfig, now_secs: i64) -> bool 
             std.sys.Stdio.eprintln("warn: background maintenance tick failed: ${e.message}")
             return false
         },
+    }
+    if cfg.notifications.webhook.enabled || cfg.notifications.email.enabled {
+        let dig = dispatch_critical_digests(mut store, cfg.notifications, now_secs) catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: critical digest dispatch failed: ${e.message}")
+                DigestDispatchResult {}
+            },
+        }
+        if !dig.webhook_error.is_empty() {
+            std.sys.Stdio.eprintln("warn: webhook digest delivery failed: ${dig.webhook_error}")
+        }
+        if !dig.email_error.is_empty() {
+            std.sys.Stdio.eprintln("warn: email digest delivery failed: ${dig.email_error}")
+        }
     }
     true
 }

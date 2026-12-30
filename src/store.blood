@@ -180,21 +180,59 @@ priv fn init_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Store
             last_seen_at INTEGER NOT NULL,
             resolved_at INTEGER NOT NULL,
             acked_at INTEGER NOT NULL,
-            snoozed_until INTEGER NOT NULL
+            snoozed_until INTEGER NOT NULL,
+            flapping INTEGER NOT NULL DEFAULT 0,
+            flap_count INTEGER NOT NULL DEFAULT 0,
+            suppressed_by TEXT NOT NULL DEFAULT '',
+            digest_notified_mask INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_anomalies_state ON anomalies (state, severity, first_seen_at, id);
         CREATE INDEX IF NOT EXISTS idx_anomalies_host_state ON anomalies (host, state);
         CREATE INDEX IF NOT EXISTS idx_anomalies_category_state ON anomalies (category, state);
         CREATE INDEX IF NOT EXISTS idx_anomalies_state_resolved ON anomalies (state, resolved_at);
         CREATE INDEX IF NOT EXISTS idx_anomalies_snoozed ON anomalies (state, snoozed_until);
+        CREATE TABLE IF NOT EXISTS anomaly_flap_state (
+            dedup_key TEXT PRIMARY KEY,
+            last_present INTEGER NOT NULL,
+            absent_since INTEGER NOT NULL,
+            events_json TEXT NOT NULL,
+            flapping INTEGER NOT NULL,
+            flapping_until INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS hub_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );
-        PRAGMA user_version = 1;
     """
     let _ = db.exec(ddl) catch {
         e => fail db_err("init schema", e),
+    }
+
+    // Idempotent v1 -> v2 upgrade for existing databases missing alerting columns.
+    if !table_has_column(mut db, "anomalies", "flapping")? {
+        let _ = db.exec("ALTER TABLE anomalies ADD COLUMN flapping INTEGER NOT NULL DEFAULT 0") catch {
+            e => fail db_err("add anomalies.flapping column", e),
+        }
+    }
+    if !table_has_column(mut db, "anomalies", "flap_count")? {
+        let _ = db.exec("ALTER TABLE anomalies ADD COLUMN flap_count INTEGER NOT NULL DEFAULT 0") catch {
+            e => fail db_err("add anomalies.flap_count column", e),
+        }
+    }
+    if !table_has_column(mut db, "anomalies", "suppressed_by")? {
+        let _ = db.exec("ALTER TABLE anomalies ADD COLUMN suppressed_by TEXT NOT NULL DEFAULT ''") catch {
+            e => fail db_err("add anomalies.suppressed_by column", e),
+        }
+    }
+    if !table_has_column(mut db, "anomalies", "digest_notified_mask")? {
+        let _ = db.exec("ALTER TABLE anomalies ADD COLUMN digest_notified_mask INTEGER NOT NULL DEFAULT 0") catch {
+            e => fail db_err("add anomalies.digest_notified_mask column", e),
+        }
+    }
+    let _ = db.exec(
+        "CREATE INDEX IF NOT EXISTS idx_anomalies_digest ON anomalies (state, severity, digest_notified_mask); PRAGMA user_version = 2;",
+    ) catch {
+        e => fail db_err("finalize v2 schema", e),
     }
 }
 
@@ -1068,10 +1106,21 @@ pub fn retire_source(
         },
     }
     let findings = evaluate_anomalies(remaining_sources.view_of(), remaining_entities.view_of(), now_secs, thresholds)
-    reconcile_anomalies(mut store, findings.view_of(), now_secs) catch {
+    // Retire resolves orphaned anomalies unconditionally (bypassing flapping hold while preserving maintenance windows).
+    let retire_thresholds = thresholds
+    retire_thresholds.flapping.enabled = false
+    let _ = reconcile_anomalies_with_config(mut store, findings.view_of(), now_secs, retire_thresholds) catch {
         e => {
             rollback_tx(mut store)
             fail e
+        },
+    }
+    let _ = store.db.exec(
+        "DELETE FROM anomaly_flap_state WHERE dedup_key IN (SELECT dedup_key FROM anomalies WHERE state = 'resolved')",
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("cleanup retired flap state", e)
         },
     }
 
@@ -1191,19 +1240,107 @@ priv fn dedup_findings_highest_severity(findings: [AnomalyFinding]) -> Vec<Anoma
     out
 }
 
-priv fn upsert_anomaly_findings(
+priv fn load_flap_state(mut store: HubStore, dedup_key: str) -> Option<FlapStateRow> needs { std.sys.Fs } fails { StoreError } {
+    let params = [bsqlite.OwnedVal.text(dedup_key)]
+    let rs = store.db.query_params(
+        "SELECT last_present, absent_since, events_json, flapping, flapping_until FROM anomaly_flap_state WHERE dedup_key = ?1",
+        params,
+    ) catch {
+        e => fail db_err("load flap state", e),
+    }
+    if rs.is_empty() {
+        return .None
+    }
+    .Some(FlapStateRow {
+        last_present: cell_i64(rs, 0, 0) != 0,
+        absent_since: cell_i64(rs, 0, 1),
+        events: parse_flap_events(cell_str(rs, 0, 2)),
+        flapping: cell_i64(rs, 0, 3) != 0,
+        flapping_until: cell_i64(rs, 0, 4),
+    })
+}
+
+priv fn save_flap_state(
+    mut store: HubStore,
+    dedup_key: str,
+    st: FlapStateRow,
+) needs { std.sys.Fs } fails { StoreError } {
+    let events_json = encode_flap_events(st.events.view_of())
+    let params = [
+        bsqlite.OwnedVal.text(dedup_key),
+        bsqlite.OwnedVal.Int(if st.last_present { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(st.absent_since),
+        bsqlite.OwnedVal.text(events_json),
+        bsqlite.OwnedVal.Int(if st.flapping { 1 } else { 0 }),
+        bsqlite.OwnedVal.Int(st.flapping_until),
+    ]
+    let _ = store.db.exec_params(
+        """
+        INSERT INTO anomaly_flap_state (dedup_key, last_present, absent_since, events_json, flapping, flapping_until)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(dedup_key) DO UPDATE SET
+            last_present = excluded.last_present,
+            absent_since = excluded.absent_since,
+            events_json = excluded.events_json,
+            flapping = excluded.flapping,
+            flapping_until = excluded.flapping_until
+        """,
+        params,
+    ) catch {
+        e => fail db_err("save flap state", e),
+    }
+}
+
+priv fn reconcile_core(
     mut store: HubStore,
     findings: [AnomalyFinding],
     now: i64,
-) -> Set<str> needs { std.sys.Fs } fails { StoreError } {
+    thresholds: ThresholdsConfig,
+    stale_only: bool,
+) -> ReconcileResult needs { std.sys.Fs } fails { StoreError } {
     let deduped = dedup_findings_highest_severity(findings)
-    let present = Set.new<str>()
+    let active_present = Set.new<str>()
+    let suppressed_keys = Set.new<str>()
+    let active_count: u64 = 0
+    let suppressed_count: u64 = 0
+    let flapping_held: u64 = 0
+
     for i in 0..deduped.len() {
         let f = deduped[i]
-        let _ = present.insert(f.dedup_key.clone())
+        if matching_maintenance_window(thresholds.maintenance_windows.view_of(), f, now) is .Some(win_name) {
+            let _ = suppressed_keys.insert(f.dedup_key.clone())
+            suppressed_count += 1
+            // Suppress matching findings without opening new rows; move any pre-existing open row to `suppressed`.
+            let sup_params = [
+                bsqlite.OwnedVal.text(win_name),
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.text(f.dedup_key),
+            ]
+            let _ = store.db.exec_params(
+                "UPDATE anomalies SET state = 'suppressed', suppressed_by = ?1, last_seen_at = ?2 WHERE dedup_key = ?3 AND state != 'resolved'",
+                sup_params,
+            ) catch {
+                e => fail db_err("suppress anomaly in maintenance window", e),
+            }
+            continue
+        }
+
+        let _ = active_present.insert(f.dedup_key.clone())
+        active_count += 1
+
+        let is_flapping = false
+        let flap_count: i64 = 0
+        if thresholds.flapping.enabled {
+            let prev_flap = load_flap_state(mut store, f.dedup_key)?
+            let step = evaluate_flap_step(prev_flap, true, now, thresholds.flapping)
+            is_flapping = step.next_state.flapping
+            flap_count = step.flap_count
+            save_flap_state(mut store, f.dedup_key, step.next_state)?
+        }
+
         let q_params = [bsqlite.OwnedVal.text(f.dedup_key)]
         let existing = store.db.query_params(
-            "SELECT id, severity, state, acked_at, snoozed_until, evidence_json FROM anomalies WHERE dedup_key = ?1",
+            "SELECT id, severity, state, acked_at, snoozed_until, evidence_json, digest_notified_mask FROM anomalies WHERE dedup_key = ?1",
             q_params,
         ) catch {
             e => fail db_err("lookup anomaly", e),
@@ -1224,9 +1361,13 @@ priv fn upsert_anomaly_findings(
                 bsqlite.OwnedVal.Int(0),
                 bsqlite.OwnedVal.Int(0),
                 bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(if is_flapping { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(flap_count),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(0),
             ]
             let _ = store.db.exec_params(
-                "INSERT INTO anomalies (dedup_key, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                "INSERT INTO anomalies (dedup_key, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until, flapping, flap_count, suppressed_by, digest_notified_mask) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 ins_params,
             ) catch {
                 e => fail db_err("insert anomaly", e),
@@ -1238,6 +1379,7 @@ priv fn upsert_anomaly_findings(
             let prev_acked_at = cell_i64(existing, 0, 3)
             let prev_snoozed = cell_i64(existing, 0, 4)
             let prev_evidence = cell_str(existing, 0, 5)
+            let prev_digest_mask = cell_i64(existing, 0, 6)
             let escalated = severity_rank(f.severity) > severity_rank(prev_sev)
             let evidence_changed = prev_evidence != f.evidence_json
 
@@ -1247,11 +1389,14 @@ priv fn upsert_anomaly_findings(
                 "resolved" => if prev_acked_at > 0 && !escalated && !evidence_changed { "resolved" } else { "active" },
                 "acked" => if escalated { "active" } else { "acked" },
                 "snoozed" => if escalated || (prev_snoozed > 0 && now >= prev_snoozed) { "active" } else { "snoozed" },
+                "suppressed" => "active",
                 _ => "active",
             }
             let next_resolved_at = if next_state == "resolved" { now } else { 0 }
             let next_acked = if next_state == "acked" || (next_state == "resolved" && prev_acked_at > 0) { prev_acked_at } else { 0 }
             let next_snoozed = if next_state == "snoozed" { prev_snoozed } else { 0 }
+            let reopened = prev_state == "resolved" && next_state == "active"
+            let next_digest_mask = if reopened || escalated { 0 } else { prev_digest_mask }
             let upd_params = [
                 bsqlite.OwnedVal.text(f.severity),
                 bsqlite.OwnedVal.text(f.category),
@@ -1265,82 +1410,152 @@ priv fn upsert_anomaly_findings(
                 bsqlite.OwnedVal.Int(next_resolved_at),
                 bsqlite.OwnedVal.Int(next_acked),
                 bsqlite.OwnedVal.Int(next_snoozed),
+                bsqlite.OwnedVal.Int(if is_flapping { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(flap_count),
+                bsqlite.OwnedVal.text(""),
+                bsqlite.OwnedVal.Int(next_digest_mask),
                 bsqlite.OwnedVal.Int(id),
             ]
             let _ = store.db.exec_params(
-                "UPDATE anomalies SET severity = ?1, category = ?2, host = ?3, entity_key = ?4, title = ?5, summary = ?6, evidence_json = ?7, state = ?8, last_seen_at = ?9, resolved_at = ?10, acked_at = ?11, snoozed_until = ?12 WHERE id = ?13",
+                "UPDATE anomalies SET severity = ?1, category = ?2, host = ?3, entity_key = ?4, title = ?5, summary = ?6, evidence_json = ?7, state = ?8, last_seen_at = ?9, resolved_at = ?10, acked_at = ?11, snoozed_until = ?12, flapping = ?13, flap_count = ?14, suppressed_by = ?15, digest_notified_mask = ?16 WHERE id = ?17",
                 upd_params,
             ) catch {
                 e => fail db_err("update anomaly", e),
             }
         }
     }
-    present
-}
 
-priv fn auto_resolve_absent(
-    mut store: HubStore,
-    open_rs: bsqlite.RowSet,
-    present: Set<str>,
-    now: i64,
-) needs { std.sys.Fs } fails { StoreError } {
+    let open_sql = if stale_only {
+        "SELECT id, dedup_key, state FROM anomalies WHERE (state != 'resolved' OR acked_at > 0) AND dedup_key LIKE 'source_stale:%'"
+    } else {
+        "SELECT id, dedup_key, state FROM anomalies WHERE state != 'resolved' OR acked_at > 0"
+    }
+    let open_rs = store.db.query(open_sql) catch {
+        e => fail db_err("list open anomalies for resolve", e),
+    }
+
     for i in 0..open_rs.len() {
         let id = cell_i64(open_rs, i, 0)
         let dkey = cell_str(open_rs, i, 1)
         let st = cell_str(open_rs, i, 2)
-        if !present.contains(dkey) {
-            if st != "resolved" {
-                let res_params = [
-                    bsqlite.OwnedVal.Int(now),
+        if active_present.contains(dkey) || suppressed_keys.contains(dkey) {
+            continue
+        }
+
+        if st == "resolved" {
+            let clr_params = [bsqlite.OwnedVal.Int(id)]
+            let _ = store.db.exec_params(
+                "UPDATE anomalies SET acked_at = 0 WHERE id = ?1",
+                clr_params,
+            ) catch {
+                e => fail db_err("clear manual resolve marker", e),
+            }
+            if thresholds.flapping.enabled {
+                if load_flap_state(mut store, dkey)? is .Some(prev_f) {
+                    if prev_f.last_present {
+                        let step = evaluate_flap_step(.Some(prev_f), false, now, thresholds.flapping)
+                        save_flap_state(mut store, dkey, step.next_state)?
+                    }
+                }
+            }
+            continue
+        }
+
+        if st == "suppressed" {
+            let res_sup_params = [
+                bsqlite.OwnedVal.Int(now),
+                bsqlite.OwnedVal.Int(id),
+            ]
+            let _ = store.db.exec_params(
+                "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = 0, snoozed_until = 0, flapping = 0, suppressed_by = '', digest_notified_mask = 0 WHERE id = ?2",
+                res_sup_params,
+            ) catch {
+                e => fail db_err("resolve cleared suppressed anomaly", e),
+            }
+            continue
+        }
+
+        let resolved_flap_count: i64 = 0
+        if thresholds.flapping.enabled {
+            let prev_flap = load_flap_state(mut store, dkey)?
+            let step = evaluate_flap_step(prev_flap, false, now, thresholds.flapping)
+            let hold_open = step.hold_open
+            let next_flapping = step.next_state.flapping
+            resolved_flap_count = step.flap_count
+            save_flap_state(mut store, dkey, step.next_state)?
+            if hold_open {
+                let hold_params = [
+                    bsqlite.OwnedVal.Int(if next_flapping { 1 } else { 0 }),
+                    bsqlite.OwnedVal.Int(resolved_flap_count),
                     bsqlite.OwnedVal.Int(id),
                 ]
                 let _ = store.db.exec_params(
-                    "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = 0, snoozed_until = 0 WHERE id = ?2",
-                    res_params,
+                    "UPDATE anomalies SET flapping = ?1, flap_count = ?2 WHERE id = ?3",
+                    hold_params,
                 ) catch {
-                    e => fail db_err("auto-resolve anomaly", e),
+                    e => fail db_err("hold flapping anomaly open", e),
                 }
-            } else {
-                let clr_params = [bsqlite.OwnedVal.Int(id)]
-                let _ = store.db.exec_params(
-                    "UPDATE anomalies SET acked_at = 0 WHERE id = ?1",
-                    clr_params,
-                ) catch {
-                    e => fail db_err("clear manual resolve marker", e),
-                }
+                flapping_held += 1
+                continue
             }
         }
+
+        let res_params = [
+            bsqlite.OwnedVal.Int(now),
+            bsqlite.OwnedVal.Int(resolved_flap_count),
+            bsqlite.OwnedVal.Int(id),
+        ]
+        let _ = store.db.exec_params(
+            "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = 0, snoozed_until = 0, flapping = 0, flap_count = ?2, suppressed_by = '', digest_notified_mask = 0 WHERE id = ?3",
+            res_params,
+        ) catch {
+            e => fail db_err("auto-resolve anomaly", e),
+        }
+    }
+
+    ReconcileResult {
+        active_findings: active_count,
+        suppressed_findings: suppressed_count,
+        flapping_held,
     }
 }
 
-/// Reconcile pure evaluator findings against all persistent anomaly rows.
+/// Reconcile pure evaluator findings against persistent anomaly rows using flapping & maintenance rules.
+pub fn reconcile_anomalies_with_config(
+    mut store: HubStore,
+    findings: [AnomalyFinding],
+    now: i64,
+    thresholds: ThresholdsConfig,
+) -> ReconcileResult needs { std.sys.Fs } fails { StoreError } {
+    if !thresholds.flapping.enabled && thresholds.maintenance_windows.is_empty() {
+        let deduped = dedup_findings_highest_severity(findings)
+        reconcile_anomalies(mut store, deduped.view_of(), now)?
+        return ReconcileResult {
+            active_findings: deduped.len(),
+            suppressed_findings: 0,
+            flapping_held: 0,
+        }
+    }
+    reconcile_core(mut store, findings, now, thresholds, false)?
+}
+
+/// Reconcile pure evaluator findings against all persistent anomaly rows (default thresholds).
 pub fn reconcile_anomalies(
     mut store: HubStore,
     findings: [AnomalyFinding],
     now: i64,
 ) needs { std.sys.Fs } fails { StoreError } {
-    let present = upsert_anomaly_findings(mut store, findings, now)?
-    let open_rs = store.db.query(
-        "SELECT id, dedup_key, state FROM anomalies WHERE state != 'resolved' OR acked_at > 0",
-    ) catch {
-        e => fail db_err("list open anomalies for resolve", e),
-    }
-    auto_resolve_absent(mut store, open_rs, present, now)?
+    let _ = reconcile_core(mut store, findings, now, default_thresholds(), false)?
 }
 
-/// Reconcile only `source_stale:%` anomalies (used by the periodic background tick without scanning entities).
-pub fn reconcile_stale_anomalies(
+/// Reconcile only `source_stale:%` anomalies with flapping & maintenance rules.
+pub fn reconcile_stale_anomalies_with_config(
     mut store: HubStore,
     stale_findings: [AnomalyFinding],
     now: i64,
-) needs { std.sys.Fs } fails { StoreError } {
-    let present = upsert_anomaly_findings(mut store, stale_findings, now)?
-    let open_rs = store.db.query(
-        "SELECT id, dedup_key, state FROM anomalies WHERE (state != 'resolved' OR acked_at > 0) AND dedup_key LIKE 'source_stale:%'",
-    ) catch {
-        e => fail db_err("list open stale anomalies for resolve", e),
-    }
-    auto_resolve_absent(mut store, open_rs, present, now)?
+    thresholds: ThresholdsConfig,
+) -> ReconcileResult needs { std.sys.Fs } fails { StoreError } {
+    reconcile_core(mut store, stale_findings, now, thresholds, true)?
 }
 
 /// Reactivate any snoozed anomalies whose `snoozed_until` has passed.
@@ -1369,11 +1584,47 @@ pub fn run_maintenance_tick(
         },
     }
     let stale_findings = evaluate_source_staleness(sources.view_of(), now_secs, thresholds)
-    reconcile_stale_anomalies(mut store, stale_findings.view_of(), now_secs) catch {
+    let stale_rec = reconcile_stale_anomalies_with_config(mut store, stale_findings.view_of(), now_secs, thresholds) catch {
         e => {
             rollback_tx(mut store)
             fail e
         },
+    }
+    let suppressed_findings = stale_rec.suppressed_findings
+    let flapping_held = stale_rec.flapping_held
+
+    // When anomalies are suppressed by a maintenance window or held open by flapping/resolve-grace,
+    // run a full reconcile so window endings and cooldown expirations apply promptly on background ticks.
+    let pending_check_rs = store.db.query(
+        """
+        SELECT COUNT(*) FROM anomalies a
+        LEFT JOIN anomaly_flap_state f ON f.dedup_key = a.dedup_key
+        WHERE a.state = 'suppressed'
+           OR (a.state != 'resolved' AND (a.flapping = 1 OR COALESCE(f.absent_since, 0) > 0))
+        """,
+    ) catch {
+        e => {
+            rollback_tx(mut store)
+            fail db_err("check suppressed or flapping anomalies", e)
+        },
+    }
+    let pending_recheck = if pending_check_rs.is_empty() { 0i64 } else { cell_i64(pending_check_rs, 0, 0) }
+    if pending_recheck > 0 {
+        let all_entities = list_all_entities(mut store) catch {
+            e => {
+                rollback_tx(mut store)
+                fail e
+            },
+        }
+        let all_findings = evaluate_anomalies(sources.view_of(), all_entities.view_of(), now_secs, thresholds)
+        let full_rec = reconcile_anomalies_with_config(mut store, all_findings.view_of(), now_secs, thresholds) catch {
+            e => {
+                rollback_tx(mut store)
+                fail e
+            },
+        }
+        suppressed_findings = full_rec.suppressed_findings
+        flapping_held = full_rec.flapping_held
     }
     let snoozes_expired = expire_snoozed_anomalies(mut store, now_secs) catch {
         e => {
@@ -1410,6 +1661,16 @@ pub fn run_maintenance_tick(
                     rollback_tx(mut store)
                     fail e
                 },
+            }
+            if resolved_anomalies_pruned > 0 {
+                let _ = store.db.exec(
+                    "DELETE FROM anomaly_flap_state WHERE dedup_key NOT IN (SELECT dedup_key FROM anomalies)",
+                ) catch {
+                    e => {
+                        rollback_tx(mut store)
+                        fail db_err("prune orphaned flap state", e)
+                    },
+                }
             }
         }
     }
@@ -1452,6 +1713,8 @@ pub fn run_maintenance_tick(
 
     MaintenanceTickResult {
         stale_findings: stale_findings.len(),
+        suppressed_findings,
+        flapping_held,
         snoozes_expired,
         transitions_pruned,
         resolved_anomalies_pruned,
@@ -1461,19 +1724,112 @@ pub fn run_maintenance_tick(
     }
 }
 
+/// Read a digest schedule timestamp stored in `hub_meta`.
+pub fn get_digest_meta_ts(mut store: HubStore, key: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    get_meta_i64(mut store, key)?
+}
+
+/// Persist a digest schedule timestamp in `hub_meta`.
+pub fn set_digest_meta_ts(mut store: HubStore, key: str, ts: i64) needs { std.sys.Fs } fails { StoreError } {
+    set_meta_i64(mut store, key, ts)?
+}
+
+/// Query active anomalies meeting `min_severity` that have not yet been delivered to `channel_bit`.
+/// Returns `(batch, total_pending)`.
+pub fn list_pending_digest_anomalies(
+    mut store: HubStore,
+    channel_bit: i64,
+    min_severity: str,
+    limit: i64,
+) -> (Vec<AnomalyRecord>, u64) needs { std.sys.Fs } fails { StoreError } {
+    let sev_clause = match min_severity {
+        "info" => "severity IN ('critical', 'warn', 'info')",
+        "warn" => "severity IN ('critical', 'warn')",
+        _ => "severity = 'critical'",
+    }
+    let safe_limit = if limit < 1 { 50i64 } else if limit > 500 { 500i64 } else { limit }
+
+    let cnt_params = [bsqlite.OwnedVal.Int(channel_bit)]
+    let cnt_rs = store.db.query_params(
+        "SELECT COUNT(*) FROM anomalies WHERE state = 'active' AND $sev_clause AND (digest_notified_mask & ?1) = 0",
+        cnt_params,
+    ) catch {
+        e => fail db_err("count pending digest anomalies", e),
+    }
+    let total_pending: u64 = if cnt_rs.is_empty() { 0 } else { cell_i64(cnt_rs, 0, 0).to_u64() }
+    if total_pending == 0 {
+        return (Vec.new<AnomalyRecord>(), 0)
+    }
+
+    let q_params = [
+        bsqlite.OwnedVal.Int(channel_bit),
+        bsqlite.OwnedVal.Int(safe_limit),
+    ]
+    let rs = store.db.query_params(
+        "SELECT id, dedup_key, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until, flapping, flap_count, suppressed_by FROM anomalies WHERE state = 'active' AND $sev_clause AND (digest_notified_mask & ?1) = 0 ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END ASC, first_seen_at ASC, id ASC LIMIT ?2",
+        q_params,
+    ) catch {
+        e => fail db_err("list pending digest anomalies", e),
+    }
+    let out = Vec.with_capacity<AnomalyRecord>(rs.len())
+    for i in 0..rs.len() {
+        out.push(AnomalyRecord {
+            id: cell_i64(rs, i, 0),
+            dedup_key: cell_str(rs, i, 1),
+            severity: cell_str(rs, i, 2),
+            category: cell_str(rs, i, 3),
+            host: cell_str(rs, i, 4),
+            entity_key: cell_str(rs, i, 5),
+            title: cell_str(rs, i, 6),
+            summary: cell_str(rs, i, 7),
+            evidence_json: cell_str(rs, i, 8),
+            state: cell_str(rs, i, 9),
+            first_seen_at: cell_i64(rs, i, 10),
+            last_seen_at: cell_i64(rs, i, 11),
+            resolved_at: cell_i64(rs, i, 12),
+            acked_at: cell_i64(rs, i, 13),
+            snoozed_until: cell_i64(rs, i, 14),
+            flapping: cell_i64(rs, i, 15) != 0,
+            flap_count: cell_i64(rs, i, 16),
+            suppressed_by: cell_str(rs, i, 17),
+        })
+    }
+    (out, total_pending)
+}
+
+/// Set `channel_bit` in `digest_notified_mask` for each delivered anomaly row ID.
+pub fn mark_digest_notified(
+    mut store: HubStore,
+    ids: [i64],
+    channel_bit: i64,
+) needs { std.sys.Fs } fails { StoreError } {
+    for i in 0..ids.len {
+        let params = [
+            bsqlite.OwnedVal.Int(channel_bit),
+            bsqlite.OwnedVal.Int(ids[i]),
+        ]
+        let _ = store.db.exec_params(
+            "UPDATE anomalies SET digest_notified_mask = (digest_notified_mask | ?1) WHERE id = ?2",
+            params,
+        ) catch {
+            e => fail db_err("mark anomaly digest notified", e),
+        }
+    }
+}
+
 /// SQL-filtered, LIMIT/OFFSET-bounded anomaly query.
 pub fn list_anomalies(
     mut store: HubStore,
     filter: AnomalyFilter,
 ) -> Vec<AnomalyRecord> needs { std.sys.Fs } fails { StoreError } {
-    let sql = "SELECT id, dedup_key, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until FROM anomalies"
+    let sql = "SELECT id, dedup_key, severity, category, host, entity_key, title, summary, evidence_json, state, first_seen_at, last_seen_at, resolved_at, acked_at, snoozed_until, flapping, flap_count, suppressed_by FROM anomalies"
     let conds = Vec.new<str>()
     let params = Vec.new<bsqlite.OwnedVal>()
     let p: i64 = 1
 
     if !filter.state.is_empty() && filter.state != "all" {
         if filter.state == "open" {
-            conds.push("state != 'resolved'")
+            conds.push("state != 'resolved' AND state != 'suppressed'")
         } else {
             conds.push("state = ?$p")
             params.push(bsqlite.OwnedVal.text(filter.state))
@@ -1530,6 +1886,9 @@ pub fn list_anomalies(
             resolved_at: cell_i64(rs, i, 12),
             acked_at: cell_i64(rs, i, 13),
             snoozed_until: cell_i64(rs, i, 14),
+            flapping: cell_i64(rs, i, 15) != 0,
+            flap_count: cell_i64(rs, i, 16),
+            suppressed_by: cell_str(rs, i, 17),
         })
     }
     out
@@ -1604,10 +1963,19 @@ pub fn snooze_anomaly(mut store: HubStore, id: i64, until_ts: i64) -> bool needs
 pub fn resolve_anomaly(mut store: HubStore, id: i64, now: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)]
     let changed = store.db.exec_params(
-        "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = ?1, snoozed_until = 0 WHERE id = ?2",
+        "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = ?1, snoozed_until = 0, flapping = 0, suppressed_by = '', digest_notified_mask = 0 WHERE id = ?2",
         params,
     ) catch {
         e => fail db_err("resolve anomaly", e),
+    }
+    if changed > 0 {
+        let clr_params = [bsqlite.OwnedVal.Int(id)]
+        let _ = store.db.exec_params(
+            "UPDATE anomaly_flap_state SET flapping = 0, flapping_until = 0 WHERE dedup_key IN (SELECT dedup_key FROM anomalies WHERE id = ?1)",
+            clr_params,
+        ) catch {
+            e => fail db_err("clear flap state on manual resolve", e),
+        }
     }
     changed > 0
 }
