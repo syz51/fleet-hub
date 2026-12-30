@@ -1035,6 +1035,130 @@ priv fn eval_external_alert(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     })
 }
 
+priv fn count_threshold_severity(count: i64, warn_th: i64, crit_th: i64) -> str {
+    if count <= 0 {
+        return ""
+    }
+    if crit_th > 0 && count >= crit_th {
+        "critical"
+    } else if warn_th > 0 && count >= warn_th {
+        "warn"
+    } else {
+        ""
+    }
+}
+
+priv fn eval_security_logs(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let sshd_anomalies = json_i64(e.payload_json, "sshd_anomalies", 0)
+    let sshd_breakin = json_i64(e.payload_json, "sshd_breakin_warnings", 0)
+    let sshd_fatal = json_i64(e.payload_json, "sshd_fatal_errors", 0)
+    let sshd_root = json_i64(e.payload_json, "sshd_root_attempts", 0)
+    let sshd_pw_accept = json_i64(e.payload_json, "sshd_password_accepts", 0)
+    let sshd_sev = if sshd_breakin > 0 || sshd_fatal > 0 {
+        "critical"
+    } else if sshd_pw_accept > 0 {
+        max_severity("warn", count_threshold_severity(sshd_anomalies, cfg.security_sshd_warn, cfg.security_sshd_critical))
+    } else {
+        count_threshold_severity(sshd_anomalies, cfg.security_sshd_warn, cfg.security_sshd_critical)
+    }
+    if !sshd_sev.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "security_sshd:${e.host}",
+            severity: sshd_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "sshd security anomalies on ${e.host} ($sshd_anomalies events)",
+            summary: "Detected $sshd_anomalies sshd anomalies on ${e.host} (root=$sshd_root, password_accept=$sshd_pw_accept, breakin=$sshd_breakin, fatal=$sshd_fatal)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let vault_401 = json_i64(e.payload_json, "vault_auth_denials_401", 0)
+    let vault_403 = json_i64(e.payload_json, "vault_auth_denials_403", 0)
+    let vault_total = json_i64(e.payload_json, "vault_auth_total", vault_401 + vault_403)
+    let vault_sev = count_threshold_severity(vault_total, cfg.security_vault_denials_warn, cfg.security_vault_denials_critical)
+    if !vault_sev.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "security_vault_auth:${e.host}",
+            severity: vault_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Vault auth denials on ${e.host} ($vault_total events)",
+            summary: "Vault/Vault-Agent recorded $vault_total auth denials on ${e.host} (401=$vault_401, 403=$vault_403)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let ci_refusals = json_i64(e.payload_json, "ci_guard_refusals", 0)
+    let ci_sev = count_threshold_severity(ci_refusals, cfg.security_ci_guard_refusals_warn, cfg.security_ci_guard_refusals_critical)
+    if !ci_sev.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "security_ci_guard:${e.host}",
+            severity: ci_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "CI runner guard refusals on ${e.host} ($ci_refusals events)",
+            summary: "CI runner guard rejected $ci_refusals disallowed action(s) on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let hub_401 = json_i64(e.payload_json, "hub_auth_errors_401", 0)
+    let hub_403 = json_i64(e.payload_json, "hub_auth_errors_403", 0)
+    let hub_total = json_i64(e.payload_json, "hub_auth_total", hub_401 + hub_403)
+    let hub_sev = count_threshold_severity(hub_total, cfg.security_hub_auth_errors_warn, cfg.security_hub_auth_errors_critical)
+    if !hub_sev.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "security_hub_auth:${e.host}",
+            severity: hub_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Hub auth errors on ${e.host} ($hub_total events)",
+            summary: "Fleet hub recorded $hub_total authentication/authorization errors on ${e.host} (401=$hub_401, 403=$hub_403)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_firewall_drops(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let ufw_checked = json_bool(e.payload_json, "ufw_checked", false)
+    let ufw_active = json_bool(e.payload_json, "ufw_active", true)
+    if ufw_checked && !ufw_active {
+        out.push(AnomalyFinding {
+            dedup_key: "firewall_ufw_inactive:${e.host}",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "UFW firewall inactive on ${e.host}",
+            summary: "UFW status reported inactive on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let nft_delta = json_i64(e.payload_json, "nft_unexpected_drop_delta", 0)
+    let ufw_delta = json_i64(e.payload_json, "ufw_unexpected_drop_delta", 0)
+    let total_delta = json_i64(e.payload_json, "unexpected_drop_delta_total", nft_delta + ufw_delta)
+    let drop_sev = count_threshold_severity(total_delta, cfg.security_firewall_drop_warn, cfg.security_firewall_drop_critical)
+    if !drop_sev.is_empty() {
+        let backend = json_str(e.payload_json, "backend", "firewall")
+        out.push(AnomalyFinding {
+            dedup_key: "firewall_unexpected_drops:${e.host}",
+            severity: drop_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Unexpected firewall drops on ${e.host} (+$total_delta)",
+            summary: "Firewall ($backend) recorded +$total_delta unexpected drop(s) on ${e.host} (nft=+$nft_delta, ufw=+$ufw_delta)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 priv fn build_live_host_heartbeats(
     sources: [SourceRecord],
     now_secs: i64,
@@ -2262,6 +2386,8 @@ pub fn evaluate_anomalies(
             "vm_state" => eval_vm_state(e, cfg, mut out),
             "thermal_health" => eval_thermal_health(e, cfg, mut out),
             "health_hook" => eval_health_hook(e, mut out),
+            "security_logs" => eval_security_logs(e, cfg, mut out),
+            "firewall_drops" => eval_firewall_drops(e, cfg, mut out),
             "alert" => eval_external_alert(e, mut out),
             "agent_board_health" => eval_agent_board_health(e, mut out),
             "agent_board_run" => eval_agent_board_run(e, mut out),

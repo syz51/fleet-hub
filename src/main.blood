@@ -23,6 +23,7 @@ priv fn usage_text() -> str {
       fleet-hub collect schedule [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--macos-runner] [--container-vm NAME]... [--systemd-user] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--timer-max-age-secs N] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
+      fleet-hub collect security [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--snapshot-file PATH] [--snapshot-dir DIR] [--sshd-log PATH] [--vault-log PATH] [--ci-guard-log PATH] [--hub-auth-log PATH] [--nft-file PATH] [--ufw-status-file PATH] [--ufw-raw-file PATH] [--ufw-log PATH] [--state-file PATH] [--expected-drop-rule PAT]... [--expected-drop-port PORT]... [--protected-port PORT]... [--protected-interface IFACE]... [--max-samples N] [--dry-run]
       fleet-hub collect prometheus --host NAME [--alertmanager-url URL] [--prometheus-url URL] [--watchdog-name NAME] [--no-require-watchdog] [--ignore-job JOB]... [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect agent-board --host NAME [--hub URL] [--interval SECS] [--board-bin PATH | --board-url URL] [--board-token-env ENV] [--runs-limit N] [--run-window-secs SECS] [--stuck-run-secs SECS] [--stale-lease-secs SECS] [--device-stale-secs SECS] [--schedule-json PATH]... [--no-local-schedules] [--watch-log [HOST=]PATH]... [--log-window-secs SECS] [--log-warn-threshold N] [--log-error-threshold N] [--deploy-train-json PATH] [--deploy-train-max-age-secs SECS] [--no-check-blockers] [--dry-run]
       fleet-hub collect budget [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]
@@ -225,6 +226,174 @@ pub fn build_workstation_collect_config(
     (cfg, dry_run)
 }
 
+/// Parse `fleet-hub collect security` arguments (slice after `"security"`), loading optional `--config` TOML.
+pub fn build_security_collect_config(
+    sec_args: [str],
+) -> (SecurityCollectConfig, bool) needs { std.sys.Fs } fails { ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_snapshot_file: Option<str> = .None
+    let cli_snapshot_dir: Option<str> = .None
+    let cli_sshd_log: Option<str> = .None
+    let cli_vault_log: Option<str> = .None
+    let cli_ci_guard_log: Option<str> = .None
+    let cli_hub_auth_log: Option<str> = .None
+    let cli_nft_file: Option<str> = .None
+    let cli_ufw_status_file: Option<str> = .None
+    let cli_ufw_raw_file: Option<str> = .None
+    let cli_ufw_log: Option<str> = .None
+    let cli_state_file: Option<str> = .None
+    let cli_expected_rules = Vec.new<str>()
+    let cli_expected_ports = Vec.new<i64>()
+    let cli_protected_ports = Vec.new<i64>()
+    let cli_protected_ifaces = Vec.new<str>()
+    let cli_max_samples: Option<u64> = .None
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < sec_args.len {
+        let a = sec_args[i]
+        if a == "--config" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--config requires a file path" } }
+            config_path = sec_args[i + 1].clone()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--host requires a hostname" } }
+            cli_host = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--hub requires a URL" } }
+            cli_hub = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--interval requires an integer" } }
+            let n = std.num.parse_i64(sec_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --interval '${sec_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 {
+                fail ConfigError { message: "--interval must be between 10 and 86400 (got $n)" }
+            }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--snapshot-file" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--snapshot-file requires a file path" } }
+            cli_snapshot_file = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--snapshot-dir" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--snapshot-dir requires a directory path" } }
+            cli_snapshot_dir = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--sshd-log" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--sshd-log requires a file path" } }
+            cli_sshd_log = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--vault-log" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--vault-log requires a file path" } }
+            cli_vault_log = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--ci-guard-log" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--ci-guard-log requires a file path" } }
+            cli_ci_guard_log = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--hub-auth-log" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--hub-auth-log requires a file path" } }
+            cli_hub_auth_log = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--nft-file" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--nft-file requires a file path" } }
+            cli_nft_file = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--ufw-status-file" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--ufw-status-file requires a file path" } }
+            cli_ufw_status_file = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--ufw-raw-file" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--ufw-raw-file requires a file path" } }
+            cli_ufw_raw_file = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--ufw-log" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--ufw-log requires a file path" } }
+            cli_ufw_log = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--state-file" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--state-file requires a file path" } }
+            cli_state_file = .Some(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--expected-drop-rule" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--expected-drop-rule requires a pattern" } }
+            cli_expected_rules.push(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--expected-drop-port" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--expected-drop-port requires a port number" } }
+            let p = std.num.parse_i64(sec_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --expected-drop-port '${sec_args[i + 1]}'" },
+            }
+            if p < 1 || p > 65535 {
+                fail ConfigError { message: "--expected-drop-port must be between 1 and 65535 (got $p)" }
+            }
+            cli_expected_ports.push(p)
+            i += 2
+        } else if a == "--protected-port" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--protected-port requires a port number" } }
+            let p = std.num.parse_i64(sec_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --protected-port '${sec_args[i + 1]}'" },
+            }
+            if p < 1 || p > 65535 {
+                fail ConfigError { message: "--protected-port must be between 1 and 65535 (got $p)" }
+            }
+            cli_protected_ports.push(p)
+            i += 2
+        } else if a == "--protected-interface" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--protected-interface requires an interface name" } }
+            cli_protected_ifaces.push(sec_args[i + 1].clone())
+            i += 2
+        } else if a == "--max-samples" {
+            if i + 1 >= sec_args.len { fail ConfigError { message: "--max-samples requires an integer" } }
+            let n = std.num.parse_u64(sec_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --max-samples '${sec_args[i + 1]}'" },
+            }
+            if n > MAX_SECURITY_SAMPLES {
+                fail ConfigError { message: "--max-samples must be <= $MAX_SECURITY_SAMPLES (got $n)" }
+            }
+            cli_max_samples = .Some(n)
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail ConfigError { message: "unknown collect security option: '$a'" }
+        }
+    }
+
+    let cfg = if !config_path.is_empty() {
+        load_security_collector_config(config_path)?
+    } else {
+        default_security_config()
+    }
+    if cli_host is .Some(h) { cfg.host = h }
+    if cli_hub is .Some(u) { cfg.hub_url = u }
+    if cli_interval is .Some(iv) { cfg.interval_secs = iv }
+    if cli_snapshot_file is .Some(v) { cfg.snapshot_file = v }
+    if cli_snapshot_dir is .Some(v) { cfg.snapshot_dir = v }
+    if cli_sshd_log is .Some(v) { cfg.sshd_log = v }
+    if cli_vault_log is .Some(v) { cfg.vault_log = v }
+    if cli_ci_guard_log is .Some(v) { cfg.ci_guard_log = v }
+    if cli_hub_auth_log is .Some(v) { cfg.hub_auth_log = v }
+    if cli_nft_file is .Some(v) { cfg.nft_file = v }
+    if cli_ufw_status_file is .Some(v) { cfg.ufw_status_file = v }
+    if cli_ufw_raw_file is .Some(v) { cfg.ufw_raw_file = v }
+    if cli_ufw_log is .Some(v) { cfg.ufw_log = v }
+    if cli_state_file is .Some(v) { cfg.state_file = v }
+    if cli_max_samples is .Some(v) { cfg.max_samples = v }
+    for j in 0..cli_expected_rules.len() { cfg.expected_drop_rules.push(cli_expected_rules[j].clone()) }
+    for j in 0..cli_expected_ports.len() { cfg.expected_drop_ports.push(cli_expected_ports[j]) }
+    for j in 0..cli_protected_ports.len() { cfg.protected_ports.push(cli_protected_ports[j]) }
+    for j in 0..cli_protected_ifaces.len() { cfg.protected_interfaces.push(cli_protected_ifaces[j].clone()) }
+    (cfg, dry_run)
+}
+
 /// Parse `fleet-hub collect agent-board` CLI arguments (slice after `"agent-board"`).
 pub fn build_agent_board_collect_config(
     ab_args: [str],
@@ -419,7 +588,7 @@ pub fn build_agent_board_collect_config(
 
 priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     if args.len < 2 {
-        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|prometheus|agent-board|budget> [options]")
+        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|security|prometheus|agent-board|budget> [options]")
         return 2
     }
     let sub = args[1]
@@ -449,6 +618,19 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             },
         }
         return run_collect_schedule(cfg, token, dry_run)
+    }
+    if sub == "security" {
+        let sec_args = Vec.new<str>()
+        for k in 2..args.len {
+            sec_args.push(args[k].clone())
+        }
+        let (cfg, dry_run) = build_security_collect_config(sec_args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 2
+            },
+        }
+        return run_collect_security(cfg, token, dry_run)
     }
     if sub == "prometheus" {
         let prom_args = Vec.new<str>()
@@ -620,7 +802,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run,
         }),
         _ => {
-            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, prometheus, agent-board, or budget)")
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, security, prometheus, agent-board, or budget)")
             2
         },
     }
