@@ -32,6 +32,13 @@ blood build -o ./fleet-hub
 
 Then open `http://127.0.0.1:9490/`.
 
+## Built-in collectors
+
+- `fleet-hub collect host --host node-a [--hub URL] [--tool NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--expected-stopped NAME]... [--dry-run]` — OS kernel, primary + extra mount usage (macOS `/System/Volumes/Data`, free-GiB floors, inodes, Btrfs space), real memory/swap/OOM/load/runaway-CPU, Linux cgroup v2/PSI/block I/O scheduler drift, uptime-normalized Docker containers (with optional expected-stopped allowlist), `systemd` system and `--user` units/timers, pending OS updates (`apt`, Arch `pacman`/`checkupdates`, macOS `softwareupdate -l --no-scan`), and tool versions (with `--version` -> `version` fallback and commit SHA fidelity).
+- `fleet-hub collect workstation [--config PATH] [--host node-a] [--hub URL] [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--dry-run]` — Full workstation, desktop automation host, and on-demand KVM/Docker VM collector: `systemd --user` units/timers, Arch/macOS/Debian OS updates, expected-stopped container allowlists, on-demand VM leak / Btrfs NoCoW (`+C`) / eval-license expiry checks, CPU thermal & RAPL / macOS `pmset` throttling, UFW status, and configurable desktop/TCC/VNC/proxy health probe hooks.
+- `fleet-hub collect profiler --host node-a --input PATH [--hub URL] [--dry-run]` — Fleet profiler Markdown digest bridge.
+- `fleet-hub collect repo --host node-a [--repo example/app] [--path DIR] [--service NAME --deployed-sha SHA] [--hub URL] [--dry-run]` — Repo checkout hygiene, PR stall, CI failure, and deploy-drift collector.
+
 ## HTTP API overview
 
 | Method & Path | Purpose |

@@ -64,14 +64,15 @@ priv struct BlockSchedulerPayload {
 }
 
 @derive(std.Json)
-priv struct ServicePayload {
-    name: str,
-    manager: str,
-    status: str,
-    healthy: bool,
-    detail: str,
+pub struct ServicePayload {
+    pub name: str,
+    pub manager: str,
+    pub status: str,
+    pub healthy: bool,
+    pub detail: str,
+    pub expected_stopped: bool = false,
     @std.Json(omit_empty)
-    image: str = "",
+    pub image: str = "",
 }
 
 @derive(std.Json)
@@ -81,10 +82,13 @@ priv struct ToolVersionPayload {
 }
 
 @derive(std.Json)
-priv struct OsUpdatesPayload {
-    security_count: i64,
-    critical_count: i64,
-    packages: Vec<str>,
+pub struct OsUpdatesPayload {
+    pub manager: str = "apt",
+    pub security_count: i64 = 0,
+    pub critical_count: i64 = 0,
+    pub total_count: i64 = 0,
+    pub restart_required: bool = false,
+    pub packages: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -1012,41 +1016,8 @@ pub fn normalize_docker_detail(state: str, status_text: str) -> str {
 /// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}'` into service facts.
 /// Strips volatile uptime strings so stable container state emits zero transitions across ticks.
 pub fn parse_docker_ps_facts(docker_out: str) -> Vec<FactInput> {
-    let out = Vec.new<FactInput>()
-    let lines = docker_out.lines()
-    for i in 0..lines.len() {
-        let line = lines[i].trim()
-        if line.is_empty() {
-            continue
-        }
-        let cols = line.split("\t")
-        if cols.len() < 3 {
-            continue
-        }
-        let name = cols[0].trim()
-        let state = std.text.ascii_lower_str(cols[1].trim())
-        let status_text = cols[2].trim()
-        let image = if cols.len() >= 4 { cols[3].trim() } else { "" }
-        let status_low = std.text.ascii_lower_str(status_text)
-        let unhealthy_tag = status_low.contains("(unhealthy)")
-        let healthy = state == "running" && !unhealthy_tag
-        let eff_status = if unhealthy_tag { "unhealthy" } else { state.clone() }
-        let stable_detail = normalize_docker_detail(state, status_text)
-        let payload = std.json.encode(ServicePayload {
-            name: name.clone(),
-            manager: "docker",
-            status: eff_status,
-            healthy,
-            detail: stable_detail,
-            image,
-        })
-        out.push(FactInput {
-            entity_key: "service/docker:$name",
-            kind: "service",
-            payload_json: payload,
-        })
-    }
-    out
+    let empty = Vec.new<str>()
+    parse_docker_ps_facts_with_allowlist(docker_out, empty.view_of())
 }
 
 /// Parse `systemctl --failed --no-legend --plain` into unhealthy systemd service facts.
@@ -1107,8 +1078,11 @@ pub fn parse_apt_security_updates(apt_out: str) -> FactInput {
         entity_key: "os/updates",
         kind: "os_updates",
         payload_json: std.json.encode(OsUpdatesPayload {
+            manager: "apt",
             security_count: count,
             critical_count: 0,
+            total_count: count,
+            restart_required: false,
             packages: pkgs,
         }),
     }
@@ -1434,6 +1408,40 @@ pub fn build_deploy_target_fact(spec: DeployTargetSpec) -> FactInput {
     }
 }
 
+pub enum CmdExecResult {
+    Ok { stdout: str, stderr: str },
+    Nonzero { exit_code: i64, stdout: str, stderr: str },
+    Missing,
+}
+
+pub fn run_cmd_exec(program: str, args: [str]) -> CmdExecResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for i in 0..args.len {
+        std.sys.arg(mut cmd, args[i])
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return CmdExecResult.Missing,
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => CmdExecResult.Ok { stdout: out.stdout, stderr: out.stderr },
+        std.sys.Exit.Code { code } => CmdExecResult.Nonzero {
+            exit_code: code.to_i64(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        },
+        std.sys.Exit.Signal { number } => CmdExecResult.Nonzero {
+            exit_code: 128 + number.to_i64(),
+            stdout: out.stdout,
+            stderr: if out.stderr.trim().is_empty() { "$program terminated by signal $number" } else { out.stderr },
+        },
+        std.sys.Exit.Unknown => CmdExecResult.Nonzero {
+            exit_code: 1,
+            stdout: out.stdout,
+            stderr: if out.stderr.trim().is_empty() { "$program exited with unknown status" } else { out.stderr },
+        },
+    }
+}
+
 priv enum CmdProbe {
     Ok(str),
     Failed(str),
@@ -1441,18 +1449,14 @@ priv enum CmdProbe {
 }
 
 priv fn run_cmd_probe(program: str, args: [str]) -> CmdProbe needs { std.sys.Process } {
-    let cmd = std.sys.command(program)
-    for i in 0..args.len {
-        std.sys.arg(mut cmd, args[i])
+    match run_cmd_exec(program, args) {
+        CmdExecResult.Ok { stdout, .. } => CmdProbe.Ok(stdout),
+        CmdExecResult.Nonzero { stderr, .. } => {
+            let detail = if !stderr.trim().is_empty() { stderr.trim() } else { "$program exited nonzero" }
+            CmdProbe.Failed(detail)
+        },
+        CmdExecResult.Missing => CmdProbe.Missing,
     }
-    let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => return CmdProbe.Missing,
-    }
-    if out.status is std.sys.Exit.Code { code: 0 } {
-        return CmdProbe.Ok(out.stdout)
-    }
-    let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "$program exited nonzero" }
-    CmdProbe.Failed(detail)
 }
 
 priv fn run_version_cmd(program: str, arg: str) -> CmdProbe needs { std.sys.Process } {
@@ -1680,6 +1684,7 @@ pub struct HostCollectOptions {
     pub token: str = "",
     pub interval_secs: i64 = 300,
     pub tools: Vec<str> = [],
+    pub expected_stopped: Vec<str> = [],
     pub mounts: Vec<str> = [],
     pub cgroup_slices: Vec<str> = [],
     pub expected_io_schedulers: Vec<str> = [],
@@ -1929,8 +1934,9 @@ priv fn expected_scheduler_for(specs: [ExpectedSchedulerSpec], dev: str) -> str 
 
 /// Live host snapshot collector: OS kernel, primary + extra mounts (macOS `/System/Volumes/Data`,
 /// inodes, free GiB, Btrfs space), real memory/swap/OOM/load/runaway-CPU, Linux cgroup v2 & PSI &
-/// block I/O schedulers, Docker containers (uptime-normalized), failed systemd units,
-/// pending apt security updates, and CLI tool versions with `--version` -> `version` fallback.
+/// block I/O schedulers, Docker containers (uptime-normalized, optional expected-stopped allowlist),
+/// failed systemd system + user units/timers, pending OS updates (`apt`, Arch `pacman`/`checkupdates`,
+/// macOS `softwareupdate`), and CLI tool versions with `--version` -> `version` fallback.
 pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
     let facts = Vec.new<FactInput>()
@@ -2245,7 +2251,11 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
 
     match run_cmd_probe("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) {
         CmdProbe.Ok(d_out) => {
-            let dfacts = parse_docker_ps_facts(d_out)
+            let dfacts = if opts.expected_stopped.is_empty() {
+                parse_docker_ps_facts(d_out)
+            } else {
+                parse_docker_ps_facts_with_allowlist(d_out, opts.expected_stopped.view_of())
+            }
             for i in 0..dfacts.len() {
                 facts.push(FactInput {
                     entity_key: dfacts[i].entity_key.clone(),
@@ -2279,13 +2289,13 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         CmdProbe.Missing => (),
     }
 
-    match run_cmd_probe("apt", ["list", "--upgradable"]) {
-        CmdProbe.Ok(a_out) => facts.push(parse_apt_security_updates(a_out)),
-        CmdProbe.Failed(err) => {
-            any_probe_failed = true
-            facts.push(build_probe_alert_fact("apt", opts.host, err))
-        },
-        CmdProbe.Missing => (),
+    let empty_watch = Vec.new<str>()
+    if probe_systemd_user_facts(opts.host, false, empty_watch.view_of(), mut facts) {
+        any_probe_failed = true
+    }
+
+    if probe_os_updates_facts(opts.host, false, mut facts) {
+        any_probe_failed = true
     }
 
     for i in 0..opts.tools.len() {

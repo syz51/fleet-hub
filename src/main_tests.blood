@@ -192,3 +192,66 @@ test "build_serve_config loads --config TOML and applies explicit CLI overrides"
         assert (try build_serve_config(["--config", "/nonexistent/fleet-hub.toml"])).is_err()
     }
 }
+
+test "parse_config_toml loads services, vm, and thermal sections and validates thermal bounds" {
+    let raw = """
+        [services]
+        expected_stopped = ["win-vm", "docker:lab-vm"]
+
+        [vm]
+        max_running_secs = 7200
+        eval_license_warn_days = 21
+
+        [thermal]
+        warn_c = 80
+        critical_c = 92
+        cpu_speed_limit_warn_pct = 90
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.expected_stopped_services.len() == 2
+    assert cfg.thresholds.vm_max_running_secs == 7200
+    assert cfg.thresholds.vm_eval_license_warn_days == 21
+    assert cfg.thresholds.thermal_warn_c == 80
+    assert cfg.thresholds.thermal_critical_c == 92
+    assert cfg.thresholds.cpu_speed_limit_warn_pct == 90
+
+    assert (try parse_config_toml("[thermal]\nwarn_c = 95\ncritical_c = 85\n")).is_err()
+    assert (try parse_config_toml("[vm]\nmax_running_secs = -1\n")).is_err()
+}
+
+test "build_workstation_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ws-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("workstation.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "ws-a"
+            interval_secs = 120
+            expected_stopped_containers = ["win-vm"]
+            check_ufw = false
+            check_thermal = true
+        """)?
+
+        let (ws, dry) = build_workstation_collect_config([
+            "--config", cfg_path,
+            "--host", "ws-override",
+            "--expected-stopped", "lab-vm",
+            "--watch-user-unit", "sync.timer",
+            "--check-ufw",
+            "--no-thermal",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert ws.host == "ws-override"
+        assert ws.interval_secs == 120
+        assert ws.expected_stopped_containers.len() == 2
+        assert ws.watch_user_units.len() == 1
+        assert ws.check_ufw == true
+        assert ws.check_thermal == false
+    }
+}

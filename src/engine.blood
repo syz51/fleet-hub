@@ -100,13 +100,50 @@ pub fn evaluate_source_staleness(
     out
 }
 
-priv fn eval_service(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+priv fn is_stopped_only_status(low: str) -> bool {
+    match low {
+        "exited" | "stopped" | "created" | "inactive" => true,
+        _ => false,
+    }
+}
+
+priv fn is_expected_stopped_service(
+    cfg: ThresholdsConfig,
+    e: EntityRecord,
+    manager: str,
+    name: str,
+) -> bool {
+    let allow = cfg.expected_stopped_services.view_of()
+    if allow.len == 0 {
+        return false
+    }
+    if str_list_contains(allow, name) || str_list_contains(allow, e.entity_key) {
+        return true
+    }
+    let mgr_name = "$manager:$name"
+    if str_list_contains(allow, mgr_name) {
+        return true
+    }
+    let host_name = "${e.host}:$name"
+    if str_list_contains(allow, host_name) {
+        return true
+    }
+    let host_mgr_name = "${e.host}:$manager:$name"
+    str_list_contains(allow, host_mgr_name)
+}
+
+priv fn eval_service(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
     let name = json_str(e.payload_json, "name", e.entity_key)
     let manager = json_str(e.payload_json, "manager", "service")
     let status = json_str(e.payload_json, "status", "unknown")
     let healthy = json_bool(e.payload_json, "healthy", true)
+    let low = std.text.ascii_lower_str(status)
+    let expected_stopped = json_bool(e.payload_json, "expected_stopped", false) ||
+        is_expected_stopped_service(cfg, e, manager, name)
+    if expected_stopped && is_stopped_only_status(low) {
+        return
+    }
     if !healthy || is_unhealthy_status(status) {
-        let low = std.text.ascii_lower_str(status)
         let sev = if low == "degraded" { "warn" } else { "critical" }
         out.push(AnomalyFinding {
             dedup_key: "service_unhealthy:${e.host}:${e.entity_key}",
@@ -525,9 +562,13 @@ priv fn eval_block_scheduler(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
 priv fn eval_os_updates(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     let sec_count = json_i64(e.payload_json, "security_count", 0)
     let crit_count = json_i64(e.payload_json, "critical_count", 0)
+    let manager = json_str(e.payload_json, "manager", "")
+    let restart_req = json_bool(e.payload_json, "restart_required", false)
     if sec_count > 0 || crit_count > 0 {
         let sev = if crit_count > 0 { "critical" } else { "warn" }
         let total = if sec_count > crit_count { sec_count } else { crit_count }
+        let mgr_suffix = if manager.is_empty() { "" } else { " via $manager" }
+        let reboot_suffix = if restart_req { " (restart required)" } else { "" }
         out.push(AnomalyFinding {
             dedup_key: "security_updates:${e.host}",
             severity: sev,
@@ -535,7 +576,7 @@ priv fn eval_os_updates(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
             title: "Pending OS security updates on ${e.host} ($total)",
-            summary: "${e.host} has $sec_count security update(s) ($crit_count critical) awaiting upgrade",
+            summary: "${e.host} has $sec_count security update(s) ($crit_count critical) awaiting upgrade$mgr_suffix$reboot_suffix",
             evidence_json: e.payload_json.clone(),
         })
     }
@@ -678,6 +719,191 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     }
 }
 
+priv fn format_duration_compact(secs: i64) -> str {
+    if secs <= 0 {
+        return "0s"
+    }
+    let hours = secs / 3600
+    let mins = (secs % 3600) / 60
+    let rem = secs % 60
+    if hours > 0 {
+        if mins > 0 { "${hours}h ${mins}m" } else { "${hours}h" }
+    } else if mins > 0 {
+        "${mins}m"
+    } else {
+        "${rem}s"
+    }
+}
+
+priv fn eval_vm_state(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let runtime = json_str(e.payload_json, "runtime", "kvm")
+    let running = json_bool(e.payload_json, "running", false)
+    let running_secs = json_i64(e.payload_json, "running_secs", 0)
+    let vm_override = json_i64(e.payload_json, "max_running_secs", 0)
+    let threshold = if vm_override > 0 { vm_override } else { cfg.vm_max_running_secs }
+
+    if running && threshold > 0 && running_secs >= threshold {
+        let sev = if running_secs >= threshold * 2 { "critical" } else { "warn" }
+        let dur = format_duration_compact(running_secs)
+        let lim = format_duration_compact(threshold)
+        out.push(AnomalyFinding {
+            dedup_key: "vm_leak:${e.host}:$name",
+            severity: sev,
+            category: "vm",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "On-demand VM left running: $name on ${e.host} ($dur)",
+            summary: "VM '$name' ($runtime) has been running for $dur (threshold: $lim)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let nocow_checked = json_bool(e.payload_json, "nocow_checked", false)
+    let nocow_ok = json_bool(e.payload_json, "nocow_ok", true)
+    if nocow_checked && !nocow_ok {
+        let storage_path = json_str(e.payload_json, "storage_path", "")
+        let detail = json_str(e.payload_json, "nocow_detail", "missing +C flag")
+        out.push(AnomalyFinding {
+            dedup_key: "vm_nocow:${e.host}:$name",
+            severity: "warn",
+            category: "vm",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "VM storage missing NoCoW (+C): $name on ${e.host}",
+            summary: "Storage path '$storage_path' for VM '$name' lacks NoCoW attribute ($detail)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let lic_checked = json_bool(e.payload_json, "eval_license_checked", false)
+    if lic_checked {
+        let days_left = json_i64(e.payload_json, "eval_license_days_left", 0)
+        let expires_at = json_str(e.payload_json, "eval_license_expires_at", "")
+        let lic_override = json_i64(e.payload_json, "eval_license_warn_days", 0)
+        let warn_days = if lic_override > 0 { lic_override } else { cfg.vm_eval_license_warn_days }
+        if days_left <= 0 {
+            out.push(AnomalyFinding {
+                dedup_key: "vm_license:${e.host}:$name",
+                severity: "critical",
+                category: "vm",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "VM eval license expired: $name on ${e.host}",
+                summary: "Eval license for VM '$name' expired ($days_left day(s) left, expires='$expires_at')",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if warn_days > 0 && days_left <= warn_days {
+            out.push(AnomalyFinding {
+                dedup_key: "vm_license:${e.host}:$name",
+                severity: "warn",
+                category: "vm",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "VM eval license expiring soon: $name on ${e.host} (${days_left}d)",
+                summary: "Eval license for VM '$name' has $days_left day(s) remaining (warn <= ${warn_days}d, expires='$expires_at')",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+}
+
+priv fn eval_thermal_health(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let temp_c = json_i64(e.payload_json, "temp_c", 0)
+    let pkg_throttles = json_i64(e.payload_json, "package_throttle_count", 0)
+    let core_throttles = json_i64(e.payload_json, "core_throttle_count", 0)
+    let throttled = json_bool(e.payload_json, "throttled", false)
+    let rapl_throttled = json_bool(e.payload_json, "rapl_throttled", false)
+    let speed_limit = json_i64(e.payload_json, "cpu_speed_limit_pct", 100)
+    let sched_limit = json_i64(e.payload_json, "cpu_scheduler_limit_pct", 100)
+    let detail = json_str(e.payload_json, "detail", "")
+
+    let reasons = Vec.new<str>()
+    let sev = "warn"
+
+    if temp_c > 0 && temp_c >= cfg.thermal_warn_c {
+        reasons.push("temp=${temp_c}C")
+        if temp_c >= cfg.thermal_critical_c {
+            sev = "critical"
+        }
+    }
+    if throttled || pkg_throttles > 0 || core_throttles > 0 {
+        reasons.push("thermal_throttle(pkg=$pkg_throttles,core=$core_throttles)")
+    }
+    if rapl_throttled {
+        reasons.push("rapl_power_cap_throttled")
+    }
+    if speed_limit > 0 && speed_limit < cfg.cpu_speed_limit_warn_pct {
+        reasons.push("cpu_speed_limit=${speed_limit}%")
+        if speed_limit < 75 {
+            sev = "critical"
+        }
+    }
+    if sched_limit > 0 && sched_limit < cfg.cpu_speed_limit_warn_pct {
+        reasons.push("cpu_scheduler_limit=${sched_limit}%")
+        if sched_limit < 75 {
+            sev = "critical"
+        }
+    }
+
+    if !reasons.is_empty() {
+        let joined = std.text.join(reasons, ", ")
+        let summary = if detail.is_empty() {
+            "Thermal/RAPL degradation on ${e.host}: $joined"
+        } else {
+            "Thermal/RAPL degradation on ${e.host}: $joined ($detail)"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "thermal_throttle:${e.host}",
+            severity: sev,
+            category: "hardware",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "CPU thermal/RAPL throttling on ${e.host}",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn normalize_severity(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "critical" | "warn" | "info" => low,
+        _ => "warn",
+    }
+}
+
+priv fn eval_health_hook(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    if healthy {
+        return
+    }
+    let hook = json_str(e.payload_json, "hook", e.entity_key)
+    let category = json_str(e.payload_json, "category", "health")
+    let sev = normalize_severity(json_str(e.payload_json, "severity", "warn"))
+    let status = json_str(e.payload_json, "status", "failed")
+    let summary_raw = json_str(e.payload_json, "summary", "")
+    let detail = json_str(e.payload_json, "detail", "")
+    let summary = if !summary_raw.is_empty() {
+        summary_raw
+    } else if !detail.is_empty() {
+        "Probe '$hook' failed ($status): $detail"
+    } else {
+        "Probe '$hook' reported status='$status'"
+    }
+    out.push(AnomalyFinding {
+        dedup_key: "health_hook:${e.host}:$hook",
+        severity: sev,
+        category: if category.is_empty() { "health" } else { category },
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Health probe failed: $hook ($status) on ${e.host}",
+        summary,
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
 priv fn eval_external_alert(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     let active = json_bool(e.payload_json, "active", false)
     if !active {
@@ -790,7 +1016,7 @@ pub fn evaluate_anomalies(
     for i in 0..entities.len {
         let e = entities[i]
         match e.kind {
-            "service" => eval_service(e, mut out),
+            "service" => eval_service(e, cfg, mut out),
             "host_resources" => eval_host_resources(e, cfg, mut out),
             "cgroup_pressure" => eval_cgroup_pressure(e, cfg, mut out),
             "block_scheduler" => eval_block_scheduler(e, mut out),
@@ -799,6 +1025,9 @@ pub fn evaluate_anomalies(
             "repo_state" => eval_repo_state(e, mut out),
             "deploy_target" => eval_deploy_target(e, mut out),
             "schedule_run" => eval_schedule_run(e, mut out),
+            "vm_state" => eval_vm_state(e, cfg, mut out),
+            "thermal_health" => eval_thermal_health(e, cfg, mut out),
+            "health_hook" => eval_health_hook(e, mut out),
             "alert" => eval_external_alert(e, mut out),
             _ => (),
         }
