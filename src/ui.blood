@@ -326,6 +326,16 @@ pub fn render_ui_html() -> str {
     padding: 2px 7px;
     border-radius: 5px;
   }
+  .tag.flapping {
+    background: var(--warn-soft);
+    color: #fcd34d;
+    border: 1px solid rgba(245, 158, 11, 0.32);
+  }
+  .tag.suppressed {
+    background: rgba(167, 139, 250, 0.14);
+    color: #c4b5fd;
+    border: 1px solid rgba(167, 139, 250, 0.32);
+  }
   .title { font-weight: 600; font-size: 14px; }
   .summary { margin: 5px 0 0; color: #c7d2e3; font-size: 13px; }
   .meta-line {
@@ -564,11 +574,12 @@ pub fn render_ui_html() -> str {
 </main>
 
 <script>
-const VALID_STATES = ["active", "acked", "snoozed", "resolved"];
+const VALID_STATES = ["active", "acked", "snoozed", "suppressed", "resolved"];
 const STATE_LABELS = {
   active: "Active",
   acked: "Acked",
   snoozed: "Snoozed",
+  suppressed: "Suppressed",
   resolved: "Resolved",
 };
 const VALID_SEVERITIES = ["critical", "warn", "info"];
@@ -854,7 +865,7 @@ function hasAnyNonDefaultFilter() {
 
 function computeViewModel() {
   const all = state.allAnomalies;
-  const stateCounts = { active: 0, acked: 0, snoozed: 0, resolved: 0 };
+  const stateCounts = { active: 0, acked: 0, snoozed: 0, suppressed: 0, resolved: 0 };
   for (const a of all) {
     if (Object.prototype.hasOwnProperty.call(stateCounts, a.state)) {
       stateCounts[a.state] += 1;
@@ -931,6 +942,7 @@ function computeViewModel() {
     let maxSev = "info";
     let warnCount = 0;
     let infoCount = 0;
+    let flappingCount = 0;
     let oldest = Infinity;
     let newest = 0;
     const hostSet = new Set();
@@ -939,6 +951,7 @@ function computeViewModel() {
       if (r > maxRank) { maxRank = r; maxSev = item.severity; }
       if (item.severity === "warn") warnCount += 1;
       else infoCount += 1;
+      if (item.flapping) flappingCount += 1;
       if (item.first_seen_at && item.first_seen_at < oldest) oldest = item.first_seen_at;
       if (item.last_seen_at && item.last_seen_at > newest) newest = item.last_seen_at;
       if (item.host) hostSet.add(item.host);
@@ -952,6 +965,7 @@ function computeViewModel() {
       maxSev,
       warnCount,
       infoCount,
+      flappingCount,
       oldest: oldest === Infinity ? 0 : oldest,
       newest,
       hosts: Array.from(hostSet).sort(),
@@ -980,6 +994,16 @@ function computeViewModel() {
 function renderCard(a) {
   const isOpen = state.expanded.has(a.id);
   const srcId = anomalySourceId(a);
+  const flapCount = Number(a.flap_count) || 0;
+  const isFlapping = Boolean(a.flapping);
+  const flapLabel = flapCount > 0 ? ("flapping (" + flapCount + ")") : "flapping";
+  const flapBadge = isFlapping
+    ? `<span class="tag flapping" title="Flapping dampened (${esc(flapCount)} transition${flapCount === 1 ? "" : "s"})">${esc(flapLabel)}</span>`
+    : "";
+  const suppressedBy = (a.suppressed_by || "").trim();
+  const suppressedBadge = suppressedBy
+    ? `<span class="tag suppressed" title="Suppressed by maintenance window ${esc(suppressedBy)}">suppressed: ${esc(suppressedBy)}</span>`
+    : (a.state === "suppressed" ? `<span class="tag suppressed">suppressed</span>` : "");
   const extraTime = a.state === "acked" && a.acked_at
     ? `<span>acked: ${renderTime(a.acked_at, "ago")}</span>`
     : a.state === "snoozed" && a.snoozed_until
@@ -988,13 +1012,15 @@ function renderCard(a) {
         ? `<span>resolved: ${renderTime(a.resolved_at, "ago")}</span>`
         : "";
 
-  return `<article class="card ${esc(a.severity)}" data-anomaly-id="${a.id}" data-severity="${esc(a.severity)}">
+  return `<article class="card ${esc(a.severity)}" data-anomaly-id="${a.id}" data-severity="${esc(a.severity)}" data-state="${esc(a.state)}">
     <div class="card-top">
       <div class="card-main">
         <div class="card-title-row">
           <span class="badge ${esc(a.severity)}">${esc(a.severity)}</span>
           <span class="tag">${esc(a.category)}</span>
           <span class="tag">${esc(a.host)}</span>
+          ${flapBadge}
+          ${suppressedBadge}
           <span class="title">${esc(a.title)}</span>
         </div>
         <p class="summary">${esc(a.summary)}</p>
@@ -1004,6 +1030,8 @@ function renderCard(a) {
           <span>first: ${renderTime(a.first_seen_at, "ago")}</span>
           <span>last: ${renderTime(a.last_seen_at, "ago")}</span>
           ${extraTime}
+          ${flapCount > 0 ? `<span>flaps: ${esc(flapCount)}</span>` : ""}
+          ${suppressedBy ? `<span>suppressed by: ${esc(suppressedBy)}</span>` : ""}
           <span>state: ${esc(a.state)}</span>
         </div>
       </div>
@@ -1043,6 +1071,7 @@ function renderCluster(group) {
             <span class="tag">${esc(group.source)}</span>
             <span class="tag">${esc(group.category)}</span>
             ${hostSummary ? `<span class="tag">${esc(hostSummary)}</span>` : ""}
+            ${group.flappingCount > 0 ? `<span class="tag flapping">${esc(group.flappingCount)} flapping</span>` : ""}
           </div>
           ${!isOpen ? `<div class="cluster-preview">${esc(previewTitles + previewMore)}</div>` : ""}
         </div>
@@ -1244,9 +1273,10 @@ function renderAll() {
 async function refresh() {
   const seq = ++state.refreshSeq;
   try {
-    const [health, openAnomalies, resolvedAnomalies] = await Promise.all([
+    const [health, openAnomalies, suppressedAnomalies, resolvedAnomalies] = await Promise.all([
       api("/v1/healthz"),
       api("/v1/anomalies?state=open&limit=1000"),
+      api("/v1/anomalies?state=suppressed&limit=200"),
       api("/v1/anomalies?state=resolved&limit=200"),
     ]);
     if (seq !== state.refreshSeq) return;
@@ -1254,16 +1284,12 @@ async function refresh() {
 
     const seenIds = new Set();
     const combinedAnomalies = [];
-    for (const a of (Array.isArray(openAnomalies) ? openAnomalies : [])) {
-      if (a && !seenIds.has(a.id)) {
-        seenIds.add(a.id);
-        combinedAnomalies.push(a);
-      }
-    }
-    for (const a of (Array.isArray(resolvedAnomalies) ? resolvedAnomalies : [])) {
-      if (a && !seenIds.has(a.id)) {
-        seenIds.add(a.id);
-        combinedAnomalies.push(a);
+    for (const batch of [openAnomalies, suppressedAnomalies, resolvedAnomalies]) {
+      for (const a of (Array.isArray(batch) ? batch : [])) {
+        if (a && !seenIds.has(a.id)) {
+          seenIds.add(a.id);
+          combinedAnomalies.push(a);
+        }
       }
     }
 
