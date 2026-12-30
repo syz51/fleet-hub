@@ -242,7 +242,7 @@ pub struct CockpitWorktreesSummaryPayload {
 /// Structured scheduled-job payload (`kind: "schedule_run"`), evaluated directly by
 /// `eval_schedule_run` in `src/engine.blood` for failures, overdue runs, and exit-0 warnings.
 @derive(std.Json)
-pub struct ScheduleRunPayload {
+pub struct CockpitScheduleRunPayload {
     pub job: str,
     pub title: str = "",
     pub schedule: str = "",
@@ -2292,7 +2292,7 @@ pub fn build_schedule_facts(
         let run_id = if art_opt is .Some(art) { art.run_id.clone() } else { "" }
 
         let job_seg = sanitize_entity_segment(job.id)
-        let payload = std.json.encode(ScheduleRunPayload {
+        let payload = std.json.encode(CockpitScheduleRunPayload {
             job: job.id.clone(),
             title: job.title.clone(),
             schedule: job.schedule.clone(),
