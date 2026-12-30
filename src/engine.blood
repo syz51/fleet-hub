@@ -937,8 +937,10 @@ priv fn eval_thermal_health(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
             sev = "critical"
         }
     }
-    if throttled || pkg_throttles > 0 || core_throttles > 0 {
+    if pkg_throttles > 0 || core_throttles > 0 {
         reasons.push("thermal_throttle(pkg=$pkg_throttles,core=$core_throttles)")
+    } else if throttled {
+        reasons.push("thermal_throttle")
     }
     if rapl_throttled {
         reasons.push("rapl_power_cap_throttled")

@@ -850,3 +850,51 @@ test "eval_security_advisory and eval_container_image_drift enforce severity flo
     assert findings[2].category == "security"
     assert findings[2].summary.contains("debian 10")
 }
+
+test "eval_thermal_health honors cpu_speed_limit_warn_pct and omits Linux pkg/core text when counts are zero" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+
+    let entities = [
+        // macOS reading above default threshold (98 >= 95) -> 0 anomalies
+        mk_entity("mac-ok", "host/thermal", "thermal_health", "{\"source\":\"macos-pmset\",\"throttled\":false,\"cpu_speed_limit_pct\":98,\"cpu_scheduler_limit_pct\":97,\"detail\":\"CPU_Speed_Limit=98; CPU_Scheduler_Limit=97\"}"),
+        // macOS reading below default threshold (85 < 95) -> warn without pkg/core text
+        mk_entity("mac-warn", "host/thermal", "thermal_health", "{\"source\":\"macos-pmset\",\"throttled\":false,\"cpu_speed_limit_pct\":85,\"cpu_scheduler_limit_pct\":100,\"detail\":\"CPU_Speed_Limit=85\"}"),
+        // macOS explicit thermal warning with zero Linux counters -> warn without pkg/core text
+        mk_entity("mac-explicit", "host/thermal", "thermal_health", "{\"source\":\"macos-pmset\",\"throttled\":true,\"package_throttle_count\":0,\"core_throttle_count\":0,\"cpu_speed_limit_pct\":100,\"cpu_scheduler_limit_pct\":100,\"detail\":\"Thermal warning level: 2\"}"),
+        // Linux sysfs with nonzero pkg/core throttle counts -> keeps pkg/core text
+        mk_entity("linux-hot", "host/thermal", "thermal_health", "{\"source\":\"linux-sysfs\",\"throttled\":true,\"package_throttle_count\":3,\"core_throttle_count\":7,\"detail\":\"temp=80C\"}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, 2000, cfg)
+    assert findings.len() == 3
+
+    assert findings[0].dedup_key == "thermal_throttle:mac-warn"
+    assert findings[0].severity == "warn"
+    assert findings[0].summary.contains("cpu_speed_limit=85%")
+    assert !findings[0].summary.contains("pkg=")
+    assert !findings[0].summary.contains("core=")
+
+    assert findings[1].dedup_key == "thermal_throttle:mac-explicit"
+    assert findings[1].severity == "warn"
+    assert findings[1].summary.contains("thermal_throttle")
+    assert !findings[1].summary.contains("pkg=")
+    assert !findings[1].summary.contains("core=")
+
+    assert findings[2].dedup_key == "thermal_throttle:linux-hot"
+    assert findings[2].severity == "warn"
+    assert findings[2].summary.contains("thermal_throttle(pkg=3,core=7)")
+
+    // Tightening cpu_speed_limit_warn_pct to 99 alerts on mac-ok (98% and 97%).
+    let strict_cfg = default_thresholds()
+    strict_cfg.cpu_speed_limit_warn_pct = 99
+    let strict_entities = [
+        mk_entity("mac-ok", "host/thermal", "thermal_health", "{\"source\":\"macos-pmset\",\"throttled\":false,\"cpu_speed_limit_pct\":98,\"cpu_scheduler_limit_pct\":97,\"detail\":\"CPU_Speed_Limit=98; CPU_Scheduler_Limit=97\"}"),
+    ]
+    let strict_findings = evaluate_anomalies(sources.view_of(), strict_entities, 2000, strict_cfg)
+    assert strict_findings.len() == 1
+    assert strict_findings[0].dedup_key == "thermal_throttle:mac-ok"
+    assert strict_findings[0].summary.contains("cpu_speed_limit=98%")
+    assert strict_findings[0].summary.contains("cpu_scheduler_limit=97%")
+    assert !strict_findings[0].summary.contains("pkg=")
+}
