@@ -939,6 +939,337 @@ priv fn eval_external_alert(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     })
 }
 
+priv fn build_live_host_heartbeats(
+    sources: [SourceRecord],
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+) -> Map<str, i64> {
+    let out = Map.new<str, i64>()
+    let grace = clamp_i64(cfg.stale_grace_secs, 0, MAX_STALE_GRACE_SECS)
+    for i in 0..sources.len {
+        let s = sources[i]
+        if s.source_id.starts_with("agent-board@") {
+            continue
+        }
+        if s.expected_interval_secs <= 0 || s.last_seen_at <= 0 || now_secs < s.last_seen_at {
+            continue
+        }
+        let interval = clamp_i64(s.expected_interval_secs, 1, MAX_EXPECTED_INTERVAL_SECS)
+        let lag = now_secs - s.last_seen_at
+        if lag <= interval + grace {
+            let key = std.text.ascii_lower_str(s.host.trim())
+            if key.is_empty() {
+                continue
+            }
+            if out.lookup(key) is .Some(prev_lag) {
+                if lag < prev_lag {
+                    out.insert(key, lag)
+                }
+            } else {
+                out.insert(key, lag)
+            }
+        }
+    }
+    out
+}
+
+priv fn eval_agent_board_health(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let reachable = json_bool(e.payload_json, "reachable", true)
+    if reachable {
+        return
+    }
+    let endpoint = json_str(e.payload_json, "endpoint", "agent-board")
+    let err = json_str(e.payload_json, "error", "server unreachable")
+    out.push(AnomalyFinding {
+        dedup_key: "agent_board_unreachable:${e.host}",
+        severity: "critical",
+        category: "outage",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "agent-board unreachable ($endpoint)",
+        summary: "Cannot reach agent-board at $endpoint: $err",
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_agent_board_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let run_id = json_str(e.payload_json, "run_id", e.entity_key)
+    let state = std.text.ascii_lower_str(json_str(e.payload_json, "state", ""))
+    let stuck = json_bool(e.payload_json, "stuck", false)
+    let lease_expired = json_bool(e.payload_json, "lease_expired", false)
+    let board = json_str(e.payload_json, "board", "")
+    let task_id = json_str(e.payload_json, "task_id", "")
+    let kind = json_str(e.payload_json, "kind", "run")
+    let device = json_str(e.payload_json, "device", "")
+    let age_secs = json_i64(e.payload_json, "age_secs", 0)
+    let target = if !task_id.is_empty() {
+        task_id.clone()
+    } else if !board.is_empty() {
+        board.clone()
+    } else {
+        run_id.clone()
+    }
+    let dev_suffix = if device.is_empty() { "" } else { " on $device" }
+
+    if state == "failed" {
+        out.push(AnomalyFinding {
+            dedup_key: "agent_board_run_failed:$run_id",
+            severity: "warn",
+            category: "agent",
+            host: if !device.is_empty() { device } else { e.host.clone() },
+            entity_key: e.entity_key.clone(),
+            title: "agent-board run failed: $target ($kind)",
+            summary: "Run $run_id ($kind) for $target failed$dev_suffix",
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if state == "orphaned" {
+        out.push(AnomalyFinding {
+            dedup_key: "agent_board_run_orphaned:$run_id",
+            severity: "warn",
+            category: "agent",
+            host: if !device.is_empty() { device } else { e.host.clone() },
+            entity_key: e.entity_key.clone(),
+            title: "agent-board run orphaned: $target ($kind)",
+            summary: "Run $run_id ($kind) for $target was orphaned$dev_suffix",
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if stuck {
+        let dur = format_duration_compact(age_secs)
+        let sev = if lease_expired && age_secs >= 7200 { "critical" } else { "warn" }
+        let reason = if lease_expired { "expired run lease" } else { "exceeded stuck threshold ($dur)" }
+        out.push(AnomalyFinding {
+            dedup_key: "agent_board_run_stuck:$run_id",
+            severity: sev,
+            category: "agent",
+            host: if !device.is_empty() { device } else { e.host.clone() },
+            entity_key: e.entity_key.clone(),
+            title: "agent-board run stuck: $target ($state)",
+            summary: "Run $run_id ($kind, state=$state) for $target is stuck$dev_suffix: $reason",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_agent_board_ask(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "open"))
+    if status != "open" {
+        return
+    }
+    let ask_id = json_str(e.payload_json, "ask_id", e.entity_key)
+    let board = json_str(e.payload_json, "board", "")
+    let board_status = std.text.ascii_lower_str(json_str(e.payload_json, "board_status", "active"))
+    let task_id = json_str(e.payload_json, "task_id", "")
+    let question = json_str(e.payload_json, "question", "")
+    let age_secs = json_i64(e.payload_json, "age_secs", 0)
+    let paused_tag = if board_status == "paused" { " [paused board]" } else { "" }
+    let age_tag = if age_secs > 0 { " (open ${format_duration_compact(age_secs)})" } else { "" }
+    let scope = if !task_id.is_empty() { task_id } else if !board.is_empty() { board } else { "ask #$ask_id" }
+    let summary = if question.is_empty() {
+        "Open ask #$ask_id on $scope$paused_tag awaiting user response$age_tag"
+    } else {
+        "Open ask #$ask_id on $scope$paused_tag$age_tag: $question"
+    }
+    out.push(AnomalyFinding {
+        dedup_key: "agent_board_open_ask:$ask_id",
+        severity: "warn",
+        category: "agent",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Open ask #$ask_id on $scope$paused_tag",
+        summary,
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_agent_board_lease(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let stale = json_bool(e.payload_json, "stale", false)
+    if !stale {
+        return
+    }
+    let lease_id = json_str(e.payload_json, "lease_id", e.entity_key)
+    let task_id = json_str(e.payload_json, "task_id", "unknown")
+    let agent = json_str(e.payload_json, "agent", "unknown")
+    let repo = json_str(e.payload_json, "repo", "")
+    let glob = json_str(e.payload_json, "glob", "")
+    let reason = json_str(e.payload_json, "stale_reason", "lease stale")
+    let repo_prefix = if repo.is_empty() { "" } else { "$repo " }
+    out.push(AnomalyFinding {
+        dedup_key: "agent_board_stale_lease:$lease_id",
+        severity: "warn",
+        category: "agent",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Stale file lease #$lease_id ($task_id)",
+        summary: "Lease #$lease_id on $repo_prefix'$glob' (agent=$agent, task=$task_id): $reason",
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_agent_board_device(
+    e: EntityRecord,
+    live_hosts: Map<str, i64>,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let role = json_str(e.payload_json, "role", "runner")
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "unknown"))
+    let status_source = json_str(e.payload_json, "status_source", "")
+    let sleepable = json_bool(e.payload_json, "sleepable", false)
+    let weight_units = json_i64(e.payload_json, "weight_units", 0)
+    let free_units = json_i64(e.payload_json, "free_units", 0)
+    let hb_age = json_i64(e.payload_json, "heartbeat_age_secs", -1)
+    let hb_stale = json_bool(e.payload_json, "heartbeat_stale", false)
+    let hb_thresh = json_i64(e.payload_json, "heartbeat_stale_secs", 600)
+    let taints_count = json_i64(e.payload_json, "taints_count", 0)
+    let taints_summary = json_str(e.payload_json, "taints_summary", "")
+
+    let is_offline = status == "offline" || status == "down" || status == "unreachable"
+    let is_asleep = status == "asleep"
+    let lower_name = std.text.ascii_lower_str(name.trim())
+
+    // Cross-check agent-board asleep/offline status against live fleet-hub host heartbeats.
+    if (is_asleep || is_offline) && !lower_name.is_empty() {
+        if live_hosts.lookup(lower_name) is .Some(live_lag) {
+            let src_note = if status_source.is_empty() { "" } else { " (source=$status_source)" }
+            out.push(AnomalyFinding {
+                dedup_key: "agent_board_device_state_mismatch:$name",
+                severity: "warn",
+                category: "agent",
+                host: name.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Runner state mismatch: $name ($status in agent-board, live in fleet-hub)",
+                summary: "agent-board reports runner '$name' as '$status'$src_note, but fleet-hub received a fresh host heartbeat ${live_lag}s ago",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+
+    if is_offline {
+        let sev = if sleepable { "warn" } else { "critical" }
+        out.push(AnomalyFinding {
+            dedup_key: "agent_board_device_offline:$name",
+            severity: sev,
+            category: "agent",
+            host: name.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner device offline: $name",
+            summary: "agent-board runner '$name' ($role) is $status (free=${free_units}/${weight_units} slots)",
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if hb_stale {
+        out.push(AnomalyFinding {
+            dedup_key: "agent_board_device_stale:$name",
+            severity: "warn",
+            category: "stale",
+            host: name.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner heartbeat stale: $name",
+            summary: "agent-board runner '$name' last heartbeat was ${hb_age}s ago (threshold ${hb_thresh}s, status=$status)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if taints_count > 0 {
+        let detail = if taints_summary.is_empty() { "$taints_count active taint(s)" } else { taints_summary }
+        out.push(AnomalyFinding {
+            dedup_key: "agent_board_device_tainted:$name",
+            severity: "warn",
+            category: "agent",
+            host: name.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner device tainted: $name ($taints_count)",
+            summary: "agent-board runner '$name' has active taint(s): $detail",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_agent_board_broken_blocker(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let task_id = json_str(e.payload_json, "task_id", e.entity_key)
+    let board = json_str(e.payload_json, "board", "")
+    let task_status = json_str(e.payload_json, "task_status", "open")
+    let blocker_id = json_str(e.payload_json, "blocker_id", "unknown")
+    let reason = json_str(e.payload_json, "reason", "broken blocker")
+    let board_tag = if board.is_empty() { "" } else { " ($board)" }
+    out.push(AnomalyFinding {
+        dedup_key: "agent_board_broken_blocker:$task_id:$blocker_id",
+        severity: "warn",
+        category: "agent",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Broken blocker on $task_id$board_tag",
+        summary: "Task '$task_id' ($task_status) has broken blocker '$blocker_id': $reason",
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_agent_board_watch_log(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let log_name = json_str(e.payload_json, "log_name", "watch.log")
+    let warn_count = json_i64(e.payload_json, "warn_count", 0)
+    let error_count = json_i64(e.payload_json, "error_count", 0)
+    let warn_thresh = json_i64(e.payload_json, "warn_threshold", 30)
+    let error_thresh = json_i64(e.payload_json, "error_threshold", 10)
+    let window_secs = json_i64(e.payload_json, "window_secs", 900)
+    let sample_err = json_str(e.payload_json, "sample_error", "")
+    let sample_warn = json_str(e.payload_json, "sample_warn", "")
+
+    let err_storm = error_thresh > 0 && error_count >= error_thresh
+    let warn_storm = warn_thresh > 0 && warn_count >= warn_thresh
+    if !err_storm && !warn_storm {
+        return
+    }
+    let sev = if error_thresh > 0 && error_count >= error_thresh * 3 { "critical" } else { "warn" }
+    let sample = if !sample_err.is_empty() { sample_err } else { sample_warn }
+    let sample_suffix = if sample.is_empty() { "" } else { "; sample: $sample" }
+    out.push(AnomalyFinding {
+        dedup_key: "agent_board_log_storm:${e.host}:$log_name",
+        severity: sev,
+        category: "agent",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Watch log storm on ${e.host}: $log_name ($error_count ERR, $warn_count WARN)",
+        summary: "$log_name on ${e.host} logged $error_count ERROR and $warn_count WARN lines in ${format_duration_compact(window_secs)}$sample_suffix",
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_agent_board_deploy_train(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "ok"))
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let failed_hosts = json_i64(e.payload_json, "failed_hosts_count", 0)
+    let failed_summary = json_str(e.payload_json, "failed_hosts_summary", "")
+    let err = json_str(e.payload_json, "error", "")
+    let summary_raw = json_str(e.payload_json, "summary", "")
+    let age_secs = json_i64(e.payload_json, "age_secs", -1)
+
+    let bad_status = status == "failed" || status == "error" || status == "degraded" || status == "stale"
+    if healthy && !bad_status && failed_hosts <= 0 {
+        return
+    }
+    let sev = if status == "failed" || status == "error" || failed_hosts > 0 { "critical" } else { "warn" }
+    let detail = if !err.is_empty() {
+        err
+    } else if !failed_summary.is_empty() {
+        "failed hosts: $failed_summary"
+    } else if !summary_raw.is_empty() {
+        summary_raw
+    } else if status == "stale" && age_secs > 0 {
+        "last successful deploy train was ${format_duration_compact(age_secs)} ago"
+    } else {
+        "deploy-train reported status='$status'"
+    }
+    out.push(AnomalyFinding {
+        dedup_key: "agent_board_deploy_train:${e.host}",
+        severity: sev,
+        category: "deploy",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Deploy-train unhealthy ($status) on ${e.host}",
+        summary: detail,
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
 priv struct ToolHostVersion {
     host: str,
     version: str,
@@ -1343,6 +1674,7 @@ pub fn evaluate_anomalies(
 ) -> Vec<AnomalyFinding> {
     let out = Vec.new<AnomalyFinding>()
     eval_sources(sources, now_secs, cfg, mut out)
+    let live_hosts = build_live_host_heartbeats(sources, now_secs, cfg)
     for i in 0..entities.len {
         let e = entities[i]
         match e.kind {
@@ -1359,6 +1691,14 @@ pub fn evaluate_anomalies(
             "thermal_health" => eval_thermal_health(e, cfg, mut out),
             "health_hook" => eval_health_hook(e, mut out),
             "alert" => eval_external_alert(e, mut out),
+            "agent_board_health" => eval_agent_board_health(e, mut out),
+            "agent_board_run" => eval_agent_board_run(e, mut out),
+            "agent_board_ask" => eval_agent_board_ask(e, mut out),
+            "agent_board_lease" => eval_agent_board_lease(e, mut out),
+            "agent_board_device" => eval_agent_board_device(e, live_hosts, mut out),
+            "agent_board_broken_blocker" => eval_agent_board_broken_blocker(e, mut out),
+            "agent_board_watch_log" => eval_agent_board_watch_log(e, mut out),
+            "agent_board_deploy_train" => eval_agent_board_deploy_train(e, mut out),
             _ => (),
         }
     }

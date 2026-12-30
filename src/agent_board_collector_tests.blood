@@ -1,0 +1,491 @@
+namespace fleet_hub
+
+priv fn ab_test_entity(host: str, fact: FactInput) -> EntityRecord {
+    EntityRecord {
+        host: if !fact.host.is_empty() { fact.host.clone() } else { host.clone() },
+        entity_key: fact.entity_key.clone(),
+        source_id: "agent-board@$host",
+        kind: fact.kind.clone(),
+        payload_json: fact.payload_json.clone(),
+        payload_hash: hash_payload(fact.payload_json),
+        first_seen_at: 1_767_000_000,
+        last_seen_at: 1_767_000_000,
+        updated_at: 1_767_000_000,
+    }
+}
+
+test "parse_agent_board_boards_json parses array, wrapper, and single-board status payloads" {
+    let arr_json = """
+        [
+          {
+            "slug": "ops-board",
+            "title": "Operations",
+            "status": "active",
+            "autopilot": true,
+            "dispatch": "auto",
+            "open_asks": 1,
+            "usage_stop_at": 90,
+            "counts": {"open": 4, "ready": 2, "ready_auto": 1, "doing": 2, "review": 1, "blocked": 1, "done": 15, "dropped": 2}
+          },
+          {
+            "slug": "paused-board",
+            "title": "Paused Project",
+            "status": "",
+            "paused_at": "2026-12-30T08:00:00Z",
+            "autopilot": false,
+            "open_asks": 2,
+            "counts": {"open": 3, "doing": 0, "blocked": 2}
+          }
+        ]
+    """
+    let boards = parse_agent_board_boards_json(arr_json)?
+    assert boards.len() == 2
+    assert boards[0].slug == "ops-board"
+    assert boards[0].status == "active"
+    assert boards[0].autopilot == true
+    assert boards[0].doing == 2
+    assert boards[0].open_asks == 1
+    assert boards[1].slug == "paused-board"
+    assert boards[1].status == "paused"
+    assert boards[1].blocked == 2
+
+    let status_json = """
+        {"board": {"slug": "demo-board", "status": "active", "counts": {"ready": 5}}, "agents": []}
+    """
+    let single = parse_agent_board_boards_json(status_json)?
+    assert single.len() == 1
+    assert single[0].slug == "demo-board"
+    assert single[0].ready == 5
+
+    // Malformed or empty JSON fails cleanly.
+    assert (try parse_agent_board_boards_json("")).is_err()
+    assert (try parse_agent_board_boards_json("<html>502 Bad Gateway</html>")).is_err()
+}
+
+test "parse_agent_board_runs_json surfaces failed, orphaned, and stuck runs while filtering old history" {
+    // 2026-12-30T10:00:00Z == 1798624800
+    let now: i64 = 1_798_624_800
+    let runs_json = """
+        [
+          {
+            "id": "run-ok-1",
+            "board": "ops-board",
+            "task_id": "ops-1",
+            "kind": "worker",
+            "origin": "managed",
+            "state": "succeeded",
+            "device": "runner-a",
+            "updated_at": "2026-12-30T09:50:00Z"
+          },
+          {
+            "id": "run-fail-recent",
+            "board": "ops-board",
+            "task_id": "ops-2",
+            "kind": "worker",
+            "origin": "managed",
+            "state": "failed",
+            "device": "runner-a",
+            "runner": "worker",
+            "agent_id": "agent:1",
+            "title": "Build failed",
+            "updated_at": "2026-12-30T09:30:00Z"
+          },
+          {
+            "id": "run-fail-ancient",
+            "board": "ops-board",
+            "task_id": "ops-old",
+            "kind": "worker",
+            "origin": "managed",
+            "state": "failed",
+            "device": "runner-a",
+            "updated_at": "2026-12-20T09:30:00Z"
+          },
+          {
+            "id": "run-orphan-1",
+            "board": "ops-board",
+            "task_id": "ops-3",
+            "kind": "review",
+            "origin": "managed",
+            "state": "orphaned",
+            "device": "runner-b",
+            "updated_at": "2026-12-30T09:40:00Z"
+          },
+          {
+            "id": "run-stuck-lease",
+            "board": "ops-board",
+            "task_id": "ops-4",
+            "kind": "worker",
+            "origin": "managed",
+            "state": "running",
+            "device": "runner-b",
+            "started_at": "2026-12-30T09:45:00Z",
+            "lease_expires_at": "2026-12-30T09:55:00Z"
+          },
+          {
+            "id": "run-stuck-age",
+            "board": "ops-board",
+            "task_id": "ops-5",
+            "kind": "worker",
+            "origin": "managed",
+            "state": "running",
+            "device": "runner-a",
+            "started_at": "2026-12-30T08:00:00Z",
+            "lease_expires_at": "2026-12-30T11:00:00Z"
+          },
+          {
+            "id": "run-active-healthy",
+            "board": "ops-board",
+            "task_id": "ops-6",
+            "kind": "worker",
+            "origin": "managed",
+            "state": "running",
+            "device": "runner-a",
+            "started_at": "2026-12-30T09:50:00Z",
+            "lease_expires_at": "2026-12-30T10:30:00Z"
+          }
+        ]
+    """
+    let sum = parse_agent_board_runs_json(runs_json, now, 86_400, 3600)?
+    assert sum.active_count == 3
+    assert sum.failed_count == 1
+    assert sum.orphaned_count == 1
+    assert sum.stuck_count == 2
+    assert sum.problematic_runs.len() == 4
+    assert sum.problematic_runs[0].run_id == "run-fail-recent"
+    assert sum.problematic_runs[0].state == "failed"
+    assert sum.problematic_runs[1].run_id == "run-orphan-1"
+    assert sum.problematic_runs[1].state == "orphaned"
+    assert sum.problematic_runs[2].run_id == "run-stuck-lease"
+    assert sum.problematic_runs[2].stuck == true
+    assert sum.problematic_runs[2].lease_expired == true
+    assert sum.problematic_runs[3].run_id == "run-stuck-age"
+    assert sum.problematic_runs[3].stuck == true
+    assert sum.problematic_runs[3].lease_expired == false
+}
+
+test "parse_agent_board_asks_json surfaces open asks across active and paused boards" {
+    let now: i64 = 1_798_624_800
+    let board_statuses = Map.new<str, str>()
+    board_statuses.insert("ops-board", "active")
+    board_statuses.insert("paused-board", "paused")
+
+    let asks_json = """
+        [
+          {
+            "id": 101,
+            "board": "ops-board",
+            "task": "ops-7",
+            "agent": "agent:a1",
+            "kind": "decision",
+            "question": "Approve schema migration?",
+            "status": "open",
+            "created_at": "2026-12-30T09:00:00Z"
+          },
+          {
+            "id": 102,
+            "board": "paused-board",
+            "task": "paused-2",
+            "agent": "agent:a2",
+            "kind": "action",
+            "question": "Rotate credential for paused board?",
+            "status": "open",
+            "created_at": "2026-12-29T09:00:00Z"
+          },
+          {
+            "id": 103,
+            "board": "ops-board",
+            "task": "ops-8",
+            "status": "answered",
+            "question": "Already answered"
+          }
+        ]
+    """
+    let asks = parse_agent_board_asks_json(asks_json, board_statuses, now)?
+    assert asks.len() == 2
+    assert asks[0].ask_id == "101"
+    assert asks[0].board_status == "active"
+    assert asks[0].age_secs == 3600
+    assert asks[1].ask_id == "102"
+    assert asks[1].board_status == "paused"
+    assert asks[1].age_secs == 90_000
+}
+
+test "parse_agent_board_leases_json detects expired, done-task, and overly old leases" {
+    let now: i64 = 1_798_624_800
+    let task_statuses = Map.new<str, str>()
+    task_statuses.insert("ops-active", "doing")
+    task_statuses.insert("ops-done", "done")
+
+    let leases_json = """
+        [
+          {
+            "id": 1,
+            "agent": "agent:1",
+            "task": "ops-active",
+            "repo": "github.com/example/app",
+            "glob": "src/fresh.blood",
+            "created_at": "2026-12-30T09:45:00Z",
+            "expires_at": "2026-12-30T10:30:00Z"
+          },
+          {
+            "id": 2,
+            "agent": "agent:2",
+            "task": "ops-active",
+            "repo": "github.com/example/app",
+            "glob": "src/expired.blood",
+            "created_at": "2026-12-30T09:00:00Z",
+            "expires_at": "2026-12-30T09:50:00Z"
+          },
+          {
+            "id": 3,
+            "agent": "agent:3",
+            "task": "ops-done",
+            "repo": "github.com/example/app",
+            "glob": "src/finished.blood",
+            "created_at": "2026-12-30T09:50:00Z",
+            "expires_at": "2026-12-30T10:30:00Z"
+          },
+          {
+            "id": 4,
+            "agent": "agent:4",
+            "task": "ops-long",
+            "repo": "github.com/example/app",
+            "glob": "src/ancient.blood",
+            "created_at": "2026-12-30T06:00:00Z",
+            "expires_at": "2026-12-30T10:30:00Z"
+          }
+        ]
+    """
+    let sum = parse_agent_board_leases_json(leases_json, task_statuses, now, 7200)?
+    assert sum.total_count == 4
+    assert sum.stale_count == 3
+    assert sum.stale_leases.len() == 3
+    assert sum.stale_leases[0].lease_id == "2"
+    assert sum.stale_leases[0].expired_secs == 600
+    assert sum.stale_leases[0].stale_reason.contains("expired")
+    assert sum.stale_leases[1].lease_id == "3"
+    assert sum.stale_leases[1].stale_reason.contains("done")
+    assert sum.stale_leases[2].lease_id == "4"
+    assert sum.stale_leases[2].stale_reason.contains("held")
+}
+
+test "parse_agent_board_devices_json parses capacity, offline state, stale heartbeats, and taints" {
+    let now: i64 = 1_798_624_800
+    let devices_json = """
+        [
+          {
+            "name": "runner-a",
+            "os": "linux",
+            "arch": "x86_64",
+            "role": "worker",
+            "status": "online",
+            "status_source": "heartbeat",
+            "drain": false,
+            "sleepable": false,
+            "free_units": 3,
+            "capacity": {"cpu_cores": 8, "mem_gib": 32, "weight_units": 4},
+            "heartbeat_at": "2026-12-30T09:59:00Z",
+            "taints": []
+          },
+          {
+            "name": "runner-b",
+            "os": "macos",
+            "arch": "arm64",
+            "role": "worker",
+            "status": "offline",
+            "status_source": "timeout",
+            "drain": false,
+            "sleepable": false,
+            "free_units": 0,
+            "capacity": {"weight_units": 4},
+            "heartbeat_at": "2026-12-30T09:00:00Z",
+            "taints": ["disk-full"]
+          },
+          {
+            "name": "laptop-a",
+            "os": "macos",
+            "arch": "arm64",
+            "role": "worker",
+            "status": "asleep",
+            "status_source": "sleep_signal",
+            "sleepable": true,
+            "free_units": 2,
+            "capacity": {"weight_units": 2},
+            "heartbeat_at": "2026-12-30T08:00:00Z",
+            "taints": []
+          }
+        ]
+    """
+    let devs = parse_agent_board_devices_json(devices_json, now, 600)?
+    assert devs.len() == 3
+    assert devs[0].name == "runner-a"
+    assert devs[0].weight_units == 4
+    assert devs[0].free_units == 3
+    assert devs[0].used_units == 1
+    assert devs[0].heartbeat_stale == false
+
+    assert devs[1].name == "runner-b"
+    assert devs[1].status == "offline"
+    assert devs[1].heartbeat_stale == true
+    assert devs[1].taints_count == 1
+    assert devs[1].taints_summary == "disk-full"
+
+    // Legitimately sleepable asleep device does not trigger heartbeat_stale on its own.
+    assert devs[2].name == "laptop-a"
+    assert devs[2].status == "asleep"
+    assert devs[2].heartbeat_stale == false
+}
+
+test "parse_agent_board_tasks_broken_blockers detects dropped, self, circular, and dangling blockers" {
+    let tasks_json = """
+        [
+          {"id": "t-dropped", "board": "ops", "status": "dropped", "title": "Cancelled", "blockers": []},
+          {"id": "t-wait-dropped", "board": "ops", "status": "open", "title": "Stuck on dropped", "blockers": ["t-dropped"]},
+          {"id": "t-self", "board": "ops", "status": "blocked", "title": "Self block", "blockers": ["t-self"]},
+          {"id": "t-cyc-a", "board": "ops", "status": "open", "title": "Cycle A", "blockers": ["t-cyc-b"]},
+          {"id": "t-cyc-b", "board": "ops", "status": "open", "title": "Cycle B", "blockers": ["t-cyc-a"]},
+          {"id": "t-dangling", "board": "ops", "status": "open", "title": "Missing ref", "blockers": ["t-ghost"]},
+          {"id": "t-done", "board": "ops", "status": "done", "title": "Done", "blockers": ["t-dropped"]}
+        ]
+    """
+    let (statuses, broken_partial) = parse_agent_board_tasks_broken_blockers(tasks_json, false)?
+    assert statuses.len() == 7
+    // Partial set catches dropped, self, and both sides of cycle (4), ignoring dangling ref.
+    assert broken_partial.len() == 4
+
+    let (_, broken_complete) = parse_agent_board_tasks_broken_blockers(tasks_json, true)?
+    // Complete set also catches t-dangling -> t-ghost (5).
+    assert broken_complete.len() == 5
+}
+
+test "parse_agent_board_schedules_json parses report-host and agent-schedule snapshots into schedule_run facts" {
+    let report_host_json = """
+        {
+          "health": {"collector": "board"},
+          "schedules": [
+            {
+              "source": "agent-schedule",
+              "reported_at": "2026-12-30T09:55:00Z",
+              "jobs": [
+                {"id": "nightly-audit", "host": "node-a", "exit_code": 0, "overdue": false, "warnings": ["2 stale entries"]},
+                {"id": "deploy-train", "host": "node-b", "last_exit_code": 2, "status": "failed", "overdue": true}
+              ]
+            }
+          ]
+        }
+    """
+    let facts = parse_agent_board_schedules_json(report_host_json, "node-a")?
+    assert facts.len() == 2
+    assert facts[0].kind == "schedule_run"
+    assert facts[0].entity_key == "schedule/agent-schedule:nightly-audit"
+    assert facts[0].host == ""
+    assert facts[0].payload_json.contains("\"warnings_count\":1")
+    assert facts[1].entity_key == "schedule/agent-schedule:deploy-train"
+    assert facts[1].host == "node-b"
+    assert facts[1].payload_json.contains("\"exit_code\":2")
+    assert facts[1].payload_json.contains("\"overdue\":true")
+}
+
+test "parse_watch_log_storm and parse_deploy_train_json handle windows, storms, and staleness" {
+    let now: i64 = 1_798_624_800
+    let log_text = """
+        2026-12-30T08:00:00Z ERROR old error outside 15m window
+        2026-12-30T09:50:00Z INFO healthy heartbeat (no errors found)
+        2026-12-30T09:52:00Z WARN dispatch retry 1
+        2026-12-30T09:53:00Z [WARN] dispatch retry 2
+        2026-12-30T09:55:00Z level=error failed to reach upstream
+        2026-12-30T09:56:00Z [ERROR] lease renew timeout
+    """
+    let storm = parse_watch_log_storm("runner-a", "/var/log/agent-board/watch.log", log_text, now, 900, 2, 2)
+    assert storm.log_name == "watch.log"
+    assert storm.warn_count == 2
+    assert storm.error_count == 2
+    assert storm.sample_error.contains("lease renew timeout")
+
+    let dt_bad = parse_deploy_train_json(
+        "{\"status\":\"failed\",\"ok\":false,\"failed_hosts\":[\"node-a\",\"node-b\"],\"error\":\"upgrade exited 1\",\"last_run_at\":\"2026-12-30T09:50:00Z\"}",
+        now,
+        86_400,
+    )?
+    assert dt_bad.healthy == false
+    assert dt_bad.failed_hosts_count == 2
+    assert dt_bad.failed_hosts_summary == "node-a, node-b"
+
+    let dt_stale = parse_deploy_train_json(
+        "{\"status\":\"ok\",\"ok\":true,\"last_success_at\":\"2026-12-28T09:00:00Z\"}",
+        now,
+        86_400,
+    )?
+    assert dt_stale.healthy == false
+    assert dt_stale.status == "stale"
+}
+
+test "unreachable agent-board emits critical outage anomaly and end-to-end snapshot evaluates cleanly" {
+    let unreachable_fact = build_unreachable_agent_board_fact("http://127.0.0.1:8787", "http", "connection refused")
+    let ent = ab_test_entity("node-a", unreachable_fact)
+    let envelope = build_ingest_json("agent-board@node-a", "node-a", 300, 1_798_624_800, false, [unreachable_fact])
+    assert envelope.contains("\"kind\":\"agent_board_health\"")
+    assert envelope.contains("\"reachable\":false")
+    assert envelope.contains("connection refused")
+
+    let sources: Vec<SourceRecord> = []
+    let findings = evaluate_anomalies(sources.view_of(), [ent], 1_798_624_800, default_thresholds())
+    assert findings.len() == 1
+    assert findings[0].dedup_key == "agent_board_unreachable:node-a"
+    assert findings[0].severity == "critical"
+    assert findings[0].category == "outage"
+
+    // Live collector with missing board binary in dry-run emits unreachable fact and exits 0.
+    provide { std.sys.Host } {
+        let rc = run_collect_agent_board(AgentBoardCollectOptions {
+            host: "node-a",
+            board_bin: "/nonexistent/agent-board-bin-for-test",
+            include_local_schedules: false,
+            check_blockers: false,
+            dry_run: true,
+        })
+        assert rc == 0
+    }
+
+    // End-to-end reachable snapshot assembly -> evaluate_anomalies.
+    let now: i64 = 1_798_624_800
+    let facts = assemble_agent_board_snapshot_facts(AgentBoardSnapshotInputs {
+        host: "node-a",
+        endpoint: "http://127.0.0.1:8787",
+        mode: "http",
+        boards_json: "[{\"slug\":\"ops\",\"status\":\"active\"},{\"slug\":\"legacy\",\"status\":\"paused\"}]",
+        runs_json: "[{\"id\":\"r1\",\"board\":\"ops\",\"task_id\":\"ops-1\",\"kind\":\"worker\",\"state\":\"failed\",\"device\":\"runner-a\",\"updated_at\":\"2026-12-30T09:50:00Z\"},{\"id\":\"r2\",\"board\":\"ops\",\"task_id\":\"ops-2\",\"kind\":\"review\",\"state\":\"orphaned\",\"device\":\"runner-a\",\"updated_at\":\"2026-12-30T09:50:00Z\"}]",
+        asks_json: "[{\"id\":42,\"board\":\"legacy\",\"task\":\"legacy-1\",\"question\":\"Resume board?\",\"status\":\"open\",\"created_at\":\"2026-12-30T09:00:00Z\"}]",
+        leases_json: "[{\"id\":7,\"agent\":\"agent:x\",\"task\":\"ops-1\",\"repo\":\"github.com/example/app\",\"glob\":\"src/a.blood\",\"expires_at\":\"2026-12-30T09:00:00Z\"}]",
+        devices_json: "[{\"name\":\"runner-a\",\"status\":\"online\",\"free_units\":2,\"capacity\":{\"weight_units\":4},\"heartbeat_at\":\"2026-12-30T09:59:00Z\"}]",
+        tasks_json: "[{\"id\":\"ops-1\",\"board\":\"ops\",\"status\":\"open\",\"blockers\":[]}]",
+        tasks_complete: true,
+        schedule_jsons: ["{\"schedules\":[{\"source\":\"cron\",\"jobs\":[{\"id\":\"sync\",\"exit_code\":1}]}]}"].to_vec(),
+        deploy_train_json: "",
+        now_secs: now,
+    })?
+    let ents = Vec.new<EntityRecord>()
+    for i in 0..facts.len() {
+        ents.push(ab_test_entity("node-a", facts[i]))
+    }
+    let eval_out = evaluate_anomalies(sources.view_of(), ents.view_of(), now, default_thresholds())
+    // Expect: r1 failed, r2 orphaned, ask #42 (paused board), stale lease #7, schedule sync failed = 5 findings
+    assert eval_out.len() == 5
+    let saw_fail = false
+    let saw_orphan = false
+    let saw_ask = false
+    let saw_lease = false
+    let saw_sched = false
+    for i in 0..eval_out.len() {
+        let k = eval_out[i].dedup_key
+        if k == "agent_board_run_failed:r1" { saw_fail = true }
+        if k == "agent_board_run_orphaned:r2" { saw_orphan = true }
+        if k == "agent_board_open_ask:42" {
+            saw_ask = true
+            assert eval_out[i].title.contains("[paused board]")
+        }
+        if k == "agent_board_stale_lease:7" { saw_lease = true }
+        if k == "schedule_failed:node-a:sync" { saw_sched = true }
+    }
+    assert saw_fail && saw_orphan && saw_ask && saw_lease && saw_sched
+}

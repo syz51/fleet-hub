@@ -389,3 +389,85 @@ test "eval_profiler respects target_host attribution when present in payload" {
     assert res[0].dedup_key == "profiler:node-b:profiler/watch_log_warns/node-b"
     assert res[0].title == "Profiler [yellow]: watch_log_warns (node-b)"
 }
+
+test "agent-board device cross-check flags asleep/offline mismatch against live fleet-hub heartbeats" {
+    let now: i64 = 5000
+    let sources = [
+        // Live host heartbeat for workstation-a (only 20s old, well inside 300s interval).
+        SourceRecord {
+            source_id: "workstation@workstation-a",
+            host: "workstation-a",
+            expected_interval_secs: 300,
+            last_seen_at: 4980,
+            last_status: "ok",
+            meta_json: "{}",
+        },
+        // Stale host heartbeat for laptop-b (1000s old -> NOT fresh).
+        SourceRecord {
+            source_id: "workstation@laptop-b",
+            host: "laptop-b",
+            expected_interval_secs: 300,
+            last_seen_at: 4000,
+            last_status: "ok",
+            meta_json: "{}",
+        },
+    ]
+    let entities = [
+        // workstation-a reported asleep by agent-board while fleet-hub sees it alive -> mismatch!
+        mk_entity("node-a", "agent-board/device:workstation-a", "agent_board_device", "{\"name\":\"workstation-a\",\"role\":\"worker\",\"status\":\"asleep\",\"status_source\":\"sleep_signal\",\"sleepable\":true,\"weight_units\":4,\"free_units\":4,\"heartbeat_age_secs\":1200,\"heartbeat_stale\":false,\"taints_count\":0}"),
+        // laptop-b reported asleep and its fleet-hub heartbeat is stale -> no mismatch (only source_stale).
+        mk_entity("node-a", "agent-board/device:laptop-b", "agent_board_device", "{\"name\":\"laptop-b\",\"role\":\"worker\",\"status\":\"asleep\",\"status_source\":\"sleep_signal\",\"sleepable\":true,\"weight_units\":2,\"free_units\":2,\"heartbeat_age_secs\":1200,\"heartbeat_stale\":false,\"taints_count\":0}"),
+        // runner-c is non-sleepable offline + tainted -> offline (critical) + tainted (warn).
+        mk_entity("node-a", "agent-board/device:runner-c", "agent_board_device", "{\"name\":\"runner-c\",\"role\":\"worker\",\"status\":\"offline\",\"sleepable\":false,\"weight_units\":4,\"free_units\":0,\"heartbeat_age_secs\":900,\"heartbeat_stale\":true,\"taints_count\":1,\"taints_summary\":\"disk-pressure\"}"),
+    ]
+
+    let findings = evaluate_anomalies(sources, entities, now, default_thresholds())
+    let saw_mismatch = false
+    let saw_laptop_b_mismatch = false
+    let saw_offline_crit = false
+    let saw_tainted = false
+    for i in 0..findings.len() {
+        let f = findings[i]
+        if f.dedup_key == "agent_board_device_state_mismatch:workstation-a" && f.severity == "warn" {
+            saw_mismatch = true
+        }
+        if f.dedup_key == "agent_board_device_state_mismatch:laptop-b" {
+            saw_laptop_b_mismatch = true
+        }
+        if f.dedup_key == "agent_board_device_offline:runner-c" && f.severity == "critical" {
+            saw_offline_crit = true
+        }
+        if f.dedup_key == "agent_board_device_tainted:runner-c" && f.severity == "warn" {
+            saw_tainted = true
+        }
+    }
+    assert saw_mismatch
+    assert !saw_laptop_b_mismatch
+    assert saw_offline_crit
+    assert saw_tainted
+}
+
+test "agent-board broken blockers, watch log storms, stuck runs, and deploy-train anomalies evaluate cleanly" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "agent-board/health", "agent_board_health", "{\"endpoint\":\"http://127.0.0.1:8787\",\"mode\":\"http\",\"reachable\":true}"),
+        mk_entity("node-a", "agent-board/run:run-stuck", "agent_board_run", "{\"run_id\":\"run-stuck\",\"board\":\"ops\",\"task_id\":\"ops-9\",\"kind\":\"worker\",\"state\":\"running\",\"stuck\":true,\"lease_expired\":true,\"device\":\"runner-a\",\"age_secs\":9000}"),
+        mk_entity("node-a", "agent-board/broken-blocker:ops-5:ops-1", "agent_board_broken_blocker", "{\"task_id\":\"ops-5\",\"board\":\"ops\",\"task_status\":\"open\",\"blocker_id\":\"ops-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("runner-a", "agent-board/watch-log:runner-a:watch.log", "agent_board_watch_log", "{\"host\":\"runner-a\",\"log_name\":\"watch.log\",\"path\":\"/var/log/watch.log\",\"window_secs\":900,\"warn_count\":5,\"error_count\":35,\"warn_threshold\":30,\"error_threshold\":10,\"sample_error\":\"ERROR connection reset\"}"),
+        mk_entity("node-a", "agent-board/deploy-train", "agent_board_deploy_train", "{\"status\":\"failed\",\"healthy\":false,\"failed_hosts_count\":1,\"failed_hosts_summary\":\"node-b\",\"error\":\"rollout failed\"}"),
+    ]
+    let findings = evaluate_anomalies(sources.view_of(), entities, 5000, default_thresholds())
+    assert findings.len() == 4
+    let saw_stuck = false
+    let saw_blocker = false
+    let saw_storm = false
+    let saw_train = false
+    for i in 0..findings.len() {
+        let f = findings[i]
+        if f.dedup_key == "agent_board_run_stuck:run-stuck" && f.severity == "critical" { saw_stuck = true }
+        if f.dedup_key == "agent_board_broken_blocker:ops-5:ops-1" && f.severity == "warn" { saw_blocker = true }
+        if f.dedup_key == "agent_board_log_storm:runner-a:watch.log" && f.severity == "critical" { saw_storm = true }
+        if f.dedup_key == "agent_board_deploy_train:node-a" && f.severity == "critical" { saw_train = true }
+    }
+    assert saw_stuck && saw_blocker && saw_storm && saw_train
+}
