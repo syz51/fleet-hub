@@ -126,6 +126,12 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
 
     let ignore_mounts = Vec.new<str>()
     let mount_overrides = Vec.new<MountThresholdOverride>()
+    let expected_stopped_services = Vec.new<str>()
+    let vm_max_running_secs: i64 = 14_400
+    let vm_eval_license_warn_days: i64 = 14
+    let thermal_warn_c: i64 = 85
+    let thermal_critical_c: i64 = 95
+    let cpu_speed_limit_warn_pct: i64 = 95
 
     if opt_table_field(doc, "root", "server")? is .Some(srv) {
         if opt_str_field(srv, "server", "bind")? is .Some(b) {
@@ -176,6 +182,21 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         }
         if opt_i64_field(th, "thresholds", "resolved_anomaly_retention_days")? is .Some(v) {
             resolved_anomaly_retention_days = validate_range("thresholds", "resolved_anomaly_retention_days", v, 0, 3650)?
+        }
+        if opt_i64_field(th, "thresholds", "vm_max_running_secs")? is .Some(v) {
+            vm_max_running_secs = validate_range("thresholds", "vm_max_running_secs", v, 0, 604_800)?
+        }
+        if opt_i64_field(th, "thresholds", "vm_eval_license_warn_days")? is .Some(v) {
+            vm_eval_license_warn_days = validate_range("thresholds", "vm_eval_license_warn_days", v, 0, 365)?
+        }
+        if opt_i64_field(th, "thresholds", "thermal_warn_c")? is .Some(v) {
+            thermal_warn_c = validate_range("thresholds", "thermal_warn_c", v, 1, 150)?
+        }
+        if opt_i64_field(th, "thresholds", "thermal_critical_c")? is .Some(v) {
+            thermal_critical_c = validate_range("thresholds", "thermal_critical_c", v, 1, 150)?
+        }
+        if opt_i64_field(th, "thresholds", "cpu_speed_limit_warn_pct")? is .Some(v) {
+            cpu_speed_limit_warn_pct = validate_pct("thresholds", "cpu_speed_limit_warn_pct", v)?
         }
     }
 
@@ -247,6 +268,37 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         }
     }
 
+    if opt_table_field(doc, "root", "services")? is .Some(sv) {
+        if opt_str_list_field(sv, "services", "expected_stopped")? is .Some(list) {
+            expected_stopped_services = list
+        }
+    }
+
+    if opt_table_field(doc, "root", "vm")? is .Some(vm_tbl) {
+        if opt_i64_field(vm_tbl, "vm", "max_running_secs")? is .Some(v) {
+            vm_max_running_secs = validate_range("vm", "max_running_secs", v, 0, 604_800)?
+        }
+        if opt_i64_field(vm_tbl, "vm", "eval_license_warn_days")? is .Some(v) {
+            vm_eval_license_warn_days = validate_range("vm", "eval_license_warn_days", v, 0, 365)?
+        }
+    }
+
+    if opt_table_field(doc, "root", "thermal")? is .Some(thm) {
+        if opt_i64_field(thm, "thermal", "warn_c")? is .Some(v) {
+            thermal_warn_c = validate_range("thermal", "warn_c", v, 1, 150)?
+        }
+        if opt_i64_field(thm, "thermal", "critical_c")? is .Some(v) {
+            thermal_critical_c = validate_range("thermal", "critical_c", v, 1, 150)?
+        }
+        if opt_i64_field(thm, "thermal", "cpu_speed_limit_warn_pct")? is .Some(v) {
+            cpu_speed_limit_warn_pct = validate_pct("thermal", "cpu_speed_limit_warn_pct", v)?
+        }
+    }
+
+    if thermal_warn_c > thermal_critical_c {
+        fail ConfigError { message: "thermal.warn_c ($thermal_warn_c) must not exceed thermal.critical_c ($thermal_critical_c)" }
+    }
+
     HubFileConfig {
         bind,
         port,
@@ -268,6 +320,12 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             skew_require_tools,
             ignore_mounts,
             mount_overrides,
+            expected_stopped_services,
+            vm_max_running_secs,
+            vm_eval_license_warn_days,
+            thermal_warn_c,
+            thermal_critical_c,
+            cpu_speed_limit_warn_pct,
         },
     }
 }

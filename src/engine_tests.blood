@@ -178,3 +178,50 @@ test "mount rules ignore excluded mounts and apply per-mount disk overrides" {
     assert res[0].dedup_key == "resource_pressure:node-a:disk:/var/lib/data"
     assert res[0].severity == "warn"
 }
+
+test "expected_stopped services, vm_state, thermal_health, and health_hook rules evaluate accurately" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = ThresholdsConfig {
+        expected_stopped_services: ["docker:lab-vm", "node-b:idle-worker"].to_vec(),
+        vm_max_running_secs: 3600,
+        vm_eval_license_warn_days: 14,
+        thermal_warn_c: 85,
+        thermal_critical_c: 95,
+        cpu_speed_limit_warn_pct: 95,
+    }
+    let entities = [
+        // Allowlisted stopped containers (server-side & payload-side) -> no anomaly
+        mk_entity("node-a", "service/docker:lab-vm", "service", "{\"name\":\"lab-vm\",\"manager\":\"docker\",\"status\":\"exited\",\"healthy\":false}"),
+        mk_entity("node-b", "service/docker:idle-worker", "service", "{\"name\":\"idle-worker\",\"manager\":\"docker\",\"status\":\"stopped\",\"healthy\":false}"),
+        mk_entity("node-a", "service/docker:win-vm", "service", "{\"name\":\"win-vm\",\"manager\":\"docker\",\"status\":\"exited\",\"healthy\":true,\"expected_stopped\":true}"),
+        // Allowlisted container that is restarting -> STILL triggers service_unhealthy!
+        mk_entity("node-a", "service/docker:lab-vm-crash", "service", "{\"name\":\"lab-vm\",\"manager\":\"docker\",\"status\":\"restarting\",\"healthy\":false,\"expected_stopped\":true}"),
+        // Healthy stopped VM -> no anomaly
+        mk_entity("node-a", "vm/idle-vm", "vm_state", "{\"name\":\"idle-vm\",\"runtime\":\"docker\",\"running\":false,\"status\":\"exited\",\"running_secs\":0,\"nocow_checked\":true,\"nocow_ok\":true,\"eval_license_checked\":true,\"eval_license_days_left\":45}"),
+        // Leaked VM (>= 2x threshold => critical), missing NoCoW, expired eval license
+        mk_entity("node-a", "vm/leaked-vm", "vm_state", "{\"name\":\"leaked-vm\",\"runtime\":\"libvirt\",\"running\":true,\"status\":\"running\",\"running_secs\":7200,\"nocow_checked\":true,\"nocow_ok\":false,\"storage_path\":\"/var/lib/vms\",\"nocow_detail\":\"no C\",\"eval_license_checked\":true,\"eval_license_days_left\":0,\"eval_license_expires_at\":\"2026-12-30\"}"),
+        // Nominal thermal -> no anomaly
+        mk_entity("node-b", "host/thermal", "thermal_health", "{\"temp_c\":60,\"package_throttle_count\":0,\"core_throttle_count\":0,\"throttled\":false,\"rapl_throttled\":false,\"cpu_speed_limit_pct\":100,\"cpu_scheduler_limit_pct\":100}"),
+        // Overheating + macOS CPU_Speed_Limit throttled -> critical
+        mk_entity("node-a", "host/thermal", "thermal_health", "{\"temp_c\":96,\"package_throttle_count\":2,\"rapl_throttled\":true,\"cpu_speed_limit_pct\":70}"),
+        // Healthy and unhealthy health hooks
+        mk_entity("node-a", "hook/proxy", "health_hook", "{\"hook\":\"proxy\",\"category\":\"network\",\"healthy\":true,\"status\":\"ok\"}"),
+        mk_entity("node-a", "hook/vnc", "health_hook", "{\"hook\":\"vnc\",\"category\":\"desktop\",\"healthy\":false,\"severity\":\"critical\",\"status\":\"down\",\"summary\":\"VNC server unreachable\"}"),
+    ]
+
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, cfg)
+    // Expect: restarting service(1) + vm leak/nocow/license(3) + thermal(1) + vnc hook(1) = 6
+    assert res.len() == 6
+    assert res[0].dedup_key == "service_unhealthy:node-a:service/docker:lab-vm-crash"
+    assert res[1].dedup_key == "vm_leak:node-a:leaked-vm"
+    assert res[1].severity == "critical"
+    assert res[2].dedup_key == "vm_nocow:node-a:leaked-vm"
+    assert res[2].severity == "warn"
+    assert res[3].dedup_key == "vm_license:node-a:leaked-vm"
+    assert res[3].severity == "critical"
+    assert res[4].dedup_key == "thermal_throttle:node-a"
+    assert res[4].severity == "critical"
+    assert res[5].dedup_key == "health_hook:node-a:vnc"
+    assert res[5].severity == "critical"
+    assert res[5].category == "desktop"
+}

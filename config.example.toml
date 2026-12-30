@@ -37,3 +37,20 @@ ignore = ["/boot/efi"]
 # [mounts.overrides."/var/lib/data"]
 # disk_warn_pct = 80
 # disk_critical_pct = 90
+
+[services]
+# Container/service names intentionally stopped when idle (e.g. on-demand VM containers).
+# Accepts bare name ("win-vm"), manager-qualified ("docker:win-vm"), or host-qualified ("node-a:win-vm").
+expected_stopped = []
+
+[vm]
+# On-demand KVM / Docker VM running-duration leak threshold in seconds (default 4h; 0 disables).
+max_running_secs = 14400
+# Warn when an optional VM eval license has <= N days remaining (critical at <= 0).
+eval_license_warn_days = 14
+
+[thermal]
+# CPU thermal warning/critical thresholds (Celsius) and macOS CPU_Speed_Limit warn threshold (%).
+warn_c = 85
+critical_c = 95
+cpu_speed_limit_warn_pct = 95

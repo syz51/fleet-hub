@@ -1,0 +1,1748 @@
+namespace fleet_hub
+
+/// Structured on-demand VM / KVM state fact payload (`kind: "vm_state"`).
+@derive(std.Json)
+pub struct VmStatePayload {
+    pub name: str,
+    pub runtime: str,
+    pub running: bool,
+    pub status: str,
+    pub running_secs: i64 = 0,
+    pub max_running_secs: i64 = 0,
+    pub storage_path: str = "",
+    pub nocow_checked: bool = false,
+    pub nocow_ok: bool = true,
+    pub nocow_detail: str = "",
+    pub eval_license_checked: bool = false,
+    pub eval_license_days_left: i64 = 0,
+    pub eval_license_expires_at: str = "",
+    pub eval_license_warn_days: i64 = 0,
+}
+
+/// Structured CPU thermal & RAPL throttle payload (`kind: "thermal_health"`).
+@derive(std.Json)
+pub struct ThermalHealthPayload {
+    pub source: str = "linux-sysfs",
+    pub temp_c: i64 = 0,
+    pub package_throttle_count: i64 = 0,
+    pub core_throttle_count: i64 = 0,
+    pub throttled: bool = false,
+    pub rapl_limit_uw: i64 = 0,
+    pub rapl_max_uw: i64 = 0,
+    pub rapl_throttled: bool = false,
+    pub cpu_speed_limit_pct: i64 = 100,
+    pub cpu_scheduler_limit_pct: i64 = 100,
+    pub detail: str = "",
+}
+
+/// Structured generic hardware/desktop health probe hook payload (`kind: "health_hook"`).
+@derive(std.Json)
+pub struct HealthHookPayload {
+    pub hook: str,
+    pub category: str = "health",
+    pub healthy: bool = true,
+    pub severity: str = "warn",
+    pub status: str = "ok",
+    pub exit_code: i64 = 0,
+    pub summary: str = "",
+    pub detail: str = "",
+}
+
+/// Parsed domain entry from `virsh list --all`.
+pub struct VirshDomain {
+    pub name: str,
+    pub state: str,
+    pub running: bool,
+}
+
+/// Parsed running QEMU process entry from `ps -eo etimes=,args=`.
+pub struct QemuVmProc {
+    pub name: str,
+    pub running_secs: i64,
+}
+
+/// Per-VM watch definition for on-demand KVM / Docker VM leak, NoCoW, and eval-license checks.
+pub struct VmWatchSpec {
+    pub name: str,
+    pub runtime: str = "docker",
+    pub max_running_secs: i64 = 14_400,
+    pub storage_path: str = "",
+    pub require_nocow: bool = false,
+    pub eval_license_expires: str = "",
+    pub eval_license_file: str = "",
+    pub eval_license_warn_days: i64 = 14,
+}
+
+/// Configurable command probe hook for desktop automation, TCC, VNC, proxy, or hardware checks.
+pub struct HealthHookSpec {
+    pub name: str,
+    pub category: str = "desktop",
+    pub severity: str = "warn",
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub expect_contains: str = "",
+}
+
+/// Full configuration for `fleet-hub collect workstation`.
+pub struct WorkstationCollectConfig {
+    pub host: str = "localhost",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 300,
+    pub tools: Vec<str> = [],
+    pub systemd_user: bool = true,
+    pub watch_user_units: Vec<str> = [],
+    pub expected_stopped_containers: Vec<str> = [],
+    pub check_ufw: bool = false,
+    pub check_thermal: bool = true,
+    pub rapl_min_power_uw: i64 = 0,
+    pub softwareupdate_full_scan: bool = false,
+    pub vms: Vec<VmWatchSpec> = [],
+    pub hooks: Vec<HealthHookSpec> = [],
+}
+
+pub fn default_workstation_config() -> WorkstationCollectConfig {
+    WorkstationCollectConfig {}
+}
+
+priv fn ws_tokens(line: str) -> Vec<str> {
+    let normalized = line.replace("\t", " ")
+    let raw = normalized.split(" ")
+    let out = Vec.new<str>()
+    for i in 0..raw.len() {
+        let tok = raw[i].trim()
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+priv fn vec_contains_str(items: [str], needle: str) -> bool {
+    for i in 0..items.len {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_unit_token(tokens: [str]) -> Option<(u64, str)> {
+    for i in 0..tokens.len {
+        let t = tokens[i]
+        if t == "*" || t == "-" || t == "●" {
+            continue
+        }
+        if t.contains(".") {
+            return .Some((i, t.clone()))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Detect whether `systemctl --user` failed solely because no user D-Bus session is active
+/// (typical on headless Linux servers without lingering user sessions).
+pub fn is_systemd_user_bus_unavailable(err_text: str) -> bool {
+    let low = std.text.ascii_lower_str(err_text)
+    low.contains("failed to connect to bus") ||
+        low.contains("failed to connect to user scope bus") ||
+        low.contains("no medium found") ||
+        low.contains("cannot determine user") ||
+        low.contains("xdg_runtime_dir")
+}
+
+/// Parse `systemctl --user --failed --no-legend --plain` into unhealthy `systemd-user` service facts.
+pub fn parse_systemd_user_failed_facts(systemctl_out: str) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    let lines = systemctl_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = ws_tokens(line)
+        let .Some((_, unit)) = trim_unit_token(toks.view_of()) else {
+            continue
+        }
+        let payload = std.json.encode(ServicePayload {
+            name: unit.clone(),
+            manager: "systemd-user",
+            status: "failed",
+            healthy: false,
+            detail: line,
+        })
+        out.push(FactInput {
+            entity_key: "service/systemd-user:$unit",
+            kind: "service",
+            payload_json: payload,
+        })
+    }
+    out
+}
+
+/// Parse `systemctl --user list-units --type=timer --no-legend --plain` (or `--all`) into service facts.
+pub fn parse_systemd_user_timers_facts(systemctl_out: str) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    let lines = systemctl_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = ws_tokens(line)
+        let .Some((idx, unit)) = trim_unit_token(toks.view_of()) else {
+            continue
+        }
+        if !unit.ends_with(".timer") || idx + 3 >= toks.len() {
+            continue
+        }
+        let load_st = std.text.ascii_lower_str(toks[idx + 1])
+        let active_st = std.text.ascii_lower_str(toks[idx + 2])
+        let sub_st = std.text.ascii_lower_str(toks[idx + 3])
+
+        let (eff_status, healthy) = if load_st == "error" || active_st == "failed" || sub_st == "failed" {
+            ("failed", false)
+        } else if active_st == "active" || active_st == "reloading" || active_st == "activating" {
+            ("active", true)
+        } else if active_st == "inactive" || active_st == "deactivating" {
+            ("inactive", false)
+        } else {
+            (active_st.clone(), false)
+        }
+        let payload = std.json.encode(ServicePayload {
+            name: unit.clone(),
+            manager: "systemd-user",
+            status: eff_status,
+            healthy,
+            detail: line,
+        })
+        out.push(FactInput {
+            entity_key: "service/systemd-user:$unit",
+            kind: "service",
+            payload_json: payload,
+        })
+    }
+    out
+}
+
+/// Build a `systemd-user` service fact from `systemctl --user is-active <unit>`.
+pub fn parse_systemd_user_unit_state(unit: str, is_active_out: str, exit_code: i64) -> FactInput {
+    let st = std.text.ascii_lower_str(is_active_out.trim())
+    let eff = if st.is_empty() {
+        if exit_code == 0 { "active" } else { "inactive" }
+    } else {
+        st
+    }
+    let healthy = exit_code == 0 && (eff == "active" || eff == "reloading" || eff == "activating")
+    FactInput {
+        entity_key: "service/systemd-user:$unit",
+        kind: "service",
+        payload_json: std.json.encode(ServicePayload {
+            name: unit.clone(),
+            manager: "systemd-user",
+            status: eff.clone(),
+            healthy,
+            detail: "systemctl --user is-active $unit => $eff (exit=$exit_code)",
+        }),
+    }
+}
+
+/// Classify security-sensitive core packages on Arch Linux when `arch-audit` is unavailable.
+pub fn is_arch_security_package(pkg: str) -> bool {
+    let p = std.text.ascii_lower_str(pkg.trim())
+    if p.is_empty() {
+        return false
+    }
+    if p == "linux" || p.starts_with("linux-") ||
+        p.starts_with("openssl") || p.starts_with("systemd") ||
+        p.starts_with("ca-certificates") || p.starts_with("docker") ||
+        p.starts_with("qemu") || p.starts_with("iptables") ||
+        p.starts_with("util-linux") || p.starts_with("dbus") ||
+        p.starts_with("xorg-server") || p.starts_with("krb5") {
+        return true
+    }
+    match p {
+        "openssh" | "glibc" | "sudo" | "gnupg" | "curl" | "gnutls" | "nss" |
+        "polkit" | "containerd" | "runc" | "libvirt" | "ufw" | "nftables" |
+        "tailscale" | "wireguard-tools" | "chromium" | "firefox" | "pam" |
+        "shadow" | "zlib" | "xz" | "libxml2" | "sqlite" | "python" | "git" |
+        "pacman" | "wayvnc" | "x11vnc" | "tigervnc" => true,
+        _ => false,
+    }
+}
+
+priv fn push_unique_capped(mut list: Vec<str>, item: str, max_len: u64) {
+    if list.len() >= max_len || item.is_empty() {
+        return
+    }
+    if !vec_contains_str(list.view_of(), item) {
+        list.push(item.clone())
+    }
+}
+
+/// Parse Arch Linux `checkupdates` / `pacman -Qu` output (plus optional `arch-audit -u` output)
+/// into a typed `os_updates` fact.
+pub fn parse_pacman_updates(pacman_out: str, audit_out: str) -> FactInput {
+    let all_pkgs = Vec.new<str>()
+    let sec_pkgs = Vec.new<str>()
+    let audit_pkgs = Vec.new<str>()
+    let total_count: i64 = 0
+    let security_count: i64 = 0
+    let critical_count: i64 = 0
+    let restart_required = false
+
+    // 1. Parse optional `arch-audit -u` security advisories first for exact CVE severity.
+    let audit_lines = audit_out.lines()
+    for i in 0..audit_lines.len() {
+        let line = audit_lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if !low.starts_with("package ") {
+            continue
+        }
+        let toks = ws_tokens(line)
+        if toks.len() < 2 {
+            continue
+        }
+        let pkg = toks[1].trim()
+        if pkg.is_empty() {
+            continue
+        }
+        security_count += 1
+        if low.contains("critical risk") {
+            critical_count += 1
+        }
+        push_unique_capped(mut audit_pkgs, pkg, 200)
+        push_unique_capped(mut sec_pkgs, pkg, 50)
+    }
+
+    // 2. Parse `checkupdates` / `pacman -Qu` lines: `<pkg> <old> -> <new>`.
+    let lines = pacman_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || !line.contains("->") || line.contains("[ignored]") {
+            continue
+        }
+        let toks = ws_tokens(line)
+        if toks.len() < 4 {
+            continue
+        }
+        let pkg = toks[0].trim()
+        if pkg.is_empty() {
+            continue
+        }
+        total_count += 1
+        push_unique_capped(mut all_pkgs, pkg, 50)
+        let low = std.text.ascii_lower_str(pkg)
+        if low == "linux" || low.starts_with("linux-") || low == "glibc" || low == "systemd" {
+            restart_required = true
+        }
+        if !vec_contains_str(audit_pkgs.view_of(), pkg) && is_arch_security_package(pkg) {
+            security_count += 1
+            push_unique_capped(mut sec_pkgs, pkg, 50)
+        }
+    }
+
+    if total_count < security_count {
+        total_count = security_count
+    }
+    let report_pkgs = if !sec_pkgs.is_empty() { sec_pkgs } else { all_pkgs }
+    FactInput {
+        entity_key: "os/updates",
+        kind: "os_updates",
+        payload_json: std.json.encode(OsUpdatesPayload {
+            manager: "pacman",
+            security_count,
+            critical_count,
+            total_count,
+            restart_required,
+            packages: report_pkgs,
+        }),
+    }
+}
+
+/// Parse macOS `softwareupdate -l` (or `softwareupdate -l --no-scan`) output into a typed `os_updates` fact.
+/// Handles both modern (`* Label: ...` + `Title: ..., Recommended: YES, Action: restart`)
+/// and legacy (`* <name>` + `[recommended] [restart]`) output formats.
+pub fn parse_macos_softwareupdate(sw_out: str) -> FactInput {
+    let pkgs = Vec.new<str>()
+    let total_count: i64 = 0
+    let security_count: i64 = 0
+    let critical_count: i64 = 0
+    let restart_required = false
+
+    let cur_label = ""
+    let cur_recommended = false
+    let cur_critical = false
+    let has_entry = false
+
+    let lines = sw_out.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("* ") {
+            if has_entry {
+                total_count += 1
+                if cur_recommended {
+                    security_count += 1
+                }
+                if cur_critical {
+                    critical_count += 1
+                }
+                push_unique_capped(mut pkgs, cur_label, 50)
+            }
+            let rest = trimmed[2..trimmed.len()].trim()
+            let label = if rest.starts_with("Label:") {
+                rest[6..rest.len()].trim()
+            } else {
+                rest
+            }
+            let low_label = std.text.ascii_lower_str(label)
+            cur_label = label
+            cur_recommended = low_label.contains("security")
+            cur_critical = low_label.contains("rapid security response") || low_label.contains("critical")
+            has_entry = true
+        } else if has_entry {
+            let low = std.text.ascii_lower_str(trimmed)
+            if low.contains("recommended: yes") || low.contains("[recommended]") || low.contains("security") {
+                cur_recommended = true
+            }
+            if low.contains("rapid security response") || low.contains("critical") {
+                cur_recommended = true
+                cur_critical = true
+            }
+            if low.contains("action: restart") || low.contains("[restart]") {
+                restart_required = true
+            }
+        }
+    }
+
+    if has_entry {
+        total_count += 1
+        if cur_recommended {
+            security_count += 1
+        }
+        if cur_critical {
+            critical_count += 1
+        }
+        push_unique_capped(mut pkgs, cur_label, 50)
+    }
+
+    FactInput {
+        entity_key: "os/updates",
+        kind: "os_updates",
+        payload_json: std.json.encode(OsUpdatesPayload {
+            manager: "softwareupdate",
+            security_count,
+            critical_count,
+            total_count,
+            restart_required,
+            packages: pkgs,
+        }),
+    }
+}
+
+priv fn is_container_expected_stopped(allowlist: [str], name: str) -> bool {
+    if allowlist.len == 0 {
+        return false
+    }
+    if vec_contains_str(allowlist, name) {
+        return true
+    }
+    let qualified = "docker:$name"
+    vec_contains_str(allowlist, qualified)
+}
+
+/// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}'` with an
+/// expected-stopped container allowlist so intentionally idle on-demand VM containers do not
+/// false-positive `service_unhealthy`.
+pub fn parse_docker_ps_facts_with_allowlist(docker_out: str, expected_stopped: [str]) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    let lines = docker_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.len() < 3 {
+            continue
+        }
+        let name = cols[0].trim()
+        let state = std.text.ascii_lower_str(cols[1].trim())
+        let status_text = cols[2].trim()
+        let status_low = std.text.ascii_lower_str(status_text)
+        let unhealthy_tag = status_low.contains("(unhealthy)")
+        let allow_stopped = is_container_expected_stopped(expected_stopped, name)
+        let stopped_state = state == "exited" || state == "stopped" || state == "created"
+        let healthy = if unhealthy_tag {
+            false
+        } else if state == "running" {
+            true
+        } else if allow_stopped && stopped_state {
+            true
+        } else {
+            false
+        }
+        let eff_status = if unhealthy_tag { "unhealthy" } else { state.clone() }
+        let payload = std.json.encode(ServicePayload {
+            name: name.clone(),
+            manager: "docker",
+            status: eff_status,
+            healthy,
+            detail: status_text,
+            expected_stopped: allow_stopped,
+        })
+        out.push(FactInput {
+            entity_key: "service/docker:$name",
+            kind: "service",
+            payload_json: payload,
+        })
+    }
+    out
+}
+
+/// Parse human Docker status uptime strings like `"Up 5 hours"`, `"Up About an hour"`, `"Up 2 days"`.
+pub fn parse_docker_uptime_secs(status_text: str) -> i64 {
+    let low = std.text.ascii_lower_str(status_text.trim())
+    if !low.starts_with("up ") {
+        return 0
+    }
+    let rest = low[3..low.len()].trim()
+    if rest.starts_with("less than a second") {
+        return 1
+    }
+    if rest.starts_with("about a minute") {
+        return 60
+    }
+    if rest.starts_with("about an hour") {
+        return 3600
+    }
+    let toks = ws_tokens(rest)
+    if toks.len() < 2 {
+        return 0
+    }
+    let qty = std.num.parse_i64(toks[0]) catch {
+        std.Malformed { .. } | std.Overflow => return 0,
+    }
+    if qty <= 0 {
+        return 0
+    }
+    let unit = toks[1]
+    if unit.starts_with("second") {
+        qty
+    } else if unit.starts_with("minute") {
+        qty * 60
+    } else if unit.starts_with("hour") {
+        qty * 3600
+    } else if unit.starts_with("day") {
+        qty * 86_400
+    } else if unit.starts_with("week") {
+        qty * 604_800
+    } else if unit.starts_with("month") {
+        qty * 2_592_000
+    } else {
+        0
+    }
+}
+
+/// Parse `docker inspect --format '{{.State.Running}}\t{{.State.Status}}\t{{.State.StartedAt}}' <name>`.
+pub fn parse_docker_vm_inspect(inspect_out: str, now_secs: i64) -> (bool, str, i64) {
+    let line = inspect_out.trim()
+    if line.is_empty() {
+        return (false, "missing", 0)
+    }
+    let cols = line.split("\t")
+    if cols.len() < 2 {
+        return (false, "unknown", 0)
+    }
+    let running = std.text.ascii_lower_str(cols[0].trim()) == "true"
+    let status = std.text.ascii_lower_str(cols[1].trim())
+    let running_secs: i64 = 0
+    if running && cols.len() >= 3 {
+        let started_raw = cols[2].trim()
+        if !started_raw.is_empty() && !started_raw.starts_with("0001-01-01") {
+            let parsed = try std.time.parse_rfc3339(started_raw)
+            if parsed is .Ok(ts) {
+                let started_secs = ts.ns / 1_000_000_000
+                if now_secs > started_secs {
+                    running_secs = now_secs - started_secs
+                }
+            } else {
+                running_secs = parse_docker_uptime_secs(started_raw)
+            }
+        }
+    }
+    (running, status, running_secs)
+}
+
+/// Parse `virsh list --all` output into domain records.
+pub fn parse_virsh_list(virsh_out: str) -> Vec<VirshDomain> {
+    let out = Vec.new<VirshDomain>()
+    let lines = virsh_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("---") {
+            continue
+        }
+        let toks = ws_tokens(line)
+        if toks.len() < 3 {
+            continue
+        }
+        let id_low = std.text.ascii_lower_str(toks[0])
+        if id_low == "id" {
+            continue
+        }
+        let name = toks[1].clone()
+        let state_parts = Vec.new<str>()
+        for j in 2..toks.len() {
+            state_parts.push(toks[j].clone())
+        }
+        let state = std.text.ascii_lower_str(std.text.join(state_parts, " "))
+        let running = state == "running" || state == "idle" || state == "paused"
+        out.push(VirshDomain { name, state, running })
+    }
+    out
+}
+
+/// Parse `ps -eo etimes=,args=` output for `qemu-system` processes to extract guest name and uptime.
+pub fn parse_qemu_running_etimes(ps_out: str) -> Vec<QemuVmProc> {
+    let out = Vec.new<QemuVmProc>()
+    let lines = ps_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || !line.contains("qemu-system") {
+            continue
+        }
+        let toks = ws_tokens(line)
+        if toks.len() < 2 {
+            continue
+        }
+        let etimes = std.num.parse_i64(toks[0]) catch {
+            std.Malformed { .. } | std.Overflow => continue,
+        }
+        let guest_name = ""
+        for j in 1..toks.len() {
+            if toks[j] == "-name" && j + 1 < toks.len() {
+                let raw = toks[j + 1]
+                let comma = raw.find(",") catch {
+                    NotFound => raw.len(),
+                }
+                let first = raw[0..comma].clone()
+                guest_name = if first.starts_with("guest=") {
+                    first[6..first.len()].clone()
+                } else {
+                    first
+                }
+                break
+            }
+        }
+        if !guest_name.is_empty() {
+            out.push(QemuVmProc {
+                name: guest_name,
+                running_secs: if etimes > 0 { etimes } else { 0 },
+            })
+        }
+    }
+    out
+}
+
+/// Parse `lsattr -d <path>` output to verify the Btrfs/filesystem NoCoW (`+C`) attribute.
+pub fn parse_lsattr_nocow(lsattr_out: str) -> (bool, str) {
+    let lines = lsattr_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = ws_tokens(line)
+        if toks.is_empty() {
+            continue
+        }
+        let flags = toks[0].clone()
+        let ok = flags.contains("C")
+        return (ok, flags)
+    }
+    (false, "empty lsattr output")
+}
+
+/// Parse an eval-license specification (`YYYY-MM-DD`, RFC3339 timestamp, `days_left=N`, or integer days)
+/// into remaining whole days relative to `now_secs`.
+pub fn parse_eval_license_days(spec_text: str, now_secs: i64) -> Option<i64> {
+    let trimmed = spec_text.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let first_line = trimmed.lines()[0].trim()
+    let low = std.text.ascii_lower_str(first_line)
+    if low.starts_with("days_left=") {
+        let num_s = first_line[10..first_line.len()].trim()
+        let d = std.num.parse_i64(num_s) catch {
+            std.Malformed { .. } | std.Overflow => return .None,
+        }
+        return .Some(d)
+    }
+    let direct_int: Option<i64> = try std.num.parse_i64(first_line)
+    if direct_int is .Some(d) {
+        return .Some(d)
+    }
+    let ts_candidate = if first_line.len() == 10 && first_line.contains("-") {
+        "${first_line}T00:00:00Z"
+    } else {
+        first_line.clone()
+    }
+    let parsed = try std.time.parse_rfc3339(ts_candidate)
+    if parsed is .Ok(ts) {
+        let exp_secs = ts.ns / 1_000_000_000
+        let diff = exp_secs - now_secs
+        let days = if diff >= 0 { diff / 86_400 } else { -((-diff + 86_399) / 86_400) }
+        return .Some(days)
+    }
+    .None
+}
+
+pub fn build_vm_state_fact(payload: VmStatePayload) -> FactInput {
+    let key = "vm/${payload.name}"
+    FactInput {
+        entity_key: key,
+        kind: "vm_state",
+        payload_json: std.json.encode(payload),
+    }
+}
+
+priv fn parse_i64_trimmed(raw: str) -> i64 {
+    std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow => 0,
+    }
+}
+
+/// Raw Linux sysfs thermal and RAPL powercap readings for `parse_linux_thermal_sysfs`.
+pub struct LinuxThermalSysfsInput {
+    pub temp_millic: str = "",
+    pub pkg_throttle: str = "",
+    pub core_throttle: str = "",
+    pub rapl_limit_uw: str = "",
+    pub rapl_max_uw: str = "",
+    pub rapl_min_power_uw: i64 = 0,
+}
+
+/// Parse Linux sysfs thermal zone temperature (millidegrees C), CPU thermal throttle counters,
+/// and Intel/AMD RAPL powercap limits into a structured `ThermalHealthPayload`.
+pub fn parse_linux_thermal_sysfs(input: LinuxThermalSysfsInput) -> ThermalHealthPayload {
+    let millic = parse_i64_trimmed(input.temp_millic)
+    let temp_c = if millic > 1000 { millic / 1000 } else { millic }
+    let pkg_cnt = parse_i64_trimmed(input.pkg_throttle)
+    let core_cnt = parse_i64_trimmed(input.core_throttle)
+    let rapl_lim = parse_i64_trimmed(input.rapl_limit_uw)
+    let rapl_max = parse_i64_trimmed(input.rapl_max_uw)
+
+    let rapl_throttled = if input.rapl_min_power_uw > 0 && rapl_lim > 0 {
+        rapl_lim < input.rapl_min_power_uw
+    } else if rapl_max > 0 && rapl_lim > 0 {
+        rapl_lim * 100 < rapl_max * 80
+    } else {
+        false
+    }
+    let throttled = pkg_cnt > 0 || core_cnt > 0
+    let detail = "temp=${temp_c}C pkg_throttle=$pkg_cnt core_throttle=$core_cnt rapl_limit_uw=$rapl_lim rapl_max_uw=$rapl_max"
+    ThermalHealthPayload {
+        source: "linux-sysfs",
+        temp_c,
+        package_throttle_count: pkg_cnt,
+        core_throttle_count: core_cnt,
+        throttled,
+        rapl_limit_uw: rapl_lim,
+        rapl_max_uw: rapl_max,
+        rapl_throttled,
+        cpu_speed_limit_pct: 100,
+        cpu_scheduler_limit_pct: 100,
+        detail,
+    }
+}
+
+priv fn parse_pmset_kv_i64(line: str) -> Option<i64> {
+    let eq = line.find("=") catch {
+        NotFound => return .None,
+    }
+    let rhs = line[(eq + 1)..line.len()].trim()
+    let v = std.num.parse_i64(rhs) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    .Some(v)
+}
+
+/// Parse macOS `pmset -g therm` output into a structured `ThermalHealthPayload`.
+pub fn parse_macos_pmset_therm(pmset_out: str) -> ThermalHealthPayload {
+    let speed_limit: i64 = 100
+    let sched_limit: i64 = 100
+    let throttled = false
+    let notes = Vec.new<str>()
+
+    let lines = pmset_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if line.contains("CPU_Speed_Limit") {
+            if parse_pmset_kv_i64(line) is .Some(v) {
+                speed_limit = v
+                if v < 100 {
+                    throttled = true
+                    notes.push("CPU_Speed_Limit=$v")
+                }
+            }
+        } else if line.contains("CPU_Scheduler_Limit") {
+            if parse_pmset_kv_i64(line) is .Some(v) {
+                sched_limit = v
+                if v < 100 {
+                    throttled = true
+                    notes.push("CPU_Scheduler_Limit=$v")
+                }
+            }
+        } else if (low.contains("thermal warning") || low.contains("performance warning")) &&
+            !low.contains("no thermal warning") && !low.contains("no performance warning") {
+            throttled = true
+            notes.push(line)
+        }
+    }
+
+    let detail = if notes.is_empty() {
+        "pmset -g therm: nominal (CPU_Speed_Limit=$speed_limit, CPU_Scheduler_Limit=$sched_limit)"
+    } else {
+        std.text.join(notes, "; ")
+    }
+    ThermalHealthPayload {
+        source: "macos-pmset",
+        temp_c: 0,
+        package_throttle_count: 0,
+        core_throttle_count: 0,
+        throttled,
+        rapl_limit_uw: 0,
+        rapl_max_uw: 0,
+        rapl_throttled: false,
+        cpu_speed_limit_pct: speed_limit,
+        cpu_scheduler_limit_pct: sched_limit,
+        detail,
+    }
+}
+
+pub fn build_thermal_health_fact(payload: ThermalHealthPayload) -> FactInput {
+    FactInput {
+        entity_key: "host/thermal",
+        kind: "thermal_health",
+        payload_json: std.json.encode(payload),
+    }
+}
+
+/// Parse `ufw status` output into a typed `health_hook` fact (`hook/ufw`, `category: "security"`).
+pub fn parse_ufw_status(ufw_out: str) -> FactInput {
+    let low = std.text.ascii_lower_str(ufw_out)
+    let first_line = if ufw_out.trim().is_empty() { "empty ufw output" } else { ufw_out.trim().lines()[0].trim() }
+    let (healthy, severity, status, summary) = if low.contains("status: active") {
+        (true, "info", "active", "UFW firewall is active")
+    } else if low.contains("status: inactive") {
+        (false, "critical", "inactive", "UFW firewall is inactive")
+    } else {
+        (false, "warn", "error", "Unable to confirm UFW active status: $first_line")
+    }
+    FactInput {
+        entity_key: "hook/ufw",
+        kind: "health_hook",
+        payload_json: std.json.encode(HealthHookPayload {
+            hook: "ufw",
+            category: "security",
+            healthy,
+            severity,
+            status,
+            exit_code: if healthy { 0 } else { 1 },
+            summary,
+            detail: first_line,
+        }),
+    }
+}
+
+priv fn truncate_detail(s: str, max_bytes: u64) -> str {
+    let t = s.trim()
+    if t.len() <= max_bytes {
+        return t
+    }
+    let cut = t.floor_char_boundary(max_bytes)
+    t[0..cut].clone()
+}
+
+priv fn hook_json_opt_str(raw: [u8], key: str) -> Option<str> {
+    let cur = std.json.Cursor.new(raw)
+    cur.opt_str(key) catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Parse the output of a configurable desktop/TCC/VNC/proxy/hardware health probe hook.
+/// If stdout is a JSON object, structured fields (`healthy`, `status`, `severity`, `category`,
+/// `summary`, `detail`) override defaults; otherwise exit code 0 + optional `expect_contains`
+/// determine health.
+pub fn parse_health_hook_output(
+    spec: HealthHookSpec,
+    exit_code: i64,
+    stdout: str,
+    stderr: str,
+) -> FactInput {
+    let default_cat = if spec.category.is_empty() { "desktop" } else { spec.category.clone() }
+    let default_sev = if spec.severity.is_empty() { "warn" } else { spec.severity.clone() }
+    let out_trim = stdout.trim()
+    let err_trim = stderr.trim()
+
+    let base_healthy = exit_code == 0 && (spec.expect_contains.is_empty() || out_trim.contains(spec.expect_contains))
+    let healthy = base_healthy
+    let category = default_cat
+    let severity = default_sev
+    let status = if healthy { "ok" } else if exit_code != 0 { "exit_$exit_code" } else { "mismatch" }
+    let summary = ""
+    let detail = truncate_detail(if !err_trim.is_empty() { err_trim } else { out_trim }, 400)
+
+    if out_trim.starts_with("{") && out_trim.ends_with("}") {
+        let raw = std.bytes.of_str(out_trim)
+        let cur = std.json.Cursor.new(raw.view_of())
+        let j_healthy = cur.bool_or("healthy", base_healthy) catch {
+            std.json.Bad { .. } => base_healthy,
+        }
+        healthy = j_healthy && base_healthy
+        if hook_json_opt_str(raw.view_of(), "category") is .Some(j_cat) {
+            if !j_cat.is_empty() {
+                category = j_cat
+            }
+        }
+        if hook_json_opt_str(raw.view_of(), "severity") is .Some(j_sev) {
+            if !j_sev.is_empty() {
+                severity = j_sev
+            }
+        }
+        if hook_json_opt_str(raw.view_of(), "status") is .Some(j_status) {
+            if !j_status.is_empty() {
+                status = j_status
+            } else {
+                status = if healthy { "ok" } else { "failed" }
+            }
+        } else {
+            status = if healthy { "ok" } else { "failed" }
+        }
+        if hook_json_opt_str(raw.view_of(), "summary") is .Some(j_sum) {
+            summary = j_sum
+        }
+        if hook_json_opt_str(raw.view_of(), "detail") is .Some(j_detail) {
+            if !j_detail.is_empty() {
+                detail = truncate_detail(j_detail, 400)
+            }
+        }
+    }
+
+    if summary.is_empty() {
+        summary = if healthy {
+            "Health probe '${spec.name}' passed"
+        } else if !spec.expect_contains.is_empty() && exit_code == 0 && !out_trim.contains(spec.expect_contains) {
+            "Health probe '${spec.name}' output missing expected substring '${spec.expect_contains}'"
+        } else if !detail.is_empty() {
+            "Health probe '${spec.name}' failed ($status): $detail"
+        } else {
+            "Health probe '${spec.name}' failed with exit code $exit_code"
+        }
+    }
+
+    FactInput {
+        entity_key: "hook/${spec.name}",
+        kind: "health_hook",
+        payload_json: std.json.encode(HealthHookPayload {
+            hook: spec.name.clone(),
+            category,
+            healthy,
+            severity,
+            status,
+            exit_code,
+            summary,
+            detail,
+        }),
+    }
+}
+
+priv fn ws_opt_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v),
+            _ => fail ConfigError { message: "collector config '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn ws_opt_i64(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail ConfigError { message: "collector config '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn ws_opt_bool(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Bool { v } => .Some(v),
+            _ => fail ConfigError { message: "collector config '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn ws_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => fail ConfigError { message: "collector config '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail ConfigError { message: "collector config '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parse a TOML workstation collector configuration (`fleet-hub collect workstation --config PATH`).
+pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConfig fails { ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail ConfigError { message: "collector TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let cfg = default_workstation_config()
+
+    if doc.get("collector") is .Some(col_val) {
+        if !(col_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "collector config 'collector' must be a table" }
+        }
+        if ws_opt_str(col_val, "collector", "host")? is .Some(v) {
+            if v.trim().is_empty() {
+                fail ConfigError { message: "collector config 'collector.host' must not be empty" }
+            }
+            cfg.host = v
+        }
+        if ws_opt_str(col_val, "collector", "hub_url")? is .Some(v) {
+            cfg.hub_url = v
+        }
+        if ws_opt_i64(col_val, "collector", "interval_secs")? is .Some(v) {
+            if v < 10 || v > 86_400 {
+                fail ConfigError { message: "collector config 'collector.interval_secs' must be between 10 and 86400 (got $v)" }
+            }
+            cfg.interval_secs = v
+        }
+        if ws_opt_str_list(col_val, "collector", "tools")? is .Some(list) {
+            cfg.tools = list
+        }
+        if ws_opt_bool(col_val, "collector", "systemd_user")? is .Some(v) {
+            cfg.systemd_user = v
+        }
+        if ws_opt_str_list(col_val, "collector", "watch_user_units")? is .Some(list) {
+            cfg.watch_user_units = list
+        }
+        if ws_opt_str_list(col_val, "collector", "expected_stopped_containers")? is .Some(list) {
+            cfg.expected_stopped_containers = list
+        }
+        if ws_opt_bool(col_val, "collector", "check_ufw")? is .Some(v) {
+            cfg.check_ufw = v
+        }
+        if ws_opt_bool(col_val, "collector", "check_thermal")? is .Some(v) {
+            cfg.check_thermal = v
+        }
+        if ws_opt_i64(col_val, "collector", "rapl_min_power_uw")? is .Some(v) {
+            if v < 0 {
+                fail ConfigError { message: "collector config 'collector.rapl_min_power_uw' must be >= 0 (got $v)" }
+            }
+            cfg.rapl_min_power_uw = v
+        }
+        if ws_opt_bool(col_val, "collector", "softwareupdate_full_scan")? is .Some(v) {
+            cfg.softwareupdate_full_scan = v
+        }
+    }
+
+    if doc.get("vms") is .Some(vms_val) {
+        match vms_val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    let item = items[i]
+                    if !(item is toml.Value.Table { .. }) {
+                        fail ConfigError { message: "collector config 'vms[$i]' must be a table" }
+                    }
+                    let sec = "vms[$i]"
+                    let .Some(name) = ws_opt_str(item, sec, "name")? else {
+                        fail ConfigError { message: "collector config '$sec.name' is required" }
+                    }
+                    if name.trim().is_empty() {
+                        fail ConfigError { message: "collector config '$sec.name' must not be empty" }
+                    }
+                    let runtime = ws_opt_str(item, sec, "runtime")? ?? "docker"
+                    let rt_low = std.text.ascii_lower_str(runtime)
+                    if rt_low != "docker" && rt_low != "libvirt" && rt_low != "qemu" {
+                        fail ConfigError { message: "collector config '$sec.runtime' must be docker, libvirt, or qemu (got '$runtime')" }
+                    }
+                    let max_secs = ws_opt_i64(item, sec, "max_running_secs")? ?? 14_400
+                    if max_secs < 0 || max_secs > 604_800 {
+                        fail ConfigError { message: "collector config '$sec.max_running_secs' must be between 0 and 604800" }
+                    }
+                    let storage_path = ws_opt_str(item, sec, "storage_path")? ?? ""
+                    let require_nocow = ws_opt_bool(item, sec, "require_nocow")? ?? false
+                    let eval_expires = ws_opt_str(item, sec, "eval_license_expires")? ?? ""
+                    let eval_file = ws_opt_str(item, sec, "eval_license_file")? ?? ""
+                    let eval_warn = ws_opt_i64(item, sec, "eval_license_warn_days")? ?? 14
+                    if eval_warn < 0 || eval_warn > 365 {
+                        fail ConfigError { message: "collector config '$sec.eval_license_warn_days' must be between 0 and 365" }
+                    }
+                    cfg.vms.push(VmWatchSpec {
+                        name,
+                        runtime: rt_low,
+                        max_running_secs: max_secs,
+                        storage_path,
+                        require_nocow,
+                        eval_license_expires: eval_expires,
+                        eval_license_file: eval_file,
+                        eval_license_warn_days: eval_warn,
+                    })
+                }
+            },
+            _ => fail ConfigError { message: "collector config 'vms' must be an array of tables ([[vms]])" },
+        }
+    }
+
+    if doc.get("hooks") is .Some(hooks_val) {
+        match hooks_val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    let item = items[i]
+                    if !(item is toml.Value.Table { .. }) {
+                        fail ConfigError { message: "collector config 'hooks[$i]' must be a table" }
+                    }
+                    let sec = "hooks[$i]"
+                    let .Some(name) = ws_opt_str(item, sec, "name")? else {
+                        fail ConfigError { message: "collector config '$sec.name' is required" }
+                    }
+                    let .Some(program) = ws_opt_str(item, sec, "program")? else {
+                        fail ConfigError { message: "collector config '$sec.program' is required" }
+                    }
+                    if name.trim().is_empty() || program.trim().is_empty() {
+                        fail ConfigError { message: "collector config '$sec' requires non-empty name and program" }
+                    }
+                    let category = ws_opt_str(item, sec, "category")? ?? "desktop"
+                    let sev_raw = ws_opt_str(item, sec, "severity")? ?? "warn"
+                    let sev = std.text.ascii_lower_str(sev_raw)
+                    if sev != "info" && sev != "warn" && sev != "critical" {
+                        fail ConfigError { message: "collector config '$sec.severity' must be info, warn, or critical (got '$sev_raw')" }
+                    }
+                    let args = ws_opt_str_list(item, sec, "args")? ?? Vec.new<str>()
+                    let expect_contains = ws_opt_str(item, sec, "expect_contains")? ?? ""
+                    cfg.hooks.push(HealthHookSpec {
+                        name,
+                        category,
+                        severity: sev,
+                        program,
+                        args,
+                        expect_contains,
+                    })
+                }
+            },
+            _ => fail ConfigError { message: "collector config 'hooks' must be an array of tables ([[hooks]])" },
+        }
+    }
+
+    cfg
+}
+
+pub fn load_workstation_collector_config(path: str) -> WorkstationCollectConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "unable to read collector config '$path'" },
+        std.Malformed { .. } => fail ConfigError { message: "collector config '$path' is not valid UTF-8" },
+    }
+    parse_workstation_collector_toml(text)?
+}
+
+priv fn push_fact_dedup(mut facts: Vec<FactInput>, move fact: FactInput) {
+    for i in 0..facts.len() {
+        if facts[i].entity_key == fact.entity_key {
+            facts[i] = move fact
+            return
+        }
+    }
+    facts.push(move fact)
+}
+
+/// Live probe for `systemd --user` failed units, timers, and explicitly watched user units.
+/// Returns `true` if a probe failed unexpectedly.
+pub fn probe_systemd_user_facts(
+    host: str,
+    strict_bus: bool,
+    watch_units: [str],
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Process } {
+    let any_failed = false
+    let bus_available = true
+
+    match run_cmd_exec("systemctl", ["--user", "list-units", "--type=timer", "--no-legend", "--plain"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let tfacts = parse_systemd_user_timers_facts(stdout)
+            for i in 0..tfacts.len() {
+                push_fact_dedup(mut facts, FactInput {
+                    entity_key: tfacts[i].entity_key.clone(),
+                    kind: tfacts[i].kind.clone(),
+                    payload_json: tfacts[i].payload_json.clone(),
+                })
+            }
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            if is_systemd_user_bus_unavailable(stderr) {
+                bus_available = false
+                if strict_bus {
+                    any_failed = true
+                    facts.push(build_probe_alert_fact("systemctl-user", host, stderr.trim()))
+                }
+            } else {
+                any_failed = true
+                facts.push(build_probe_alert_fact("systemctl-user-timers", host, stderr.trim()))
+            }
+        },
+        CmdExecResult.Missing => return false,
+    }
+
+    if !bus_available {
+        return any_failed
+    }
+
+    match run_cmd_exec("systemctl", ["--user", "--failed", "--no-legend", "--plain"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let ffacts = parse_systemd_user_failed_facts(stdout)
+            for i in 0..ffacts.len() {
+                push_fact_dedup(mut facts, FactInput {
+                    entity_key: ffacts[i].entity_key.clone(),
+                    kind: ffacts[i].kind.clone(),
+                    payload_json: ffacts[i].payload_json.clone(),
+                })
+            }
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            if !is_systemd_user_bus_unavailable(stderr) {
+                any_failed = true
+                facts.push(build_probe_alert_fact("systemctl-user-failed", host, stderr.trim()))
+            }
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    for i in 0..watch_units.len {
+        let unit = watch_units[i]
+        match run_cmd_exec("systemctl", ["--user", "is-active", unit.clone()]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                push_fact_dedup(mut facts, parse_systemd_user_unit_state(unit, stdout, 0))
+            },
+            CmdExecResult.Nonzero { exit_code, stdout, .. } => {
+                push_fact_dedup(mut facts, parse_systemd_user_unit_state(unit, stdout, exit_code))
+            },
+            CmdExecResult.Missing => (),
+        }
+    }
+
+    any_failed
+}
+
+/// Live OS updates probe across Debian/Ubuntu (`apt`), Arch Linux (`checkupdates`/`pacman` + optional `arch-audit`),
+/// and macOS (`softwareupdate -l [--no-scan]`).
+/// Returns `true` if an installed package manager probe failed unexpectedly.
+pub fn probe_os_updates_facts(
+    host: str,
+    sw_full_scan: bool,
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Process } {
+    // 1. Debian / Ubuntu apt
+    match run_cmd_exec("apt", ["list", "--upgradable"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            facts.push(parse_apt_security_updates(stdout))
+            return false
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            let detail = if stderr.trim().is_empty() { "apt list --upgradable failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("apt", host, detail))
+            return true
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    // 2. Arch Linux checkupdates / pacman -Qu (+ optional arch-audit -u)
+    let arch_audit_out = match run_cmd_exec("arch-audit", ["-u"]) {
+        CmdExecResult.Ok { stdout, .. } => stdout,
+        CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
+    }
+    match run_cmd_exec("checkupdates", []) {
+        CmdExecResult.Ok { stdout, .. } => {
+            facts.push(parse_pacman_updates(stdout, arch_audit_out))
+            return false
+        },
+        CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+            // checkupdates returns exit code 2 when no updates are available.
+            if exit_code == 2 && stdout.trim().is_empty() {
+                facts.push(parse_pacman_updates("", arch_audit_out))
+                return false
+            }
+            let detail = if stderr.trim().is_empty() { "checkupdates exited $exit_code" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("checkupdates", host, detail))
+            return true
+        },
+        CmdExecResult.Missing => (),
+    }
+    match run_cmd_exec("pacman", ["-Qu"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            facts.push(parse_pacman_updates(stdout, arch_audit_out))
+            return false
+        },
+        CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+            // pacman -Qu returns exit code 1 with empty stdout/stderr when up to date.
+            if exit_code == 1 && stdout.trim().is_empty() && stderr.trim().is_empty() {
+                facts.push(parse_pacman_updates("", arch_audit_out))
+                return false
+            }
+            let detail = if stderr.trim().is_empty() { "pacman -Qu exited $exit_code" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("pacman", host, detail))
+            return true
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    // 3. macOS softwareupdate -l [--no-scan]
+    let sw_res = if sw_full_scan {
+        run_cmd_exec("softwareupdate", ["-l"])
+    } else {
+        run_cmd_exec("softwareupdate", ["-l", "--no-scan"])
+    }
+    match sw_res {
+        CmdExecResult.Ok { stdout, .. } => {
+            facts.push(parse_macos_softwareupdate(stdout))
+            false
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            let detail = if stderr.trim().is_empty() { "softwareupdate -l failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("softwareupdate", host, detail))
+            true
+        },
+        CmdExecResult.Missing => false,
+    }
+}
+
+priv fn read_opt_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn fs_exists_ok(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Live CPU thermal & RAPL throttle probe (Linux sysfs or macOS `pmset -g therm`).
+pub fn probe_thermal_health_fact(rapl_min_power_uw: i64) -> Option<FactInput> needs { std.sys.Fs, std.sys.Process } {
+    // 1. Linux sysfs thermal / RAPL paths
+    let has_linux_thermal = fs_exists_ok("/sys/class/thermal") ||
+        fs_exists_ok("/sys/devices/system/cpu/cpu0/thermal_throttle") ||
+        fs_exists_ok("/sys/class/powercap/intel-rapl:0")
+    if has_linux_thermal {
+        let max_millic: i64 = 0
+        if fs_exists_ok("/sys/class/thermal") {
+            let entries = std.sys.Fs.list("/sys/class/thermal") catch {
+                std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+            }
+            for i in 0..entries.len() {
+                let dname = entries[i].name
+                if !dname.starts_with("thermal_zone") {
+                    continue
+                }
+                if read_opt_text_file("/sys/class/thermal/$dname/temp") is .Some(raw_t) {
+                    let val = parse_i64_trimmed(raw_t)
+                    if val > max_millic && val < 200_000 {
+                        max_millic = val
+                    }
+                }
+            }
+        }
+        let pkg_t = read_opt_text_file("/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count") ?? ""
+        let core_t = read_opt_text_file("/sys/devices/system/cpu/cpu0/thermal_throttle/core_throttle_count") ?? ""
+        let rapl_lim = read_opt_text_file("/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw") ?? ""
+        let rapl_max = read_opt_text_file("/sys/class/powercap/intel-rapl:0/constraint_0_max_power_uw") ?? ""
+        let payload = parse_linux_thermal_sysfs(LinuxThermalSysfsInput {
+            temp_millic: "$max_millic",
+            pkg_throttle: pkg_t,
+            core_throttle: core_t,
+            rapl_limit_uw: rapl_lim,
+            rapl_max_uw: rapl_max,
+            rapl_min_power_uw,
+        })
+        return .Some(build_thermal_health_fact(payload))
+    }
+
+    // 2. macOS `pmset -g therm`
+    if run_cmd_exec("pmset", ["-g", "therm"]) is CmdExecResult.Ok { stdout, .. } {
+        let payload = parse_macos_pmset_therm(stdout)
+        return .Some(build_thermal_health_fact(payload))
+    }
+
+    .None
+}
+
+/// Live probe for UFW firewall status (`ufw status`).
+pub fn probe_ufw_fact(host: str, mut facts: Vec<FactInput>) -> bool needs { std.sys.Process } {
+    match run_cmd_exec("ufw", ["status"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            facts.push(parse_ufw_status(stdout))
+            false
+        },
+        CmdExecResult.Nonzero { stdout, stderr, .. } => {
+            let combined = if !stdout.trim().is_empty() { stdout } else { stderr }
+            facts.push(parse_ufw_status(combined))
+            false
+        },
+        CmdExecResult.Missing => {
+            facts.push(build_probe_alert_fact("ufw", host, "ufw binary not found"))
+            true
+        },
+    }
+}
+
+/// Live probe for configured on-demand KVM / Docker VMs (running-duration leak, NoCoW, eval-license).
+pub fn probe_vm_watch_facts(
+    vms: [VmWatchSpec],
+    now_secs: i64,
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if vms.len == 0 {
+        return false
+    }
+    let any_failed = false
+    let need_virsh = false
+    let need_qemu_ps = false
+    for i in 0..vms.len {
+        if vms[i].runtime == "libvirt" {
+            need_virsh = true
+            need_qemu_ps = true
+        } else if vms[i].runtime == "qemu" {
+            need_qemu_ps = true
+        }
+    }
+
+    let virsh_domains = if need_virsh {
+        match run_cmd_exec("virsh", ["list", "--all"]) {
+            CmdExecResult.Ok { stdout, .. } => parse_virsh_list(stdout),
+            CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => Vec.new<VirshDomain>(),
+        }
+    } else {
+        Vec.new<VirshDomain>()
+    }
+
+    let qemu_procs = if need_qemu_ps {
+        match run_cmd_exec("ps", ["-eo", "etimes=,args="]) {
+            CmdExecResult.Ok { stdout, .. } => parse_qemu_running_etimes(stdout),
+            CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => Vec.new<QemuVmProc>(),
+        }
+    } else {
+        Vec.new<QemuVmProc>()
+    }
+
+    for i in 0..vms.len {
+        let vm = vms[i]
+        let running = false
+        let status = "stopped"
+        let running_secs: i64 = 0
+
+        if vm.runtime == "docker" {
+            match run_cmd_exec("docker", ["inspect", "--format", "{{.State.Running}}\t{{.State.Status}}\t{{.State.StartedAt}}", vm.name.clone()]) {
+                CmdExecResult.Ok { stdout, .. } => {
+                    let (r, st, secs) = parse_docker_vm_inspect(stdout, now_secs)
+                    running = r
+                    status = st
+                    running_secs = secs
+                },
+                CmdExecResult.Nonzero { .. } => {
+                    running = false
+                    status = "not_found"
+                },
+                CmdExecResult.Missing => {
+                    any_failed = true
+                    status = "docker_missing"
+                },
+            }
+        } else if vm.runtime == "libvirt" {
+            for di in 0..virsh_domains.len() {
+                if virsh_domains[di].name == vm.name {
+                    running = virsh_domains[di].running
+                    status = virsh_domains[di].state.clone()
+                }
+            }
+            if running {
+                for qi in 0..qemu_procs.len() {
+                    if qemu_procs[qi].name == vm.name {
+                        running_secs = qemu_procs[qi].running_secs
+                    }
+                }
+            }
+        } else if vm.runtime == "qemu" {
+            for qi in 0..qemu_procs.len() {
+                if qemu_procs[qi].name == vm.name {
+                    running = true
+                    status = "running"
+                    running_secs = qemu_procs[qi].running_secs
+                }
+            }
+        }
+
+        let nocow_checked = false
+        let nocow_ok = true
+        let nocow_detail = ""
+        if vm.require_nocow && !vm.storage_path.is_empty() {
+            nocow_checked = true
+            match run_cmd_exec("lsattr", ["-d", vm.storage_path.clone()]) {
+                CmdExecResult.Ok { stdout, .. } => {
+                    let (ok, det) = parse_lsattr_nocow(stdout)
+                    nocow_ok = ok
+                    nocow_detail = det
+                },
+                CmdExecResult.Nonzero { stderr, .. } => {
+                    nocow_ok = false
+                    nocow_detail = if stderr.trim().is_empty() { "lsattr failed" } else { stderr.trim() }
+                },
+                CmdExecResult.Missing => {
+                    nocow_ok = false
+                    nocow_detail = "lsattr command not found"
+                },
+            }
+        }
+
+        let lic_checked = false
+        let lic_days: i64 = 0
+        let lic_exp = vm.eval_license_expires.clone()
+        if !vm.eval_license_file.is_empty() {
+            if read_opt_text_file(vm.eval_license_file) is .Some(content) {
+                if !content.trim().is_empty() {
+                    lic_exp = content.trim().lines()[0].trim()
+                    if parse_eval_license_days(content, now_secs) is .Some(d) {
+                        lic_checked = true
+                        lic_days = d
+                    }
+                }
+            }
+        } else if !vm.eval_license_expires.is_empty() {
+            if parse_eval_license_days(vm.eval_license_expires, now_secs) is .Some(d) {
+                lic_checked = true
+                lic_days = d
+            }
+        }
+
+        facts.push(build_vm_state_fact(VmStatePayload {
+            name: vm.name.clone(),
+            runtime: vm.runtime.clone(),
+            running,
+            status,
+            running_secs,
+            max_running_secs: vm.max_running_secs,
+            storage_path: vm.storage_path.clone(),
+            nocow_checked,
+            nocow_ok,
+            nocow_detail,
+            eval_license_checked: lic_checked,
+            eval_license_days_left: lic_days,
+            eval_license_expires_at: lic_exp,
+            eval_license_warn_days: vm.eval_license_warn_days,
+        }))
+    }
+
+    any_failed
+}
+
+/// Live runner for configured desktop/TCC/VNC/proxy/hardware health probe hooks.
+pub fn probe_health_hooks_facts(
+    hooks: [HealthHookSpec],
+    mut facts: Vec<FactInput>,
+) needs { std.sys.Process } {
+    for i in 0..hooks.len {
+        let hook = hooks[i]
+        match run_cmd_exec(hook.program, hook.args.view_of()) {
+            CmdExecResult.Ok { stdout, stderr } => {
+                facts.push(parse_health_hook_output(hook, 0, stdout, stderr))
+            },
+            CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+                facts.push(parse_health_hook_output(hook, exit_code, stdout, stderr))
+            },
+            CmdExecResult.Missing => {
+                facts.push(parse_health_hook_output(hook, 127, "", "command '${hook.program}' not found"))
+            },
+        }
+    }
+}
+
+/// Run the full workstation/VM/desktop collector and return `(facts, any_probe_failed)`.
+pub fn collect_workstation_facts(
+    cfg: WorkstationCollectConfig,
+    now_secs: i64,
+) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+    let facts = Vec.new<FactInput>()
+    let any_probe_failed = false
+
+    let kernel = match run_cmd_exec("uname", ["-r"]) {
+        CmdExecResult.Ok { stdout, .. } => stdout.trim(),
+        CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "unknown",
+    }
+    let disk_pct: i64 = match run_cmd_exec("df", ["-P", "/"]) {
+        CmdExecResult.Ok { stdout, .. } => parse_df_root_pct(stdout),
+        CmdExecResult.Nonzero { stderr, .. } => {
+            any_probe_failed = true
+            let err = if stderr.trim().is_empty() { "df -P / failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("df", cfg.host, err))
+            0
+        },
+        CmdExecResult.Missing => 0,
+    }
+    facts.push(FactInput {
+        entity_key: "host/resources",
+        kind: "host_resources",
+        payload_json: "{\"kernel\":${std.json.encode(kernel)},\"disk_used_pct\":$disk_pct,\"mem_used_pct\":0,\"oom_kills_delta\":0}",
+    })
+
+    // Automatically allowlist configured on-demand Docker VMs as expected-stopped containers
+    // so idle VM containers never false-positive `service_unhealthy`.
+    let effective_expected_stopped = Vec.with_capacity<str>(cfg.expected_stopped_containers.len() + cfg.vms.len())
+    for i in 0..cfg.expected_stopped_containers.len() {
+        effective_expected_stopped.push(cfg.expected_stopped_containers[i].clone())
+    }
+    for i in 0..cfg.vms.len() {
+        if cfg.vms[i].runtime == "docker" && !vec_contains_str(effective_expected_stopped.view_of(), cfg.vms[i].name) {
+            effective_expected_stopped.push(cfg.vms[i].name.clone())
+        }
+    }
+
+    match run_cmd_exec("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let dfacts = parse_docker_ps_facts_with_allowlist(stdout, effective_expected_stopped.view_of())
+            for i in 0..dfacts.len() {
+                facts.push(FactInput {
+                    entity_key: dfacts[i].entity_key.clone(),
+                    kind: dfacts[i].kind.clone(),
+                    payload_json: dfacts[i].payload_json.clone(),
+                })
+            }
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            any_probe_failed = true
+            let err = if stderr.trim().is_empty() { "docker ps failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("docker", cfg.host, err))
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    match run_cmd_exec("systemctl", ["--failed", "--no-legend", "--plain"]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let sfacts = parse_systemd_failed_facts(stdout)
+            for i in 0..sfacts.len() {
+                facts.push(FactInput {
+                    entity_key: sfacts[i].entity_key.clone(),
+                    kind: sfacts[i].kind.clone(),
+                    payload_json: sfacts[i].payload_json.clone(),
+                })
+            }
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            any_probe_failed = true
+            let err = if stderr.trim().is_empty() { "systemctl --failed failed" } else { stderr.trim() }
+            facts.push(build_probe_alert_fact("systemctl", cfg.host, err))
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    if cfg.systemd_user {
+        if probe_systemd_user_facts(cfg.host, !cfg.watch_user_units.is_empty(), cfg.watch_user_units.view_of(), mut facts) {
+            any_probe_failed = true
+        }
+    }
+
+    if probe_os_updates_facts(cfg.host, cfg.softwareupdate_full_scan, mut facts) {
+        any_probe_failed = true
+    }
+
+    if cfg.check_thermal {
+        if probe_thermal_health_fact(cfg.rapl_min_power_uw) is .Some(tf) {
+            facts.push(move tf)
+        }
+    }
+
+    if cfg.check_ufw {
+        if probe_ufw_fact(cfg.host, mut facts) {
+            any_probe_failed = true
+        }
+    }
+
+    if probe_vm_watch_facts(cfg.vms.view_of(), now_secs, mut facts) {
+        any_probe_failed = true
+    }
+
+    probe_health_hooks_facts(cfg.hooks.view_of(), mut facts)
+
+    for i in 0..cfg.tools.len() {
+        let tool = cfg.tools[i]
+        if run_cmd_exec(tool, ["--version"]) is CmdExecResult.Ok { stdout, .. } {
+            facts.push(build_tool_version_fact(tool, stdout))
+        }
+    }
+
+    (facts, any_probe_failed)
+}
+
+/// CLI entry point for `fleet-hub collect workstation`.
+pub fn run_collect_workstation(
+    cfg: WorkstationCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let (facts, any_probe_failed) = collect_workstation_facts(cfg, now_secs)
+    let envelope = build_ingest_json(
+        "host-workstation@${cfg.host}",
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !any_probe_failed,
+        facts.view_of(),
+    )
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(cfg.hub_url, token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect workstation error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
