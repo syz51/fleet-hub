@@ -211,6 +211,25 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let security_hub_auth_errors_critical: i64 = 20
     let security_firewall_drop_warn: i64 = 10
     let security_firewall_drop_critical: i64 = 100
+    let budget_token_spike_warn_pct: i64 = 200
+    let budget_token_spike_critical_pct: i64 = 400
+    let budget_token_spike_min_tokens: i64 = 0
+    let budget_cost_spike_min_cents: i64 = 0
+    let budget_daily_tokens_warn: i64 = 50_000_000
+    let budget_daily_tokens_critical: i64 = 150_000_000
+    let budget_daily_cost_warn_cents: i64 = 5000
+    let budget_daily_cost_critical_cents: i64 = 15000
+    let budget_ai_429_warn_count: i64 = 5
+    let budget_ai_429_critical_count: i64 = 20
+    let budget_ai_quota_warn_pct: i64 = 80
+    let budget_ai_quota_critical_pct: i64 = 95
+    let budget_ci_remaining_warn_pct: i64 = 20
+    let budget_ci_remaining_critical_pct: i64 = 10
+    let budget_cloud_warn_pct: i64 = 80
+    let budget_cloud_critical_pct: i64 = 95
+    let budget_cloud_noncurrent_warn_pct: i64 = 30
+    let budget_cloud_noncurrent_critical_pct: i64 = 60
+    let budget_telemetry_max_age_secs: i64 = 86_400
     let flapping = FlappingConfig {}
     let maintenance_windows = Vec.new<MaintenanceWindowConfig>()
     let notifications = NotificationsConfig {}
@@ -641,6 +660,91 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "security.firewall_drop_warn ($security_firewall_drop_warn) must not exceed security.firewall_drop_critical ($security_firewall_drop_critical)" }
     }
 
+    if opt_table_field(doc, "root", "budget")? is .Some(bdg) {
+        if opt_i64_field(bdg, "budget", "token_spike_warn_pct")? is .Some(v) {
+            budget_token_spike_warn_pct = validate_range("budget", "token_spike_warn_pct", v, 0, 100_000)?
+        }
+        if opt_i64_field(bdg, "budget", "token_spike_critical_pct")? is .Some(v) {
+            budget_token_spike_critical_pct = validate_range("budget", "token_spike_critical_pct", v, 0, 100_000)?
+        }
+        if opt_i64_field(bdg, "budget", "token_spike_min_tokens")? is .Some(v) {
+            budget_token_spike_min_tokens = validate_range("budget", "token_spike_min_tokens", v, 0, 100_000_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "cost_spike_min_cents")? is .Some(v) {
+            budget_cost_spike_min_cents = validate_range("budget", "cost_spike_min_cents", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "daily_tokens_warn")? is .Some(v) {
+            budget_daily_tokens_warn = validate_range("budget", "daily_tokens_warn", v, 0, 100_000_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "daily_tokens_critical")? is .Some(v) {
+            budget_daily_tokens_critical = validate_range("budget", "daily_tokens_critical", v, 0, 100_000_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "daily_cost_warn_cents")? is .Some(v) {
+            budget_daily_cost_warn_cents = validate_range("budget", "daily_cost_warn_cents", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "daily_cost_critical_cents")? is .Some(v) {
+            budget_daily_cost_critical_cents = validate_range("budget", "daily_cost_critical_cents", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "ai_429_warn_count")? is .Some(v) {
+            budget_ai_429_warn_count = validate_range("budget", "ai_429_warn_count", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "ai_429_critical_count")? is .Some(v) {
+            budget_ai_429_critical_count = validate_range("budget", "ai_429_critical_count", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(bdg, "budget", "ai_quota_warn_pct")? is .Some(v) {
+            budget_ai_quota_warn_pct = validate_range("budget", "ai_quota_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "ai_quota_critical_pct")? is .Some(v) {
+            budget_ai_quota_critical_pct = validate_range("budget", "ai_quota_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "ci_remaining_warn_pct")? is .Some(v) {
+            budget_ci_remaining_warn_pct = validate_range("budget", "ci_remaining_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "ci_remaining_critical_pct")? is .Some(v) {
+            budget_ci_remaining_critical_pct = validate_range("budget", "ci_remaining_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "cloud_warn_pct")? is .Some(v) {
+            budget_cloud_warn_pct = validate_range("budget", "cloud_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "cloud_critical_pct")? is .Some(v) {
+            budget_cloud_critical_pct = validate_range("budget", "cloud_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "cloud_noncurrent_warn_pct")? is .Some(v) {
+            budget_cloud_noncurrent_warn_pct = validate_range("budget", "cloud_noncurrent_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "cloud_noncurrent_critical_pct")? is .Some(v) {
+            budget_cloud_noncurrent_critical_pct = validate_range("budget", "cloud_noncurrent_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(bdg, "budget", "telemetry_max_age_secs")? is .Some(v) {
+            budget_telemetry_max_age_secs = validate_range("budget", "telemetry_max_age_secs", v, 0, 2_592_000)?
+        }
+    }
+
+    if budget_token_spike_warn_pct > 0 && budget_token_spike_critical_pct > 0 && budget_token_spike_warn_pct > budget_token_spike_critical_pct {
+        fail ConfigError { message: "budget.token_spike_warn_pct ($budget_token_spike_warn_pct) must not exceed budget.token_spike_critical_pct ($budget_token_spike_critical_pct)" }
+    }
+    if budget_daily_tokens_warn > 0 && budget_daily_tokens_critical > 0 && budget_daily_tokens_warn > budget_daily_tokens_critical {
+        fail ConfigError { message: "budget.daily_tokens_warn ($budget_daily_tokens_warn) must not exceed budget.daily_tokens_critical ($budget_daily_tokens_critical)" }
+    }
+    if budget_daily_cost_warn_cents > 0 && budget_daily_cost_critical_cents > 0 && budget_daily_cost_warn_cents > budget_daily_cost_critical_cents {
+        fail ConfigError { message: "budget.daily_cost_warn_cents ($budget_daily_cost_warn_cents) must not exceed budget.daily_cost_critical_cents ($budget_daily_cost_critical_cents)" }
+    }
+    if budget_ai_429_warn_count > 0 && budget_ai_429_critical_count > 0 && budget_ai_429_warn_count > budget_ai_429_critical_count {
+        fail ConfigError { message: "budget.ai_429_warn_count ($budget_ai_429_warn_count) must not exceed budget.ai_429_critical_count ($budget_ai_429_critical_count)" }
+    }
+    if budget_ai_quota_warn_pct > 0 && budget_ai_quota_critical_pct > 0 && budget_ai_quota_warn_pct > budget_ai_quota_critical_pct {
+        fail ConfigError { message: "budget.ai_quota_warn_pct ($budget_ai_quota_warn_pct) must not exceed budget.ai_quota_critical_pct ($budget_ai_quota_critical_pct)" }
+    }
+    if budget_ci_remaining_warn_pct > 0 && budget_ci_remaining_critical_pct > budget_ci_remaining_warn_pct {
+        fail ConfigError { message: "budget.ci_remaining_critical_pct ($budget_ci_remaining_critical_pct) must not exceed budget.ci_remaining_warn_pct ($budget_ci_remaining_warn_pct)" }
+    }
+    if budget_cloud_warn_pct > 0 && budget_cloud_critical_pct > 0 && budget_cloud_warn_pct > budget_cloud_critical_pct {
+        fail ConfigError { message: "budget.cloud_warn_pct ($budget_cloud_warn_pct) must not exceed budget.cloud_critical_pct ($budget_cloud_critical_pct)" }
+    }
+    if budget_cloud_noncurrent_warn_pct > 0 && budget_cloud_noncurrent_critical_pct > 0 && budget_cloud_noncurrent_warn_pct > budget_cloud_noncurrent_critical_pct {
+        fail ConfigError { message: "budget.cloud_noncurrent_warn_pct ($budget_cloud_noncurrent_warn_pct) must not exceed budget.cloud_noncurrent_critical_pct ($budget_cloud_noncurrent_critical_pct)" }
+    }
+
     if opt_table_field(doc, "root", "flapping")? is .Some(flp) {
         if opt_bool_field(flp, "flapping", "enabled")? is .Some(v) {
             flapping.enabled = v
@@ -951,6 +1055,25 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             security_hub_auth_errors_critical,
             security_firewall_drop_warn,
             security_firewall_drop_critical,
+            budget_token_spike_warn_pct,
+            budget_token_spike_critical_pct,
+            budget_token_spike_min_tokens,
+            budget_cost_spike_min_cents,
+            budget_daily_tokens_warn,
+            budget_daily_tokens_critical,
+            budget_daily_cost_warn_cents,
+            budget_daily_cost_critical_cents,
+            budget_ai_429_warn_count,
+            budget_ai_429_critical_count,
+            budget_ai_quota_warn_pct,
+            budget_ai_quota_critical_pct,
+            budget_ci_remaining_warn_pct,
+            budget_ci_remaining_critical_pct,
+            budget_cloud_warn_pct,
+            budget_cloud_critical_pct,
+            budget_cloud_noncurrent_warn_pct,
+            budget_cloud_noncurrent_critical_pct,
+            budget_telemetry_max_age_secs,
             flapping,
             maintenance_windows,
         },

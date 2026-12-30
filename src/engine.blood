@@ -1538,6 +1538,434 @@ priv fn eval_agent_board_deploy_train(e: EntityRecord, mut out: Vec<AnomalyFindi
     })
 }
 
+priv fn resolve_budget_threshold(override_val: i64, global_default: i64) -> i64 {
+    if override_val < 0 { global_default } else { override_val }
+}
+
+priv fn safe_ratio_x100(num: i64, den: i64) -> i64 {
+    if den <= 0 || num <= 0 {
+        return 0
+    }
+    if num > 90_000_000_000_000_000 {
+        (num / den) * 100
+    } else {
+        (num * 100) / den
+    }
+}
+
+priv fn format_cents(cents: i64, currency: str) -> str {
+    let neg = cents < 0
+    let abs_c = if neg { -cents } else { cents }
+    let whole = abs_c / 100
+    let frac = abs_c % 100
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    let sign = if neg { "-" } else { "" }
+    let cur = currency.trim()
+    if cur.is_empty() || std.text.eq_ignore_ascii_case(cur, "USD") {
+        "${sign}$$${whole}.${frac_s}"
+    } else {
+        "$cur ${sign}${whole}.${frac_s}"
+    }
+}
+
+priv fn eval_budget_telemetry_health(
+    e: EntityRecord,
+    kind_label: str,
+    subject_label: str,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) -> bool {
+    let missing = json_bool(e.payload_json, "telemetry_missing", false)
+    if missing {
+        let err = json_str(e.payload_json, "telemetry_error", "")
+        let summary = if !err.is_empty() {
+            err
+        } else {
+            "Telemetry source for $kind_label '$subject_label' is missing or unreadable"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "budget_telemetry_missing:${e.host}:${e.entity_key}",
+            severity: "warn",
+            category: "budget",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Missing $kind_label telemetry: $subject_label",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+        return true
+    }
+
+    let observed_at = json_i64(e.payload_json, "observed_at", 0)
+    let max_age_override = json_i64(e.payload_json, "max_age_secs", -1)
+    let eff_max_age = resolve_budget_threshold(max_age_override, cfg.budget_telemetry_max_age_secs)
+    if observed_at > 0 && eff_max_age > 0 && now_secs > observed_at {
+        let age = now_secs - observed_at
+        if age > eff_max_age {
+            let sev = if age >= eff_max_age * 3 { "critical" } else { "warn" }
+            let age_s = format_duration_compact(age)
+            let max_s = format_duration_compact(eff_max_age)
+            out.push(AnomalyFinding {
+                dedup_key: "budget_telemetry_stale:${e.host}:${e.entity_key}",
+                severity: sev,
+                category: "budget",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Stale $kind_label telemetry: $subject_label ($age_s old)",
+                summary: "$kind_label telemetry for '$subject_label' was last observed $age_s ago (max age $max_s)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+    false
+}
+
+priv fn eval_token_burn(e: EntityRecord, now_secs: i64, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let scope = json_str(e.payload_json, "scope", e.entity_key)
+    let window = json_str(e.payload_json, "window", "daily")
+    if eval_budget_telemetry_health(e, "token burn", scope, now_secs, cfg, mut out) {
+        return
+    }
+
+    let tokens_total = json_i64(e.payload_json, "tokens_total", 0)
+    let tokens_baseline = json_i64(e.payload_json, "tokens_baseline", 0)
+    let cost_cents = json_i64(e.payload_json, "cost_cents", 0)
+    let cost_baseline_cents = json_i64(e.payload_json, "cost_baseline_cents", 0)
+    let currency = json_str(e.payload_json, "currency", "USD")
+    let precomputed_ratio = json_i64(e.payload_json, "spike_ratio_x100", 0)
+
+    let spike_warn = resolve_budget_threshold(json_i64(e.payload_json, "spike_warn_ratio_x100", -1), cfg.budget_token_spike_warn_pct)
+    let spike_crit = resolve_budget_threshold(json_i64(e.payload_json, "spike_critical_ratio_x100", -1), cfg.budget_token_spike_critical_pct)
+    let min_tokens = resolve_budget_threshold(json_i64(e.payload_json, "spike_min_tokens", -1), cfg.budget_token_spike_min_tokens)
+    let min_cents = resolve_budget_threshold(json_i64(e.payload_json, "spike_min_cents", -1), cfg.budget_cost_spike_min_cents)
+    let tok_warn = resolve_budget_threshold(json_i64(e.payload_json, "daily_tokens_warn", -1), cfg.budget_daily_tokens_warn)
+    let tok_crit = resolve_budget_threshold(json_i64(e.payload_json, "daily_tokens_critical", -1), cfg.budget_daily_tokens_critical)
+    let cost_warn = resolve_budget_threshold(json_i64(e.payload_json, "daily_cost_warn_cents", -1), cfg.budget_daily_cost_warn_cents)
+    let cost_crit = resolve_budget_threshold(json_i64(e.payload_json, "daily_cost_critical_cents", -1), cfg.budget_daily_cost_critical_cents)
+
+    let sev = ""
+    let reasons = Vec.new<str>()
+
+    let tok_ratio = safe_ratio_x100(tokens_total, tokens_baseline)
+    if tok_ratio > 0 && tokens_total >= min_tokens {
+        if spike_crit > 0 && tok_ratio >= spike_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("tokens ${format_x100(tok_ratio)}x baseline ($tokens_total vs $tokens_baseline)")
+        } else if spike_warn > 0 && tok_ratio >= spike_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("tokens ${format_x100(tok_ratio)}x baseline ($tokens_total vs $tokens_baseline)")
+        }
+    }
+
+    let cost_ratio = safe_ratio_x100(cost_cents, cost_baseline_cents)
+    if cost_ratio > 0 && cost_cents >= min_cents {
+        if spike_crit > 0 && cost_ratio >= spike_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("cost ${format_x100(cost_ratio)}x baseline (${format_cents(cost_cents, currency)} vs ${format_cents(cost_baseline_cents, currency)})")
+        } else if spike_warn > 0 && cost_ratio >= spike_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("cost ${format_x100(cost_ratio)}x baseline (${format_cents(cost_cents, currency)} vs ${format_cents(cost_baseline_cents, currency)})")
+        }
+    }
+
+    if tok_ratio == 0 && cost_ratio == 0 && precomputed_ratio > 0 {
+        if spike_crit > 0 && precomputed_ratio >= spike_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("burn ${format_x100(precomputed_ratio)}x baseline")
+        } else if spike_warn > 0 && precomputed_ratio >= spike_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("burn ${format_x100(precomputed_ratio)}x baseline")
+        }
+    }
+
+    if tok_crit > 0 && tokens_total >= tok_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("tokens=$tokens_total >= critical $tok_crit")
+    } else if tok_warn > 0 && tokens_total >= tok_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("tokens=$tokens_total >= warn $tok_warn")
+    }
+
+    if cost_crit > 0 && cost_cents >= cost_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("cost=${format_cents(cost_cents, currency)} >= critical ${format_cents(cost_crit, currency)}")
+    } else if cost_warn > 0 && cost_cents >= cost_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("cost=${format_cents(cost_cents, currency)} >= warn ${format_cents(cost_warn, currency)}")
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "token_burn:${e.host}:$scope",
+            severity: sev,
+            category: "budget",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Token/cost burn anomaly: $scope ($window)",
+            summary: "$scope ($window) exceeded budget thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_ai_quota(e: EntityRecord, now_secs: i64, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let provider = json_str(e.payload_json, "provider", e.entity_key)
+    let model = json_str(e.payload_json, "model", "")
+    let label = if model.is_empty() { provider.clone() } else { "$provider/$model" }
+    if eval_budget_telemetry_health(e, "AI quota", label, now_secs, cfg, mut out) {
+        return
+    }
+
+    let exhausted = json_bool(e.payload_json, "exhausted", false)
+    let http_429 = json_i64(e.payload_json, "http_429_count", 0)
+    let raw_used_pct = json_i64(e.payload_json, "quota_used_pct", -1)
+    let raw_rem_pct = json_i64(e.payload_json, "remaining_pct", -1)
+    let used_pct = if raw_used_pct >= 0 {
+        raw_used_pct
+    } else if raw_rem_pct >= 0 {
+        let rem = clamp_i64(raw_rem_pct, 0, 100)
+        100 - rem
+    } else {
+        -1
+    }
+    let reset_at = json_str(e.payload_json, "reset_at", "")
+
+    let warn_429 = resolve_budget_threshold(json_i64(e.payload_json, "warn_429_count", -1), cfg.budget_ai_429_warn_count)
+    let crit_429 = resolve_budget_threshold(json_i64(e.payload_json, "critical_429_count", -1), cfg.budget_ai_429_critical_count)
+    let q_warn = resolve_budget_threshold(json_i64(e.payload_json, "quota_warn_pct", -1), cfg.budget_ai_quota_warn_pct)
+    let q_crit = resolve_budget_threshold(json_i64(e.payload_json, "quota_critical_pct", -1), cfg.budget_ai_quota_critical_pct)
+
+    let sev = ""
+    let reasons = Vec.new<str>()
+
+    if exhausted {
+        sev = max_severity(sev, "critical")
+        reasons.push("quota exhausted")
+    }
+    if crit_429 > 0 && http_429 >= crit_429 {
+        sev = max_severity(sev, "critical")
+        reasons.push("http_429=$http_429 (critical >= $crit_429)")
+    } else if warn_429 > 0 && http_429 >= warn_429 {
+        sev = max_severity(sev, "warn")
+        reasons.push("http_429=$http_429 (warn >= $warn_429)")
+    }
+    if used_pct >= 0 {
+        if q_crit > 0 && used_pct >= q_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("quota_used=${used_pct}% (critical >= ${q_crit}%)")
+        } else if q_warn > 0 && used_pct >= q_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("quota_used=${used_pct}% (warn >= ${q_warn}%)")
+        }
+    }
+
+    if !reasons.is_empty() {
+        let reset_note = if reset_at.is_empty() { "" } else { "; reset_at=$reset_at" }
+        let title = if exhausted {
+            "AI quota exhausted: $label"
+        } else {
+            "AI quota / 429 pressure: $label"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "ai_quota:${e.host}:$label",
+            severity: sev,
+            category: "budget",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary: "AI provider '$label' triggered quota alert: ${std.text.join(reasons, ", ")}$reset_note",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_ci_quota(e: EntityRecord, now_secs: i64, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let provider = json_str(e.payload_json, "provider", "ci")
+    let account = json_str(e.payload_json, "account", e.entity_key)
+    let unit = json_str(e.payload_json, "unit", "credits")
+    let period = json_str(e.payload_json, "period", "monthly")
+    let label = if account.is_empty() { provider.clone() } else { "$provider/$account" }
+    if eval_budget_telemetry_health(e, "CI quota", label, now_secs, cfg, mut out) {
+        return
+    }
+
+    let total_quota = json_i64(e.payload_json, "total_quota", 0)
+    let used = json_i64(e.payload_json, "used", 0)
+    let raw_rem = json_i64(e.payload_json, "remaining", -1)
+    let raw_rem_pct = json_i64(e.payload_json, "remaining_pct", -1)
+
+    let eff_remaining = if raw_rem >= 0 {
+        raw_rem
+    } else if total_quota > 0 {
+        if total_quota > used { total_quota - used } else { 0 }
+    } else {
+        -1
+    }
+    let eff_remaining_pct = if raw_rem_pct >= 0 {
+        clamp_i64(raw_rem_pct, 0, 100)
+    } else if total_quota > 0 && eff_remaining >= 0 {
+        clamp_i64(safe_ratio_x100(eff_remaining, total_quota), 0, 100)
+    } else {
+        -1
+    }
+
+    let pct_warn = resolve_budget_threshold(json_i64(e.payload_json, "remaining_warn_pct", -1), cfg.budget_ci_remaining_warn_pct)
+    let pct_crit = resolve_budget_threshold(json_i64(e.payload_json, "remaining_critical_pct", -1), cfg.budget_ci_remaining_critical_pct)
+    let floor_warn = json_i64(e.payload_json, "remaining_warn_floor", -1)
+    let floor_crit = json_i64(e.payload_json, "remaining_critical_floor", -1)
+
+    let sev = ""
+    let reasons = Vec.new<str>()
+
+    if eff_remaining == 0 && (total_quota > 0 || used > 0 || raw_rem == 0) {
+        sev = max_severity(sev, "critical")
+        reasons.push("0 $unit remaining (exhausted)")
+    }
+    if eff_remaining_pct >= 0 {
+        if pct_crit > 0 && eff_remaining_pct <= pct_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("${eff_remaining_pct}% remaining (critical <= ${pct_crit}%)")
+        } else if pct_warn > 0 && eff_remaining_pct <= pct_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("${eff_remaining_pct}% remaining (warn <= ${pct_warn}%)")
+        }
+    }
+    if eff_remaining >= 0 {
+        if floor_crit > 0 && eff_remaining <= floor_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("$eff_remaining $unit remaining (critical floor <= $floor_crit)")
+        } else if floor_warn > 0 && eff_remaining <= floor_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("$eff_remaining $unit remaining (warn floor <= $floor_warn)")
+        }
+    }
+
+    if !reasons.is_empty() {
+        let quota_ctx = if total_quota > 0 {
+            " ($used/$total_quota $unit used, $period)"
+        } else if eff_remaining >= 0 {
+            " ($eff_remaining $unit remaining, $period)"
+        } else {
+            " ($period)"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "ci_quota:${e.host}:$label",
+            severity: sev,
+            category: "budget",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Low CI $unit headroom: $label",
+            summary: "CI quota for '$label'$quota_ctx breached headroom thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_cloud_budget(e: EntityRecord, now_secs: i64, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let provider = json_str(e.payload_json, "provider", "cloud")
+    let resource = json_str(e.payload_json, "resource", e.entity_key)
+    let metric = json_str(e.payload_json, "metric", "storage")
+    let unit = json_str(e.payload_json, "unit", "gb")
+    let label = "$provider/$resource ($metric)"
+    let dedup_id = "$provider:$resource:$metric"
+    if eval_budget_telemetry_health(e, "cloud budget", label, now_secs, cfg, mut out) {
+        return
+    }
+
+    let used = json_i64(e.payload_json, "used", 0)
+    let limit = json_i64(e.payload_json, "limit", 0)
+    let raw_used_pct = json_i64(e.payload_json, "used_pct", -1)
+    let spend_cents = json_i64(e.payload_json, "spend_cents", 0)
+    let budget_cents = json_i64(e.payload_json, "budget_cents", 0)
+    let currency = json_str(e.payload_json, "currency", "USD")
+    let noncurrent_gb = json_i64(e.payload_json, "noncurrent_gb", 0)
+    let raw_nc_pct = json_i64(e.payload_json, "noncurrent_pct", -1)
+
+    let eff_used_pct = if raw_used_pct >= 0 {
+        raw_used_pct
+    } else if limit > 0 && used >= 0 {
+        safe_ratio_x100(used, limit)
+    } else {
+        -1
+    }
+    let eff_spend_pct = if budget_cents > 0 && spend_cents >= 0 {
+        safe_ratio_x100(spend_cents, budget_cents)
+    } else {
+        -1
+    }
+    let eff_nc_pct = if raw_nc_pct >= 0 {
+        raw_nc_pct
+    } else if noncurrent_gb > 0 && used > 0 {
+        safe_ratio_x100(noncurrent_gb, used)
+    } else {
+        -1
+    }
+
+    let w_pct = resolve_budget_threshold(json_i64(e.payload_json, "warn_pct", -1), cfg.budget_cloud_warn_pct)
+    let c_pct = resolve_budget_threshold(json_i64(e.payload_json, "critical_pct", -1), cfg.budget_cloud_critical_pct)
+    let s_warn = json_i64(e.payload_json, "spend_warn_cents", -1)
+    let s_crit = json_i64(e.payload_json, "spend_critical_cents", -1)
+    let nc_warn = resolve_budget_threshold(json_i64(e.payload_json, "noncurrent_warn_pct", -1), cfg.budget_cloud_noncurrent_warn_pct)
+    let nc_crit = resolve_budget_threshold(json_i64(e.payload_json, "noncurrent_critical_pct", -1), cfg.budget_cloud_noncurrent_critical_pct)
+
+    let sev = ""
+    let reasons = Vec.new<str>()
+
+    if eff_used_pct >= 0 {
+        let cap_tag = if limit > 0 { " ($used/$limit $unit)" } else { "" }
+        if c_pct > 0 && eff_used_pct >= c_pct {
+            sev = max_severity(sev, "critical")
+            reasons.push("$metric usage ${eff_used_pct}%$cap_tag >= critical ${c_pct}%")
+        } else if w_pct > 0 && eff_used_pct >= w_pct {
+            sev = max_severity(sev, "warn")
+            reasons.push("$metric usage ${eff_used_pct}%$cap_tag >= warn ${w_pct}%")
+        }
+    }
+
+    if eff_spend_pct >= 0 {
+        if c_pct > 0 && eff_spend_pct >= c_pct {
+            sev = max_severity(sev, "critical")
+            reasons.push("spend ${format_cents(spend_cents, currency)} / ${format_cents(budget_cents, currency)} (${eff_spend_pct}% >= critical ${c_pct}%)")
+        } else if w_pct > 0 && eff_spend_pct >= w_pct {
+            sev = max_severity(sev, "warn")
+            reasons.push("spend ${format_cents(spend_cents, currency)} / ${format_cents(budget_cents, currency)} (${eff_spend_pct}% >= warn ${w_pct}%)")
+        }
+    }
+
+    if s_crit > 0 && spend_cents >= s_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("spend ${format_cents(spend_cents, currency)} >= critical ${format_cents(s_crit, currency)}")
+    } else if s_warn > 0 && spend_cents >= s_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("spend ${format_cents(spend_cents, currency)} >= warn ${format_cents(s_warn, currency)}")
+    }
+
+    if eff_nc_pct >= 0 {
+        let nc_tag = if noncurrent_gb > 0 { " (${noncurrent_gb} GB noncurrent)" } else { "" }
+        if nc_crit > 0 && eff_nc_pct >= nc_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("noncurrent versions ${eff_nc_pct}%$nc_tag >= critical ${nc_crit}%")
+        } else if nc_warn > 0 && eff_nc_pct >= nc_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("noncurrent versions ${eff_nc_pct}%$nc_tag >= warn ${nc_warn}%")
+        }
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "cloud_budget:${e.host}:$dedup_id",
+            severity: sev,
+            category: "budget",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cloud budget/quota pressure: $label",
+            summary: "Cloud $label breached thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 priv struct ToolHostVersion {
     host: str,
     version: str,
@@ -1969,6 +2397,10 @@ pub fn evaluate_anomalies(
             "agent_board_broken_blocker" => eval_agent_board_broken_blocker(e, mut out),
             "agent_board_watch_log" => eval_agent_board_watch_log(e, mut out),
             "agent_board_deploy_train" => eval_agent_board_deploy_train(e, mut out),
+            "token_burn" => eval_token_burn(e, now_secs, cfg, mut out),
+            "ai_quota" => eval_ai_quota(e, now_secs, cfg, mut out),
+            "ci_quota" => eval_ci_quota(e, now_secs, cfg, mut out),
+            "cloud_budget" => eval_cloud_budget(e, now_secs, cfg, mut out),
             _ => (),
         }
     }
