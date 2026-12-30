@@ -25,6 +25,7 @@ test "render_ui_html includes triage filter chips, URL state sync, clustering, a
 test "render_ui_html fetches open and resolved separately and guards All clear with healthz active counts" {
     let html = render_ui_html()
     assert html.contains("api(\"/v1/anomalies?state=open&limit=1000\")")
+    assert html.contains("api(\"/v1/anomalies?state=suppressed&limit=200\")")
     assert html.contains("api(\"/v1/anomalies?state=resolved&limit=200\")")
     assert !html.contains("/v1/anomalies?state=all")
     assert html.contains("id=\"truncation-banner\"")
@@ -34,6 +35,24 @@ test "render_ui_html fetches open and resolved separately and guards All clear w
     assert html.contains("const isActiveTruncated = state.healthActiveAnomalies > loadedActiveCount;")
     assert html.contains("if (effectiveActiveCount > 0)")
     assert html.contains("reported by /v1/healthz")
+}
+
+test "render_ui_html supports suppressed state filter and flapping/suppressed_by card metadata" {
+    let html = render_ui_html()
+    assert html.contains("const VALID_STATES = [\"active\", \"acked\", \"snoozed\", \"suppressed\", \"resolved\"];")
+    assert html.contains("suppressed: \"Suppressed\"")
+    assert html.contains("suppressed: 0")
+    assert html.contains("api(\"/v1/anomalies?state=suppressed&limit=200\")")
+    // Default view stays strictly active with calm All-clear state
+    assert html.contains("tab: \"active\"")
+    assert html.contains("if (state.tab === \"active\" && !hasDimensionFilters())")
+    // Flapping and suppressed_by badges and metadata rendering
+    assert html.contains("class=\"tag flapping\"")
+    assert html.contains("class=\"tag suppressed\"")
+    assert html.contains("a.flap_count")
+    assert html.contains("a.suppressed_by")
+    assert html.contains("suppressed by:")
+    assert html.contains("flaps:")
 }
 
 test "Web UI API endpoints keep active anomalies visible alongside >200 historical resolved critical anomalies" {
@@ -143,5 +162,40 @@ test "Web UI API endpoints keep active anomalies visible alongside >200 historic
         assert all_wire.contains("ui:live:warn")
         assert all_wire.contains("ui:live:acked")
         assert all_wire.contains("ui:hist:crit:219")
+    }
+}
+
+test "Web UI /v1/anomalies?state=suppressed returns suppressed_by and /v1/anomalies?state=open returns flapping metadata" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-ui-flap-sup-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        seed_flapping_and_suppressed_db(db_path)?
+
+        let ro = open_readonly_store(db_path)?
+        defer { close_store(move ro) }
+
+        let cfg = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        let open_wire = ui_test_resp_body(move dispatch_request(mut ro, cfg, http.Method.Get, "/v1/anomalies", "state=open&limit=1000", .None, "", 10_090))?
+        assert open_wire.starts_with("HTTP/1.1 200 ")
+        assert open_wire.contains("\"flapping\":true")
+        assert open_wire.contains("\"flap_count\":4")
+        assert !open_wire.contains("\"planned-reboot\"")
+
+        let sup_wire = ui_test_resp_body(move dispatch_request(mut ro, cfg, http.Method.Get, "/v1/anomalies", "state=suppressed&limit=200", .None, "", 10_090))?
+        assert sup_wire.starts_with("HTTP/1.1 200 ")
+        assert sup_wire.contains("\"state\":\"suppressed\"")
+        assert sup_wire.contains("\"suppressed_by\":\"planned-reboot\"")
+        assert !sup_wire.contains("\"service/docker:api\"")
     }
 }

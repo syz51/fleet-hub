@@ -37,6 +37,12 @@ pub struct CompactAnomaly {
     pub first_seen_at: i64,
     pub last_seen_at: i64,
     pub age_secs: i64,
+    @std.Json(omit_empty)
+    pub flapping: Option<bool> = .None,
+    @std.Json(omit_empty)
+    pub flap_count: Option<i64> = .None,
+    @std.Json(omit_empty)
+    pub suppressed_by: str = "",
 }
 
 /// Bounded JSON envelope for `query anomalies` / `fleet_anomalies`.
@@ -268,6 +274,11 @@ priv fn compact_anomaly_row(a: AnomalyRecord, now_secs: i64, summary_cap: u64, e
     } else {
         truncate_utf8_bytes(a.evidence_json, evidence_cap)
     }
+    let (suppressed_by, _) = if a.suppressed_by.is_empty() {
+        ("", false)
+    } else {
+        truncate_utf8_bytes(a.suppressed_by, 128)
+    }
     CompactAnomaly {
         id: a.id,
         severity: a.severity.clone(),
@@ -281,6 +292,9 @@ priv fn compact_anomaly_row(a: AnomalyRecord, now_secs: i64, summary_cap: u64, e
         first_seen_at: a.first_seen_at,
         last_seen_at: a.last_seen_at,
         age_secs: age,
+        flapping: if a.flapping { .Some(true) } else { .None },
+        flap_count: if a.flap_count > 0 { .Some(a.flap_count) } else { .None },
+        suppressed_by,
     }
 }
 
@@ -1595,7 +1609,7 @@ pub fn parse_query_cli(
 priv fn query_usage_text() -> str {
     """
     Usage:
-      fleet-hub query anomalies [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--state active|open|acked|snoozed|resolved|all] [--severity critical|warn|info] [--category CAT] [--host HOST] [--limit N] [--offset N] [--max-bytes N] [--pretty]
+      fleet-hub query anomalies [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--state active|open|acked|snoozed|suppressed|resolved|all] [--severity critical|warn|info] [--category CAT] [--host HOST] [--limit N] [--offset N] [--max-bytes N] [--pretty]
       fleet-hub query entity [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--host HOST] [--key KEY] [--kind KIND] [--source-id ID] [--q SUBSTR] [--limit N] [--offset N] [--transitions-limit N] [--max-bytes N] [--pretty]
       fleet-hub query diff [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--host HOST] [--key KEY] [--source-id ID] [--kind KIND] [--since SECS] [--since-ts EPOCH] [--limit N] [--offset N] [--max-bytes N] [--pretty]
       fleet-hub query sources [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--host HOST] [--source-id ID] [--stale-only] [--limit N] [--offset N] [--max-bytes N] [--pretty]
