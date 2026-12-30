@@ -198,3 +198,85 @@ test "parse_mcp_cli validates target flags and max_bytes" {
         assert (try parse_mcp_cli(["--unknown"].to_vec().view_of())).is_err()
     }
 }
+
+test "MCP fleet_anomalies documents and supports state=suppressed and flapping/suppressed_by fields" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-mcp-flap-sup-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        let now_secs: i64 = 10_090
+        seed_flapping_and_suppressed_db(db_path)?
+
+        let target = QueryTarget { db_path, stale_grace_secs: 30 }
+        let session = create_mcp_session()?
+
+        let _ = feed_str(
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"agent-test\",\"version\":\"1.0\"}}}",
+        )
+        let _ = take_outbound_strs(mut session)?
+        let _ = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+
+        // 1. tools/list schema documents `suppressed` as a state filter value.
+        let _ = feed_str(mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        let list_out = take_outbound_strs(mut session)?
+        assert list_out.len() == 1
+        assert list_out[0].contains("suppressed")
+
+        // 2. fleet_anomalies with state=suppressed returns suppressed anomaly with suppressed_by, omitting flapping/flap_count.
+        let call_sup = feed_str(
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_anomalies\",\"arguments\":{\"state\":\"suppressed\"}}}",
+        )
+        let .Some(mcp.Event.CallTool { call: c_sup }) = call_sup else {
+            assert false
+            return
+        }
+        let res_sup = dispatch_mcp_tool_call(target, QUERY_DEFAULT_MAX_BYTES, c_sup, now_secs)
+        assert !res_sup.is_error()
+        let .Some(sc_sup) = res_sup.structured else {
+            assert false
+            return
+        }
+        let sup_str = sc_sup.as_str().to_owned()
+        assert sup_str.contains("\"state\":\"suppressed\"")
+        assert sup_str.contains("\"suppressed_by\":\"planned-reboot\"")
+        assert !sup_str.contains("\"flapping\"")
+        assert !sup_str.contains("\"flap_count\"")
+        let sup_decoded = std.json.decode<AnomaliesQueryResult>(sup_str)?
+        assert sup_decoded.count == 1
+        assert sup_decoded.items[0].suppressed_by == "planned-reboot"
+        let _ = session.reply_tool(c_sup.id, move res_sup)
+        let _ = take_outbound_strs(mut session)?
+
+        // 3. fleet_anomalies with default state=active includes flapping & flap_count only on the flapping item.
+        let call_act = feed_str(
+            mut session,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"fleet_anomalies\",\"arguments\":{}}}",
+        )
+        let .Some(mcp.Event.CallTool { call: c_act }) = call_act else {
+            assert false
+            return
+        }
+        let res_act = dispatch_mcp_tool_call(target, QUERY_DEFAULT_MAX_BYTES, c_act, now_secs)
+        assert !res_act.is_error()
+        let .Some(sc_act) = res_act.structured else {
+            assert false
+            return
+        }
+        let act_str = sc_act.as_str().to_owned()
+        assert act_str.contains("\"flapping\":true")
+        assert act_str.contains("\"flap_count\":4")
+        assert !act_str.contains("\"suppressed_by\"")
+        let act_decoded = std.json.decode<AnomaliesQueryResult>(act_str)?
+        assert act_decoded.count == 2
+        assert act_decoded.items[0].flapping == .Some(true)
+        assert act_decoded.items[0].flap_count == .Some(4)
+        assert act_decoded.items[1].flapping == .None
+        assert act_decoded.items[1].flap_count == .None
+    }
+}

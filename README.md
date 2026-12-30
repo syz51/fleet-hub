@@ -89,7 +89,7 @@ docker run --rm -p 127.0.0.1:9490:9490 ghcr.io/syz51/fleet-hub@sha256:<digest>
 
 Coding agents and daily review jobs can inspect fleet state in a single read-only call (either directly against a local SQLite database opened read-only via `--db` / `--config`, or against a remote hub via `--hub` with optional `FLEET_HUB_READ_TOKEN`):
 
-- `fleet-hub query anomalies [--state active|open|acked|snoozed|resolved|all] [--severity ...] [--category ...] [--host ...] [--limit N] [--max-bytes N]`
+- `fleet-hub query anomalies [--state active|open|acked|snoozed|suppressed|resolved|all] [--severity ...] [--category ...] [--host ...] [--limit N] [--max-bytes N]`
 - `fleet-hub query entity [--host H --key K [--transitions-limit N] | --kind K --q SUBSTR] [--limit N] [--max-bytes N]`
 - `fleet-hub query diff [--host H] [--key K] [--kind K] [--source-id ID] [--since SECS | --since-ts EPOCH] [--limit N] [--max-bytes N]`
 - `fleet-hub query sources [--host H] [--source-id ID] [--stale-only] [--limit N] [--max-bytes N]`

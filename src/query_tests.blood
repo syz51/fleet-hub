@@ -596,3 +596,172 @@ test "HTTP GET /v1/diffs returns filtered transitions and respects optional read
         assert store_total_changes(ro) == 0
     }
 }
+
+priv fn seed_flapping_and_suppressed_db(db_path: str) needs { std.sys.Fs } fails { StoreError } {
+    let store = init_store(db_path)?
+    defer { close_store(move store) }
+
+    let cfg = default_thresholds()
+    cfg.flapping = FlappingConfig {
+        enabled: true,
+        window_secs: 600,
+        flap_threshold: 3,
+        cooldown_secs: 300,
+        hold_resolve_secs: 0,
+    }
+    cfg.maintenance_windows = [
+        MaintenanceWindowConfig {
+            name: "planned-reboot",
+            enabled: true,
+            start_ts: 10_000,
+            end_ts: 13_600,
+            hosts: ["node-b"],
+            categories: ["outage"],
+        },
+    ]
+
+    let steady_f = AnomalyFinding {
+        dedup_key: "disk:node-c:host/resources",
+        severity: "warn",
+        category: "resource_pressure",
+        host: "node-c",
+        entity_key: "host/resources",
+        title: "Disk warn",
+        summary: "88% used",
+        evidence_json: "{\"disk_used_pct\":88}",
+    }
+    let flap_f = AnomalyFinding {
+        dedup_key: "service_unhealthy:node-a:service/docker:api",
+        severity: "critical",
+        category: "outage",
+        host: "node-a",
+        entity_key: "service/docker:api",
+        title: "Service unhealthy: api",
+        summary: "restarting",
+        evidence_json: "{\"status\":\"restarting\"}",
+    }
+    let sup_f = AnomalyFinding {
+        dedup_key: "service_unhealthy:node-b:service/docker:web",
+        severity: "critical",
+        category: "outage",
+        host: "node-b",
+        entity_key: "service/docker:web",
+        title: "Service unhealthy: web",
+        summary: "failed during maintenance",
+        evidence_json: "{\"status\":\"failed\"}",
+    }
+
+    // t=9800 (before maintenance window): open steady, flap, and soon-to-be-suppressed anomalies.
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), flap_f.clone(), sup_f.clone()], 9800, cfg)?
+    // t=9860: clear flap_f (edge #1)
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), sup_f.clone()], 9860, cfg)?
+    // t=9920: re-open flap_f (edge #2)
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), flap_f.clone(), sup_f.clone()], 9920, cfg)?
+    // t=9980: clear flap_f (edge #3 == threshold -> enters flapping dampening, held open with flap_count=3)
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), sup_f.clone()], 9980, cfg)?
+    // t=10_040 (inside maintenance window & within flapping window/cooldown):
+    // sup_f moves to state='suppressed', suppressed_by='planned-reboot';
+    // flap_f recurs (flap_count=4, flapping=true); steady_f remains normal active.
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f, flap_f, sup_f], 10_040, cfg)?
+}
+
+test "query anomalies supports state=suppressed and conditionally emits flapping/suppressed_by" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-query-flap-sup-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        let now_secs: i64 = 10_090
+        seed_flapping_and_suppressed_db(db_path)?
+
+        let ro = open_readonly_store(db_path)?
+        defer { close_store(move ro) }
+
+        // 1. Active anomalies: contains flapping critical (node-a) and steady warn (node-c), excludes suppressed (node-b).
+        let active_res = query_anomalies_store(mut ro, AnomaliesQueryOptions { state: "active" }, now_secs)?
+        assert active_res.state == "active"
+        assert active_res.count == 2
+        let flap_item = active_res.items[0]
+        assert flap_item.host == "node-a"
+        assert flap_item.flapping == .Some(true)
+        assert flap_item.flap_count == .Some(4)
+        assert flap_item.suppressed_by == ""
+        let flap_json = std.json.encode(flap_item)
+        assert flap_json.contains("\"flapping\":true")
+        assert flap_json.contains("\"flap_count\":4")
+        assert !flap_json.contains("\"suppressed_by\"")
+
+        // Steady-state anomaly omits flapping, flap_count, and suppressed_by completely.
+        let steady_item = active_res.items[1]
+        assert steady_item.host == "node-c"
+        assert steady_item.flapping == .None
+        assert steady_item.flap_count == .None
+        assert steady_item.suppressed_by == ""
+        let steady_json = std.json.encode(steady_item)
+        assert !steady_json.contains("\"flapping\"")
+        assert !steady_json.contains("\"flap_count\"")
+        assert !steady_json.contains("\"suppressed_by\"")
+
+        // 2. Suppressed state filter returns only the maintenance-suppressed anomaly with suppressed_by set.
+        let sup_res = query_anomalies_store(mut ro, AnomaliesQueryOptions { state: "suppressed" }, now_secs)?
+        assert sup_res.state == "suppressed"
+        assert sup_res.count == 1
+        assert sup_res.items[0].host == "node-b"
+        assert sup_res.items[0].state == "suppressed"
+        assert sup_res.items[0].suppressed_by == "planned-reboot"
+        assert sup_res.items[0].flapping == .None
+        assert sup_res.items[0].flap_count == .None
+        let sup_json = std.json.encode(sup_res.items[0])
+        assert sup_json.contains("\"suppressed_by\":\"planned-reboot\"")
+        assert !sup_json.contains("\"flapping\"")
+        assert !sup_json.contains("\"flap_count\"")
+
+        // Round-trip decode of full envelope preserves optional fields cleanly.
+        let sup_rt = std.json.decode<AnomaliesQueryResult>(std.json.encode(sup_res))?
+        assert sup_rt.items[0].suppressed_by == "planned-reboot"
+        assert sup_rt.items[0].flapping == .None
+
+        // 3. CLI parsing and remote URL builder support --state suppressed and remote decode preserves fields.
+        let parsed = parse_query_cli(["anomalies", "--db", db_path.clone(), "--state", "suppressed"].to_vec().view_of())?
+        match parsed.command {
+            QueryCommand.Anomalies(o) => assert o.state == "suppressed",
+            _ => assert false,
+        }
+        let url = build_anomalies_query_url("http://127.0.0.1:9490", AnomaliesQueryOptions {
+            state: "suppressed",
+            limit: 10,
+        })
+        assert url == "http://127.0.0.1:9490/v1/anomalies?state=suppressed&limit=11"
+
+        let remote_rows = std.json.encode([
+            AnomalyRecord {
+                id: 9,
+                dedup_key: "svc:node-b",
+                severity: "critical",
+                category: "outage",
+                host: "node-b",
+                entity_key: "service/docker:web",
+                title: "Web down",
+                summary: "maintenance",
+                evidence_json: "{}",
+                state: "suppressed",
+                first_seen_at: 10_000,
+                last_seen_at: 11_000,
+                resolved_at: 0,
+                acked_at: 0,
+                snoozed_until: 0,
+                flapping: true,
+                flap_count: 5,
+                suppressed_by: "planned-reboot",
+            },
+        ].to_vec())
+        let remote_decoded = decode_remote_anomalies(remote_rows, AnomaliesQueryOptions { state: "suppressed" }, now_secs)?
+        assert remote_decoded.count == 1
+        assert remote_decoded.items[0].flapping == .Some(true)
+        assert remote_decoded.items[0].flap_count == .Some(5)
+        assert remote_decoded.items[0].suppressed_by == "planned-reboot"
+    }
+}
