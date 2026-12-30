@@ -799,7 +799,6 @@ pub fn parse_macos_pmset_therm(pmset_out: str) -> ThermalHealthPayload {
             if parse_pmset_kv_i64(line) is .Some(v) {
                 speed_limit = v
                 if v < 100 {
-                    throttled = true
                     notes.push("CPU_Speed_Limit=$v")
                 }
             }
@@ -807,7 +806,6 @@ pub fn parse_macos_pmset_therm(pmset_out: str) -> ThermalHealthPayload {
             if parse_pmset_kv_i64(line) is .Some(v) {
                 sched_limit = v
                 if v < 100 {
-                    throttled = true
                     notes.push("CPU_Scheduler_Limit=$v")
                 }
             }
@@ -1450,6 +1448,7 @@ pub fn probe_ufw_fact(host: str, mut facts: Vec<FactInput>) -> bool needs { std.
 
 /// Live probe for configured on-demand KVM / Docker VMs (running-duration leak, NoCoW, eval-license).
 pub fn probe_vm_watch_facts(
+    host: str,
     vms: [VmWatchSpec],
     now_secs: i64,
     mut facts: Vec<FactInput>,
@@ -1469,13 +1468,31 @@ pub fn probe_vm_watch_facts(
         }
     }
 
-    let virsh_domains = if need_virsh {
+    let virsh_domains = Vec.new<VirshDomain>()
+    let virsh_failed_status = ""
+    if need_virsh {
         match run_cmd_exec("virsh", ["list", "--all"]) {
-            CmdExecResult.Ok { stdout, .. } => parse_virsh_list(stdout),
-            CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => Vec.new<VirshDomain>(),
+            CmdExecResult.Ok { stdout, .. } => {
+                virsh_domains = parse_virsh_list(stdout)
+            },
+            CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+                any_failed = true
+                virsh_failed_status = "virsh_failed"
+                let detail = if !stderr.trim().is_empty() {
+                    truncate_detail(stderr, 400)
+                } else if !stdout.trim().is_empty() {
+                    truncate_detail(stdout, 400)
+                } else {
+                    "virsh list --all exited $exit_code"
+                }
+                facts.push(build_probe_alert_fact("virsh", host, detail))
+            },
+            CmdExecResult.Missing => {
+                any_failed = true
+                virsh_failed_status = "virsh_missing"
+                facts.push(build_probe_alert_fact("virsh", host, "virsh binary not found"))
+            },
         }
-    } else {
-        Vec.new<VirshDomain>()
     }
 
     let qemu_procs = if need_qemu_ps {
@@ -1511,16 +1528,25 @@ pub fn probe_vm_watch_facts(
                 },
             }
         } else if vm.runtime == "libvirt" {
-            for di in 0..virsh_domains.len() {
-                if virsh_domains[di].name == vm.name {
-                    running = virsh_domains[di].running
-                    status = virsh_domains[di].state.clone()
+            if !virsh_failed_status.is_empty() {
+                status = virsh_failed_status.clone()
+            } else {
+                let found = false
+                for di in 0..virsh_domains.len() {
+                    if virsh_domains[di].name == vm.name {
+                        found = true
+                        running = virsh_domains[di].running
+                        status = virsh_domains[di].state.clone()
+                    }
                 }
-            }
-            if running {
-                for qi in 0..qemu_procs.len() {
-                    if qemu_procs[qi].name == vm.name {
-                        running_secs = qemu_procs[qi].running_secs
+                if !found {
+                    status = "not_found"
+                }
+                if running {
+                    for qi in 0..qemu_procs.len() {
+                        if qemu_procs[qi].name == vm.name {
+                            running_secs = qemu_procs[qi].running_secs
+                        }
                     }
                 }
             }
@@ -1725,7 +1751,7 @@ pub fn collect_workstation_facts(
         }
     }
 
-    if probe_vm_watch_facts(cfg.vms.view_of(), now_secs, mut facts) {
+    if probe_vm_watch_facts(cfg.host, cfg.vms.view_of(), now_secs, mut facts) {
         any_probe_failed = true
     }
 

@@ -198,10 +198,20 @@ test "thermal sysfs, macOS pmset, UFW, and desktop/TCC health hooks parse struct
     assert mac_ok.throttled == false
     assert mac_ok.cpu_speed_limit_pct == 100
 
+    let mac_mild = parse_macos_pmset_therm("2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 100\n\tCPU_Available_CPUs = 10\n\tCPU_Speed_Limit = 98\n")
+    assert mac_mild.throttled == false
+    assert mac_mild.cpu_speed_limit_pct == 98
+    assert mac_mild.cpu_scheduler_limit_pct == 100
+
     let mac_hot = parse_macos_pmset_therm("2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 85\n\tCPU_Available_CPUs = 10\n\tCPU_Speed_Limit = 65\n")
-    assert mac_hot.throttled == true
+    assert mac_hot.throttled == false
     assert mac_hot.cpu_speed_limit_pct == 65
     assert mac_hot.cpu_scheduler_limit_pct == 85
+
+    let mac_warn = parse_macos_pmset_therm("Thermal warning level: 2\n\tCPU_Speed_Limit = 100\n\tCPU_Scheduler_Limit = 100\n")
+    assert mac_warn.throttled == true
+    assert mac_warn.cpu_speed_limit_pct == 100
+    assert mac_warn.detail.contains("Thermal warning level: 2")
 
     let ufw_ok = parse_ufw_status("Status: active\nLogging: on (low)\n")
     assert ufw_ok.entity_key == "hook/ufw"
@@ -826,4 +836,269 @@ test "run_collect_workstation live host probe handles version fallback, real CPU
         }
         assert rc == 0
     }
+}
+
+priv layer FakeVirshMissingProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        if prog == "ps" {
+            return fake_cmd_ok("")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv layer FakeVirshFailingProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        if prog == "virsh" {
+            return fake_cmd_fail(1, "error: failed to connect to the hypervisor\n")
+        }
+        if prog == "ps" {
+            return fake_cmd_ok("")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv layer FakeVirshOkProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        if prog == "virsh" {
+            return fake_cmd_ok(" Id   Name         State\n-----------------------------\n 4    win11-dev    running\n -    ubuntu-lab   shut off\n")
+        }
+        if prog == "ps" {
+            return fake_cmd_ok(" 1800 /usr/bin/qemu-system-x86_64 -name guest=win11-dev,debug-threads=on\n")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "probe_vm_watch_facts surfaces virsh missing and failure instead of silent stopped status" {
+    let vms = [
+        VmWatchSpec {
+            name: "win11-dev",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+        VmWatchSpec {
+            name: "ubuntu-lab",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+    ]
+
+    // 1. Missing virsh binary -> any_failed=true, status=virsh_missing, probe/virsh alert emitted.
+    provide { std.sys.MemFs(), FakeVirshMissingProcess } {
+        let facts = Vec.new<FactInput>()
+        let failed = probe_vm_watch_facts("kvm-node", vms, 1_798_632_000, mut facts)
+        assert failed == true
+        assert facts.len() == 3
+        assert facts[0].entity_key == "probe/virsh"
+        assert facts[0].kind == "alert"
+        assert facts[0].payload_json.contains("virsh binary not found")
+        assert facts[1].entity_key == "vm/win11-dev"
+        assert facts[1].payload_json.contains("\"status\":\"virsh_missing\"")
+        assert !facts[1].payload_json.contains("\"status\":\"stopped\"")
+        assert facts[2].entity_key == "vm/ubuntu-lab"
+        assert facts[2].payload_json.contains("\"status\":\"virsh_missing\"")
+    }
+
+    // 2. Failing virsh command -> any_failed=true, status=virsh_failed, probe/virsh alert with stderr.
+    provide { std.sys.MemFs(), FakeVirshFailingProcess } {
+        let facts = Vec.new<FactInput>()
+        let failed = probe_vm_watch_facts("kvm-node", vms, 1_798_632_000, mut facts)
+        assert failed == true
+        assert facts.len() == 3
+        assert facts[0].entity_key == "probe/virsh"
+        assert facts[0].kind == "alert"
+        assert facts[0].payload_json.contains("failed to connect to the hypervisor")
+        assert facts[1].entity_key == "vm/win11-dev"
+        assert facts[1].payload_json.contains("\"status\":\"virsh_failed\"")
+        assert !facts[1].payload_json.contains("\"status\":\"stopped\"")
+        assert facts[2].entity_key == "vm/ubuntu-lab"
+        assert facts[2].payload_json.contains("\"status\":\"virsh_failed\"")
+
+        // Verify ingesting these facts raises an active probe failure anomaly in the hub.
+        provide { std.sys.Host } {
+            let store = open_memory_store()?
+            defer { close_store(move store) }
+            let cfg = ServerConfig {
+                db_path: ":memory:",
+                port: 9490,
+                ingest_token: "",
+                thresholds: default_thresholds(),
+            }
+            let env = build_ingest_json("host-workstation@kvm-node", "kvm-node", 300, 5000, !failed, facts.view_of())
+            let resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env, 5000))?
+            assert resp.starts_with("HTTP/1.1 200 ")
+            assert resp.contains("\"active_anomalies\":1")
+            let list_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "", .None, "", 5001))?
+            assert list_resp.contains("external_alert:kvm-node:probe/virsh")
+            assert list_resp.contains("failed to connect to the hypervisor")
+        }
+    }
+
+    // 3. Working virsh -> any_failed=false, real domain states reported, missing domain marked not_found.
+    let vms_with_missing = [
+        VmWatchSpec {
+            name: "win11-dev",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+        VmWatchSpec {
+            name: "ubuntu-lab",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+        VmWatchSpec {
+            name: "ghost-vm",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+    ]
+    provide { std.sys.MemFs(), FakeVirshOkProcess } {
+        let facts = Vec.new<FactInput>()
+        let failed = probe_vm_watch_facts("kvm-node", vms_with_missing, 1_798_632_000, mut facts)
+        assert failed == false
+        assert facts.len() == 3
+        assert facts[0].entity_key == "vm/win11-dev"
+        assert facts[0].payload_json.contains("\"running\":true")
+        assert facts[0].payload_json.contains("\"status\":\"running\"")
+        assert facts[0].payload_json.contains("\"running_secs\":1800")
+        assert facts[1].entity_key == "vm/ubuntu-lab"
+        assert facts[1].payload_json.contains("\"running\":false")
+        assert facts[1].payload_json.contains("\"status\":\"shut off\"")
+        assert facts[2].entity_key == "vm/ghost-vm"
+        assert facts[2].payload_json.contains("\"running\":false")
+        assert facts[2].payload_json.contains("\"status\":\"not_found\"")
+    }
+}
+
+test "macOS pmset thermal parsing honors cpu_speed_limit_warn_pct end-to-end without Linux pkg/core text" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    assert cfg.cpu_speed_limit_warn_pct == 95
+
+    let mild_fact = build_thermal_health_fact(parse_macos_pmset_therm(
+        "2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 100\n\tCPU_Speed_Limit = 98\n",
+    ))
+    let mild_entities = [
+        EntityRecord {
+            host: "mac-a",
+            source_id: "host-workstation@mac-a",
+            entity_key: mild_fact.entity_key.clone(),
+            kind: mild_fact.kind.clone(),
+            payload_json: mild_fact.payload_json.clone(),
+            payload_hash: "0000",
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+            updated_at: 2000,
+        },
+    ]
+    assert evaluate_anomalies(sources.view_of(), mild_entities, 2000, cfg).len() == 0
+
+    let warn_fact = build_thermal_health_fact(parse_macos_pmset_therm(
+        "2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 100\n\tCPU_Speed_Limit = 85\n",
+    ))
+    let warn_entities = [
+        EntityRecord {
+            host: "mac-a",
+            source_id: "host-workstation@mac-a",
+            entity_key: warn_fact.entity_key.clone(),
+            kind: warn_fact.kind.clone(),
+            payload_json: warn_fact.payload_json.clone(),
+            payload_hash: "0000",
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+            updated_at: 2000,
+        },
+    ]
+    let warn_findings = evaluate_anomalies(sources.view_of(), warn_entities, 2000, cfg)
+    assert warn_findings.len() == 1
+    assert warn_findings[0].dedup_key == "thermal_throttle:mac-a"
+    assert warn_findings[0].severity == "warn"
+    assert warn_findings[0].summary.contains("cpu_speed_limit=85%")
+    assert !warn_findings[0].summary.contains("pkg=")
+    assert !warn_findings[0].summary.contains("core=")
+
+    let explicit_warn_fact = build_thermal_health_fact(parse_macos_pmset_therm(
+        "Thermal warning level: 2\n\tCPU_Speed_Limit = 100\n\tCPU_Scheduler_Limit = 100\n",
+    ))
+    let explicit_entities = [
+        EntityRecord {
+            host: "mac-a",
+            source_id: "host-workstation@mac-a",
+            entity_key: explicit_warn_fact.entity_key.clone(),
+            kind: explicit_warn_fact.kind.clone(),
+            payload_json: explicit_warn_fact.payload_json.clone(),
+            payload_hash: "0000",
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+            updated_at: 2000,
+        },
+    ]
+    let explicit_findings = evaluate_anomalies(sources.view_of(), explicit_entities, 2000, cfg)
+    assert explicit_findings.len() == 1
+    assert explicit_findings[0].severity == "warn"
+    assert explicit_findings[0].summary.contains("thermal_throttle")
+    assert !explicit_findings[0].summary.contains("pkg=")
+    assert !explicit_findings[0].summary.contains("core=")
 }
