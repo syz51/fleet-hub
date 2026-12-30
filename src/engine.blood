@@ -89,6 +89,17 @@ priv fn eval_sources(
     }
 }
 
+/// Pure source-staleness evaluator used by the periodic background maintenance tick.
+pub fn evaluate_source_staleness(
+    sources: [SourceRecord],
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+) -> Vec<AnomalyFinding> {
+    let out = Vec.new<AnomalyFinding>()
+    eval_sources(sources, now_secs, cfg, mut out)
+    out
+}
+
 priv fn eval_service(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     let name = json_str(e.payload_json, "name", e.entity_key)
     let manager = json_str(e.payload_json, "manager", "service")
@@ -110,20 +121,55 @@ priv fn eval_service(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     }
 }
 
+priv fn str_list_contains(items: [str], needle: str) -> bool {
+    for i in 0..items.len {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mount_thresholds(cfg: ThresholdsConfig, mount: str) -> (i64, i64) {
+    for i in 0..cfg.mount_overrides.len() {
+        if cfg.mount_overrides[i].mount == mount {
+            return (cfg.mount_overrides[i].disk_warn_pct, cfg.mount_overrides[i].disk_critical_pct)
+        }
+    }
+    (cfg.disk_warn_pct, cfg.disk_critical_pct)
+}
+
 priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
-    let disk_pct = json_i64(e.payload_json, "disk_used_pct", 0)
-    if disk_pct >= cfg.disk_warn_pct {
-        let sev = if disk_pct >= cfg.disk_critical_pct { "critical" } else { "warn" }
-        out.push(AnomalyFinding {
-            dedup_key: "resource_pressure:${e.host}:disk",
-            severity: sev,
-            category: "resource",
-            host: e.host.clone(),
-            entity_key: e.entity_key.clone(),
-            title: "Disk pressure on ${e.host} (${disk_pct}%)",
-            summary: "Root filesystem usage is ${disk_pct}% (warn >= ${cfg.disk_warn_pct}%, critical >= ${cfg.disk_critical_pct}%)",
-            evidence_json: e.payload_json.clone(),
-        })
+    let mount = json_str(e.payload_json, "mount", "/")
+    let disk_ignored = !mount.is_empty() && str_list_contains(cfg.ignore_mounts.view_of(), mount)
+    if !disk_ignored {
+        let (warn_pct, crit_pct) = mount_thresholds(cfg, mount)
+        let disk_pct = json_i64(e.payload_json, "disk_used_pct", 0)
+        if disk_pct >= warn_pct {
+            let sev = if disk_pct >= crit_pct { "critical" } else { "warn" }
+            let is_root = mount.is_empty() || mount == "/"
+            let dkey = if is_root {
+                "resource_pressure:${e.host}:disk"
+            } else {
+                "resource_pressure:${e.host}:disk:$mount"
+            }
+            let title = if is_root {
+                "Disk pressure on ${e.host} (${disk_pct}%)"
+            } else {
+                "Disk pressure on ${e.host} ($mount: ${disk_pct}%)"
+            }
+            let fs_label = if is_root { "Root filesystem" } else { "Filesystem $mount" }
+            out.push(AnomalyFinding {
+                dedup_key: dkey,
+                severity: sev,
+                category: "resource",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title,
+                summary: "$fs_label usage is ${disk_pct}% (warn >= ${warn_pct}%, critical >= ${crit_pct}%)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
     }
 
     let mem_pct = json_i64(e.payload_json, "mem_used_pct", 0)
@@ -338,7 +384,11 @@ priv struct ToolHostVersion {
     version: str,
 }
 
-priv fn eval_version_skew(entities: [EntityRecord], mut out: Vec<AnomalyFinding>) {
+priv fn eval_version_skew(entities: [EntityRecord], cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    if !cfg.skew_enabled {
+        return
+    }
+    let sev = if cfg.skew_severity.is_empty() { "warn" } else { cfg.skew_severity.clone() }
     let tool_names = Vec.new<str>()
     let by_tool = Map.new<str, Vec<ToolHostVersion>>()
 
@@ -350,6 +400,12 @@ priv fn eval_version_skew(entities: [EntityRecord], mut out: Vec<AnomalyFinding>
         let tool = json_str(e.payload_json, "tool", "")
         let ver = json_str(e.payload_json, "version", "")
         if tool.is_empty() || ver.is_empty() {
+            continue
+        }
+        if str_list_contains(cfg.skew_ignore_tools.view_of(), tool) {
+            continue
+        }
+        if !cfg.skew_require_tools.is_empty() && !str_list_contains(cfg.skew_require_tools.view_of(), tool) {
             continue
         }
         if by_tool.remove(tool) is .Some(existing) {
@@ -388,7 +444,7 @@ priv fn eval_version_skew(entities: [EntityRecord], mut out: Vec<AnomalyFinding>
                 })
                 out.push(AnomalyFinding {
                     dedup_key: "version_skew:$tool",
-                    severity: "warn",
+                    severity: sev.clone(),
                     category: "drift",
                     host: "fleet",
                     entity_key: "tool/$tool",
@@ -425,6 +481,6 @@ pub fn evaluate_anomalies(
             _ => (),
         }
     }
-    eval_version_skew(entities, mut out)
+    eval_version_skew(entities, cfg, mut out)
     out
 }

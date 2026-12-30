@@ -5,6 +5,7 @@ pub struct ServerConfig {
     pub bind_addr: u32 = http.LOOPBACK,
     pub port: u16 = 9490,
     pub ingest_token: str = "",
+    pub tick_interval_secs: i64 = 15,
     pub thresholds: ThresholdsConfig = ThresholdsConfig {},
 }
 
@@ -79,6 +80,16 @@ priv fn query_param(raw_query: str, name: str) -> str {
         }
     }
     ""
+}
+
+priv fn query_i64(raw_query: str, name: str, fallback: i64) -> i64 {
+    let raw = query_param(raw_query, name)
+    if raw.is_empty() {
+        return fallback
+    }
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow => fallback,
+    }
 }
 
 priv fn pct_decode(s: str) -> str {
@@ -243,14 +254,14 @@ priv fn parse_and_ingest(
         }
     }
 
-    // Re-evaluate all anomalies and prune transitions strictly against server `now_secs`.
+    // Re-evaluate all anomalies strictly against server `now_secs`.
     let sources = list_sources(mut store) catch {
         e => {
             rollback_tx(mut store)
             return http.Response.error_json(500, "store_error", e.message)
         },
     }
-    let entities = list_entities(mut store, EntityFilter {}) catch {
+    let entities = list_all_entities(mut store) catch {
         e => {
             rollback_tx(mut store)
             return http.Response.error_json(500, "store_error", e.message)
@@ -263,25 +274,13 @@ priv fn parse_and_ingest(
             return http.Response.error_json(500, "store_error", e.message)
         },
     }
-    if thresholds.transition_retention_days > 0 && thresholds.transition_retention_days <= 3650 {
-        let retention_secs = thresholds.transition_retention_days * 86400
-        if now_secs > retention_secs {
-            let cutoff = now_secs - retention_secs
-            let _ = prune_transitions(mut store, cutoff) catch {
-                e => {
-                    std.sys.Stdio.eprintln("warn: prune_transitions failed: ${e.message}")
-                    0i64
-                },
-            }
-        }
-    }
     commit_tx(mut store) catch {
         e => {
             rollback_tx(mut store)
             return http.Response.error_json(500, "store_error", e.message)
         },
     }
-    let active = list_anomalies(mut store, AnomalyFilter { state: "active" }) catch {
+    let active_count = count_active_anomalies(mut store) catch {
         e => return http.Response.error_json(500, "store_error", e.message),
     }
     http.Response.json(200, IngestResponse {
@@ -289,58 +288,64 @@ priv fn parse_and_ingest(
         source_id,
         facts_processed,
         transitions_recorded,
-        active_anomalies: active.len(),
+        active_anomalies: active_count,
     })
 }
 
-priv fn refresh_staleness(mut store: HubStore, now_secs: i64, thresholds: ThresholdsConfig) needs { std.sys.Fs } fails { StoreError } {
-    let sources = list_sources(mut store)?
-    let entities = list_entities(mut store, EntityFilter {})?
-    let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, thresholds)
-    reconcile_anomalies(mut store, findings.view_of(), now_secs)?
-}
-
-priv fn render_metrics(mut store: HubStore, now_secs: i64, thresholds: ThresholdsConfig) -> http.Response needs { std.sys.Fs } {
-    refresh_staleness(mut store, now_secs, thresholds) catch {
+priv fn render_metrics(mut store: HubStore) -> http.Response needs { std.sys.Fs } {
+    let stats = get_store_stats(mut store) catch {
         e => return http.Response.error_json(500, "store_error", e.message),
-    }
-    let sources = list_sources(mut store) catch {
-        e => return http.Response.error_json(500, "store_error", e.message),
-    }
-    let entities = list_entities(mut store, EntityFilter {}) catch {
-        e => return http.Response.error_json(500, "store_error", e.message),
-    }
-    let active = list_anomalies(mut store, AnomalyFilter { state: "active" }) catch {
-        e => return http.Response.error_json(500, "store_error", e.message),
-    }
-    let crit: u64 = 0
-    let warn: u64 = 0
-    let info: u64 = 0
-    for i in 0..active.len() {
-        match active[i].severity {
-            "critical" => crit += 1,
-            "warn" => warn += 1,
-            _ => info += 1,
-        }
     }
     let body = "# HELP fleet_hub_up 1 when fleet-hub is serving requests.\n"
     body.push("# TYPE fleet_hub_up gauge\n")
     body.push("fleet_hub_up 1\n")
     body.push("# HELP fleet_hub_sources_total Registered collector sources.\n")
     body.push("# TYPE fleet_hub_sources_total gauge\n")
-    body.push("fleet_hub_sources_total ${sources.len()}\n")
+    body.push("fleet_hub_sources_total ${stats.sources_count}\n")
     body.push("# HELP fleet_hub_entities_total Tracked fleet entities.\n")
     body.push("# TYPE fleet_hub_entities_total gauge\n")
-    body.push("fleet_hub_entities_total ${entities.len()}\n")
+    body.push("fleet_hub_entities_total ${stats.entities_count}\n")
     body.push("# HELP fleet_hub_anomalies_active Active anomalies by severity.\n")
     body.push("# TYPE fleet_hub_anomalies_active gauge\n")
-    body.push("fleet_hub_anomalies_active{severity=\"critical\"} $crit\n")
-    body.push("fleet_hub_anomalies_active{severity=\"warn\"} $warn\n")
-    body.push("fleet_hub_anomalies_active{severity=\"info\"} $info\n")
+    body.push("fleet_hub_anomalies_active{severity=\"critical\"} ${stats.critical_anomalies}\n")
+    body.push("fleet_hub_anomalies_active{severity=\"warn\"} ${stats.warn_anomalies}\n")
+    body.push("fleet_hub_anomalies_active{severity=\"info\"} ${stats.info_anomalies}\n")
     http.Response.text(200, body).with_content_type("text/plain; version=0.0.4; charset=utf-8")
 }
 
+priv fn handle_entity_detail(
+    mut store: HubStore,
+    host: str,
+    source_id: str,
+    key: str,
+    limit: i64,
+) -> http.Response needs { std.sys.Fs } {
+    let ent = if !source_id.is_empty() {
+        get_source_entity(mut store, host, source_id, key) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+    } else {
+        get_entity(mut store, host, key) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+    }
+    if ent is .Some(entity) {
+        let transitions = if !source_id.is_empty() {
+            list_source_transitions(mut store, host, source_id, key, limit) catch {
+                e => return http.Response.error_json(500, "store_error", e.message),
+            }
+        } else {
+            list_transitions(mut store, host, key, limit) catch {
+                e => return http.Response.error_json(500, "store_error", e.message),
+            }
+        }
+        return http.Response.json(200, EntityDetailResponse { entity, transitions })
+    }
+    http.Response.error_json(404, "not_found", "entity not found")
+}
+
 /// Core HTTP request dispatcher (testable directly without sockets).
+/// All GET/HEAD endpoints are strictly read-only (zero SQLite writes).
 pub fn dispatch_request(
     mut store: HubStore,
     cfg: ServerConfig,
@@ -356,38 +361,23 @@ pub fn dispatch_request(
         return http.Response.text(200, render_ui_html()).with_content_type("text/html; charset=utf-8")
     }
 
-    // 2. Health & Prometheus metrics
+    // 2. Health & Prometheus metrics (strictly read-only, O(1) memory)
     if (method == http.Method.Get || method == http.Method.Head) && path == "/v1/healthz" {
-        refresh_staleness(mut store, now_secs, cfg.thresholds) catch {
+        let stats = get_store_stats(mut store) catch {
             e => return http.Response.error_json(500, "store_error", e.message),
-        }
-        let sources = list_sources(mut store) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
-        }
-        let entities = list_entities(mut store, EntityFilter {}) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
-        }
-        let active = list_anomalies(mut store, AnomalyFilter { state: "active" }) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
-        }
-        let crit: u64 = 0
-        for i in 0..active.len() {
-            if active[i].severity == "critical" {
-                crit += 1
-            }
         }
         return http.Response.json(200, HealthResponse {
             ok: true,
             version: version(),
-            sources_count: sources.len(),
-            entities_count: entities.len(),
-            active_anomalies: active.len(),
-            critical_anomalies: crit,
+            sources_count: stats.sources_count,
+            entities_count: stats.entities_count,
+            active_anomalies: stats.active_anomalies,
+            critical_anomalies: stats.critical_anomalies,
         })
     }
 
     if (method == http.Method.Get || method == http.Method.Head) && path == "/metrics" {
-        return render_metrics(mut store, now_secs, cfg.thresholds)
+        return render_metrics(mut store)
     }
 
     // 3. Fact/event ingest
@@ -398,17 +388,16 @@ pub fn dispatch_request(
         return parse_and_ingest(mut store, body, now_secs, cfg.thresholds)
     }
 
-    // 4. Anomalies list & mutations
+    // 4. Anomalies list (strictly read-only, SQL-filtered & bounded) & mutations
     if method == http.Method.Get && path == "/v1/anomalies" {
-        refresh_staleness(mut store, now_secs, cfg.thresholds) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
-        }
         let st = query_param(query, "state")
         let filter = AnomalyFilter {
             state: if st.is_empty() { "active" } else { st },
             severity: query_param(query, "severity"),
             category: query_param(query, "category"),
             host: query_param(query, "host"),
+            limit: query_i64(query, "limit", DEFAULT_QUERY_LIMIT),
+            offset: query_i64(query, "offset", 0),
         }
         let rows = list_anomalies(mut store, filter) catch {
             e => return http.Response.error_json(500, "store_error", e.message),
@@ -473,7 +462,7 @@ pub fn dispatch_request(
         }
     }
 
-    // 5. Sources & Entities inspector
+    // 5. Sources & Entities inspector (strictly read-only, SQL-filtered & bounded)
     if method == http.Method.Get && path == "/v1/sources" {
         let rows = list_sources(mut store) catch {
             e => return http.Response.error_json(500, "store_error", e.message),
@@ -485,7 +474,10 @@ pub fn dispatch_request(
         let filter = EntityFilter {
             host: query_param(query, "host"),
             kind: query_param(query, "kind"),
+            source_id: query_param(query, "source_id"),
             query: query_param(query, "q"),
+            limit: query_i64(query, "limit", DEFAULT_QUERY_LIMIT),
+            offset: query_i64(query, "offset", 0),
         }
         let rows = list_entities(mut store, filter) catch {
             e => return http.Response.error_json(500, "store_error", e.message),
@@ -499,16 +491,9 @@ pub fn dispatch_request(
         if host.is_empty() || key.is_empty() {
             return http.Response.error_json(400, "missing_params", "host and key query parameters are required")
         }
-        let ent = get_entity(mut store, host, key) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
-        }
-        if ent is .Some(entity) {
-            let transitions = list_transitions(mut store, host, key, 50) catch {
-                e => return http.Response.error_json(500, "store_error", e.message),
-            }
-            return http.Response.json(200, EntityDetailResponse { entity, transitions })
-        }
-        return http.Response.error_json(404, "not_found", "entity not found")
+        let source_id = query_param(query, "source_id")
+        let limit = query_i64(query, "limit", 50)
+        return handle_entity_detail(mut store, host, source_id, key, limit)
     }
 
     if method == http.Method.Get && path.starts_with("/v1/entities/") {
@@ -518,16 +503,9 @@ pub fn dispatch_request(
         }
         let host = pct_decode(rest[0..slash])
         let key = pct_decode(rest[(slash + 1)..rest.len()])
-        let ent = get_entity(mut store, host, key) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
-        }
-        if ent is .Some(entity) {
-            let transitions = list_transitions(mut store, host, key, 50) catch {
-                e => return http.Response.error_json(500, "store_error", e.message),
-            }
-            return http.Response.json(200, EntityDetailResponse { entity, transitions })
-        }
-        return http.Response.error_json(404, "not_found", "entity not found")
+        let source_id = query_param(query, "source_id")
+        let limit = query_i64(query, "limit", 50)
+        return handle_entity_detail(mut store, host, source_id, key, limit)
     }
 
     http.Response.error_json(404, "not_found", "route not found")
@@ -558,6 +536,10 @@ priv layer HubApp(cfg: ServerConfig): http.App needs { std.sys.Fs, std.sys.Clock
         let path = bytes_to_str(req.path()) catch {
             std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request path is not valid UTF-8"),
         }
+        // Serve static HTML UI without opening SQLite.
+        if (method == http.Method.Get || method == http.Method.Head) && path == "/" {
+            return http.Response.text(200, render_ui_html()).with_content_type("text/html; charset=utf-8")
+        }
         let query = bytes_to_str(req.query()) catch {
             std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request query is not valid UTF-8"),
         }
@@ -566,29 +548,108 @@ priv layer HubApp(cfg: ServerConfig): http.App needs { std.sys.Fs, std.sys.Clock
             std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request body is not valid UTF-8"),
         }
         let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-        let store = open_store(cfg.db_path) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
+        let is_read = method == http.Method.Get || method == http.Method.Head
+        let store = if is_read {
+            open_readonly_store(cfg.db_path) catch {
+                e => return http.Response.error_json(500, "store_error", e.message),
+            }
+        } else {
+            open_rw_store(cfg.db_path) catch {
+                e => return http.Response.error_json(500, "store_error", e.message),
+            }
         }
         defer { close_store(move store) }
         dispatch_request(mut store, cfg, method, path, query, auth, body, now_secs)
     }
 }
 
+priv fn run_startup_reconcile(mut store: HubStore, now_secs: i64, thresholds: ThresholdsConfig) needs { std.sys.Fs, std.sys.Stdio } fails { StoreError } {
+    begin_tx(mut store)?
+    let sources = list_sources(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+    let entities = list_all_entities(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+    let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, thresholds)
+    reconcile_anomalies(mut store, findings.view_of(), now_secs) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+    commit_tx(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+}
+
+priv fn clamp_tick_ms(tick_secs: i64) -> u64 {
+    let clamped = if tick_secs < 1 {
+        1i64
+    } else if tick_secs > 3600 {
+        3600i64
+    } else {
+        tick_secs
+    }
+    (clamped * 1000).to_u64()
+}
+
+/// Run one background maintenance tick against `cfg.db_path` (staleness, snooze expiry, retention).
+pub fn run_background_tick_for_config(cfg: ServerConfig, now_secs: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let store = open_rw_store(cfg.db_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("warn: background tick failed to open store: ${e.message}")
+            return false
+        },
+    }
+    defer { close_store(move store) }
+    let _ = run_maintenance_tick(mut store, now_secs, cfg.thresholds) catch {
+        e => {
+            std.sys.Stdio.eprintln("warn: background maintenance tick failed: ${e.message}")
+            return false
+        },
+    }
+    true
+}
+
 /// Start the loopback HTTP server until SIGINT/SIGTERM.
 pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Host } {
-    // Ensure database opens and schema initializes before binding socket.
+    // Initialize SQLite in WAL mode and migrate/create schema ONCE at startup.
     {
-        let init_store = open_store(cfg.db_path) catch {
+        let init_db = init_store(cfg.db_path) catch {
             e => {
-                std.sys.Stdio.eprintln("fleet-hub: failed to open store '${cfg.db_path}': ${e.message}")
+                std.sys.Stdio.eprintln("fleet-hub: failed to initialize store '${cfg.db_path}': ${e.message}")
                 return 1
             },
         }
-        close_store(move init_store)
+        defer { close_store(move init_db) }
+        let boot_now = std.sys.Clock.wall().ns / 1_000_000_000
+        run_startup_reconcile(mut init_db, boot_now, cfg.thresholds) catch {
+            e => {
+                std.sys.Stdio.eprintln("fleet-hub: startup reconcile failed: ${e.message}")
+                return 1
+            },
+        }
+        let _ = run_maintenance_tick(mut init_db, boot_now, cfg.thresholds) catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: startup maintenance tick failed: ${e.message}")
+                MaintenanceTickResult {}
+            },
+        }
     }
 
     let port = cfg.port
     let bind_addr = cfg.bind_addr
+    let tick_ms = clamp_tick_ms(cfg.tick_interval_secs)
     let listener = http.listen_on(bind_addr, port) catch {
         e => {
             std.sys.Stdio.eprintln("fleet-hub: failed to bind port $port: $e")
@@ -613,16 +674,20 @@ pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Host } {
     }
 
     let bind_label = if bind_addr == 0 { "0.0.0.0" } else { "127.0.0.1" }
-    std.sys.Stdio.eprintln("fleet-hub ${version()} listening on http://$bind_label:$port")
+    std.sys.Stdio.eprintln("fleet-hub ${version()} listening on http://$bind_label:$port (tick=${cfg.tick_interval_secs}s)")
     let options = http.ServeOptions {
         addr: bind_addr,
         config: http.Config { max_body: 1_048_576 },
         max_conns: 128,
-        tick_ms: .None,
+        tick_ms: .Some(tick_ms),
         drain_ms: 2000,
     }
     provide { HubApp(cfg) } {
-        http.serve_on_signals(listener, watcher, options, { _ => http.TickAction.Continue }) catch {
+        http.serve_on_signals(listener, watcher, options, { _ =>
+            let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+            let _ = run_background_tick_for_config(cfg, now_secs)
+            http.TickAction.Continue
+        }) catch {
             std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("fleet-hub: server I/O error")
                 return 1

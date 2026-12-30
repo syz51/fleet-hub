@@ -4,3 +4,145 @@ test "version and banner format cleanly" {
     assert version() == "0.1.0"
     assert format_banner() == "fleet-hub 0.1.0\n"
 }
+
+test "load_config_file parses config.example.toml cleanly" {
+    provide { std.sys.Host } {
+        let cfg = load_config_file("config.example.toml")?
+        assert cfg.bind == "127.0.0.1"
+        assert cfg.port == 9490
+        assert cfg.db_path == "./fleet-hub.db"
+        assert cfg.ingest_token_env == "FLEET_HUB_INGEST_TOKEN"
+        assert cfg.tick_interval_secs == 15
+        assert cfg.thresholds.disk_warn_pct == 85
+        assert cfg.thresholds.disk_critical_pct == 92
+        assert cfg.thresholds.memory_warn_pct == 90
+        assert cfg.thresholds.memory_critical_pct == 96
+        assert cfg.thresholds.stale_grace_secs == 30
+        assert cfg.thresholds.pr_stalled_hours == 24
+        assert cfg.thresholds.transition_retention_days == 30
+        assert cfg.thresholds.resolved_anomaly_retention_days == 90
+        assert cfg.thresholds.skew_enabled == true
+        assert cfg.thresholds.skew_severity == "warn"
+        assert cfg.thresholds.ignore_mounts.len() == 1
+        assert cfg.thresholds.ignore_mounts[0] == "/boot/efi"
+    }
+}
+
+test "parse_config_toml loads custom thresholds, skew, mounts, retention, and rejects invalid configs" {
+    let custom = """
+        [server]
+        bind = "0.0.0.0"
+        port = 9510
+        db_path = "/var/lib/fleet-hub/custom.db"
+        ingest_token_env = ""
+        tick_interval_secs = 45
+
+        [thresholds]
+        disk_warn_pct = 75
+        disk_critical_pct = 88
+        memory_warn_pct = 80
+        memory_critical_pct = 91
+        stale_grace_secs = 60
+        pr_stalled_hours = 48
+        transition_retention_days = 14
+
+        [retention]
+        transition_retention_days = 21
+        resolved_anomaly_retention_days = 60
+
+        [skew]
+        enabled = true
+        severity = "critical"
+        ignore_tools = ["python3"]
+        require_tools = ["blood", "docker"]
+
+        [mounts]
+        ignore = ["/boot", "/snap"]
+
+        [mounts.overrides."/var/lib/data"]
+        disk_warn_pct = 65
+        disk_critical_pct = 80
+    """
+    let cfg = parse_config_toml(custom)?
+    assert cfg.bind == "0.0.0.0"
+    assert cfg.port == 9510
+    assert cfg.db_path == "/var/lib/fleet-hub/custom.db"
+    assert cfg.ingest_token_env == ""
+    assert cfg.tick_interval_secs == 45
+    assert cfg.thresholds.disk_warn_pct == 75
+    assert cfg.thresholds.disk_critical_pct == 88
+    assert cfg.thresholds.memory_warn_pct == 80
+    assert cfg.thresholds.memory_critical_pct == 91
+    assert cfg.thresholds.stale_grace_secs == 60
+    assert cfg.thresholds.pr_stalled_hours == 48
+    assert cfg.thresholds.transition_retention_days == 21
+    assert cfg.thresholds.resolved_anomaly_retention_days == 60
+    assert cfg.thresholds.skew_severity == "critical"
+    assert cfg.thresholds.skew_ignore_tools.len() == 1
+    assert cfg.thresholds.skew_require_tools.len() == 2
+    assert cfg.thresholds.ignore_mounts.len() == 2
+    assert cfg.thresholds.mount_overrides.len() == 1
+    assert cfg.thresholds.mount_overrides[0].mount == "/var/lib/data"
+    assert cfg.thresholds.mount_overrides[0].disk_warn_pct == 65
+    assert cfg.thresholds.mount_overrides[0].disk_critical_pct == 80
+
+    // Invalid configs fail fast with ConfigError.
+    assert (try parse_config_toml("[server]\nport = 0\n")).is_err()
+    assert (try parse_config_toml("[server]\nbind = \"not-an-ip\"\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ndisk_warn_pct = 95\ndisk_critical_pct = 85\n")).is_err()
+    assert (try parse_config_toml("[skew]\nseverity = \"urgent\"\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ndisk_warn_pct = \"bad\"\n")).is_err()
+    assert (try parse_config_toml("this is = [not valid toml")).is_err()
+}
+
+test "build_serve_config loads --config TOML and applies explicit CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-cfg-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("hub.toml")?
+        let toml_text = """
+            [server]
+            bind = "127.0.0.1"
+            port = 9520
+            db_path = "/tmp/from-toml.db"
+            ingest_token_env = ""
+            tick_interval_secs = 20
+
+            [thresholds]
+            disk_warn_pct = 72
+            disk_critical_pct = 84
+            stale_grace_secs = 45
+        """
+        std.sys.write_text(cfg_path, toml_text)?
+
+        let base = build_serve_config(["--config", cfg_path.clone()])?
+        assert base.port == 9520
+        assert base.db_path == "/tmp/from-toml.db"
+        assert base.tick_interval_secs == 20
+        assert base.thresholds.disk_warn_pct == 72
+        assert base.thresholds.disk_critical_pct == 84
+        assert base.thresholds.stale_grace_secs == 45
+
+        let overridden = build_serve_config([
+            "--config", cfg_path,
+            "--bind", "0.0.0.0",
+            "--port", "9599",
+            "--db", "/tmp/from-cli.db",
+            "--tick-secs", "60",
+        ])?
+        assert overridden.bind_addr == 0
+        assert overridden.port == 9599
+        assert overridden.db_path == "/tmp/from-cli.db"
+        assert overridden.tick_interval_secs == 60
+        // Thresholds from TOML stay intact when only server flags are overridden.
+        assert overridden.thresholds.disk_warn_pct == 72
+        assert overridden.thresholds.disk_critical_pct == 84
+
+        // Missing config file fails cleanly.
+        assert (try build_serve_config(["--config", "/nonexistent/fleet-hub.toml"])).is_err()
+    }
+}

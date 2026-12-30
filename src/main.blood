@@ -13,7 +13,7 @@ priv fn usage_text() -> str {
     fleet-hub ${version()} — centralized fleet fact/diff hub with anomaly-only UI
 
     Usage:
-      fleet-hub serve [--bind IPV4] [--port PORT] [--db PATH]
+      fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS]
       fleet-hub init-db <PATH>
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
@@ -26,21 +26,71 @@ priv fn usage_text() -> str {
     """
 }
 
-priv fn parse_port(raw: str) -> u16 needs { std.sys.Stdio } {
+priv fn parse_port_strict(raw: str) -> u16 fails { ConfigError } {
     let n = std.num.parse_u64(raw) catch {
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("warn: invalid --port '$raw', using default 9490")
-            return 9490
-        },
-        std.Overflow => {
-            std.sys.Stdio.eprintln("warn: --port '$raw' overflowed, using default 9490")
-            return 9490
-        },
+        std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --port '$raw' (expected integer 1..65535)" },
     }
     if n == 0 || n > 65535 {
-        return 9490
+        fail ConfigError { message: "invalid --port '$raw' (expected integer 1..65535)" }
     }
     n.to_u16()
+}
+
+/// Parse `fleet-hub serve` CLI arguments (slice after `"serve"`), loading `--config` TOML if given.
+pub fn build_serve_config(serve_args: [str]) -> ServerConfig needs { std.sys.Fs, std.sys.Env } fails { ConfigError } {
+    let config_path = ""
+    let cli_bind: Option<str> = .None
+    let cli_port: Option<u16> = .None
+    let cli_db: Option<str> = .None
+    let cli_tick_secs: Option<i64> = .None
+
+    let i: u64 = 0
+    while i < serve_args.len {
+        let a = serve_args[i]
+        if a == "--config" {
+            if i + 1 >= serve_args.len {
+                fail ConfigError { message: "--config requires a file path" }
+            }
+            config_path = serve_args[i + 1].clone()
+            i += 2
+        } else if a == "--bind" {
+            if i + 1 >= serve_args.len {
+                fail ConfigError { message: "--bind requires an IPv4 address" }
+            }
+            cli_bind = .Some(serve_args[i + 1].clone())
+            i += 2
+        } else if a == "--port" {
+            if i + 1 >= serve_args.len {
+                fail ConfigError { message: "--port requires a port number" }
+            }
+            cli_port = .Some(parse_port_strict(serve_args[i + 1])?)
+            i += 2
+        } else if a == "--db" {
+            if i + 1 >= serve_args.len {
+                fail ConfigError { message: "--db requires a database path" }
+            }
+            cli_db = .Some(serve_args[i + 1].clone())
+            i += 2
+        } else if a == "--tick-secs" {
+            if i + 1 >= serve_args.len {
+                fail ConfigError { message: "--tick-secs requires an integer" }
+            }
+            let t = std.num.parse_i64(serve_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --tick-secs '${serve_args[i + 1]}'" },
+            }
+            cli_tick_secs = .Some(t)
+            i += 2
+        } else {
+            fail ConfigError { message: "unknown serve option: '$a'" }
+        }
+    }
+
+    let file_cfg = if !config_path.is_empty() {
+        load_config_file(config_path)?
+    } else {
+        default_file_config()
+    }
+    resolve_server_config(move file_cfg, cli_bind, cli_port, cli_db, cli_tick_secs)?
 }
 
 priv fn parse_i64_or(raw: str, fallback: i64) -> i64 needs { std.sys.Stdio } {
@@ -174,49 +224,34 @@ pub fn main() -> u8 {
                 },
             }
             defer { close_store(move store) }
+            let mode = store_journal_mode(mut store) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
             let sources = list_sources(mut store) catch {
                 e => {
                     std.sys.Stdio.eprintln("error: ${e.message}")
                     return 1
                 },
             }
-            let msg = "ok: initialized ${args[1]} (${sources.len()} sources)\n"
+            let msg = "ok: initialized ${args[1]} (journal_mode=$mode, ${sources.len()} sources)\n"
             std.sys.Stdio.write_out(msg) catch {
                 std.sys.IoError { .. } => return 1,
             }
             return 0
         }
         if args[0] == "serve" {
-            let bind_addr: u32 = http.LOOPBACK
-            let port: u16 = 9490
-            let db_path = "./fleet-hub.db"
-            let i: u64 = 1
-            while i < args.len() {
-                if args[i] == "--bind" && i + 1 < args.len() {
-                    bind_addr = parse_ipv4(args[i + 1]) catch {
-                        std.Malformed { .. } => {
-                            std.sys.Stdio.eprintln("error: invalid --bind IPv4 address '${args[i + 1]}'")
-                            return 2
-                        },
-                    }
-                    i += 2
-                } else if args[i] == "--port" && i + 1 < args.len() {
-                    port = parse_port(args[i + 1])
-                    i += 2
-                } else if args[i] == "--db" && i + 1 < args.len() {
-                    db_path = args[i + 1].clone()
-                    i += 2
-                } else {
-                    i += 1
-                }
+            let serve_args = Vec.new<str>()
+            for i in 1..args.len() {
+                serve_args.push(args[i].clone())
             }
-            let token = std.sys.Env.var("FLEET_HUB_INGEST_TOKEN") ?? ""
-            let cfg = ServerConfig {
-                db_path,
-                bind_addr,
-                port,
-                ingest_token: token,
-                thresholds: default_thresholds(),
+            let cfg = build_serve_config(serve_args.view_of()) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 2
+                },
             }
             return run_server(cfg)
         }
