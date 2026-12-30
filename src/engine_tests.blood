@@ -178,3 +178,70 @@ test "mount rules ignore excluded mounts and apply per-mount disk overrides" {
     assert res[0].dedup_key == "resource_pressure:node-a:disk:/var/lib/data"
     assert res[0].severity == "warn"
 }
+
+test "disk free-GiB floor, inodes, Btrfs, swap, load, runaway-CPU, PSI, cgroup v2, and IO scheduler rules" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+
+    let entities = [
+        // 78% used (< 85% warn), but only 4 GiB free on a 100 GiB disk -> critical via free-GiB floor!
+        mk_entity("node-a", "host/resources", "host_resources", "{\"mount\":\"/System/Volumes/Data\",\"disk_used_pct\":78,\"disk_free_gib\":4,\"disk_total_gib\":100,\"inode_used_pct\":88,\"mem_used_pct\":60,\"swap_used_pct\":85,\"oom_kills_delta\":0,\"cpu_count\":4,\"load_5m_x100\":900,\"runaway_cpu_count\":1,\"runaway_cpu_summary\":\"worker(pid=42,190%,15m)\",\"psi_io_full_pct\":25,\"psi_mem_full_pct\":45}"),
+        // Tiny 8 GiB partition with 6 GiB free (25% used) must NOT trip global 10 GiB default floor.
+        mk_entity("node-a", "host/mount:/var/tiny", "host_resources", "{\"mount\":\"/var/tiny\",\"disk_used_pct\":25,\"disk_free_gib\":6,\"disk_total_gib\":8,\"inode_used_pct\":10}"),
+        // Btrfs mount with healthy df % (60%) and 40 GiB free, but metadata at 96% and unallocated 2 GiB!
+        mk_entity("node-b", "host/mount:/var/lib/btrfs", "host_resources", "{\"mount\":\"/var/lib/btrfs\",\"disk_used_pct\":60,\"disk_free_gib\":40,\"disk_total_gib\":200,\"btrfs_metadata_used_pct\":96,\"btrfs_unallocated_gib\":2}"),
+        // Linux cgroup v2 slice pressure + OOM kill
+        mk_entity("node-b", "host/cgroup:workers.slice", "cgroup_pressure", "{\"slice\":\"workers.slice\",\"high_delta\":4,\"max_delta\":1,\"oom_kill_delta\":1,\"psi_mem_full_pct\":20,\"psi_io_full_pct\":0}"),
+        // Block I/O scheduler drift (vda drifted, nvme0n1 matches expected)
+        mk_entity("node-b", "host/block:vda", "block_scheduler", "{\"device\":\"vda\",\"scheduler\":\"none\",\"expected_scheduler\":\"mq-deadline\"}"),
+        mk_entity("node-b", "host/block:nvme0n1", "block_scheduler", "{\"device\":\"nvme0n1\",\"scheduler\":\"none\",\"expected_scheduler\":\"none\"}"),
+        // Commit-SHA version skew on same semver
+        mk_entity("node-a", "tool/fleet-hub", "tool_version", "{\"tool\":\"fleet-hub\",\"version\":\"0.1.0 (aaa1111)\"}"),
+        mk_entity("node-b", "tool/fleet-hub", "tool_version", "{\"tool\":\"fleet-hub\",\"version\":\"0.1.0 (bbb2222)\"}"),
+    ]
+
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, cfg)
+    // Expect:
+    // node-a: disk(/System/Volumes/Data critical), inodes(/System/Volumes/Data warn), swap(warn), cpu_load(warn), runaway_cpu(warn), psi_io(warn), psi_memory(critical) = 7
+    // node-a /var/tiny: 0
+    // node-b btrfs: btrfs_metadata(critical), btrfs_unallocated(critical) = 2
+    // node-b cgroup: oom_kill(critical), memory_max(warn), memory_high(warn), psi_memory(warn) = 4
+    // node-b block: io_scheduler_drift:node-b:vda(warn) = 1
+    // fleet version_skew:fleet-hub(warn) = 1
+    // Total = 15
+    assert res.len() == 15
+
+    let has_data_disk_crit = false
+    let has_btrfs_meta_crit = false
+    let has_btrfs_unalloc_crit = false
+    let has_cg_oom = false
+    let has_io_sched = false
+    let has_sha_skew = false
+    for i in 0..res.len() {
+        let f = res[i]
+        if f.dedup_key == "resource_pressure:node-a:disk:/System/Volumes/Data" && f.severity == "critical" {
+            has_data_disk_crit = true
+        }
+        if f.dedup_key == "resource_pressure:node-b:btrfs_metadata:/var/lib/btrfs" && f.severity == "critical" {
+            has_btrfs_meta_crit = true
+        }
+        if f.dedup_key == "resource_pressure:node-b:btrfs_unallocated:/var/lib/btrfs" && f.severity == "critical" {
+            has_btrfs_unalloc_crit = true
+        }
+        if f.dedup_key == "cgroup_pressure:node-b:workers.slice:oom_kill" && f.severity == "critical" {
+            has_cg_oom = true
+        }
+        if f.dedup_key == "io_scheduler_drift:node-b:vda" && f.severity == "warn" {
+            has_io_sched = true
+        }
+        if f.dedup_key == "version_skew:fleet-hub" && f.summary.contains("aaa1111") && f.summary.contains("bbb2222") {
+            has_sha_skew = true
+        }
+    }
+    assert has_data_disk_crit
+    assert has_btrfs_meta_crit
+    assert has_btrfs_unalloc_crit
+    assert has_cg_oom
+    assert has_io_sched
+    assert has_sha_skew
+}

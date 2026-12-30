@@ -26,6 +26,8 @@ blood build -o ./fleet-hub
 ./fleet-hub serve --config ./config.example.toml
 # Or override specific flags directly:
 ./fleet-hub serve --port 9490 --db ./fleet-hub.db
+# Collect a host snapshot (dry-run prints the ingest JSON to stdout):
+./fleet-hub collect host --host node-a --tool blood --tool restic --mount /var/lib/data --dry-run
 ```
 
 Then open `http://127.0.0.1:9490/`.

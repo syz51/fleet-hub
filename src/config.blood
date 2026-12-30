@@ -112,8 +112,24 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
 
     let disk_warn_pct: i64 = 85
     let disk_critical_pct: i64 = 92
+    let disk_free_warn_gib: i64 = 10
+    let disk_free_critical_gib: i64 = 5
+    let inode_warn_pct: i64 = 85
+    let inode_critical_pct: i64 = 95
+    let btrfs_metadata_warn_pct: i64 = 85
+    let btrfs_metadata_critical_pct: i64 = 95
+    let btrfs_unallocated_warn_gib: i64 = 5
+    let btrfs_unallocated_critical_gib: i64 = 2
     let memory_warn_pct: i64 = 90
     let memory_critical_pct: i64 = 96
+    let swap_warn_pct: i64 = 80
+    let swap_critical_pct: i64 = 95
+    let load_warn_per_cpu_pct: i64 = 200
+    let load_critical_per_cpu_pct: i64 = 400
+    let psi_io_warn_pct: i64 = 20
+    let psi_io_critical_pct: i64 = 50
+    let psi_mem_warn_pct: i64 = 15
+    let psi_mem_critical_pct: i64 = 40
     let stale_grace_secs: i64 = 30
     let pr_stalled_hours: i64 = 24
     let transition_retention_days: i64 = 30
@@ -159,11 +175,59 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_i64_field(th, "thresholds", "disk_critical_pct")? is .Some(v) {
             disk_critical_pct = validate_pct("thresholds", "disk_critical_pct", v)?
         }
+        if opt_i64_field(th, "thresholds", "disk_free_warn_gib")? is .Some(v) {
+            disk_free_warn_gib = validate_range("thresholds", "disk_free_warn_gib", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "disk_free_critical_gib")? is .Some(v) {
+            disk_free_critical_gib = validate_range("thresholds", "disk_free_critical_gib", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "inode_warn_pct")? is .Some(v) {
+            inode_warn_pct = validate_pct("thresholds", "inode_warn_pct", v)?
+        }
+        if opt_i64_field(th, "thresholds", "inode_critical_pct")? is .Some(v) {
+            inode_critical_pct = validate_pct("thresholds", "inode_critical_pct", v)?
+        }
+        if opt_i64_field(th, "thresholds", "btrfs_metadata_warn_pct")? is .Some(v) {
+            btrfs_metadata_warn_pct = validate_pct("thresholds", "btrfs_metadata_warn_pct", v)?
+        }
+        if opt_i64_field(th, "thresholds", "btrfs_metadata_critical_pct")? is .Some(v) {
+            btrfs_metadata_critical_pct = validate_pct("thresholds", "btrfs_metadata_critical_pct", v)?
+        }
+        if opt_i64_field(th, "thresholds", "btrfs_unallocated_warn_gib")? is .Some(v) {
+            btrfs_unallocated_warn_gib = validate_range("thresholds", "btrfs_unallocated_warn_gib", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "btrfs_unallocated_critical_gib")? is .Some(v) {
+            btrfs_unallocated_critical_gib = validate_range("thresholds", "btrfs_unallocated_critical_gib", v, 0, 1_000_000)?
+        }
         if opt_i64_field(th, "thresholds", "memory_warn_pct")? is .Some(v) {
             memory_warn_pct = validate_pct("thresholds", "memory_warn_pct", v)?
         }
         if opt_i64_field(th, "thresholds", "memory_critical_pct")? is .Some(v) {
             memory_critical_pct = validate_pct("thresholds", "memory_critical_pct", v)?
+        }
+        if opt_i64_field(th, "thresholds", "swap_warn_pct")? is .Some(v) {
+            swap_warn_pct = validate_pct("thresholds", "swap_warn_pct", v)?
+        }
+        if opt_i64_field(th, "thresholds", "swap_critical_pct")? is .Some(v) {
+            swap_critical_pct = validate_pct("thresholds", "swap_critical_pct", v)?
+        }
+        if opt_i64_field(th, "thresholds", "load_warn_per_cpu_pct")? is .Some(v) {
+            load_warn_per_cpu_pct = validate_range("thresholds", "load_warn_per_cpu_pct", v, 0, 10_000)?
+        }
+        if opt_i64_field(th, "thresholds", "load_critical_per_cpu_pct")? is .Some(v) {
+            load_critical_per_cpu_pct = validate_range("thresholds", "load_critical_per_cpu_pct", v, 0, 10_000)?
+        }
+        if opt_i64_field(th, "thresholds", "psi_io_warn_pct")? is .Some(v) {
+            psi_io_warn_pct = validate_range("thresholds", "psi_io_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(th, "thresholds", "psi_io_critical_pct")? is .Some(v) {
+            psi_io_critical_pct = validate_range("thresholds", "psi_io_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(th, "thresholds", "psi_mem_warn_pct")? is .Some(v) {
+            psi_mem_warn_pct = validate_range("thresholds", "psi_mem_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(th, "thresholds", "psi_mem_critical_pct")? is .Some(v) {
+            psi_mem_critical_pct = validate_range("thresholds", "psi_mem_critical_pct", v, 0, 100)?
         }
         if opt_i64_field(th, "thresholds", "stale_grace_secs")? is .Some(v) {
             stale_grace_secs = validate_range("thresholds", "stale_grace_secs", v, 0, 86_400)?
@@ -191,8 +255,32 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     if disk_warn_pct > disk_critical_pct {
         fail ConfigError { message: "thresholds.disk_warn_pct ($disk_warn_pct) must not exceed disk_critical_pct ($disk_critical_pct)" }
     }
+    if disk_free_warn_gib > 0 && disk_free_critical_gib > disk_free_warn_gib {
+        fail ConfigError { message: "thresholds.disk_free_critical_gib ($disk_free_critical_gib) must not exceed disk_free_warn_gib ($disk_free_warn_gib)" }
+    }
+    if inode_warn_pct > inode_critical_pct {
+        fail ConfigError { message: "thresholds.inode_warn_pct ($inode_warn_pct) must not exceed inode_critical_pct ($inode_critical_pct)" }
+    }
+    if btrfs_metadata_warn_pct > btrfs_metadata_critical_pct {
+        fail ConfigError { message: "thresholds.btrfs_metadata_warn_pct ($btrfs_metadata_warn_pct) must not exceed btrfs_metadata_critical_pct ($btrfs_metadata_critical_pct)" }
+    }
+    if btrfs_unallocated_warn_gib > 0 && btrfs_unallocated_critical_gib > btrfs_unallocated_warn_gib {
+        fail ConfigError { message: "thresholds.btrfs_unallocated_critical_gib ($btrfs_unallocated_critical_gib) must not exceed btrfs_unallocated_warn_gib ($btrfs_unallocated_warn_gib)" }
+    }
     if memory_warn_pct > memory_critical_pct {
         fail ConfigError { message: "thresholds.memory_warn_pct ($memory_warn_pct) must not exceed memory_critical_pct ($memory_critical_pct)" }
+    }
+    if swap_warn_pct > swap_critical_pct {
+        fail ConfigError { message: "thresholds.swap_warn_pct ($swap_warn_pct) must not exceed swap_critical_pct ($swap_critical_pct)" }
+    }
+    if load_warn_per_cpu_pct > 0 && load_critical_per_cpu_pct > 0 && load_warn_per_cpu_pct > load_critical_per_cpu_pct {
+        fail ConfigError { message: "thresholds.load_warn_per_cpu_pct ($load_warn_per_cpu_pct) must not exceed load_critical_per_cpu_pct ($load_critical_per_cpu_pct)" }
+    }
+    if psi_io_warn_pct > 0 && psi_io_critical_pct > 0 && psi_io_warn_pct > psi_io_critical_pct {
+        fail ConfigError { message: "thresholds.psi_io_warn_pct ($psi_io_warn_pct) must not exceed psi_io_critical_pct ($psi_io_critical_pct)" }
+    }
+    if psi_mem_warn_pct > 0 && psi_mem_critical_pct > 0 && psi_mem_warn_pct > psi_mem_critical_pct {
+        fail ConfigError { message: "thresholds.psi_mem_warn_pct ($psi_mem_warn_pct) must not exceed psi_mem_critical_pct ($psi_mem_critical_pct)" }
     }
 
     if opt_table_field(doc, "root", "skew")? is .Some(sk) {
@@ -228,19 +316,49 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
                     }
                     let m_warn = disk_warn_pct
                     let m_crit = disk_critical_pct
+                    let m_free_warn: i64 = -1
+                    let m_free_crit: i64 = -1
+                    let m_inode_warn: i64 = -1
+                    let m_inode_crit: i64 = -1
                     if opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_warn_pct")? is .Some(v) {
                         m_warn = validate_pct("mounts.overrides.$mount_path", "disk_warn_pct", v)?
                     }
                     if opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_critical_pct")? is .Some(v) {
                         m_crit = validate_pct("mounts.overrides.$mount_path", "disk_critical_pct", v)?
                     }
+                    if opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_free_warn_gib")? is .Some(v) {
+                        m_free_warn = validate_range("mounts.overrides.$mount_path", "disk_free_warn_gib", v, 0, 1_000_000)?
+                    }
+                    if opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_free_critical_gib")? is .Some(v) {
+                        m_free_crit = validate_range("mounts.overrides.$mount_path", "disk_free_critical_gib", v, 0, 1_000_000)?
+                    }
+                    if opt_i64_field(entry_val, "mounts.overrides.$mount_path", "inode_warn_pct")? is .Some(v) {
+                        m_inode_warn = validate_pct("mounts.overrides.$mount_path", "inode_warn_pct", v)?
+                    }
+                    if opt_i64_field(entry_val, "mounts.overrides.$mount_path", "inode_critical_pct")? is .Some(v) {
+                        m_inode_crit = validate_pct("mounts.overrides.$mount_path", "inode_critical_pct", v)?
+                    }
                     if m_warn > m_crit {
                         fail ConfigError { message: "mounts.overrides.$mount_path disk_warn_pct ($m_warn) must not exceed disk_critical_pct ($m_crit)" }
+                    }
+                    let eff_free_warn = if m_free_warn >= 0 { m_free_warn } else { disk_free_warn_gib }
+                    let eff_free_crit = if m_free_crit >= 0 { m_free_crit } else { disk_free_critical_gib }
+                    if eff_free_warn > 0 && eff_free_crit > eff_free_warn {
+                        fail ConfigError { message: "mounts.overrides.$mount_path disk_free_critical_gib ($eff_free_crit) must not exceed disk_free_warn_gib ($eff_free_warn)" }
+                    }
+                    let eff_inode_warn = if m_inode_warn >= 0 { m_inode_warn } else { inode_warn_pct }
+                    let eff_inode_crit = if m_inode_crit >= 0 { m_inode_crit } else { inode_critical_pct }
+                    if eff_inode_warn > eff_inode_crit {
+                        fail ConfigError { message: "mounts.overrides.$mount_path inode_warn_pct ($eff_inode_warn) must not exceed inode_critical_pct ($eff_inode_crit)" }
                     }
                     mount_overrides.push(MountThresholdOverride {
                         mount: mount_path,
                         disk_warn_pct: m_warn,
                         disk_critical_pct: m_crit,
+                        disk_free_warn_gib: m_free_warn,
+                        disk_free_critical_gib: m_free_crit,
+                        inode_warn_pct: m_inode_warn,
+                        inode_critical_pct: m_inode_crit,
                     })
                 }
             }
@@ -256,8 +374,24 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         thresholds: ThresholdsConfig {
             disk_warn_pct,
             disk_critical_pct,
+            disk_free_warn_gib,
+            disk_free_critical_gib,
+            inode_warn_pct,
+            inode_critical_pct,
+            btrfs_metadata_warn_pct,
+            btrfs_metadata_critical_pct,
+            btrfs_unallocated_warn_gib,
+            btrfs_unallocated_critical_gib,
             memory_warn_pct,
             memory_critical_pct,
+            swap_warn_pct,
+            swap_critical_pct,
+            load_warn_per_cpu_pct,
+            load_critical_per_cpu_pct,
+            psi_io_warn_pct,
+            psi_io_critical_pct,
+            psi_mem_warn_pct,
+            psi_mem_critical_pct,
             stale_grace_secs,
             pr_stalled_hours,
             transition_retention_days,

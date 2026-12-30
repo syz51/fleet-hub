@@ -7,9 +7,60 @@ pub struct CollectorError {
 @derive(std.Json)
 priv struct HostResourcesPayload {
     kernel: str,
+    mount: str,
+    fstype: str,
     disk_used_pct: i64,
+    disk_free_gib: i64,
+    disk_total_gib: i64,
+    inode_used_pct: i64,
+    btrfs_metadata_used_pct: i64,
+    btrfs_unallocated_gib: i64,
     mem_used_pct: i64,
+    swap_used_pct: i64,
     oom_kills_delta: i64,
+    cpu_count: i64,
+    load_5m_x100: i64,
+    load_15m_x100: i64,
+    runaway_cpu_count: i64,
+    runaway_cpu_summary: str,
+    psi_io_some_pct: i64,
+    psi_io_full_pct: i64,
+    psi_mem_some_pct: i64,
+    psi_mem_full_pct: i64,
+}
+
+@derive(std.Json)
+priv struct MountResourcesPayload {
+    mount: str,
+    fstype: str,
+    disk_used_pct: i64,
+    disk_free_gib: i64,
+    disk_total_gib: i64,
+    inode_used_pct: i64,
+    btrfs_metadata_used_pct: i64,
+    btrfs_unallocated_gib: i64,
+}
+
+@derive(std.Json)
+priv struct CgroupPressurePayload {
+    slice: str,
+    high_delta: i64,
+    max_delta: i64,
+    oom_kill_delta: i64,
+    high_total: i64,
+    max_total: i64,
+    oom_kill_total: i64,
+    psi_mem_some_pct: i64,
+    psi_mem_full_pct: i64,
+    psi_io_some_pct: i64,
+    psi_io_full_pct: i64,
+}
+
+@derive(std.Json)
+priv struct BlockSchedulerPayload {
+    device: str,
+    scheduler: str,
+    expected_scheduler: str,
 }
 
 @derive(std.Json)
@@ -19,6 +70,8 @@ priv struct ServicePayload {
     status: str,
     healthy: bool,
     detail: str,
+    @std.Json(omit_empty)
+    image: str = "",
 }
 
 @derive(std.Json)
@@ -61,6 +114,105 @@ priv struct DeployTargetPayload {
     deployed_sha: str,
 }
 
+@derive(std.Json)
+priv struct CgroupCounterState {
+    slice: str,
+    high: i64,
+    max: i64,
+    oom_kill: i64,
+}
+
+@derive(std.Json)
+priv struct HostCollectorState {
+    has_oom: bool = false,
+    oom_total: i64 = 0,
+    cgroup_counters: Vec<CgroupCounterState> = [],
+}
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_decimal_x100(raw: str) -> Option<i64> {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return .None
+    }
+    let dot_idx = clean.find(".") catch {
+        NotFound => {
+            let whole = std.num.parse_i64(clean) catch {
+                std.Malformed { .. } | std.Overflow => return .None,
+            }
+            return .Some(whole * 100)
+        },
+    }
+    let whole_s = clean[0..dot_idx].clone()
+    let frac_s = clean[(dot_idx + 1)..clean.len()].clone()
+    let whole = if whole_s.is_empty() {
+        0
+    } else {
+        std.num.parse_i64(whole_s) catch {
+            std.Malformed { .. } | std.Overflow => return .None,
+        }
+    }
+    let frac: i64 = 0
+    let digits: u64 = 0
+    for i in 0..frac_s.len() {
+        let b = frac_s.byte(i)
+        if b < '0' || b > '9' {
+            break
+        }
+        if digits < 2 {
+            frac = frac * 10 + (b - '0').to_i64()
+            digits += 1
+        }
+    }
+    if digits == 1 {
+        frac *= 10
+    }
+    if whole < 0 {
+        .Some(whole * 100 - frac)
+    } else {
+        .Some(whole * 100 + frac)
+    }
+}
+
+priv fn clamp_pct(v: i64) -> i64 {
+    if v < 0 { 0 } else if v > 100 { 100 } else { v }
+}
+
+priv fn basename_of(path: str) -> str {
+    let clean = path.trim()
+    let n = clean.len()
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if clean.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        if idx + 1 < n {
+            return clean[(idx + 1)..n].clone()
+        }
+    }
+    clean
+}
+
 /// Build a valid `POST /v1/ingest` JSON envelope from typed facts.
 pub fn build_ingest_json(
     source_id: str,
@@ -97,28 +249,768 @@ pub fn build_ingest_json(
     out
 }
 
-/// Parse root filesystem usage percentage from `df -P /` output.
-pub fn parse_df_root_pct(df_out: str) -> i64 {
+/// Select the primary host filesystem mountpoint.
+/// On macOS (Darwin), prefer `/System/Volumes/Data` over the read-only Sealed System Volume `/`.
+pub fn select_primary_mount(os_name: str, mac_data_exists: bool) -> str {
+    if os_name == "Darwin" && mac_data_exists {
+        "/System/Volumes/Data"
+    } else {
+        "/"
+    }
+}
+
+/// Parsed capacity and free-space snapshot from `df -kP` or `df -P`.
+pub struct DfUsage {
+    pub used_pct: i64,
+    pub free_gib: i64,
+    pub total_gib: i64,
+    pub mount: str,
+}
+
+/// Parse `df -kP` or `df -P` output into percentage, free GiB, total GiB, and mount path.
+pub fn parse_df_usage(df_out: str) -> Option<DfUsage> {
     let lines = df_out.lines()
-    for i in 1..lines.len() {
-        let parts = lines[i].trim().split(" ")
-        for j in 0..parts.len() {
-            let tok = parts[j].trim()
+    let header_idx: Option<u64> = .None
+    let is_512 = false
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        header_idx = .Some(i)
+        if trimmed.contains("512-blocks") {
+            is_512 = true
+        }
+        break
+    }
+    let start_idx = if header_idx is .Some(hi) { hi + 1 } else { return .None }
+    let blocks_per_gib: i64 = if is_512 { 2_097_152 } else { 1_048_576 }
+
+    for i in start_idx..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 5 {
+            continue
+        }
+        let pct_idx: Option<u64> = .None
+        let pct_val: i64 = 0
+        for j in 3..toks.len() {
+            let tok = toks[j]
             if tok.ends_with("%") && tok.len() >= 2 {
                 let num_s = tok[0..(tok.len() - 1)].clone()
-                let n = std.num.parse_i64(num_s) catch {
+                let parsed = std.num.parse_i64(num_s) catch {
                     std.Malformed { .. } | std.Overflow => continue,
                 }
-                if n >= 0 && n <= 100 {
-                    return n
+                if parsed >= 0 && parsed <= 100 {
+                    pct_idx = .Some(j)
+                    pct_val = parsed
+                    break
                 }
+            }
+        }
+        if pct_idx is .Some(pi) {
+            if pi < 3 {
+                continue
+            }
+            let avail_blocks = std.num.parse_i64(toks[pi - 1]) catch {
+                std.Malformed { .. } | std.Overflow => -1,
+            }
+            let total_blocks = std.num.parse_i64(toks[pi - 3]) catch {
+                std.Malformed { .. } | std.Overflow => 0,
+            }
+            let free_gib = if avail_blocks >= 0 { avail_blocks / blocks_per_gib } else { -1 }
+            let total_gib = if total_blocks > 0 { total_blocks / blocks_per_gib } else { 0 }
+            let mount_parts = Vec.new<str>()
+            for m in (pi + 1)..toks.len() {
+                mount_parts.push(toks[m].clone())
+            }
+            let mount = std.text.join(mount_parts, " ")
+            return .Some(DfUsage {
+                used_pct: pct_val,
+                free_gib,
+                total_gib,
+                mount,
+            })
+        }
+    }
+    .None
+}
+
+/// Parse root filesystem usage percentage from `df -P /` or `df -kP` output.
+pub fn parse_df_root_pct(df_out: str) -> i64 {
+    if parse_df_usage(df_out) is .Some(u) {
+        return u.used_pct
+    }
+    0
+}
+
+/// Parse inode usage percentage (`0..100`, or `-1` when unavailable/unlimited such as Btrfs `-`)
+/// from Linux `df -Pi` / `df -i` or macOS `df -i`.
+pub fn parse_df_inode_pct(df_i_out: str) -> i64 {
+    let lines = df_i_out.lines()
+    let header_idx: Option<u64> = .None
+    let mac_two_pct = false
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        header_idx = .Some(i)
+        let low = std.text.ascii_lower_str(trimmed)
+        if low.contains("%iused") && low.contains("capacity") {
+            mac_two_pct = true
+        }
+        break
+    }
+    let start_idx = if header_idx is .Some(hi) { hi + 1 } else { return -1 }
+
+    for i in start_idx..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 4 {
+            continue
+        }
+        let pct_vals = Vec.new<i64>()
+        for j in 1..toks.len() {
+            let tok = toks[j]
+            if tok.ends_with("%") && tok.len() >= 2 {
+                let num_s = tok[0..(tok.len() - 1)].clone()
+                let parsed = std.num.parse_i64(num_s) catch {
+                    std.Malformed { .. } | std.Overflow => continue,
+                }
+                if parsed >= 0 && parsed <= 100 {
+                    pct_vals.push(parsed)
+                }
+            }
+        }
+        if mac_two_pct {
+            if pct_vals.len() >= 2 {
+                return pct_vals[pct_vals.len() - 1]
+            }
+            return -1
+        }
+        if !pct_vals.is_empty() {
+            return pct_vals[pct_vals.len() - 1]
+        }
+        return -1
+    }
+    -1
+}
+
+/// Detect the filesystem type for `mount` from `/proc/mounts` contents.
+/// Prefers the last matching mount entry when mounts stack.
+pub fn detect_mount_fstype(proc_mounts: str, mount: str) -> str {
+    let found = ""
+    let lines = proc_mounts.lines()
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() >= 3 && toks[1] == mount {
+            found = toks[2].clone()
+        }
+    }
+    found
+}
+
+/// Parsed Btrfs metadata usage percentage and unallocated GiB from `btrfs filesystem usage -b`.
+@derive(Copy)
+pub struct BtrfsUsage {
+    pub metadata_used_pct: i64,
+    pub unallocated_gib: i64,
+}
+
+priv fn parse_btrfs_kv_bytes(line: str, prefix: str) -> Option<i64> {
+    let idx = line.find(prefix) catch {
+        NotFound => return .None,
+    }
+    let rest = line[(idx + prefix.len())..line.len()].trim()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' {
+        end += 1
+    }
+    if end == 0 {
+        return .None
+    }
+    let n = std.num.parse_i64(rest[0..end].clone()) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    .Some(n)
+}
+
+/// Parse `btrfs filesystem usage -b <mount>` output for metadata usage % and unallocated GiB.
+pub fn parse_btrfs_usage(btrfs_out: str) -> Option<BtrfsUsage> {
+    let unalloc_bytes: i64 = -1
+    let meta_size: i64 = 0
+    let meta_used: i64 = 0
+    let found_any = false
+
+    let lines = btrfs_out.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("Device unallocated:") {
+            let toks = split_ws(trimmed)
+            if toks.len() >= 3 {
+                let b = std.num.parse_i64(toks[2]) catch {
+                    std.Malformed { .. } | std.Overflow => -1,
+                }
+                if b >= 0 {
+                    unalloc_bytes = b
+                    found_any = true
+                }
+            }
+        } else if trimmed.starts_with("Metadata,") || trimmed.starts_with("Data+Metadata,") {
+            if parse_btrfs_kv_bytes(trimmed, "Size:") is .Some(sz) {
+                if parse_btrfs_kv_bytes(trimmed, "Used:") is .Some(us) {
+                    meta_size += sz
+                    meta_used += us
+                    found_any = true
+                }
+            }
+        }
+    }
+
+    if !found_any {
+        return .None
+    }
+    let meta_pct = if meta_size > 0 {
+        clamp_pct((meta_used * 100 + meta_size / 2) / meta_size)
+    } else {
+        -1
+    }
+    let unalloc_gib = if unalloc_bytes >= 0 {
+        unalloc_bytes / 1_073_741_824
+    } else {
+        -1
+    }
+    .Some(BtrfsUsage {
+        metadata_used_pct: meta_pct,
+        unallocated_gib: unalloc_gib,
+    })
+}
+
+/// Cross-platform memory and swap usage percentages.
+@derive(Copy)
+pub struct MemStats {
+    pub mem_used_pct: i64,
+    pub swap_used_pct: i64,
+}
+
+/// Parse Linux `/proc/meminfo` for memory and swap used percentages.
+pub fn parse_proc_meminfo(text: str) -> MemStats {
+    let mem_total: i64 = 0
+    let mem_avail: i64 = -1
+    let mem_free: i64 = 0
+    let buffers: i64 = 0
+    let cached: i64 = 0
+    let swap_total: i64 = 0
+    let swap_free: i64 = 0
+
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 2 {
+            continue
+        }
+        let val = std.num.parse_i64(toks[1]) catch {
+            std.Malformed { .. } | std.Overflow => continue,
+        }
+        match toks[0] {
+            "MemTotal:" => mem_total = val,
+            "MemAvailable:" => mem_avail = val,
+            "MemFree:" => mem_free = val,
+            "Buffers:" => buffers = val,
+            "Cached:" => cached = val,
+            "SwapTotal:" => swap_total = val,
+            "SwapFree:" => swap_free = val,
+            _ => (),
+        }
+    }
+
+    let eff_avail = if mem_avail >= 0 { mem_avail } else { mem_free + buffers + cached }
+    let mem_used_pct = if mem_total > 0 {
+        let used = if mem_total > eff_avail { mem_total - eff_avail } else { 0 }
+        clamp_pct((used * 100) / mem_total)
+    } else {
+        0
+    }
+    let swap_used_pct = if swap_total > 0 {
+        let used = if swap_total > swap_free { swap_total - swap_free } else { 0 }
+        clamp_pct((used * 100) / swap_total)
+    } else {
+        0
+    }
+    MemStats { mem_used_pct, swap_used_pct }
+}
+
+priv fn parse_vm_stat_value(line: str) -> i64 {
+    let colon = line.find(":") catch {
+        NotFound => return 0,
+    }
+    let val_s = line[(colon + 1)..line.len()].trim().replace(".", "")
+    std.num.parse_i64(val_s) catch {
+        std.Malformed { .. } | std.Overflow => 0,
+    }
+}
+
+priv fn parse_swap_mb_x100(token: str) -> i64 {
+    let clean = token.trim()
+    if clean.is_empty() {
+        return 0
+    }
+    let last = clean.byte(clean.len() - 1)
+    let mult: i64 = if last == 'G' || last == 'g' {
+        1024
+    } else if last == 'M' || last == 'm' {
+        1
+    } else {
+        0
+    }
+    let num_s = if mult > 0 || last == 'K' || last == 'k' {
+        clean[0..(clean.len() - 1)].clone()
+    } else {
+        clean.clone()
+    }
+    let v_x100 = parse_decimal_x100(num_s) ?? 0
+    if last == 'K' || last == 'k' {
+        v_x100 / 1024
+    } else if mult > 0 {
+        v_x100 * mult
+    } else {
+        v_x100
+    }
+}
+
+/// Parse macOS `vm_stat`, `sysctl -n hw.memsize`, and `sysctl -n vm.swapusage` outputs.
+pub fn parse_macos_mem(vm_stat_out: str, hw_memsize_out: str, swap_out: str) -> MemStats {
+    let page_size: i64 = 4096
+    let active: i64 = 0
+    let wired: i64 = 0
+    let compressor: i64 = 0
+    let anonymous: i64 = 0
+    let purgeable: i64 = 0
+
+    let lines = vm_stat_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.contains("page size of ") {
+            let idx = line.find("page size of ") catch {
+                NotFound => 0,
+            }
+            let rest = line[(idx + 13)..line.len()].trim()
+            let toks = split_ws(rest)
+            if !toks.is_empty() {
+                let ps = std.num.parse_i64(toks[0]) catch {
+                    std.Malformed { .. } | std.Overflow => 4096,
+                }
+                if ps > 0 {
+                    page_size = ps
+                }
+            }
+        } else if line.starts_with("Pages active:") {
+            active = parse_vm_stat_value(line)
+        } else if line.starts_with("Pages wired down:") {
+            wired = parse_vm_stat_value(line)
+        } else if line.starts_with("Pages occupied by compressor:") {
+            compressor = parse_vm_stat_value(line)
+        } else if line.starts_with("Anonymous pages:") {
+            anonymous = parse_vm_stat_value(line)
+        } else if line.starts_with("Pages purgeable:") {
+            purgeable = parse_vm_stat_value(line)
+        }
+    }
+
+    let total_bytes = std.num.parse_i64(hw_memsize_out.trim()) catch {
+        std.Malformed { .. } | std.Overflow => 0,
+    }
+    let total_pages = if total_bytes > 0 && page_size > 0 { total_bytes / page_size } else { 0 }
+    let used_pages = if anonymous > 0 {
+        let app_pages = if anonymous > purgeable { anonymous - purgeable } else { 0 }
+        app_pages + wired + compressor
+    } else {
+        active + wired + compressor
+    }
+    let mem_used_pct = if total_pages > 0 {
+        clamp_pct((used_pages * 100) / total_pages)
+    } else {
+        0
+    }
+
+    let swap_total: i64 = 0
+    let swap_used: i64 = 0
+    let stoks = split_ws(swap_out)
+    let j: u64 = 0
+    while j + 2 < stoks.len() {
+        if stoks[j] == "total" && stoks[j + 1] == "=" {
+            swap_total = parse_swap_mb_x100(stoks[j + 2])
+            j += 3
+        } else if stoks[j] == "used" && stoks[j + 1] == "=" {
+            swap_used = parse_swap_mb_x100(stoks[j + 2])
+            j += 3
+        } else {
+            j += 1
+        }
+    }
+    let swap_used_pct = if swap_total > 0 {
+        clamp_pct((swap_used * 100) / swap_total)
+    } else {
+        0
+    }
+
+    MemStats { mem_used_pct, swap_used_pct }
+}
+
+/// Parse Linux `/proc/vmstat` cumulative `oom_kill` counter.
+pub fn parse_proc_vmstat_oom(text: str) -> i64 {
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() >= 2 && toks[0] == "oom_kill" {
+            return std.num.parse_i64(toks[1]) catch {
+                std.Malformed { .. } | std.Overflow => 0,
             }
         }
     }
     0
 }
 
+/// Compute a monotonic counter delta with baseline-on-first-observation and reboot reset handling.
+pub fn compute_counter_delta(prev_opt: Option<i64>, current: i64) -> i64 {
+    if current <= 0 {
+        return 0
+    }
+    if prev_opt is .Some(prev) {
+        if current >= prev {
+            current - prev
+        } else {
+            current
+        }
+    } else {
+        0
+    }
+}
+
+/// Parsed 1m, 5m, and 15m load averages scaled by 100 (e.g. `150` == `1.50`).
+@derive(Copy)
+pub struct LoadAvg {
+    pub load_1m_x100: i64,
+    pub load_5m_x100: i64,
+    pub load_15m_x100: i64,
+}
+
+/// Parse load averages from Linux `/proc/loadavg` or macOS `sysctl -n vm.loadavg` (`{ 4.63 3.15 4.56 }`).
+pub fn parse_loadavg(text: str) -> Option<LoadAvg> {
+    let cleaned = text.replace("{", " ").replace("}", " ").replace(",", " ")
+    let toks = split_ws(cleaned)
+    if toks.len() < 3 {
+        return .None
+    }
+    let l1 = parse_decimal_x100(toks[0]) ?? return .None
+    let l5 = parse_decimal_x100(toks[1]) ?? return .None
+    let l15 = parse_decimal_x100(toks[2]) ?? return .None
+    .Some(LoadAvg {
+        load_1m_x100: l1,
+        load_5m_x100: l5,
+        load_15m_x100: l15,
+    })
+}
+
+/// Parse CPU core count from `sysctl -n hw.ncpu`, `nproc`, or `/proc/cpuinfo`.
+pub fn parse_cpu_count(text: str) -> i64 {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return 0
+    }
+    let direct = std.num.parse_i64(trimmed) catch {
+        std.Malformed { .. } | std.Overflow => -1,
+    }
+    if direct > 0 {
+        return direct
+    }
+    let count: i64 = 0
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if l.starts_with("processor") && l.contains(":") {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Parse POSIX `ps` elapsed time (`MM:SS`, `HH:MM:SS`, or `DD-HH:MM:SS`) into seconds.
+pub fn parse_ps_etime_secs(raw: str) -> i64 {
+    let clean = raw.trim()
+    if clean.is_empty() {
+        return 0
+    }
+    let days: i64 = 0
+    let hms = clean.clone()
+    let dash = clean.find("-") catch {
+        NotFound => clean.len(),
+    }
+    if dash < clean.len() {
+        days = std.num.parse_i64(clean[0..dash].clone()) catch {
+            std.Malformed { .. } | std.Overflow => return 0,
+        }
+        hms = clean[(dash + 1)..clean.len()].clone()
+    }
+    let parts = hms.split(":")
+    if parts.len() == 2 {
+        let mins = std.num.parse_i64(parts[0]) catch {
+            std.Malformed { .. } | std.Overflow => return 0,
+        }
+        let secs = std.num.parse_i64(parts[1]) catch {
+            std.Malformed { .. } | std.Overflow => return 0,
+        }
+        return days * 86_400 + mins * 60 + secs
+    }
+    if parts.len() == 3 {
+        let hrs = std.num.parse_i64(parts[0]) catch {
+            std.Malformed { .. } | std.Overflow => return 0,
+        }
+        let mins = std.num.parse_i64(parts[1]) catch {
+            std.Malformed { .. } | std.Overflow => return 0,
+        }
+        let secs = std.num.parse_i64(parts[2]) catch {
+            std.Malformed { .. } | std.Overflow => return 0,
+        }
+        return days * 86_400 + hrs * 3600 + mins * 60 + secs
+    }
+    0
+}
+
+/// One sustained runaway-CPU process detected from `ps -eo pid=,pcpu=,etime=,comm=`.
+pub struct RunawayProc {
+    pub pid: i64,
+    pub cpu_pct: i64,
+    pub elapsed_secs: i64,
+    pub comm: str,
+}
+
+/// Parse `ps -eo pid=,pcpu=,etime=,comm=` and return sustained runaway-CPU processes
+/// matching `cpu_pct >= min_cpu_pct` and `elapsed_secs >= min_elapsed_secs` (top 5 by CPU %).
+pub fn parse_runaway_cpu_procs(ps_out: str, min_cpu_pct: i64, min_elapsed_secs: i64) -> Vec<RunawayProc> {
+    let found = Vec.new<RunawayProc>()
+    let lines = ps_out.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = split_ws(line)
+        if toks.len() < 4 {
+            continue
+        }
+        let pid = std.num.parse_i64(toks[0]) catch {
+            std.Malformed { .. } | std.Overflow => continue,
+        }
+        let cpu_x100 = parse_decimal_x100(toks[1]) ?? continue
+        let cpu_pct = cpu_x100 / 100
+        let elapsed_secs = parse_ps_etime_secs(toks[2])
+        if cpu_pct < min_cpu_pct || elapsed_secs < min_elapsed_secs {
+            continue
+        }
+        let comm_parts = Vec.new<str>()
+        for c in 3..toks.len() {
+            comm_parts.push(toks[c].clone())
+        }
+        let comm = basename_of(std.text.join(comm_parts, " "))
+        found.push(RunawayProc { pid, cpu_pct, elapsed_secs, comm })
+    }
+    found.sort_by { a, b =>
+        if a.cpu_pct > b.cpu_pct {
+            Ordering.Less
+        } else if a.cpu_pct < b.cpu_pct {
+            Ordering.Greater
+        } else if a.pid < b.pid {
+            Ordering.Less
+        } else if a.pid > b.pid {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    if found.len() > 5 {
+        let capped = Vec.with_capacity<RunawayProc>(5)
+        for i in 0..5 {
+            capped.push(RunawayProc {
+                pid: found[i].pid,
+                cpu_pct: found[i].cpu_pct,
+                elapsed_secs: found[i].elapsed_secs,
+                comm: found[i].comm.clone(),
+            })
+        }
+        return capped
+    }
+    found
+}
+
+/// Format detected runaway-CPU processes into a compact summary string.
+pub fn format_runaway_summary(procs: [RunawayProc]) -> str {
+    if procs.len == 0 {
+        return ""
+    }
+    let parts = Vec.with_capacity<str>(procs.len)
+    for i in 0..procs.len {
+        let p = procs[i]
+        let mins = p.elapsed_secs / 60
+        parts.push("${p.comm}(pid=${p.pid},${p.cpu_pct}%,${mins}m)")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// Parsed Linux cgroup v2 `memory.events` counters.
+@derive(Copy)
+pub struct CgroupMemoryEvents {
+    pub high: i64,
+    pub max: i64,
+    pub oom: i64,
+    pub oom_kill: i64,
+}
+
+/// Parse Linux cgroup v2 `memory.events` contents.
+pub fn parse_cgroup_memory_events(text: str) -> CgroupMemoryEvents {
+    let high: i64 = 0
+    let max: i64 = 0
+    let oom: i64 = 0
+    let oom_kill: i64 = 0
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        if toks.len() < 2 {
+            continue
+        }
+        let val = std.num.parse_i64(toks[1]) catch {
+            std.Malformed { .. } | std.Overflow => continue,
+        }
+        match toks[0] {
+            "high" => high = val,
+            "max" => max = val,
+            "oom" => oom = val,
+            "oom_kill" => oom_kill = val,
+            _ => (),
+        }
+    }
+    CgroupMemoryEvents { high, max, oom, oom_kill }
+}
+
+/// Parsed Linux PSI pressure `avg60` integer percentages for `some` and `full`.
+@derive(Copy)
+pub struct PsiPressure {
+    pub some_avg60_pct: i64,
+    pub full_avg60_pct: i64,
+}
+
+priv fn parse_psi_avg60_pct(line: str) -> Option<i64> {
+    let toks = split_ws(line)
+    for i in 1..toks.len() {
+        if toks[i].starts_with("avg60=") {
+            let val_s = toks[i][6..toks[i].len()].clone()
+            let x100 = parse_decimal_x100(val_s) ?? return .None
+            return .Some(clamp_pct((x100 + 50) / 100))
+        }
+    }
+    .None
+}
+
+/// Parse Linux `/proc/pressure/{io,memory}` or cgroup `{io,memory}.pressure` output.
+pub fn parse_psi_pressure(text: str) -> Option<PsiPressure> {
+    let some_pct: i64 = -1
+    let full_pct: i64 = -1
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("some ") {
+            if parse_psi_avg60_pct(trimmed) is .Some(v) {
+                some_pct = v
+            }
+        } else if trimmed.starts_with("full ") {
+            if parse_psi_avg60_pct(trimmed) is .Some(v) {
+                full_pct = v
+            }
+        }
+    }
+    if some_pct < 0 && full_pct < 0 {
+        return .None
+    }
+    .Some(PsiPressure {
+        some_avg60_pct: some_pct,
+        full_avg60_pct: full_pct,
+    })
+}
+
+/// Parse the active scheduler name from `/sys/block/<dev>/queue/scheduler` (e.g. `none [mq-deadline] bfq`).
+pub fn parse_active_io_scheduler(text: str) -> str {
+    let toks = split_ws(text)
+    for i in 0..toks.len() {
+        let tok = toks[i]
+        if tok.starts_with("[") && tok.ends_with("]") && tok.len() >= 3 {
+            return tok[1..(tok.len() - 1)].clone()
+        }
+    }
+    if toks.len() == 1 {
+        return toks[0].clone()
+    }
+    ""
+}
+
+/// Return true for primary Linux physical/virtual block devices worth tracking for scheduler drift.
+pub fn is_physical_block_device(dev_name: str) -> bool {
+    dev_name.starts_with("sd")
+        || dev_name.starts_with("vd")
+        || dev_name.starts_with("nvme")
+        || dev_name.starts_with("xvd")
+        || dev_name.starts_with("mmcblk")
+}
+
+/// Strip volatile Docker uptime/elapsed durations (`Up 25 hours`, `4 minutes ago`) from container
+/// status text so steady-state ticks produce identical hashes and zero transition churn.
+pub fn normalize_docker_detail(state: str, status_text: str) -> str {
+    let low_state = std.text.ascii_lower_str(state.trim())
+    let low_status = std.text.ascii_lower_str(status_text.trim())
+
+    let health_tag = if low_status.contains("(unhealthy)") {
+        " (unhealthy)"
+    } else if low_status.contains("(healthy)") {
+        " (healthy)"
+    } else if low_status.contains("(health: starting)") {
+        " (health: starting)"
+    } else if low_status.contains("(paused)") {
+        " (paused)"
+    } else {
+        ""
+    }
+
+    if low_status.starts_with("up ") || low_status == "up" {
+        return "running$health_tag"
+    }
+
+    if low_status.starts_with("exited (") || low_status.starts_with("restarting (") {
+        let kind = if low_status.starts_with("exited") { "exited" } else { "restarting" }
+        let lp = low_status.find("(") catch {
+            NotFound => return kind,
+        }
+        let rp = low_status.find_from(")", lp) catch {
+            NotFound => return kind,
+        }
+        if rp > lp + 1 {
+            let code_str = low_status[(lp + 1)..rp].clone()
+            return "$kind ($code_str)"
+        }
+        return kind
+    }
+
+    if !low_state.is_empty() {
+        return "$low_state$health_tag"
+    }
+    low_status
+}
+
 /// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}'` into service facts.
+/// Strips volatile uptime strings so stable container state emits zero transitions across ticks.
 pub fn parse_docker_ps_facts(docker_out: str) -> Vec<FactInput> {
     let out = Vec.new<FactInput>()
     let lines = docker_out.lines()
@@ -134,16 +1026,19 @@ pub fn parse_docker_ps_facts(docker_out: str) -> Vec<FactInput> {
         let name = cols[0].trim()
         let state = std.text.ascii_lower_str(cols[1].trim())
         let status_text = cols[2].trim()
+        let image = if cols.len() >= 4 { cols[3].trim() } else { "" }
         let status_low = std.text.ascii_lower_str(status_text)
         let unhealthy_tag = status_low.contains("(unhealthy)")
         let healthy = state == "running" && !unhealthy_tag
         let eff_status = if unhealthy_tag { "unhealthy" } else { state.clone() }
+        let stable_detail = normalize_docker_detail(state, status_text)
         let payload = std.json.encode(ServicePayload {
             name: name.clone(),
             manager: "docker",
             status: eff_status,
             healthy,
-            detail: status_text,
+            detail: stable_detail,
+            image,
         })
         out.push(FactInput {
             entity_key: "service/docker:$name",
@@ -163,7 +1058,10 @@ pub fn parse_systemd_failed_facts(systemctl_out: str) -> Vec<FactInput> {
         if line.is_empty() {
             continue
         }
-        let parts = line.split(" ")
+        let parts = split_ws(line)
+        if parts.is_empty() {
+            continue
+        }
         let unit = parts[0].trim()
         if unit.is_empty() || !unit.contains(".") {
             continue
@@ -216,27 +1114,137 @@ pub fn parse_apt_security_updates(apt_out: str) -> FactInput {
     }
 }
 
-/// Extract a clean semver-like version token from a CLI `--version` line.
-pub fn extract_version_token(raw_line: str) -> str {
-    let first_line = raw_line.lines()
-    if first_line.is_empty() {
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn extract_sha_candidate(raw_tok: str, after_keyword: bool) -> str {
+    let had_hash = raw_tok.contains("#")
+    let cleaned = raw_tok
+        .replace("(", "")
+        .replace(")", "")
+        .replace(",", "")
+        .replace(";", "")
+        .replace("#", "")
+        .replace("[", "")
+        .replace("]", "")
+        .trim()
+    let low = std.text.ascii_lower_str(cleaned)
+    let stripped = if low.starts_with("g") && low.len() >= 8 && low.len() <= 41 {
+        low[1..low.len()].clone()
+    } else {
+        low.clone()
+    }
+    if stripped.len() < 7 || stripped.len() > 40 {
         return ""
     }
-    let tokens = first_line[0].trim().split(" ")
-    for i in 0..tokens.len() {
-        let tok = tokens[i].trim()
-        if tok.is_empty() {
-            continue
+    let has_digit = false
+    let has_hex_letter = false
+    for i in 0..stripped.len() {
+        let b = stripped.byte(i)
+        if !is_hex_byte(b) {
+            return ""
         }
-        let trimmed = if tok.starts_with("v") && tok.len() > 1 { tok[1..tok.len()].clone() } else { tok.clone() }
-        let b0 = trimmed.byte(0)
-        if b0 >= '0' && b0 <= '9' && trimmed.contains(".") {
-            // Strip trailing punctuation like `,` or `)`
-            let clean = trimmed.replace(",", "").replace(")", "").replace(";", "")
-            return clean
+        if b >= '0' && b <= '9' {
+            has_digit = true
+        } else {
+            has_hex_letter = true
         }
     }
-    first_line[0].trim()
+    if (has_digit && has_hex_letter) || ((had_hash || after_keyword) && (has_digit || has_hex_letter)) {
+        return stripped
+    }
+    ""
+}
+
+priv fn is_sha_keyword(tok: str) -> bool {
+    let low = std.text.ascii_lower_str(tok.replace(":", "").replace(",", "").trim())
+    low == "build" || low == "commit" || low == "rev" || low == "revision" || low == "sha" || low == "git"
+}
+
+priv fn find_sha_in_tokens(tokens: [str], start_idx: u64) -> str {
+    let prev_kw = false
+    for i in start_idx..tokens.len {
+        let tok = tokens[i]
+        let colon = tok.find(":") catch {
+            NotFound => tok.len(),
+        }
+        if colon < tok.len() && colon > 0 {
+            let prefix = tok[0..colon].clone()
+            let suffix = tok[(colon + 1)..tok.len()].clone()
+            if is_sha_keyword(prefix) && !suffix.is_empty() {
+                let sha = extract_sha_candidate(suffix, true)
+                if !sha.is_empty() {
+                    return sha
+                }
+            }
+        }
+        let sha = extract_sha_candidate(tok, prev_kw)
+        if !sha.is_empty() {
+            return sha
+        }
+        prev_kw = is_sha_keyword(tok)
+    }
+    ""
+}
+
+/// Extract a clean semver-like version token from a CLI `--version` or `version` output,
+/// preserving build/commit SHA metadata (e.g. `0.0.27 (fcb6d629)` or `28.1.1 (4eba377)`)
+/// so CLI-vs-server or build-commit drift stays visible across hosts.
+pub fn extract_version_token(raw_output: str) -> str {
+    let lines = raw_output.lines()
+    let first_non_empty: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !lines[i].trim().is_empty() {
+            first_non_empty = .Some(i)
+            break
+        }
+    }
+    let first_idx = if first_non_empty is .Some(idx) { idx } else { return "" }
+    let first_line = lines[first_idx].trim()
+    let tokens = split_ws(first_line)
+
+    let ver = ""
+    let ver_idx: u64 = 0
+    for i in 0..tokens.len() {
+        let tok = tokens[i]
+        let trimmed = if (tok.starts_with("v") || tok.starts_with("V")) && tok.len() > 1 {
+            tok[1..tok.len()].clone()
+        } else {
+            tok.clone()
+        }
+        let b0 = trimmed.byte(0)
+        if b0 >= '0' && b0 <= '9' && trimmed.contains(".") {
+            ver = trimmed.replace(",", "").replace(")", "").replace(";", "")
+            ver_idx = i
+            break
+        }
+    }
+    if ver.is_empty() {
+        return first_line
+    }
+
+    let sha = find_sha_in_tokens(tokens.view_of(), ver_idx + 1)
+    if sha.is_empty() {
+        // Check up to 5 subsequent lines for explicit commit/build/revision lines (e.g. `tailscale version`).
+        let end_line = if first_idx + 6 < lines.len() { first_idx + 6 } else { lines.len() }
+        for li in (first_idx + 1)..end_line {
+            let low = std.text.ascii_lower_str(lines[li])
+            if low.contains("commit") || low.contains("revision") || low.contains("build") {
+                let ltoks = split_ws(lines[li])
+                let found = find_sha_in_tokens(ltoks.view_of(), 0)
+                if !found.is_empty() {
+                    sha = found
+                    break
+                }
+            }
+        }
+    }
+
+    if !sha.is_empty() && !std.text.ascii_lower_str(ver).contains(sha) {
+        return "$ver ($sha)"
+    }
+    ver
 }
 
 pub fn build_tool_version_fact(tool: str, raw_version_output: str) -> FactInput {
@@ -447,6 +1455,37 @@ priv fn run_cmd_probe(program: str, args: [str]) -> CmdProbe needs { std.sys.Pro
     CmdProbe.Failed(detail)
 }
 
+priv fn run_version_cmd(program: str, arg: str) -> CmdProbe needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, arg)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return CmdProbe.Missing,
+    }
+    if out.status is std.sys.Exit.Code { code: 0 } {
+        let text = if !out.stdout.trim().is_empty() { out.stdout } else { out.stderr }
+        if !text.trim().is_empty() {
+            return CmdProbe.Ok(text)
+        }
+        return CmdProbe.Failed("$program $arg returned empty output")
+    }
+    let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "$program $arg exited nonzero" }
+    CmdProbe.Failed(detail)
+}
+
+/// Probe a CLI tool's version: tries `<tool> --version` first, falling back to `<tool> version`
+/// (required for tools like `restic` and `go`). Returns an error detail when both fail or binary is missing.
+priv fn probe_tool_version(tool: str) -> CmdProbe needs { std.sys.Process } {
+    match run_version_cmd(tool, "--version") {
+        CmdProbe.Ok(v) => CmdProbe.Ok(v),
+        CmdProbe.Missing => CmdProbe.Missing,
+        CmdProbe.Failed(err1) => match run_version_cmd(tool, "version") {
+            CmdProbe.Ok(v) => CmdProbe.Ok(v),
+            CmdProbe.Missing => CmdProbe.Missing,
+            CmdProbe.Failed(err2) => CmdProbe.Failed("'$tool --version' failed ($err1); '$tool version' failed ($err2)"),
+        },
+    }
+}
+
 @derive(std.Json)
 priv struct ProbeAlertPayload {
     active: bool,
@@ -456,7 +1495,8 @@ priv struct ProbeAlertPayload {
     summary: str,
 }
 
-priv fn build_probe_alert_fact(probe_name: str, host: str, detail: str) -> FactInput {
+/// Build an explicit active probe alert fact when a collector check fails.
+pub fn build_probe_alert_fact(probe_name: str, host: str, detail: str) -> FactInput {
     FactInput {
         entity_key: "probe/$probe_name",
         kind: "alert",
@@ -484,92 +1524,724 @@ pub fn format_curl_config(token: str) -> str fails { CollectorError } {
     cfg_text
 }
 
-/// Push an ingest JSON body to `<hub_url>/v1/ingest` using system `curl` with a private
-/// temp config file so bearer tokens never appear in process argv and HTTPS uses OS TLS.
-pub fn post_ingest_json(
-    hub_url: str,
-    token: str,
-    body_json: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CollectorError } {
-    let cfg_text = format_curl_config(token)?
-    let tmp = std.r#test.TempDir.with_prefix("fleet-hub-post-") catch {
-        e => fail CollectorError { message: "create temp dir failed: $e" },
-    }
-    defer {
-        std.r#test.TempDir.close(move tmp) catch {
-            e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+/// Format a complete `curl -K -` stdin config carrying headers and `data-raw` payload
+/// so neither bearer tokens nor request bodies touch temp files or process argv.
+pub fn format_curl_stdin_config(token: str, body_json: str) -> str fails { CollectorError } {
+    let cfg = format_curl_config(token)?
+    let escaped_body = body_json
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    cfg.push("data-raw = \"$escaped_body\"\n")
+    cfg
+}
+
+/// Split `curl -w "\n%{http_code}"` stdout into `(http_status_code, response_body)`.
+pub fn parse_curl_http_response(stdout: str) -> (i64, str) {
+    let trimmed = stdout
+    let last_nl: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '\n' {
+            last_nl = .Some(i)
         }
     }
-    let body_path = tmp.join("body.json") catch {
-        e => fail CollectorError { message: "join body path failed: $e" },
+    if last_nl is .Some(nl) {
+        let code_s = trimmed[(nl + 1)..trimmed.len()].trim()
+        let body = trimmed[0..nl].clone()
+        let code = std.num.parse_i64(code_s) catch {
+            std.Malformed { .. } | std.Overflow => 0,
+        }
+        return (code, body)
     }
-    let cfg_path = tmp.join("curl.cfg") catch {
-        e => fail CollectorError { message: "join cfg path failed: $e" },
+    let direct = std.num.parse_i64(trimmed.trim()) catch {
+        std.Malformed { .. } | std.Overflow => 0,
     }
-    std.sys.write_text(body_path, body_json) catch {
-        e => fail CollectorError { message: "write body failed: $e" },
-    }
-    std.sys.write_text(cfg_path, cfg_text) catch {
-        e => fail CollectorError { message: "write curl config failed: $e" },
-    }
+    (direct, "")
+}
 
-    let base = if hub_url.ends_with("/") { hub_url[0..(hub_url.len() - 1)].clone() } else { hub_url.clone() }
-    let url = "$base/v1/ingest"
+/// True for HTTP status codes worth retrying with bounded backoff (`429`, `5xx`).
+pub fn is_retryable_http_status(code: i64) -> bool {
+    code == 429 || (code >= 500 && code <= 599)
+}
+
+/// True for curl exit codes caused by transient network/transport failures.
+pub fn is_retryable_curl_exit(exit_code: u8) -> bool {
+    match exit_code {
+        6 | 7 | 28 | 35 | 52 | 55 | 56 | 92 => true,
+        _ => false,
+    }
+}
+
+/// Bounded exponential backoff delay in milliseconds for retry attempt index (0-based).
+pub fn retry_backoff_ms(attempt: u64) -> i64 {
+    match attempt {
+        0 => 500,
+        1 => 1500,
+        _ => 3000,
+    }
+}
+
+priv enum CurlAttempt {
+    Success(str),
+    Transient(str),
+    Permanent(str),
+}
+
+priv fn post_ingest_once(url: str, stdin_cfg: str) -> CurlAttempt needs { std.sys.Process } {
     let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "-fsS")
+    std.sys.arg(mut cmd, "-sS")
     std.sys.arg(mut cmd, "--max-time")
     std.sys.arg(mut cmd, "15")
     std.sys.arg(mut cmd, "-X")
     std.sys.arg(mut cmd, "POST")
     std.sys.arg(mut cmd, "-K")
-    std.sys.arg(mut cmd, cfg_path)
-    std.sys.arg(mut cmd, "--data-binary")
-    std.sys.arg(mut cmd, "@$body_path")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
     std.sys.arg(mut cmd, url)
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => fail CollectorError { message: "failed to execute curl for $url" },
-        std.sys.Nonzero { output } => fail CollectorError { message: "ingest POST to $url failed: ${output.stderr}" },
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return CurlAttempt.Permanent("failed to execute curl for $url"),
     }
-    out.stdout
+    let cfg_bytes = std.bytes.of_str(stdin_cfg)
+    let write_res = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+    if write_res is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return CurlAttempt.Transient("failed streaming curl config to stdin for $url")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return CurlAttempt.Transient("curl I/O error posting to $url"),
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => {
+            let (http_code, body) = parse_curl_http_response(out.stdout)
+            if http_code >= 200 && http_code < 300 {
+                return CurlAttempt.Success(body)
+            }
+            let detail = if !body.trim().is_empty() { body.trim() } else { out.stderr.trim() }
+            let msg = "ingest POST to $url returned HTTP $http_code: $detail"
+            if is_retryable_http_status(http_code) {
+                CurlAttempt.Transient(msg)
+            } else {
+                CurlAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Code { code } => {
+            let err_s = out.stderr.trim()
+            let msg = "ingest POST to $url failed (curl exit $code): $err_s"
+            if is_retryable_curl_exit(code) {
+                CurlAttempt.Transient(msg)
+            } else {
+                CurlAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Signal { .. } => CurlAttempt.Transient("curl terminated by signal posting to $url"),
+        _ => CurlAttempt.Transient("curl terminated abnormally posting to $url"),
+    }
 }
 
-/// Live host snapshot collector: OS kernel, root disk %, Docker containers, failed systemd units,
-/// pending apt security updates, and optional CLI tool versions.
-pub fn run_collect_host(
-    host: str,
+priv const MAX_INGEST_ATTEMPTS: u64 = 3
+
+/// Push an ingest JSON body to `<hub_url>/v1/ingest` using system `curl -K -` over stdin
+/// (zero temp files, bearer token never in argv or on disk) with bounded retry/backoff
+/// on transient network and 5xx/429 responses.
+pub fn post_ingest_json(
     hub_url: str,
     token: str,
-    interval_secs: i64,
-    tools: [str],
-    dry_run: bool,
-) -> u8 needs { std.sys.Host } {
+    body_json: str,
+) -> str needs { std.sys.Clock, std.sys.Process } fails { CollectorError } {
+    let stdin_cfg = format_curl_stdin_config(token, body_json)?
+    let base = if hub_url.ends_with("/") { hub_url[0..(hub_url.len() - 1)].clone() } else { hub_url.clone() }
+    let url = "$base/v1/ingest"
+    let last_err = "ingest POST to $url failed"
+
+    for attempt in 0..MAX_INGEST_ATTEMPTS {
+        match post_ingest_once(url, stdin_cfg) {
+            CurlAttempt.Success(body) => return body,
+            CurlAttempt.Permanent(msg) => fail CollectorError { message: msg },
+            CurlAttempt.Transient(msg) => {
+                last_err = msg
+                if attempt + 1 < MAX_INGEST_ATTEMPTS {
+                    let delay_ms = retry_backoff_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ms * 1_000_000 })
+                }
+            },
+        }
+    }
+    fail CollectorError { message: "$last_err (after $MAX_INGEST_ATTEMPTS attempts)" }
+}
+
+/// Parameters for the live host telemetry collector (`fleet-hub collect host`).
+pub struct HostCollectOptions {
+    pub host: str,
+    pub hub_url: str = "",
+    pub token: str = "",
+    pub interval_secs: i64 = 300,
+    pub tools: Vec<str> = [],
+    pub mounts: Vec<str> = [],
+    pub cgroup_slices: Vec<str> = [],
+    pub expected_io_schedulers: Vec<str> = [],
+    pub state_file: str = "",
+    pub runaway_cpu_pct: i64 = 90,
+    pub runaway_min_secs: i64 = 300,
+    pub dry_run: bool = false,
+}
+
+priv fn sanitize_host_filename(host: str) -> str {
+    let out = ""
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if ok {
+            out.push(host[i..(i + 1)].clone())
+        } else {
+            out.push("_")
+        }
+    }
+    if out.is_empty() { "host" } else { out }
+}
+
+priv fn default_state_file_path(host: str) -> str needs { std.sys.Env } {
+    let safe = sanitize_host_filename(host)
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        if !xdg.trim().is_empty() {
+            return std.path.join(std.path.join(xdg, "fleet-hub"), "host-state-$safe.json")
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.trim().is_empty() {
+            return std.path.join(std.path.join(home, ".local/state/fleet-hub"), "host-state-$safe.json")
+        }
+    }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    std.path.join(tmp, "fleet-hub-host-state-$safe.json")
+}
+
+priv fn load_host_state(path: str) -> HostCollectorState needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return HostCollectorState {},
+    }
+    std.json.decode<HostCollectorState>(text) catch {
+        std.json.Bad { .. } => HostCollectorState {},
+    }
+}
+
+priv fn read_optional_proc_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+priv fn save_host_state(path: str, state: HostCollectorState) needs { std.sys.Fs, std.sys.Stdio } {
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                e => std.sys.Stdio.eprintln("warn: failed to create state dir '$parent': $e"),
+            }
+        }
+    }
+    let raw = std.bytes.of_str(std.json.encode(state))
+    std.sys.Fs.write(path, raw) catch {
+        e => std.sys.Stdio.eprintln("warn: failed to save collector state '$path': $e"),
+    }
+}
+
+priv fn find_prev_cgroup_state(state: HostCollectorState, slice: str) -> Option<CgroupCounterState> {
+    for i in 0..state.cgroup_counters.len() {
+        if state.cgroup_counters[i].slice == slice {
+            return .Some(CgroupCounterState {
+                slice: state.cgroup_counters[i].slice.clone(),
+                high: state.cgroup_counters[i].high,
+                max: state.cgroup_counters[i].max,
+                oom_kill: state.cgroup_counters[i].oom_kill,
+            })
+        }
+    }
+    .None
+}
+
+priv struct DiskProbeResult {
+    fstype: str,
+    used_pct: i64,
+    free_gib: i64,
+    total_gib: i64,
+    inode_used_pct: i64,
+    btrfs_metadata_used_pct: i64,
+    btrfs_unallocated_gib: i64,
+    failed: bool,
+}
+
+priv struct DiskProbeContext {
+    os_name: str,
+    host: str,
+    proc_mounts: str,
+}
+
+priv fn probe_mount_disk(
+    ctx: DiskProbeContext,
+    mount: str,
+    mut facts: Vec<FactInput>,
+) -> DiskProbeResult needs { std.sys.Process } {
+    let is_darwin = ctx.os_name == "Darwin"
+    let fstype = if is_darwin {
+        "apfs"
+    } else {
+        detect_mount_fstype(ctx.proc_mounts, mount)
+    }
+
+    let used_pct: i64 = 0
+    let free_gib: i64 = -1
+    let total_gib: i64 = 0
+    let failed = false
+
+    match run_cmd_probe("df", ["-kP", mount.clone()]) {
+        CmdProbe.Ok(df_out) => {
+            if parse_df_usage(df_out) is .Some(u) {
+                used_pct = u.used_pct
+                free_gib = u.free_gib
+                total_gib = u.total_gib
+            } else {
+                used_pct = parse_df_root_pct(df_out)
+            }
+        },
+        CmdProbe.Failed(err) => {
+            failed = true
+            facts.push(build_probe_alert_fact("df:$mount", ctx.host, err))
+        },
+        CmdProbe.Missing => (),
+    }
+
+    let inode_pct: i64 = -1
+    let inode_probe = if is_darwin {
+        run_cmd_probe("df", ["-i", mount.clone()])
+    } else {
+        run_cmd_probe("df", ["-Pi", mount.clone()])
+    }
+    if inode_probe is CmdProbe.Ok(df_i_out) {
+        inode_pct = parse_df_inode_pct(df_i_out)
+    }
+
+    let btrfs_meta: i64 = -1
+    let btrfs_unalloc: i64 = -1
+    if fstype == "btrfs" {
+        match run_cmd_probe("btrfs", ["filesystem", "usage", "-b", mount.clone()]) {
+            CmdProbe.Ok(b_out) => {
+                if parse_btrfs_usage(b_out) is .Some(bu) {
+                    btrfs_meta = bu.metadata_used_pct
+                    btrfs_unalloc = bu.unallocated_gib
+                }
+            },
+            CmdProbe.Failed(err) => {
+                failed = true
+                facts.push(build_probe_alert_fact("btrfs:$mount", ctx.host, err))
+            },
+            CmdProbe.Missing => (),
+        }
+    }
+
+    DiskProbeResult {
+        fstype,
+        used_pct,
+        free_gib,
+        total_gib,
+        inode_used_pct: inode_pct,
+        btrfs_metadata_used_pct: btrfs_meta,
+        btrfs_unallocated_gib: btrfs_unalloc,
+        failed,
+    }
+}
+
+priv fn count_macos_jetsam_reports() -> i64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("/Library/Logs/DiagnosticReports") catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let count: i64 = 0
+    for i in 0..entries.len() {
+        let name = entries[i].name
+        if name.starts_with("JetsamEvent") {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn resolve_cgroup_slice_dir(slice: str) -> str needs { std.sys.Fs } {
+    if slice.starts_with("/") {
+        return slice.clone()
+    }
+    let top = std.path.join("/sys/fs/cgroup", slice)
+    if path_exists(std.path.join(top, "memory.events")) {
+        return top
+    }
+    let under_sys = std.path.join("/sys/fs/cgroup/system.slice", slice)
+    if path_exists(std.path.join(under_sys, "memory.events")) {
+        return under_sys
+    }
+    top
+}
+
+priv struct ExpectedSchedulerSpec {
+    device: str,
+    expected: str,
+}
+
+priv fn parse_expected_schedulers(raw_specs: [str]) -> Vec<ExpectedSchedulerSpec> {
+    let out = Vec.new<ExpectedSchedulerSpec>()
+    for i in 0..raw_specs.len {
+        let item = raw_specs[i].trim()
+        let eq = item.find("=") catch {
+            NotFound => continue,
+        }
+        if eq == 0 || eq + 1 >= item.len() {
+            continue
+        }
+        let dev = item[0..eq].trim()
+        let exp = item[(eq + 1)..item.len()].trim()
+        if !dev.is_empty() && !exp.is_empty() {
+            out.push(ExpectedSchedulerSpec { device: dev, expected: exp })
+        }
+    }
+    out
+}
+
+priv fn expected_scheduler_for(specs: [ExpectedSchedulerSpec], dev: str) -> str {
+    let wildcard = ""
+    for i in 0..specs.len {
+        if specs[i].device == dev {
+            return specs[i].expected.clone()
+        }
+        if specs[i].device == "*" {
+            wildcard = specs[i].expected.clone()
+        }
+    }
+    wildcard
+}
+
+/// Live host snapshot collector: OS kernel, primary + extra mounts (macOS `/System/Volumes/Data`,
+/// inodes, free GiB, Btrfs space), real memory/swap/OOM/load/runaway-CPU, Linux cgroup v2 & PSI &
+/// block I/O schedulers, Docker containers (uptime-normalized), failed systemd units,
+/// pending apt security updates, and CLI tool versions with `--version` -> `version` fallback.
+pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
     let facts = Vec.new<FactInput>()
     let any_probe_failed = false
+
+    let state_path = if opts.state_file.is_empty() {
+        default_state_file_path(opts.host)
+    } else {
+        opts.state_file.clone()
+    }
+    let prev_state = load_host_state(state_path)
+    let next_cgroups = Vec.new<CgroupCounterState>()
+
+    let os_name = match run_cmd_probe("uname", ["-s"]) {
+        CmdProbe.Ok(s) => s.trim(),
+        CmdProbe.Failed(_) | CmdProbe.Missing => "unknown",
+    }
+    let is_darwin = os_name == "Darwin"
+    let is_linux = os_name == "Linux"
 
     let kernel = match run_cmd_probe("uname", ["-r"]) {
         CmdProbe.Ok(s) => s.trim(),
         CmdProbe.Failed(_) | CmdProbe.Missing => "unknown",
     }
-    let disk_pct: i64 = match run_cmd_probe("df", ["-P", "/"]) {
-        CmdProbe.Ok(df_out) => parse_df_root_pct(df_out),
-        CmdProbe.Failed(err) => {
-            any_probe_failed = true
-            facts.push(build_probe_alert_fact("df", host, err))
-            0
-        },
-        CmdProbe.Missing => 0,
+
+    let proc_mounts = if is_linux {
+        read_optional_proc_file("/proc/mounts") ?? ""
+    } else {
+        ""
     }
+
+    let disk_ctx = DiskProbeContext {
+        os_name: os_name.clone(),
+        host: opts.host.clone(),
+        proc_mounts: proc_mounts.clone(),
+    }
+
+    let mac_data_exists = is_darwin && path_exists("/System/Volumes/Data")
+    let primary_mount = select_primary_mount(os_name, mac_data_exists)
+    let primary_disk = probe_mount_disk(disk_ctx, primary_mount, mut facts)
+    if primary_disk.failed {
+        any_probe_failed = true
+    }
+
+    // Memory & swap telemetry
+    let mem_stats = if is_linux {
+        if read_optional_proc_file("/proc/meminfo") is .Some(meminfo) {
+            parse_proc_meminfo(meminfo)
+        } else {
+            MemStats { mem_used_pct: 0, swap_used_pct: 0 }
+        }
+    } else if is_darwin {
+        let vm_out = match run_cmd_probe("vm_stat", []) {
+            CmdProbe.Ok(s) => s,
+            CmdProbe.Failed(_) | CmdProbe.Missing => "",
+        }
+        let memsize_out = match run_cmd_probe("sysctl", ["-n", "hw.memsize"]) {
+            CmdProbe.Ok(s) => s,
+            CmdProbe.Failed(_) | CmdProbe.Missing => "",
+        }
+        let swap_out = match run_cmd_probe("sysctl", ["-n", "vm.swapusage"]) {
+            CmdProbe.Ok(s) => s,
+            CmdProbe.Failed(_) | CmdProbe.Missing => "",
+        }
+        parse_macos_mem(vm_out, memsize_out, swap_out)
+    } else {
+        MemStats { mem_used_pct: 0, swap_used_pct: 0 }
+    }
+
+    // OOM kill counter delta
+    let oom_total = if is_linux {
+        if read_optional_proc_file("/proc/vmstat") is .Some(vmstat) {
+            parse_proc_vmstat_oom(vmstat)
+        } else {
+            0
+        }
+    } else if is_darwin {
+        count_macos_jetsam_reports()
+    } else {
+        0
+    }
+    let prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
+    let oom_delta = compute_counter_delta(prev_oom, oom_total)
+
+    // CPU count & load average
+    let cpu_count: i64 = if is_linux {
+        if read_optional_proc_file("/proc/cpuinfo") is .Some(cpuinfo) {
+            parse_cpu_count(cpuinfo)
+        } else {
+            0
+        }
+    } else if is_darwin {
+        match run_cmd_probe("sysctl", ["-n", "hw.ncpu"]) {
+            CmdProbe.Ok(s) => parse_cpu_count(s),
+            CmdProbe.Failed(_) | CmdProbe.Missing => 0,
+        }
+    } else {
+        0
+    }
+
+    let load_5m_x100: i64 = 0
+    let load_15m_x100: i64 = 0
+    let load_text = if is_linux {
+        read_optional_proc_file("/proc/loadavg") ?? ""
+    } else if is_darwin {
+        match run_cmd_probe("sysctl", ["-n", "vm.loadavg"]) {
+            CmdProbe.Ok(s) => s,
+            CmdProbe.Failed(_) | CmdProbe.Missing => "",
+        }
+    } else {
+        ""
+    }
+    if parse_loadavg(load_text) is .Some(la) {
+        load_5m_x100 = la.load_5m_x100
+        load_15m_x100 = la.load_15m_x100
+    }
+
+    // Sustained runaway-CPU process detection
+    let runaway_count: i64 = 0
+    let runaway_summary = ""
+    if run_cmd_probe("ps", ["-eo", "pid=,pcpu=,etime=,comm="]) is CmdProbe.Ok(ps_out) {
+        let procs = parse_runaway_cpu_procs(ps_out, opts.runaway_cpu_pct, opts.runaway_min_secs)
+        runaway_count = procs.len().to_i64()
+        runaway_summary = format_runaway_summary(procs.view_of())
+    }
+
+    // Linux host-level PSI (io.pressure / memory.pressure)
+    let psi_io_some: i64 = -1
+    let psi_io_full: i64 = -1
+    let psi_mem_some: i64 = -1
+    let psi_mem_full: i64 = -1
+    if is_linux {
+        if read_optional_proc_file("/proc/pressure/io") is .Some(io_txt) {
+            if parse_psi_pressure(io_txt) is .Some(p) {
+                psi_io_some = p.some_avg60_pct
+                psi_io_full = p.full_avg60_pct
+            }
+        }
+        if read_optional_proc_file("/proc/pressure/memory") is .Some(mem_txt) {
+            if parse_psi_pressure(mem_txt) is .Some(p) {
+                psi_mem_some = p.some_avg60_pct
+                psi_mem_full = p.full_avg60_pct
+            }
+        }
+    }
+
     facts.push(FactInput {
         entity_key: "host/resources",
         kind: "host_resources",
         payload_json: std.json.encode(HostResourcesPayload {
             kernel,
-            disk_used_pct: disk_pct,
-            mem_used_pct: 0,
-            oom_kills_delta: 0,
+            mount: primary_mount.clone(),
+            fstype: primary_disk.fstype,
+            disk_used_pct: primary_disk.used_pct,
+            disk_free_gib: primary_disk.free_gib,
+            disk_total_gib: primary_disk.total_gib,
+            inode_used_pct: primary_disk.inode_used_pct,
+            btrfs_metadata_used_pct: primary_disk.btrfs_metadata_used_pct,
+            btrfs_unallocated_gib: primary_disk.btrfs_unallocated_gib,
+            mem_used_pct: mem_stats.mem_used_pct,
+            swap_used_pct: mem_stats.swap_used_pct,
+            oom_kills_delta: oom_delta,
+            cpu_count,
+            load_5m_x100,
+            load_15m_x100,
+            runaway_cpu_count: runaway_count,
+            runaway_cpu_summary: runaway_summary,
+            psi_io_some_pct: psi_io_some,
+            psi_io_full_pct: psi_io_full,
+            psi_mem_some_pct: psi_mem_some,
+            psi_mem_full_pct: psi_mem_full,
         }),
     })
+
+    // Extra configured mountpoints
+    for i in 0..opts.mounts.len() {
+        let mpath = opts.mounts[i].trim()
+        if mpath.is_empty() || mpath == primary_mount {
+            continue
+        }
+        let mdisk = probe_mount_disk(disk_ctx, mpath, mut facts)
+        if mdisk.failed {
+            any_probe_failed = true
+            continue
+        }
+        facts.push(FactInput {
+            entity_key: "host/mount:$mpath",
+            kind: "host_resources",
+            payload_json: std.json.encode(MountResourcesPayload {
+                mount: mpath.clone(),
+                fstype: mdisk.fstype,
+                disk_used_pct: mdisk.used_pct,
+                disk_free_gib: mdisk.free_gib,
+                disk_total_gib: mdisk.total_gib,
+                inode_used_pct: mdisk.inode_used_pct,
+                btrfs_metadata_used_pct: mdisk.btrfs_metadata_used_pct,
+                btrfs_unallocated_gib: mdisk.btrfs_unallocated_gib,
+            }),
+        })
+    }
+
+    // Optional Linux cgroup v2 slices (memory.events + slice PSI)
+    if is_linux {
+        for i in 0..opts.cgroup_slices.len() {
+            let slice = opts.cgroup_slices[i].trim()
+            if slice.is_empty() {
+                continue
+            }
+            let dir = resolve_cgroup_slice_dir(slice)
+            let ev_path = std.path.join(dir, "memory.events")
+            let ev_text = std.sys.Fs.read_text(ev_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => {
+                    any_probe_failed = true
+                    facts.push(build_probe_alert_fact("cgroup:$slice", opts.host, "unable to read $ev_path"))
+                    continue
+                },
+            }
+            let ev = parse_cgroup_memory_events(ev_text)
+            let prev_cg = find_prev_cgroup_state(prev_state, slice)
+            let prev_high: Option<i64> = if prev_cg is .Some(p) { .Some(p.high) } else { .None }
+            let prev_max: Option<i64> = if prev_cg is .Some(p) { .Some(p.max) } else { .None }
+            let prev_oom_k: Option<i64> = if prev_cg is .Some(p) { .Some(p.oom_kill) } else { .None }
+
+            let high_delta = compute_counter_delta(prev_high, ev.high)
+            let max_delta = compute_counter_delta(prev_max, ev.max)
+            let oom_kill_delta = compute_counter_delta(prev_oom_k, ev.oom_kill)
+
+            next_cgroups.push(CgroupCounterState {
+                slice: slice.clone(),
+                high: ev.high,
+                max: ev.max,
+                oom_kill: ev.oom_kill,
+            })
+
+            let s_mem_some: i64 = -1
+            let s_mem_full: i64 = -1
+            if read_optional_proc_file(std.path.join(dir, "memory.pressure")) is .Some(s_mem_txt) {
+                if parse_psi_pressure(s_mem_txt) is .Some(p) {
+                    s_mem_some = p.some_avg60_pct
+                    s_mem_full = p.full_avg60_pct
+                }
+            }
+
+            let s_io_some: i64 = -1
+            let s_io_full: i64 = -1
+            if read_optional_proc_file(std.path.join(dir, "io.pressure")) is .Some(s_io_txt) {
+                if parse_psi_pressure(s_io_txt) is .Some(p) {
+                    s_io_some = p.some_avg60_pct
+                    s_io_full = p.full_avg60_pct
+                }
+            }
+
+            facts.push(FactInput {
+                entity_key: "host/cgroup:$slice",
+                kind: "cgroup_pressure",
+                payload_json: std.json.encode(CgroupPressurePayload {
+                    slice: slice.clone(),
+                    high_delta,
+                    max_delta,
+                    oom_kill_delta,
+                    high_total: ev.high,
+                    max_total: ev.max,
+                    oom_kill_total: ev.oom_kill,
+                    psi_mem_some_pct: s_mem_some,
+                    psi_mem_full_pct: s_mem_full,
+                    psi_io_some_pct: s_io_some,
+                    psi_io_full_pct: s_io_full,
+                }),
+            })
+        }
+
+        // Linux block I/O schedulers
+        let sched_specs = parse_expected_schedulers(opts.expected_io_schedulers.view_of())
+        let seen_devs = Set.new<str>()
+        let blk_entries = std.sys.Fs.list("/sys/block") catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        }
+        for i in 0..blk_entries.len() {
+            let dev = blk_entries[i].name
+            let exp = expected_scheduler_for(sched_specs.view_of(), dev)
+            if !is_physical_block_device(dev) && exp.is_empty() {
+                continue
+            }
+            let sched_path = "/sys/block/$dev/queue/scheduler"
+            let sched_txt = std.sys.Fs.read_text(sched_path) catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => continue,
+            }
+            let active = parse_active_io_scheduler(sched_txt)
+            if active.is_empty() {
+                continue
+            }
+            let _ = seen_devs.insert(dev.clone())
+            facts.push(FactInput {
+                entity_key: "host/block:$dev",
+                kind: "block_scheduler",
+                payload_json: std.json.encode(BlockSchedulerPayload {
+                    device: dev.clone(),
+                    scheduler: active,
+                    expected_scheduler: exp,
+                }),
+            })
+        }
+        for i in 0..sched_specs.len() {
+            let dev = sched_specs[i].device
+            if dev == "*" || seen_devs.contains(dev) {
+                continue
+            }
+            any_probe_failed = true
+            facts.push(build_probe_alert_fact("io-scheduler:$dev", opts.host, "unable to read /sys/block/$dev/queue/scheduler"))
+        }
+    }
 
     match run_cmd_probe("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) {
         CmdProbe.Ok(d_out) => {
@@ -584,7 +2256,7 @@ pub fn run_collect_host(
         },
         CmdProbe.Failed(err) => {
             any_probe_failed = true
-            facts.push(build_probe_alert_fact("docker", host, err))
+            facts.push(build_probe_alert_fact("docker", opts.host, err))
         },
         CmdProbe.Missing => (),
     }
@@ -602,7 +2274,7 @@ pub fn run_collect_host(
         },
         CmdProbe.Failed(err) => {
             any_probe_failed = true
-            facts.push(build_probe_alert_fact("systemctl", host, err))
+            facts.push(build_probe_alert_fact("systemctl", opts.host, err))
         },
         CmdProbe.Missing => (),
     }
@@ -611,33 +2283,46 @@ pub fn run_collect_host(
         CmdProbe.Ok(a_out) => facts.push(parse_apt_security_updates(a_out)),
         CmdProbe.Failed(err) => {
             any_probe_failed = true
-            facts.push(build_probe_alert_fact("apt", host, err))
+            facts.push(build_probe_alert_fact("apt", opts.host, err))
         },
         CmdProbe.Missing => (),
     }
 
-    for i in 0..tools.len {
-        let tool = tools[i]
-        if run_cmd_probe(tool, ["--version"]) is CmdProbe.Ok(v_out) {
-            facts.push(build_tool_version_fact(tool, v_out))
+    for i in 0..opts.tools.len() {
+        let tool = opts.tools[i]
+        match probe_tool_version(tool) {
+            CmdProbe.Ok(v_out) => facts.push(build_tool_version_fact(tool, v_out)),
+            CmdProbe.Failed(err) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("tool:$tool", opts.host, err))
+            },
+            CmdProbe.Missing => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("tool:$tool", opts.host, "tool '$tool' not found in PATH"))
+            },
         }
     }
 
     // Only replace full source snapshot when every installed probe succeeded so a failed daemon
     // never silently prunes tracked service entities and clears active outage anomalies.
-    let envelope = build_ingest_json("host-snapshot@$host", host, interval_secs, now_secs, !any_probe_failed, facts.view_of())
-    if dry_run || hub_url.is_empty() {
+    let envelope = build_ingest_json("host-snapshot@${opts.host}", opts.host, opts.interval_secs, now_secs, !any_probe_failed, facts.view_of())
+    if opts.dry_run || opts.hub_url.is_empty() {
         std.sys.Stdio.write_out("$envelope\n") catch {
             std.sys.IoError { .. } => return 1,
         }
         return 0
     }
-    let reply = post_ingest_json(hub_url, token, envelope) catch {
+    let reply = post_ingest_json(opts.hub_url, opts.token, envelope) catch {
         e => {
             std.sys.Stdio.eprintln("collect host error: ${e.message}")
             return 1
         },
     }
+    save_host_state(state_path, HostCollectorState {
+        has_oom: true,
+        oom_total,
+        cgroup_counters: next_cgroups,
+    })
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,
     }

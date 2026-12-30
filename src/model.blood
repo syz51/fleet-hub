@@ -1,11 +1,16 @@
 namespace fleet_hub
 
 /// Per-mount disk threshold override configured under `[mounts.overrides."/path"]`.
+/// A value of `-1` for optional floor/inode fields inherits the global threshold.
 @derive(std.Json)
 pub struct MountThresholdOverride {
     pub mount: str,
     pub disk_warn_pct: i64 = 85,
     pub disk_critical_pct: i64 = 92,
+    pub disk_free_warn_gib: i64 = -1,
+    pub disk_free_critical_gib: i64 = -1,
+    pub inode_warn_pct: i64 = -1,
+    pub inode_critical_pct: i64 = -1,
 }
 
 /// Threshold, skew, mount, and retention configuration for deterministic anomaly evaluation.
@@ -13,8 +18,24 @@ pub struct MountThresholdOverride {
 pub struct ThresholdsConfig {
     pub disk_warn_pct: i64 = 85,
     pub disk_critical_pct: i64 = 92,
+    pub disk_free_warn_gib: i64 = 10,
+    pub disk_free_critical_gib: i64 = 5,
+    pub inode_warn_pct: i64 = 85,
+    pub inode_critical_pct: i64 = 95,
+    pub btrfs_metadata_warn_pct: i64 = 85,
+    pub btrfs_metadata_critical_pct: i64 = 95,
+    pub btrfs_unallocated_warn_gib: i64 = 5,
+    pub btrfs_unallocated_critical_gib: i64 = 2,
     pub memory_warn_pct: i64 = 90,
     pub memory_critical_pct: i64 = 96,
+    pub swap_warn_pct: i64 = 80,
+    pub swap_critical_pct: i64 = 95,
+    pub load_warn_per_cpu_pct: i64 = 200,
+    pub load_critical_per_cpu_pct: i64 = 400,
+    pub psi_io_warn_pct: i64 = 20,
+    pub psi_io_critical_pct: i64 = 50,
+    pub psi_mem_warn_pct: i64 = 15,
+    pub psi_mem_critical_pct: i64 = 40,
     pub stale_grace_secs: i64 = 30,
     pub pr_stalled_hours: i64 = 24,
     pub transition_retention_days: i64 = 30,

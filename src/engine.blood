@@ -130,35 +130,133 @@ priv fn str_list_contains(items: [str], needle: str) -> bool {
     false
 }
 
-priv fn mount_thresholds(cfg: ThresholdsConfig, mount: str) -> (i64, i64) {
+@derive(Copy)
+priv struct EffectiveMountThresholds {
+    disk_warn_pct: i64,
+    disk_critical_pct: i64,
+    disk_free_warn_gib: i64,
+    disk_free_critical_gib: i64,
+    has_free_override: bool,
+    inode_warn_pct: i64,
+    inode_critical_pct: i64,
+}
+
+priv fn mount_thresholds(cfg: ThresholdsConfig, mount: str) -> EffectiveMountThresholds {
     for i in 0..cfg.mount_overrides.len() {
-        if cfg.mount_overrides[i].mount == mount {
-            return (cfg.mount_overrides[i].disk_warn_pct, cfg.mount_overrides[i].disk_critical_pct)
+        let ov = cfg.mount_overrides[i]
+        if ov.mount == mount {
+            let has_free_ov = ov.disk_free_warn_gib >= 0 || ov.disk_free_critical_gib >= 0
+            return EffectiveMountThresholds {
+                disk_warn_pct: ov.disk_warn_pct,
+                disk_critical_pct: ov.disk_critical_pct,
+                disk_free_warn_gib: if ov.disk_free_warn_gib >= 0 { ov.disk_free_warn_gib } else { cfg.disk_free_warn_gib },
+                disk_free_critical_gib: if ov.disk_free_critical_gib >= 0 { ov.disk_free_critical_gib } else { cfg.disk_free_critical_gib },
+                has_free_override: has_free_ov,
+                inode_warn_pct: if ov.inode_warn_pct >= 0 { ov.inode_warn_pct } else { cfg.inode_warn_pct },
+                inode_critical_pct: if ov.inode_critical_pct >= 0 { ov.inode_critical_pct } else { cfg.inode_critical_pct },
+            }
         }
     }
-    (cfg.disk_warn_pct, cfg.disk_critical_pct)
+    EffectiveMountThresholds {
+        disk_warn_pct: cfg.disk_warn_pct,
+        disk_critical_pct: cfg.disk_critical_pct,
+        disk_free_warn_gib: cfg.disk_free_warn_gib,
+        disk_free_critical_gib: cfg.disk_free_critical_gib,
+        has_free_override: false,
+        inode_warn_pct: cfg.inode_warn_pct,
+        inode_critical_pct: cfg.inode_critical_pct,
+    }
+}
+
+priv fn max_severity(a: str, b: str) -> str {
+    if severity_rank(b) > severity_rank(a) { b.clone() } else { a.clone() }
+}
+
+priv fn format_x100(v: i64) -> str {
+    let whole = v / 100
+    let frac = v % 100
+    let abs_frac = if frac < 0 { -frac } else { frac }
+    if abs_frac < 10 {
+        "$whole.0$abs_frac"
+    } else {
+        "$whole.$abs_frac"
+    }
 }
 
 priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
     let mount = json_str(e.payload_json, "mount", "/")
+    let is_root = mount.is_empty() || mount == "/"
     let disk_ignored = !mount.is_empty() && str_list_contains(cfg.ignore_mounts.view_of(), mount)
     if !disk_ignored {
-        let (warn_pct, crit_pct) = mount_thresholds(cfg, mount)
+        let mt = mount_thresholds(cfg, mount)
         let disk_pct = json_i64(e.payload_json, "disk_used_pct", 0)
-        if disk_pct >= warn_pct {
-            let sev = if disk_pct >= crit_pct { "critical" } else { "warn" }
-            let is_root = mount.is_empty() || mount == "/"
+        let free_gib = json_i64(e.payload_json, "disk_free_gib", -1)
+        let total_gib = json_i64(e.payload_json, "disk_total_gib", 0)
+
+        let pct_sev = if disk_pct >= mt.disk_critical_pct {
+            "critical"
+        } else if disk_pct >= mt.disk_warn_pct {
+            "warn"
+        } else {
+            ""
+        }
+
+        let free_sev = ""
+        if free_gib >= 0 && (mt.disk_free_warn_gib > 0 || mt.disk_free_critical_gib > 0) {
+            let floor_applicable = mt.has_free_override || total_gib <= 0 || total_gib > mt.disk_free_warn_gib
+            if floor_applicable {
+                if mt.disk_free_critical_gib > 0 && free_gib <= mt.disk_free_critical_gib {
+                    free_sev = "critical"
+                } else if mt.disk_free_warn_gib > 0 && free_gib <= mt.disk_free_warn_gib {
+                    free_sev = "warn"
+                }
+            }
+        }
+
+        let disk_sev = max_severity(pct_sev, free_sev)
+        if !disk_sev.is_empty() {
             let dkey = if is_root {
                 "resource_pressure:${e.host}:disk"
             } else {
                 "resource_pressure:${e.host}:disk:$mount"
             }
+            let free_tag = if free_gib >= 0 { ", ${free_gib} GiB free" } else { "" }
             let title = if is_root {
-                "Disk pressure on ${e.host} (${disk_pct}%)"
+                "Disk pressure on ${e.host} (${disk_pct}%${free_tag})"
             } else {
-                "Disk pressure on ${e.host} ($mount: ${disk_pct}%)"
+                "Disk pressure on ${e.host} ($mount: ${disk_pct}%${free_tag})"
             }
             let fs_label = if is_root { "Root filesystem" } else { "Filesystem $mount" }
+            let summary = if free_gib >= 0 {
+                "$fs_label usage is ${disk_pct}% (${free_gib} GiB free; warn >= ${mt.disk_warn_pct}% or <= ${mt.disk_free_warn_gib} GiB, critical >= ${mt.disk_critical_pct}% or <= ${mt.disk_free_critical_gib} GiB)"
+            } else {
+                "$fs_label usage is ${disk_pct}% (warn >= ${mt.disk_warn_pct}%, critical >= ${mt.disk_critical_pct}%)"
+            }
+            out.push(AnomalyFinding {
+                dedup_key: dkey,
+                severity: disk_sev,
+                category: "resource",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title,
+                summary,
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+
+        let inode_pct = json_i64(e.payload_json, "inode_used_pct", -1)
+        if inode_pct >= mt.inode_warn_pct {
+            let sev = if inode_pct >= mt.inode_critical_pct { "critical" } else { "warn" }
+            let dkey = if is_root {
+                "resource_pressure:${e.host}:inodes"
+            } else {
+                "resource_pressure:${e.host}:inodes:$mount"
+            }
+            let title = if is_root {
+                "Inode pressure on ${e.host} (${inode_pct}%)"
+            } else {
+                "Inode pressure on ${e.host} ($mount: ${inode_pct}%)"
+            }
             out.push(AnomalyFinding {
                 dedup_key: dkey,
                 severity: sev,
@@ -166,7 +264,51 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
                 host: e.host.clone(),
                 entity_key: e.entity_key.clone(),
                 title,
-                summary: "$fs_label usage is ${disk_pct}% (warn >= ${warn_pct}%, critical >= ${crit_pct}%)",
+                summary: "Inode usage on $mount is ${inode_pct}% (warn >= ${mt.inode_warn_pct}%, critical >= ${mt.inode_critical_pct}%)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+
+        let btrfs_meta = json_i64(e.payload_json, "btrfs_metadata_used_pct", -1)
+        if btrfs_meta >= cfg.btrfs_metadata_warn_pct {
+            let sev = if btrfs_meta >= cfg.btrfs_metadata_critical_pct { "critical" } else { "warn" }
+            let dkey = if is_root {
+                "resource_pressure:${e.host}:btrfs_metadata"
+            } else {
+                "resource_pressure:${e.host}:btrfs_metadata:$mount"
+            }
+            out.push(AnomalyFinding {
+                dedup_key: dkey,
+                severity: sev,
+                category: "resource",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Btrfs metadata pressure on ${e.host} ($mount: ${btrfs_meta}%)",
+                summary: "Btrfs metadata usage on $mount is ${btrfs_meta}% (warn >= ${cfg.btrfs_metadata_warn_pct}%, critical >= ${cfg.btrfs_metadata_critical_pct}%)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+
+        let btrfs_unalloc = json_i64(e.payload_json, "btrfs_unallocated_gib", -1)
+        if btrfs_unalloc >= 0 && cfg.btrfs_unallocated_warn_gib > 0 && btrfs_unalloc <= cfg.btrfs_unallocated_warn_gib {
+            let sev = if cfg.btrfs_unallocated_critical_gib > 0 && btrfs_unalloc <= cfg.btrfs_unallocated_critical_gib {
+                "critical"
+            } else {
+                "warn"
+            }
+            let dkey = if is_root {
+                "resource_pressure:${e.host}:btrfs_unallocated"
+            } else {
+                "resource_pressure:${e.host}:btrfs_unallocated:$mount"
+            }
+            out.push(AnomalyFinding {
+                dedup_key: dkey,
+                severity: sev,
+                category: "resource",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Btrfs low unallocated space on ${e.host} ($mount: ${btrfs_unalloc} GiB)",
+                summary: "Btrfs unallocated space on $mount is ${btrfs_unalloc} GiB (warn <= ${cfg.btrfs_unallocated_warn_gib} GiB, critical <= ${cfg.btrfs_unallocated_critical_gib} GiB)",
                 evidence_json: e.payload_json.clone(),
             })
         }
@@ -187,6 +329,21 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
         })
     }
 
+    let swap_pct = json_i64(e.payload_json, "swap_used_pct", 0)
+    if swap_pct >= cfg.swap_warn_pct {
+        let sev = if swap_pct >= cfg.swap_critical_pct { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:swap",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Swap pressure on ${e.host} (${swap_pct}%)",
+            summary: "Swap usage is ${swap_pct}% (warn >= ${cfg.swap_warn_pct}%, critical >= ${cfg.swap_critical_pct}%)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
     let oom_delta = json_i64(e.payload_json, "oom_kills_delta", 0)
     if oom_delta > 0 {
         out.push(AnomalyFinding {
@@ -197,6 +354,169 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
             entity_key: e.entity_key.clone(),
             title: "OOM kills detected on ${e.host} (+$oom_delta)",
             summary: "Detected $oom_delta OOM kill event(s) on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let cpu_count = json_i64(e.payload_json, "cpu_count", 0)
+    let load_5m_x100 = json_i64(e.payload_json, "load_5m_x100", 0)
+    if cfg.load_warn_per_cpu_pct > 0 && cpu_count > 0 && load_5m_x100 > 0 {
+        let load_per_cpu_pct = load_5m_x100 / cpu_count
+        if load_per_cpu_pct >= cfg.load_warn_per_cpu_pct {
+            let sev = if cfg.load_critical_per_cpu_pct > 0 && load_per_cpu_pct >= cfg.load_critical_per_cpu_pct {
+                "critical"
+            } else {
+                "warn"
+            }
+            let load_str = format_x100(load_5m_x100)
+            out.push(AnomalyFinding {
+                dedup_key: "resource_pressure:${e.host}:cpu_load",
+                severity: sev,
+                category: "resource",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "High CPU load on ${e.host} (5m load $load_str across $cpu_count CPUs)",
+                summary: "5m load average is $load_str (${load_per_cpu_pct}% of $cpu_count CPUs; warn >= ${cfg.load_warn_per_cpu_pct}%, critical >= ${cfg.load_critical_per_cpu_pct}%)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+
+    let runaway_count = json_i64(e.payload_json, "runaway_cpu_count", 0)
+    if runaway_count > 0 {
+        let runaway_summary = json_str(e.payload_json, "runaway_cpu_summary", "sustained high-CPU process")
+        let sev = if runaway_count >= 3 { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:runaway_cpu",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Sustained runaway CPU on ${e.host} ($runaway_count process(es))",
+            summary: "Sustained high-CPU process(es) on ${e.host}: $runaway_summary",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let psi_io_full = json_i64(e.payload_json, "psi_io_full_pct", -1)
+    if cfg.psi_io_warn_pct > 0 && psi_io_full >= cfg.psi_io_warn_pct {
+        let sev = if cfg.psi_io_critical_pct > 0 && psi_io_full >= cfg.psi_io_critical_pct { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:psi_io",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "I/O PSI stall pressure on ${e.host} (full avg60 ${psi_io_full}%)",
+            summary: "Linux io.pressure full avg60 is ${psi_io_full}% (warn >= ${cfg.psi_io_warn_pct}%, critical >= ${cfg.psi_io_critical_pct}%)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let psi_mem_full = json_i64(e.payload_json, "psi_mem_full_pct", -1)
+    if cfg.psi_mem_warn_pct > 0 && psi_mem_full >= cfg.psi_mem_warn_pct {
+        let sev = if cfg.psi_mem_critical_pct > 0 && psi_mem_full >= cfg.psi_mem_critical_pct { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:psi_memory",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Memory PSI stall pressure on ${e.host} (full avg60 ${psi_mem_full}%)",
+            summary: "Linux memory.pressure full avg60 is ${psi_mem_full}% (warn >= ${cfg.psi_mem_warn_pct}%, critical >= ${cfg.psi_mem_critical_pct}%)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_cgroup_pressure(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let slice = json_str(e.payload_json, "slice", e.entity_key)
+    let oom_kill_delta = json_i64(e.payload_json, "oom_kill_delta", 0)
+    if oom_kill_delta > 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "cgroup_pressure:${e.host}:$slice:oom_kill",
+            severity: "critical",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cgroup OOM kill in $slice on ${e.host} (+$oom_kill_delta)",
+            summary: "Cgroup v2 slice '$slice' recorded $oom_kill_delta memory.events oom_kill event(s) on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let max_delta = json_i64(e.payload_json, "max_delta", 0)
+    if max_delta > 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "cgroup_pressure:${e.host}:$slice:memory_max",
+            severity: "warn",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cgroup memory.max pressure in $slice on ${e.host} (+$max_delta)",
+            summary: "Cgroup v2 slice '$slice' hit memory.max limit $max_delta time(s) on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let high_delta = json_i64(e.payload_json, "high_delta", 0)
+    if high_delta > 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "cgroup_pressure:${e.host}:$slice:memory_high",
+            severity: "warn",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cgroup memory.high throttling in $slice on ${e.host} (+$high_delta)",
+            summary: "Cgroup v2 slice '$slice' exceeded memory.high $high_delta time(s) on ${e.host}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let psi_mem = json_i64(e.payload_json, "psi_mem_full_pct", -1)
+    if cfg.psi_mem_warn_pct > 0 && psi_mem >= cfg.psi_mem_warn_pct {
+        let sev = if cfg.psi_mem_critical_pct > 0 && psi_mem >= cfg.psi_mem_critical_pct { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "cgroup_pressure:${e.host}:$slice:psi_memory",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cgroup memory PSI pressure in $slice on ${e.host} (${psi_mem}%)",
+            summary: "Cgroup v2 slice '$slice' memory.pressure full avg60 is ${psi_mem}%",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let psi_io = json_i64(e.payload_json, "psi_io_full_pct", -1)
+    if cfg.psi_io_warn_pct > 0 && psi_io >= cfg.psi_io_warn_pct {
+        let sev = if cfg.psi_io_critical_pct > 0 && psi_io >= cfg.psi_io_critical_pct { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "cgroup_pressure:${e.host}:$slice:psi_io",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cgroup I/O PSI pressure in $slice on ${e.host} (${psi_io}%)",
+            summary: "Cgroup v2 slice '$slice' io.pressure full avg60 is ${psi_io}%",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_block_scheduler(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let device = json_str(e.payload_json, "device", e.entity_key)
+    let scheduler = json_str(e.payload_json, "scheduler", "")
+    let expected = json_str(e.payload_json, "expected_scheduler", "")
+    if !expected.is_empty() && !scheduler.is_empty() && scheduler != expected {
+        out.push(AnomalyFinding {
+            dedup_key: "io_scheduler_drift:${e.host}:$device",
+            severity: "warn",
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Block I/O scheduler drift: $device on ${e.host}",
+            summary: "Block device '$device' active I/O scheduler '$scheduler' differs from expected '$expected'",
             evidence_json: e.payload_json.clone(),
         })
     }
@@ -472,6 +792,8 @@ pub fn evaluate_anomalies(
         match e.kind {
             "service" => eval_service(e, mut out),
             "host_resources" => eval_host_resources(e, cfg, mut out),
+            "cgroup_pressure" => eval_cgroup_pressure(e, cfg, mut out),
+            "block_scheduler" => eval_block_scheduler(e, mut out),
             "os_updates" => eval_os_updates(e, mut out),
             "profiler_finding" => eval_profiler(e, mut out),
             "repo_state" => eval_repo_state(e, mut out),
