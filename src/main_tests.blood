@@ -803,3 +803,115 @@ test "parse_config_toml loads [budget] thresholds and rejects invalid bounds" {
     assert (try parse_config_toml("[budget]\ncloud_noncurrent_warn_pct = 70\ncloud_noncurrent_critical_pct = 30\n")).is_err()
     assert (try parse_config_toml("[budget]\ntelemetry_max_age_secs = -1\n")).is_err()
 }
+
+test "parse_config_toml loads [drift] thresholds and rejects inverted bounds" {
+    let raw = """
+        [drift]
+        sqlite_db_warn_mb = 256
+        sqlite_db_critical_mb = 1024
+        sqlite_wal_warn_mb = 32
+        sqlite_wal_critical_mb = 128
+        state_dir_entries_warn = 200
+        state_dir_entries_critical = 1000
+        config_sync_max_age_secs = 43200
+        config_sync_critical_age_secs = 86400
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.sqlite_db_warn_mb == 256
+    assert cfg.thresholds.sqlite_db_critical_mb == 1024
+    assert cfg.thresholds.sqlite_wal_warn_mb == 32
+    assert cfg.thresholds.sqlite_wal_critical_mb == 128
+    assert cfg.thresholds.state_dir_entries_warn == 200
+    assert cfg.thresholds.state_dir_entries_critical == 1000
+    assert cfg.thresholds.config_sync_max_age_secs == 43_200
+    assert cfg.thresholds.config_sync_critical_age_secs == 86_400
+
+    assert (try parse_config_toml("[drift]\nsqlite_db_warn_mb = 500\nsqlite_db_critical_mb = 100\n")).is_err()
+    assert (try parse_config_toml("[drift]\nsqlite_wal_warn_mb = 200\nsqlite_wal_critical_mb = 50\n")).is_err()
+    assert (try parse_config_toml("[drift]\nstate_dir_entries_warn = 500\nstate_dir_entries_critical = 100\n")).is_err()
+    assert (try parse_config_toml("[drift]\nconfig_sync_max_age_secs = 86400\nconfig_sync_critical_age_secs = 3600\n")).is_err()
+}
+
+test "build_drift_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("drift.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            role = "runner"
+            interval_secs = 300
+
+            [state_bloat]
+            sqlite_wal_warn_mb = 64
+            sqlite_wal_critical_mb = 256
+
+            [[state_bloat.sqlite]]
+            name = "hub"
+            path = "/var/lib/fleet-hub/hub.db"
+
+            [[state_bloat.dirs]]
+            name = "tmp-shells"
+            path = "/var/tmp/shells"
+            entries_warn = 100
+            entries_critical = 500
+
+            [parity]
+            required_tools = ["git", "blood", "uv"]
+            skill_dirs = ["/opt/skills"]
+            required_skills = ["blood", "diff-review"]
+
+            [parity.roles.vps]
+            exempt_tools = ["blood"]
+            extra_tools = ["docker"]
+
+            [parity.projects]
+            enabled = true
+            runner_config_path = "/etc/runner/config.toml"
+            active_boards = ["app", "infra"]
+
+            [config_sync]
+            checkout_path = "/opt/dotfiles"
+            max_age_secs = 43200
+            critical_age_secs = 86400
+
+            [[deploy.targets]]
+            name = "fleet-hub"
+            kind = "binary"
+            binary = "fleet-hub"
+            expected_version = "0.2.0"
+        """)?
+
+        let (cfg, dry) = build_drift_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--role", "vps",
+            "--sqlite", "extra=/var/lib/extra.db",
+            "--state-dir", "backups=/var/tmp/backups",
+            "--require-tool", "restic",
+            "--active-board", "docs",
+            "--retired-board", "old-app",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.host == "node-override"
+        assert cfg.role == "vps"
+        assert cfg.sqlite_targets.len() == 2
+        assert cfg.state_dir_targets.len() == 2
+        assert cfg.required_tools.len() == 4
+        assert cfg.role_exceptions.len() == 1
+        assert cfg.config_sync_targets.len() == 1
+        assert cfg.projects.enabled == true
+        assert cfg.projects.active_boards.len() == 3
+        assert cfg.projects.retired_boards.len() == 1
+        assert cfg.deploy_targets.len() == 1
+
+        assert (try build_drift_collect_config(["--unknown-flag"])).is_err()
+        assert (try build_drift_collect_config(["--interval", "5"])).is_err()
+    }
+}
