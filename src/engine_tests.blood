@@ -471,3 +471,33 @@ test "agent-board broken blockers, watch log storms, stuck runs, and deploy-trai
     }
     assert saw_stuck && saw_blocker && saw_storm && saw_train
 }
+
+test "eval_agent_board_device skips token_only offline/mismatch and static scheduling placement taints" {
+    let now: i64 = 5000
+    let sources = [
+        SourceRecord {
+            source_id: "host@control-token",
+            host: "control-token",
+            expected_interval_secs: 300,
+            last_seen_at: 4990,
+            last_status: "ok",
+            meta_json: "{}",
+        },
+    ]
+    let entities = [
+        // token_only control identity: offline + live host heartbeat + static role=control taint -> 0 anomalies.
+        mk_entity("node-a", "agent-board/device:control-token", "agent_board_device", "{\"name\":\"control-token\",\"role\":\"control\",\"status\":\"offline\",\"status_source\":\"token_only\",\"sleepable\":false,\"weight_units\":0,\"free_units\":0,\"heartbeat_age_secs\":-1,\"heartbeat_stale\":false,\"taints_count\":1,\"taints_summary\":\"role=control\"}"),
+        // Healthy runner with static weight=heavy scheduling taint -> 0 anomalies.
+        mk_entity("node-a", "agent-board/device:runner-heavy", "agent_board_device", "{\"name\":\"runner-heavy\",\"role\":\"runner\",\"status\":\"online\",\"status_source\":\"heartbeat\",\"sleepable\":false,\"weight_units\":4,\"free_units\":4,\"heartbeat_age_secs\":10,\"heartbeat_stale\":false,\"taints_count\":1,\"taints_summary\":\"weight=heavy\"}"),
+        // Healthy runner with static role=control PLUS operational disk-pressure=true -> 1 warn anomaly listing only disk-pressure=true.
+        mk_entity("node-a", "agent-board/device:runner-mixed", "agent_board_device", "{\"name\":\"runner-mixed\",\"role\":\"runner\",\"status\":\"online\",\"status_source\":\"heartbeat\",\"sleepable\":false,\"weight_units\":4,\"free_units\":4,\"heartbeat_age_secs\":10,\"heartbeat_stale\":false,\"taints_count\":2,\"taints_summary\":\"role=control, disk-pressure=true\"}"),
+    ]
+
+    let findings = evaluate_anomalies(sources, entities, now, default_thresholds())
+    assert findings.len() == 1
+    assert findings[0].dedup_key == "agent_board_device_tainted:runner-mixed"
+    assert findings[0].severity == "warn"
+    assert findings[0].title == "Runner device tainted: runner-mixed (1)"
+    assert findings[0].summary.contains("disk-pressure=true")
+    assert !findings[0].summary.contains("role=control")
+}

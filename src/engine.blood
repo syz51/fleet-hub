@@ -1105,6 +1105,26 @@ priv fn eval_agent_board_lease(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     })
 }
 
+priv fn is_static_scheduling_taint(raw_taint: str) -> bool {
+    let t = std.text.ascii_lower_str(raw_taint.trim())
+    if t.is_empty() {
+        return true
+    }
+    let key_end = t.len()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '=' || b == ':' {
+            key_end = i
+            break
+        }
+    }
+    let key = t[0..key_end].trim()
+    match key {
+        "role" | "weight" | "os" | "arch" | "pool" | "tier" | "zone" | "region" | "dedicated" | "workload" | "class" => true,
+        _ => false,
+    }
+}
+
 priv fn eval_agent_board_device(
     e: EntityRecord,
     live_hosts: Map<str, i64>,
@@ -1114,6 +1134,7 @@ priv fn eval_agent_board_device(
     let role = json_str(e.payload_json, "role", "runner")
     let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "unknown"))
     let status_source = json_str(e.payload_json, "status_source", "")
+    let is_token_only = std.text.ascii_lower_str(status_source.trim()) == "token_only"
     let sleepable = json_bool(e.payload_json, "sleepable", false)
     let weight_units = json_i64(e.payload_json, "weight_units", 0)
     let free_units = json_i64(e.payload_json, "free_units", 0)
@@ -1127,60 +1148,87 @@ priv fn eval_agent_board_device(
     let is_asleep = status == "asleep"
     let lower_name = std.text.ascii_lower_str(name.trim())
 
-    // Cross-check agent-board asleep/offline status against live fleet-hub host heartbeats.
-    if (is_asleep || is_offline) && !lower_name.is_empty() {
-        if live_hosts.lookup(lower_name) is .Some(live_lag) {
-            let src_note = if status_source.is_empty() { "" } else { " (source=$status_source)" }
+    if !is_token_only {
+        // Cross-check agent-board asleep/offline status against live fleet-hub host heartbeats.
+        if (is_asleep || is_offline) && !lower_name.is_empty() {
+            if live_hosts.lookup(lower_name) is .Some(live_lag) {
+                let src_note = if status_source.is_empty() { "" } else { " (source=$status_source)" }
+                out.push(AnomalyFinding {
+                    dedup_key: "agent_board_device_state_mismatch:$name",
+                    severity: "warn",
+                    category: "agent",
+                    host: name.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Runner state mismatch: $name ($status in agent-board, live in fleet-hub)",
+                    summary: "agent-board reports runner '$name' as '$status'$src_note, but fleet-hub received a fresh host heartbeat ${live_lag}s ago",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+
+        if is_offline {
+            let sev = if sleepable { "warn" } else { "critical" }
             out.push(AnomalyFinding {
-                dedup_key: "agent_board_device_state_mismatch:$name",
-                severity: "warn",
+                dedup_key: "agent_board_device_offline:$name",
+                severity: sev,
                 category: "agent",
                 host: name.clone(),
                 entity_key: e.entity_key.clone(),
-                title: "Runner state mismatch: $name ($status in agent-board, live in fleet-hub)",
-                summary: "agent-board reports runner '$name' as '$status'$src_note, but fleet-hub received a fresh host heartbeat ${live_lag}s ago",
+                title: "Runner device offline: $name",
+                summary: "agent-board runner '$name' ($role) is $status (free=${free_units}/${weight_units} slots)",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if hb_stale {
+            out.push(AnomalyFinding {
+                dedup_key: "agent_board_device_stale:$name",
+                severity: "warn",
+                category: "stale",
+                host: name.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Runner heartbeat stale: $name",
+                summary: "agent-board runner '$name' last heartbeat was ${hb_age}s ago (threshold ${hb_thresh}s, status=$status)",
                 evidence_json: e.payload_json.clone(),
             })
         }
     }
 
-    if is_offline {
-        let sev = if sleepable { "warn" } else { "critical" }
-        out.push(AnomalyFinding {
-            dedup_key: "agent_board_device_offline:$name",
-            severity: sev,
-            category: "agent",
-            host: name.clone(),
-            entity_key: e.entity_key.clone(),
-            title: "Runner device offline: $name",
-            summary: "agent-board runner '$name' ($role) is $status (free=${free_units}/${weight_units} slots)",
-            evidence_json: e.payload_json.clone(),
-        })
-    } else if hb_stale {
-        out.push(AnomalyFinding {
-            dedup_key: "agent_board_device_stale:$name",
-            severity: "warn",
-            category: "stale",
-            host: name.clone(),
-            entity_key: e.entity_key.clone(),
-            title: "Runner heartbeat stale: $name",
-            summary: "agent-board runner '$name' last heartbeat was ${hb_age}s ago (threshold ${hb_thresh}s, status=$status)",
-            evidence_json: e.payload_json.clone(),
-        })
-    }
-
     if taints_count > 0 {
-        let detail = if taints_summary.is_empty() { "$taints_count active taint(s)" } else { taints_summary }
-        out.push(AnomalyFinding {
-            dedup_key: "agent_board_device_tainted:$name",
-            severity: "warn",
-            category: "agent",
-            host: name.clone(),
-            entity_key: e.entity_key.clone(),
-            title: "Runner device tainted: $name ($taints_count)",
-            summary: "agent-board runner '$name' has active taint(s): $detail",
-            evidence_json: e.payload_json.clone(),
-        })
+        let trimmed_summary = taints_summary.trim()
+        if trimmed_summary.is_empty() {
+            out.push(AnomalyFinding {
+                dedup_key: "agent_board_device_tainted:$name",
+                severity: "warn",
+                category: "agent",
+                host: name.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Runner device tainted: $name ($taints_count)",
+                summary: "agent-board runner '$name' has active taint(s): $taints_count active taint(s)",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else {
+            let parts = trimmed_summary.split(",")
+            let alert_taints = Vec.new<str>()
+            for i in 0..parts.len() {
+                let item = parts[i].trim()
+                if !item.is_empty() && !is_static_scheduling_taint(item) {
+                    alert_taints.push(item)
+                }
+            }
+            if !alert_taints.is_empty() {
+                let detail = std.text.join(alert_taints, ", ")
+                let alert_count = alert_taints.len().to_i64()
+                out.push(AnomalyFinding {
+                    dedup_key: "agent_board_device_tainted:$name",
+                    severity: "warn",
+                    category: "agent",
+                    host: name.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Runner device tainted: $name ($alert_count)",
+                    summary: "agent-board runner '$name' has active taint(s): $detail",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
     }
 }
 

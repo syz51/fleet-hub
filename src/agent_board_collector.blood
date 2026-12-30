@@ -228,6 +228,8 @@ pub struct AgentBoardSnapshotInputs {
     pub devices_json: str = "[]",
     pub tasks_json: str = "",
     pub tasks_complete: bool = false,
+    pub dropped_tasks_json: str = "",
+    pub open_tasks_complete: bool = false,
     pub schedule_jsons: Vec<str> = [],
     pub deploy_train_json: str = "",
     pub now_secs: i64 = 0,
@@ -762,9 +764,12 @@ pub fn parse_agent_board_asks_json(
 }
 
 /// Parse `board leases --json` or `GET /v1/leases` and detect expired, orphaned-task, or overly old leases.
+/// When `open_tasks_complete` is true (all non-closed tasks were fetched), a lease whose `task_id`
+/// is absent from `task_statuses` is flagged as stale (closed/missing task).
 pub fn parse_agent_board_leases_json(
     json_text: str,
     task_statuses: Map<str, str>,
+    open_tasks_complete: bool,
     now_secs: i64,
     stale_lease_secs: i64,
 ) -> AgentBoardLeasesSummary fails { CollectorError } {
@@ -846,6 +851,9 @@ pub fn parse_agent_board_leases_json(
                     stale = true
                     stale_reason = "task '$task_id' is $low_st"
                 }
+            } else if open_tasks_complete {
+                stale = true
+                stale_reason = "task '$task_id' is closed or missing"
             }
         }
         if !stale && stale_lease_secs > 0 && created_ts > 0 && age_secs >= stale_lease_secs {
@@ -900,13 +908,26 @@ priv fn ab_parse_taints(obj: std.json.Cursor) -> (i64, str) {
             std.json.Bad { .. } => continue,
         }
         let label = match ek {
-            std.json.Kind.Str => elem.as_str() catch {
-                std.json.Bad { .. } => continue,
+            std.json.Kind.Str => {
+                let s = elem.as_str() catch {
+                    std.json.Bad { .. } => continue,
+                }
+                s.trim()
             },
-            std.json.Kind.Object => ab_cur_first_str(elem, ["key", "reason", "name", "effect"]),
+            std.json.Kind.Object => {
+                let tkey = ab_cur_first_str(elem, ["key", "reason", "name"])
+                let tval = ab_cur_str(elem, "value", "").trim()
+                if !tkey.is_empty() && !tval.is_empty() {
+                    "$tkey=$tval"
+                } else if !tkey.is_empty() {
+                    tkey
+                } else {
+                    ab_cur_str(elem, "effect", "").trim()
+                }
+            },
             _ => continue,
         }
-        if !label.is_empty() && parts.len() < 5 {
+        if !label.is_empty() && parts.len() < 16 {
             parts.push(label)
         }
     }
@@ -994,7 +1015,9 @@ pub fn parse_agent_board_devices_json(
         } else {
             -1
         }
-        let hb_stale = device_stale_secs > 0 &&
+        let is_token_only = std.text.ascii_lower_str(status_source.trim()) == "token_only"
+        let hb_stale = !is_token_only &&
+            device_stale_secs > 0 &&
             hb_age >= device_stale_secs &&
             !(status == "asleep" && sleepable)
         let (taints_count, taints_summary) = ab_parse_taints(obj)
@@ -1074,17 +1097,13 @@ priv fn ab_has_blocker_cycle(
     false
 }
 
-/// Parse `board ls --json` tasks to build a `task_id -> status` map and detect broken blockers
-/// (self-blockers, dropped blockers, circular blockers, and dangling blockers when `complete_set` is true).
-pub fn parse_agent_board_tasks_broken_blockers(
-    json_text: str,
-    complete_set: bool,
-) -> (Map<str, str>, Vec<AgentBoardBrokenBlockerPayload>) fails { CollectorError } {
-    let statuses = Map.new<str, str>()
-    let broken = Vec.new<AgentBoardBrokenBlockerPayload>()
+priv const AB_TASKS_QUERY_LIMIT: i64 = 1000
+
+priv fn ab_parse_task_nodes_json(json_text: str) -> Vec<RawTaskNode> fails { CollectorError } {
+    let nodes = Vec.new<RawTaskNode>()
     let trimmed = json_text.trim()
     if trimmed.is_empty() {
-        return (statuses, broken)
+        return nodes
     }
     let raw = std.bytes.of_str(trimmed)
     let root = std.json.Cursor.new(raw.view_of())
@@ -1111,8 +1130,6 @@ pub fn parse_agent_board_tasks_broken_blockers(
         _ => fail CollectorError { message: "unexpected JSON root type for tasks response" },
     }
 
-    let nodes = Vec.new<RawTaskNode>()
-    let blocker_map = Map.new<str, Vec<str>>()
     loop {
         let elem_opt = arr.next_elem() catch {
             e => fail CollectorError { message: "malformed tasks JSON element: $e" },
@@ -1133,7 +1150,6 @@ pub fn parse_agent_board_tasks_broken_blockers(
         let board = ab_cur_str(obj, "board", "")
         let title = ab_truncate(ab_cur_str(obj, "title", ""), 160)
         let status = std.text.ascii_lower_str(ab_cur_str(obj, "status", "open").trim())
-        statuses.insert(id.clone(), status.clone())
 
         let blockers = Vec.new<str>()
         let b_opt = obj.opt_field("blockers") catch {
@@ -1162,12 +1178,43 @@ pub fn parse_agent_board_tasks_broken_blockers(
                 }
             }
         }
-        let blockers_copy = Vec.with_capacity<str>(blockers.len())
-        for bi in 0..blockers.len() {
-            blockers_copy.push(blockers[bi].clone())
-        }
-        blocker_map.insert(id.clone(), move blockers_copy)
         nodes.push(RawTaskNode { id, board, title, status, blockers })
+    }
+    nodes
+}
+
+/// Parse non-closed tasks JSON plus optional dropped-tasks JSON to build a `task_id -> status` map
+/// and detect broken blockers (self-blockers, dropped blockers, circular blockers, and dangling
+/// blockers when `complete_set` is true).
+pub fn parse_agent_board_tasks_broken_blockers(
+    open_tasks_json: str,
+    dropped_tasks_json: str,
+    complete_set: bool,
+) -> (Map<str, str>, Vec<AgentBoardBrokenBlockerPayload>) fails { CollectorError } {
+    let statuses = Map.new<str, str>()
+    let broken = Vec.new<AgentBoardBrokenBlockerPayload>()
+    let nodes = ab_parse_task_nodes_json(open_tasks_json)?
+
+    let blocker_map = Map.new<str, Vec<str>>()
+    for i in 0..nodes.len() {
+        let t = nodes[i]
+        statuses.insert(t.id.clone(), t.status.clone())
+        let blockers_copy = Vec.with_capacity<str>(t.blockers.len())
+        for bi in 0..t.blockers.len() {
+            blockers_copy.push(t.blockers[bi].clone())
+        }
+        blocker_map.insert(t.id.clone(), move blockers_copy)
+    }
+
+    if !dropped_tasks_json.trim().is_empty() {
+        let dropped_nodes = ab_parse_task_nodes_json(dropped_tasks_json)?
+        for i in 0..dropped_nodes.len() {
+            let d = dropped_nodes[i]
+            if !statuses.contains(d.id) {
+                let dst = if d.status.is_empty() { "dropped" } else { d.status.clone() }
+                statuses.insert(d.id.clone(), dst)
+            }
+        }
     }
 
     for i in 0..nodes.len() {
@@ -1420,47 +1467,212 @@ pub fn parse_agent_board_schedules_json(
     out
 }
 
-priv fn ab_extract_leading_ts(line: str) -> i64 {
-    let s = line.trim()
+priv fn ab_strip_ansi_csi(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 27 && i + 1 < s.len() && s.byte(i + 1) == '[' {
+            i += 2
+            while i < s.len() {
+                let b = s.byte(i)
+                i += 1
+                if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') {
+                    break
+                }
+            }
+        } else {
+            out.push(s[i..(i + 1)].clone())
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn ab_extract_leading_ts_and_rest(line: str) -> (i64, str) {
+    let trimmed = ab_strip_ansi_csi(line).trim()
+    let bracketed = trimmed.starts_with("[")
+    let s = if bracketed && trimmed.len() > 1 {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
     if s.len() < 19 {
-        return 0
+        return (0, trimmed)
     }
-    // Check YYYY-MM-DDT... prefix (RFC3339).
-    if s.byte(4) != '-' || s.byte(7) != '-' || (s.byte(10) != 'T' && s.byte(10) != ' ') {
-        return 0
+    // Check YYYY-MM-DD[T|t| ]HH:MM:SS... prefix (RFC3339 or space-separated ISO timestamp).
+    if s.byte(4) != '-' ||
+        s.byte(7) != '-' ||
+        (s.byte(10) != 'T' && s.byte(10) != 't' && s.byte(10) != ' ') ||
+        s.byte(13) != ':' ||
+        s.byte(16) != ':' {
+        return (0, trimmed)
     }
-    let end: u64 = 0
+    let end: u64 = 11
     while end < s.len() && s.byte(end) != ' ' && s.byte(end) != '\t' && s.byte(end) != ']' {
         end += 1
     }
     if end < 19 {
-        return 0
+        return (0, trimmed)
     }
-    ab_parse_ts_str(s[0..end].clone())
+    let raw_ts = s[0..end].clone()
+    let normalized = if raw_ts.byte(10) != 'T' {
+        "${raw_ts[0..10]}T${raw_ts[11..raw_ts.len()]}"
+    } else {
+        raw_ts
+    }
+    let ts = ab_parse_ts_str(normalized)
+    if ts == 0 {
+        let tail = normalized[19..normalized.len()].clone()
+        let has_tz = tail.contains("Z") || tail.contains("z") || tail.contains("+") || tail.contains("-")
+        if !has_tz {
+            ts = ab_parse_ts_str("${normalized}Z")
+        }
+    }
+    if ts == 0 {
+        return (0, trimmed)
+    }
+    let rest_start = end
+    if bracketed && rest_start < s.len() && s.byte(rest_start) == ']' {
+        rest_start += 1
+    }
+    let rest = if rest_start < s.len() {
+        s[rest_start..s.len()].trim()
+    } else {
+        ""
+    }
+    (ts, rest)
+}
+
+priv fn ab_extract_leading_ts(line: str) -> i64 {
+    let (ts, _) = ab_extract_leading_ts_and_rest(line)
+    ts
+}
+
+priv fn ab_classify_level_word(word: str) -> Option<str> {
+    match word {
+        "error" | "err" | "fatal" | "crit" | "critical" => .Some("error"),
+        "warn" | "warning" => .Some("warn"),
+        "info" | "debug" | "trace" | "notice" | "ok" => .Some(""),
+        _ => .None,
+    }
+}
+
+priv fn ab_first_ws_token(s: str) -> str {
+    let t = s.trim()
+    let end: u64 = 0
+    while end < t.len() && t.byte(end) != ' ' && t.byte(end) != '\t' {
+        end += 1
+    }
+    t[0..end].clone()
+}
+
+priv fn ab_strip_level_token_punct(tok: str) -> str {
+    let low = std.text.ascii_lower_str(tok.trim())
+    let start: u64 = 0
+    let end: u64 = low.len()
+    while start < end {
+        let b = low.byte(start)
+        if b == '[' || b == '(' || b == '"' || b == '\'' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = low.byte(end - 1)
+        if b == ']' || b == ')' || b == ':' || b == ',' || b == '|' || b == ';' || b == '"' || b == '\'' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    low[start..end].clone()
+}
+
+priv fn ab_extract_kv_level(tok: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(tok.trim())
+    let val = if low.starts_with("level=") {
+        low[6..low.len()].clone()
+    } else if low.starts_with("lvl=") {
+        low[4..low.len()].clone()
+    } else if low.starts_with("severity=") {
+        low[9..low.len()].clone()
+    } else {
+        return .None
+    }
+    ab_classify_level_word(ab_strip_level_token_punct(val))
 }
 
 priv fn ab_classify_log_level(line: str) -> str {
-    let low = std.text.ascii_lower_str(line)
-    if low.contains(" level=error") ||
-        low.contains("\"level\":\"error\"") ||
-        low.contains("[error]") ||
-        low.contains(" error ") ||
-        low.contains(" error:") ||
-        low.starts_with("error ") ||
-        low.starts_with("error:") {
-        return "error"
+    let (_, rest) = ab_extract_leading_ts_and_rest(line)
+    let s = rest.trim()
+    if s.is_empty() {
+        return ""
     }
-    if low.contains(" level=warn") ||
-        low.contains("\"level\":\"warn\"") ||
-        low.contains("[warn]") ||
-        low.contains("[warning]") ||
-        low.contains(" warn ") ||
-        low.contains(" warn:") ||
-        low.contains(" warning ") ||
-        low.contains(" warning:") ||
-        low.starts_with("warn ") ||
-        low.starts_with("warn:") {
-        return "warn"
+
+    // 1. JSON-structured log line: inspect explicit "level" / "severity" field only.
+    if s.starts_with("{") {
+        let raw = std.bytes.of_str(s)
+        let cur = std.json.Cursor.new(raw.view_of())
+        let lvl = ab_cur_first_str(cur, ["level", "severity", "lvl"])
+        if !lvl.is_empty() {
+            return ab_classify_level_word(ab_strip_level_token_punct(lvl)) ?? ""
+        }
+        return ""
+    }
+
+    // 2. Leading severity token right after optional timestamp (tracing, bracketed, plain, logfmt).
+    let tok = ab_first_ws_token(s)
+    if ab_extract_kv_level(tok) is .Some(kv_res) {
+        return kv_res
+    }
+    if ab_classify_level_word(ab_strip_level_token_punct(tok)) is .Some(tok_res) {
+        return tok_res
+    }
+
+    // 3. Scan early header tokens (before message quotes) for logfmt `level=...` or bracketed `[LEVEL]`.
+    let pos: u64 = 0
+    let scanned: u64 = 0
+    while pos < s.len() && scanned < 6 {
+        while pos < s.len() && (s.byte(pos) == ' ' || s.byte(pos) == '\t') {
+            pos += 1
+        }
+        if pos >= s.len() {
+            break
+        }
+        let t_start = pos
+        while pos < s.len() && s.byte(pos) != ' ' && s.byte(pos) != '\t' {
+            pos += 1
+        }
+        let cur_tok = s[t_start..pos].clone()
+        scanned += 1
+        if ab_extract_kv_level(cur_tok) is .Some(kv_res) {
+            return kv_res
+        }
+        if cur_tok.starts_with("[") && cur_tok.ends_with("]") {
+            if ab_classify_level_word(ab_strip_level_token_punct(cur_tok)) is .Some(br_res) {
+                return br_res
+            }
+        }
+        // Stop scanning header tokens once we hit a syslog/prefix separator or quoted message.
+        if cur_tok.ends_with(":") || cur_tok.starts_with("\"") {
+            break
+        }
+    }
+
+    // 4. Syslog-style prefix (`daemon[123]: ERROR: ...`): inspect only the token immediately after `: `.
+    let colon_idx = s.find(": ") catch {
+        NotFound => return "",
+    }
+    if colon_idx + 2 < s.len() {
+        let after = s[(colon_idx + 2)..s.len()].trim()
+        let next_tok = ab_first_ws_token(after)
+        if ab_extract_kv_level(next_tok) is .Some(kv_res) {
+            return kv_res
+        }
+        if ab_classify_level_word(ab_strip_level_token_punct(next_tok)) is .Some(after_res) {
+            return after_res
+        }
     }
     ""
 }
@@ -1686,8 +1898,12 @@ pub fn assemble_agent_board_snapshot_facts(
         })
     }
 
-    let (task_statuses, broken_blockers) = if !inp.tasks_json.trim().is_empty() {
-        parse_agent_board_tasks_broken_blockers(inp.tasks_json, inp.tasks_complete)?
+    let (task_statuses, broken_blockers) = if !inp.tasks_json.trim().is_empty() || !inp.dropped_tasks_json.trim().is_empty() {
+        parse_agent_board_tasks_broken_blockers(
+            inp.tasks_json,
+            inp.dropped_tasks_json,
+            inp.tasks_complete,
+        )?
     } else {
         (Map.new<str, str>(), Vec.new<AgentBoardBrokenBlockerPayload>())
     }
@@ -1729,9 +1945,11 @@ pub fn assemble_agent_board_snapshot_facts(
         })
     }
 
+    let eff_open_tasks_complete = inp.open_tasks_complete || inp.tasks_complete
     let leases_sum = parse_agent_board_leases_json(
         inp.leases_json,
         task_statuses,
+        eff_open_tasks_complete,
         inp.now_secs,
         inp.stale_lease_secs,
     )?
@@ -1750,9 +1968,10 @@ pub fn assemble_agent_board_snapshot_facts(
     let devices_offline: i64 = 0
     for i in 0..devices.len() {
         let d = devices[i]
+        let is_token_only = std.text.ascii_lower_str(d.status_source.trim()) == "token_only"
         if d.status == "online" || d.status == "active" || d.status == "idle" {
             devices_online += 1
-        } else if d.status == "offline" || d.status == "down" || d.status == "unreachable" {
+        } else if !is_token_only && (d.status == "offline" || d.status == "down" || d.status == "unreachable") {
             devices_offline += 1
         }
         let dk = ab_sanitize_key_part(d.name)
@@ -2125,24 +2344,43 @@ pub fn run_collect_agent_board(opts: AgentBoardCollectOptions) -> u8 needs { std
         },
     }
 
-    // 6. Tasks list for broken-blocker checks and stale-lease task-state checks.
+    // 6. Non-closed tasks (plus dropped tasks) for broken-blocker and stale-lease checks.
     let tasks_json = ""
-    let tasks_complete = false
+    let dropped_tasks_json = ""
+    let open_tasks_complete = false
     if opts.check_blockers {
         let tasks_fetch = if is_http {
-            ab_http_get(endpoint, "/v1/tasks?limit=1000", board_token)
+            ab_http_get(endpoint, "/v1/tasks?status=open,doing,blocked,review&limit=1000", board_token)
         } else {
-            ab_cli_run(endpoint, ["ls", "--limit", "1000", "--fields", "id,board,status,blockers,title", "--json"])
+            ab_cli_run(endpoint, ["ls", "--open", "--limit", "1000", "--fields", "id,board,status,blockers,title", "--json"])
         }
         match tasks_fetch {
             AbFetchResult.Ok(s) => {
                 tasks_json = s
-                tasks_complete = false
+                if (try ab_parse_task_nodes_json(tasks_json)) is .Ok(nodes) {
+                    open_tasks_complete = nodes.len().to_i64() < AB_TASKS_QUERY_LIMIT
+                }
             },
             AbFetchResult.NotFound => (),
             AbFetchResult.Failed(err) => {
                 partial_failed = true
                 extra_alerts.push(build_probe_alert_fact("agent-board-tasks", opts.host, err))
+            },
+        }
+
+        let dropped_fetch = if is_http {
+            ab_http_get(endpoint, "/v1/tasks?status=dropped&limit=1000", board_token)
+        } else {
+            ab_cli_run(endpoint, ["ls", "--status", "dropped", "--limit", "1000", "--fields", "id,board,status,title", "--json"])
+        }
+        match dropped_fetch {
+            AbFetchResult.Ok(s) => {
+                dropped_tasks_json = s
+            },
+            AbFetchResult.NotFound => (),
+            AbFetchResult.Failed(err) => {
+                partial_failed = true
+                extra_alerts.push(build_probe_alert_fact("agent-board-dropped-tasks", opts.host, err))
             },
         }
     }
@@ -2180,7 +2418,9 @@ pub fn run_collect_agent_board(opts: AgentBoardCollectOptions) -> u8 needs { std
         leases_json,
         devices_json,
         tasks_json,
-        tasks_complete,
+        tasks_complete: false,
+        dropped_tasks_json,
+        open_tasks_complete,
         schedule_jsons: [],
         deploy_train_json: "",
         now_secs,
