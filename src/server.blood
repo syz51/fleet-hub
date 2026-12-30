@@ -115,6 +115,12 @@ priv fn check_auth(cfg: ServerConfig, auth_header: Option<str>) -> bool {
     false
 }
 
+priv const MIN_INTERVAL_SECS: i64 = 10
+priv const MAX_INTERVAL_SECS: i64 = 604_800
+priv const MAX_CLOCK_SKEW_SECS: i64 = 300
+priv const MIN_SNOOZE_SECS: i64 = 60
+priv const MAX_SNOOZE_SECS: i64 = 2_592_000
+
 priv fn parse_and_ingest(
     mut store: HubStore,
     body: str,
@@ -132,11 +138,20 @@ priv fn parse_and_ingest(
     if source_id.is_empty() || host.is_empty() {
         return http.Response.error_json(400, "missing_fields", "source_id and host are required")
     }
-    let expected_interval = root.i64_or("expected_interval_secs", 300) catch {
-        std.json.Bad { .. } => 300,
+    let raw_interval = root.i64_or("expected_interval_secs", 300) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400, "bad_interval", "expected_interval_secs must be an integer"),
     }
-    let observed_at = root.i64_or("observed_at", now_secs) catch {
-        std.json.Bad { .. } => now_secs,
+    if raw_interval < MIN_INTERVAL_SECS || raw_interval > MAX_INTERVAL_SECS {
+        return http.Response.error_json(400, "bad_interval", "expected_interval_secs must be between 10 and 604800")
+    }
+    let raw_observed = root.i64_or("observed_at", now_secs) catch {
+        std.json.Bad { .. } => return http.Response.error_json(400, "bad_observed_at", "observed_at must be a Unix epoch integer in seconds"),
+    }
+    // Bound client-supplied timestamps to prevent millisecond/future-clock poisoning.
+    let observed_at = if raw_observed <= 0 || raw_observed > now_secs + MAX_CLOCK_SKEW_SECS {
+        now_secs
+    } else {
+        raw_observed
     }
     let status = root.str_or("status", "ok") catch {
         std.json.Bad { .. } => "ok",
@@ -145,14 +160,9 @@ priv fn parse_and_ingest(
         std.json.Bad { .. } => false,
     }
 
-    upsert_source(mut store, source_id, host, expected_interval, observed_at, status, "{}") catch {
-        e => return http.Response.error_json(500, "store_error", e.message),
-    }
-
-    let facts_processed: u64 = 0
-    let transitions_recorded: u64 = 0
+    // Validate the entire fact batch before touching SQLite so malformed input never partially commits.
+    let parsed_facts = Vec.new<FactInput>()
     let seen_keys = Set.new<str>()
-
     let facts_opt = root.opt_field("facts") catch {
         std.json.Bad { .. } => return http.Response.error_json(400, "bad_facts", "invalid facts field"),
     }
@@ -180,51 +190,83 @@ priv fn parse_and_ingest(
                         std.json.Bad { .. } => return http.Response.error_json(400, "bad_fact", "invalid payload raw JSON"),
                     }
                     std.text.from_utf8_slice(pbytes) catch {
-                        std.Malformed { .. } => "{}",
+                        std.Malformed { .. } => return http.Response.error_json(400, "bad_fact", "payload must be valid UTF-8"),
                     }
                 } else {
                     "{}"
                 }
                 let _ = seen_keys.insert(entity_key.clone())
-                let fact = FactInput {
+                parsed_facts.push(FactInput {
                     entity_key,
                     kind,
                     payload_json,
-                }
-                let changed = upsert_entity(mut store, host, source_id, fact, observed_at) catch {
-                    e => return http.Response.error_json(500, "store_error", e.message),
-                }
-                facts_processed += 1
-                if changed {
-                    transitions_recorded += 1
-                }
+                })
             } else {
                 break
             }
         }
     }
 
-    if replace_source {
-        let _ = prune_missing_source_entities(mut store, host, source_id, seen_keys) catch {
-            e => return http.Response.error_json(500, "store_error", e.message),
+    begin_tx(mut store) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
+
+    // Source heartbeat timestamp always uses server clock so future client clocks cannot suppress staleness.
+    upsert_source(mut store, source_id, host, raw_interval, now_secs, status, "{}") catch {
+        e => {
+            rollback_tx(mut store)
+            return http.Response.error_json(500, "store_error", e.message)
+        },
+    }
+
+    let facts_processed: u64 = 0
+    let transitions_recorded: u64 = 0
+    for i in 0..parsed_facts.len() {
+        let changed = upsert_entity(mut store, host, source_id, parsed_facts[i], observed_at) catch {
+            e => {
+                rollback_tx(mut store)
+                return http.Response.error_json(500, "store_error", e.message)
+            },
+        }
+        facts_processed += 1
+        if changed {
+            transitions_recorded += 1
         }
     }
 
-    // Re-evaluate all anomalies deterministically after every ingest.
-    let eval_now = if observed_at > now_secs { observed_at } else { now_secs }
+    if replace_source {
+        let _ = prune_missing_source_entities(mut store, host, source_id, seen_keys) catch {
+            e => {
+                rollback_tx(mut store)
+                return http.Response.error_json(500, "store_error", e.message)
+            },
+        }
+    }
+
+    // Re-evaluate all anomalies and prune transitions strictly against server `now_secs`.
     let sources = list_sources(mut store) catch {
-        e => return http.Response.error_json(500, "store_error", e.message),
+        e => {
+            rollback_tx(mut store)
+            return http.Response.error_json(500, "store_error", e.message)
+        },
     }
     let entities = list_entities(mut store, EntityFilter {}) catch {
-        e => return http.Response.error_json(500, "store_error", e.message),
+        e => {
+            rollback_tx(mut store)
+            return http.Response.error_json(500, "store_error", e.message)
+        },
     }
-    let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), eval_now, thresholds)
-    reconcile_anomalies(mut store, findings.view_of(), eval_now) catch {
-        e => return http.Response.error_json(500, "store_error", e.message),
+    let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, thresholds)
+    reconcile_anomalies(mut store, findings.view_of(), now_secs) catch {
+        e => {
+            rollback_tx(mut store)
+            return http.Response.error_json(500, "store_error", e.message)
+        },
     }
-    if thresholds.transition_retention_days > 0 {
-        let cutoff = eval_now - thresholds.transition_retention_days * 86400
-        if cutoff > 0 {
+    if thresholds.transition_retention_days > 0 && thresholds.transition_retention_days <= 3650 {
+        let retention_secs = thresholds.transition_retention_days * 86400
+        if now_secs > retention_secs {
+            let cutoff = now_secs - retention_secs
             let _ = prune_transitions(mut store, cutoff) catch {
                 e => {
                     std.sys.Stdio.eprintln("warn: prune_transitions failed: ${e.message}")
@@ -232,6 +274,12 @@ priv fn parse_and_ingest(
                 },
             }
         }
+    }
+    commit_tx(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            return http.Response.error_json(500, "store_error", e.message)
+        },
     }
     let active = list_anomalies(mut store, AnomalyFilter { state: "active" }) catch {
         e => return http.Response.error_json(500, "store_error", e.message),
@@ -398,7 +446,13 @@ pub fn dispatch_request(
                 } else {
                     3600
                 }
-                let clamped = if dur < 60 { 60 } else { dur }
+                let clamped = if dur < MIN_SNOOZE_SECS {
+                    MIN_SNOOZE_SECS
+                } else if dur > MAX_SNOOZE_SECS {
+                    MAX_SNOOZE_SECS
+                } else {
+                    dur
+                }
                 let ok = snooze_anomaly(mut store, id, now_secs + clamped) catch {
                     e => return http.Response.error_json(500, "store_error", e.message),
                 }

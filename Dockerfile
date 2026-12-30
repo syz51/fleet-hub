@@ -45,4 +45,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD ["curl", "-fsS", "http://127.0.0.1:9490/v1/healthz"]
 
 ENTRYPOINT ["/usr/local/bin/fleet-hub"]
-CMD ["serve", "--port", "9490", "--db", "/var/lib/fleet-hub/fleet-hub.db"]
+CMD ["serve", "--bind", "0.0.0.0", "--port", "9490", "--db", "/var/lib/fleet-hub/fleet-hub.db"]

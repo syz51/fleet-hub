@@ -23,7 +23,7 @@ blood check
 blood lint
 blood test
 blood build -o ./fleet-hub
-./fleet-hub --port 9490 --db ./fleet-hub.db
+./fleet-hub serve --port 9490 --db ./fleet-hub.db
 ```
 
 Then open `http://127.0.0.1:9490/`.

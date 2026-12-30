@@ -273,6 +273,7 @@ pub fn render_ui_html() -> str {
   <div class="header-meta">
     <span id="sources-pill" class="pill">0 sources</span>
     <span id="entities-pill" class="pill">0 entities</span>
+    <button id="token-btn" type="button">Token</button>
     <button id="toggle-inspector" type="button">Inspector</button>
     <button id="refresh-btn" type="button">Refresh</button>
   </div>
@@ -355,11 +356,31 @@ function esc(s) {
   }[c]));
 }
 
+function getToken() {
+  try { return sessionStorage.getItem("fleet_hub_token") || ""; } catch (_) { return ""; }
+}
+
+function setToken(val) {
+  try {
+    if (val) sessionStorage.setItem("fleet_hub_token", val);
+    else sessionStorage.removeItem("fleet_hub_token");
+  } catch (_) {}
+  const btn = document.getElementById("token-btn");
+  if (btn) btn.classList.toggle("active", Boolean(getToken()));
+}
+
 async function api(path, opts) {
-  const res = await fetch(path, opts);
+  const reqOpts = Object.assign({}, opts || {});
+  const tok = getToken();
+  if (tok && reqOpts.method && reqOpts.method !== "GET") {
+    reqOpts.headers = Object.assign({}, reqOpts.headers || {}, { "Authorization": "Bearer " + tok });
+  }
+  const res = await fetch(path, reqOpts);
   if (!res.ok) {
     const txt = await res.text();
-    throw new Error(res.status + " " + txt);
+    const err = new Error(res.status + " " + txt);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
@@ -519,6 +540,25 @@ document.addEventListener("click", async (ev) => {
       });
       await refresh();
     } catch (e) {
+      if (e.status === 401) {
+        const entered = window.prompt("Server requires bearer token for mutations (stored in sessionStorage only):");
+        if (entered) {
+          setToken(entered.trim());
+          try {
+            const body = act === "snooze" ? JSON.stringify({ duration_secs: 3600 }) : "{}";
+            await api("/v1/anomalies/" + id + "/" + act, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body,
+            });
+            await refresh();
+            return;
+          } catch (e2) {
+            showErr("Action failed: " + e2.message);
+            return;
+          }
+        }
+      }
       showErr("Action failed: " + e.message);
     }
     return;
@@ -533,6 +573,12 @@ document.getElementById("sev-filter").addEventListener("change", (e) => { state.
 document.getElementById("host-filter").addEventListener("input", (e) => { state.host = e.target.value.trim(); refresh(); });
 document.getElementById("entity-search").addEventListener("input", () => { loadInspector(); });
 document.getElementById("refresh-btn").addEventListener("click", () => refresh());
+document.getElementById("token-btn").addEventListener("click", () => {
+  const cur = getToken();
+  const next = window.prompt("Bearer token for Ack/Snooze/Resolve (leave blank to clear; sessionStorage only):", cur);
+  if (next !== null) setToken(next.trim());
+});
+setToken(getToken());
 document.getElementById("toggle-inspector").addEventListener("click", async () => {
   state.inspector = !state.inspector;
   document.getElementById("inspector-view").classList.toggle("open", state.inspector);

@@ -98,8 +98,32 @@ pub fn open_store(path: str) -> HubStore needs { std.sys.Fs } fails { StoreError
     errdefer {
         bsqlite.Database.close(move db)
     }
+    db.set_busy_timeout(std.time.Duration { ns: 5_000_000_000 })
     init_schema(mut db)?
     HubStore { db: move db }
+}
+
+pub fn begin_tx(mut store: HubStore) needs { std.sys.Fs } fails { StoreError } {
+    let _ = store.db.exec("BEGIN IMMEDIATE") catch {
+        e => fail db_err("begin transaction", e),
+    }
+}
+
+pub fn commit_tx(mut store: HubStore) needs { std.sys.Fs } fails { StoreError } {
+    let _ = store.db.exec("COMMIT") catch {
+        e => fail db_err("commit transaction", e),
+    }
+}
+
+pub fn rollback_tx(mut store: HubStore) needs { std.sys.Fs, std.sys.Stdio } {
+    if store.db.is_in_transaction() {
+        let _ = store.db.exec("ROLLBACK") catch {
+            e => {
+                std.sys.Stdio.eprintln("warn: rollback failed: $e")
+                return
+            },
+        }
+    }
 }
 
 priv fn open_memory_store() -> HubStore needs { std.sys.Fs } fails { StoreError } {
@@ -448,7 +472,7 @@ pub fn reconcile_anomalies(
         let _ = present.insert(f.dedup_key.clone())
         let q_params = [bsqlite.OwnedVal.text(f.dedup_key)]
         let existing = store.db.query_params(
-            "SELECT id, severity, state, acked_at, snoozed_until FROM anomalies WHERE dedup_key = ?1",
+            "SELECT id, severity, state, acked_at, snoozed_until, evidence_json FROM anomalies WHERE dedup_key = ?1",
             q_params,
         ) catch {
             e => fail db_err("lookup anomaly", e),
@@ -482,15 +506,20 @@ pub fn reconcile_anomalies(
             let prev_state = cell_str(existing, 0, 2)
             let prev_acked_at = cell_i64(existing, 0, 3)
             let prev_snoozed = cell_i64(existing, 0, 4)
+            let prev_evidence = cell_str(existing, 0, 5)
             let escalated = severity_rank(f.severity) > severity_rank(prev_sev)
+            let evidence_changed = prev_evidence != f.evidence_json
 
+            // Manual resolve sets acked_at > 0 on a resolved row; keep it resolved
+            // until severity escalates, evidence changes, or the condition clears and recurs.
             let next_state = match prev_state {
-                "resolved" => "active",
+                "resolved" => if prev_acked_at > 0 && !escalated && !evidence_changed { "resolved" } else { "active" },
                 "acked" => if escalated { "active" } else { "acked" },
                 "snoozed" => if escalated || (prev_snoozed > 0 && now >= prev_snoozed) { "active" } else { "snoozed" },
                 _ => "active",
             }
-            let next_acked = if next_state == "acked" { prev_acked_at } else { 0 }
+            let next_resolved_at = if next_state == "resolved" { now } else { 0 }
+            let next_acked = if next_state == "acked" || (next_state == "resolved" && prev_acked_at > 0) { prev_acked_at } else { 0 }
             let next_snoozed = if next_state == "snoozed" { prev_snoozed } else { 0 }
             let upd_params = [
                 bsqlite.OwnedVal.text(f.severity),
@@ -502,7 +531,7 @@ pub fn reconcile_anomalies(
                 bsqlite.OwnedVal.text(f.evidence_json),
                 bsqlite.OwnedVal.text(next_state),
                 bsqlite.OwnedVal.Int(now),
-                bsqlite.OwnedVal.Int(0),
+                bsqlite.OwnedVal.Int(next_resolved_at),
                 bsqlite.OwnedVal.Int(next_acked),
                 bsqlite.OwnedVal.Int(next_snoozed),
                 bsqlite.OwnedVal.Int(id),
@@ -516,25 +545,36 @@ pub fn reconcile_anomalies(
         }
     }
 
-    // Auto-resolve any currently open anomalies that did not fire in this evaluation pass.
+    // Auto-resolve any currently open anomalies (and clear manual-resolve markers once cleared).
     let open_rs = store.db.query(
-        "SELECT id, dedup_key FROM anomalies WHERE state != 'resolved'",
+        "SELECT id, dedup_key, state FROM anomalies WHERE state != 'resolved' OR acked_at > 0",
     ) catch {
         e => fail db_err("list open anomalies for resolve", e),
     }
     for i in 0..open_rs.len() {
         let id = cell_i64(open_rs, i, 0)
         let dkey = cell_str(open_rs, i, 1)
+        let st = cell_str(open_rs, i, 2)
         if !present.contains(dkey) {
-            let res_params = [
-                bsqlite.OwnedVal.Int(now),
-                bsqlite.OwnedVal.Int(id),
-            ]
-            let _ = store.db.exec_params(
-                "UPDATE anomalies SET state = 'resolved', resolved_at = ?1 WHERE id = ?2",
-                res_params,
-            ) catch {
-                e => fail db_err("auto-resolve anomaly", e),
+            if st != "resolved" {
+                let res_params = [
+                    bsqlite.OwnedVal.Int(now),
+                    bsqlite.OwnedVal.Int(id),
+                ]
+                let _ = store.db.exec_params(
+                    "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = 0, snoozed_until = 0 WHERE id = ?2",
+                    res_params,
+                ) catch {
+                    e => fail db_err("auto-resolve anomaly", e),
+                }
+            } else {
+                let clr_params = [bsqlite.OwnedVal.Int(id)]
+                let _ = store.db.exec_params(
+                    "UPDATE anomalies SET acked_at = 0 WHERE id = ?1",
+                    clr_params,
+                ) catch {
+                    e => fail db_err("clear manual resolve marker", e),
+                }
             }
         }
     }
@@ -619,7 +659,7 @@ pub fn snooze_anomaly(mut store: HubStore, id: i64, until_ts: i64) -> bool needs
 pub fn resolve_anomaly(mut store: HubStore, id: i64, now: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)]
     let changed = store.db.exec_params(
-        "UPDATE anomalies SET state = 'resolved', resolved_at = ?1 WHERE id = ?2",
+        "UPDATE anomalies SET state = 'resolved', resolved_at = ?1, acked_at = ?1, snoozed_until = 0 WHERE id = ?2",
         params,
     ) catch {
         e => fail db_err("resolve anomaly", e),

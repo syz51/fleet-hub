@@ -67,6 +67,7 @@ pub fn build_ingest_json(
     host: str,
     expected_interval_secs: i64,
     observed_at: i64,
+    replace_source: bool,
     facts: [FactInput],
 ) -> str {
     let out = "{"
@@ -76,7 +77,8 @@ pub fn build_ingest_json(
     out.push(std.json.encode(host))
     out.push(",\"expected_interval_secs\":$expected_interval_secs")
     out.push(",\"observed_at\":$observed_at")
-    out.push(",\"replace_source\":true")
+    out.push(",\"replace_source\":")
+    out.push(if replace_source { "true" } else { "false" })
     out.push(",\"facts\":[")
     for i in 0..facts.len {
         if i > 0 {
@@ -332,13 +334,14 @@ pub fn count_failing_ci_json(runs_json: str) -> i64 {
     count
 }
 
-/// Parse GitHub PR JSON array (`[{"number":1,"age_hours":30}]` or `[{"number":1,"stalled":true}]`)
-/// returning `(open_count, stalled_count)`.
-pub fn count_prs_json(prs_json: str, stall_hours: i64) -> (i64, i64) {
+/// Parse GitHub PR JSON array (`[{"number":1,"updatedAt":"2026-12-28T00:00:00Z"}]`,
+/// `[{"number":1,"age_hours":30}]`, or `[{"number":1,"stalled":true}]`) returning `(open_count, stalled_count)`.
+pub fn count_prs_json(prs_json: str, now_secs: i64, stall_hours: i64) -> (i64, i64) {
     let raw = std.bytes.of_str(prs_json)
     let cur = std.json.Cursor.new(raw.view_of())
     let open: i64 = 0
     let stalled: i64 = 0
+    let stall_secs = if stall_hours > 0 { stall_hours * 3600 } else { 0 }
     loop {
         let elem_opt = cur.next_elem() catch {
             std.json.Bad { .. } => break,
@@ -351,7 +354,25 @@ pub fn count_prs_json(prs_json: str, stall_hours: i64) -> (i64, i64) {
             let age_h = elem.i64_or("age_hours", 0) catch {
                 std.json.Bad { .. } => 0,
             }
-            if flagged || (stall_hours > 0 && age_h >= stall_hours) {
+            let rfc_stalled = if stall_secs > 0 && now_secs > 0 {
+                let updated_opt = elem.opt_str("updatedAt") catch {
+                    std.json.Bad { .. } => .None,
+                }
+                if updated_opt is .Some(ts_str) {
+                    let parsed = try std.time.parse_rfc3339(ts_str)
+                    if parsed is .Ok(ts) {
+                        let updated_secs = ts.ns / 1_000_000_000
+                        now_secs > updated_secs && (now_secs - updated_secs) >= stall_secs
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if flagged || rfc_stalled || (stall_hours > 0 && age_h >= stall_hours) {
                 stalled += 1
             }
         } else {
@@ -405,15 +426,62 @@ pub fn build_deploy_target_fact(spec: DeployTargetSpec) -> FactInput {
     }
 }
 
-priv fn run_cmd_stdout(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+priv enum CmdProbe {
+    Ok(str),
+    Failed(str),
+    Missing,
+}
+
+priv fn run_cmd_probe(program: str, args: [str]) -> CmdProbe needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     for i in 0..args.len {
         std.sys.arg(mut cmd, args[i])
     }
     let out = std.sys.Process.run_status(cmd) catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { .. } => return CmdProbe.Missing,
     }
-    .Some(out.stdout)
+    if out.status is std.sys.Exit.Code { code: 0 } {
+        return CmdProbe.Ok(out.stdout)
+    }
+    let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { "$program exited nonzero" }
+    CmdProbe.Failed(detail)
+}
+
+@derive(std.Json)
+priv struct ProbeAlertPayload {
+    active: bool,
+    severity: str,
+    category: str,
+    title: str,
+    summary: str,
+}
+
+priv fn build_probe_alert_fact(probe_name: str, host: str, detail: str) -> FactInput {
+    FactInput {
+        entity_key: "probe/$probe_name",
+        kind: "alert",
+        payload_json: std.json.encode(ProbeAlertPayload {
+            active: true,
+            severity: "warn",
+            category: "stale",
+            title: "Collector probe failed: $probe_name on $host",
+            summary: detail.clone(),
+        }),
+    }
+}
+
+/// Format a safe `curl -K` config file with proper escaping and newline rejection.
+pub fn format_curl_config(token: str) -> str fails { CollectorError } {
+    let clean = token.trim()
+    if clean.contains("\n") || clean.contains("\r") {
+        fail CollectorError { message: "bearer token must not contain CR or LF characters" }
+    }
+    let cfg_text = "header = \"Content-Type: application/json\"\n"
+    if !clean.is_empty() {
+        let escaped = clean.replace("\\", "\\\\").replace("\"", "\\\"")
+        cfg_text.push("header = \"Authorization: Bearer $escaped\"\n")
+    }
+    cfg_text
 }
 
 /// Push an ingest JSON body to `<hub_url>/v1/ingest` using system `curl` with a private
@@ -423,6 +491,7 @@ pub fn post_ingest_json(
     token: str,
     body_json: str,
 ) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CollectorError } {
+    let cfg_text = format_curl_config(token)?
     let tmp = std.r#test.TempDir.with_prefix("fleet-hub-post-") catch {
         e => fail CollectorError { message: "create temp dir failed: $e" },
     }
@@ -439,10 +508,6 @@ pub fn post_ingest_json(
     }
     std.sys.write_text(body_path, body_json) catch {
         e => fail CollectorError { message: "write body failed: $e" },
-    }
-    let cfg_text = "header = \"Content-Type: application/json\"\n"
-    if !token.is_empty() {
-        cfg_text.push("header = \"Authorization: Bearer $token\"\n")
     }
     std.sys.write_text(cfg_path, cfg_text) catch {
         e => fail CollectorError { message: "write curl config failed: $e" },
@@ -480,12 +545,20 @@ pub fn run_collect_host(
 ) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
     let facts = Vec.new<FactInput>()
+    let any_probe_failed = false
 
-    let kernel = (run_cmd_stdout("uname", ["-r"]) ?? "unknown").trim()
-    let disk_pct = if run_cmd_stdout("df", ["-P", "/"]) is .Some(df_out) {
-        parse_df_root_pct(df_out)
-    } else {
-        0
+    let kernel = match run_cmd_probe("uname", ["-r"]) {
+        CmdProbe.Ok(s) => s.trim(),
+        CmdProbe.Failed(_) | CmdProbe.Missing => "unknown",
+    }
+    let disk_pct: i64 = match run_cmd_probe("df", ["-P", "/"]) {
+        CmdProbe.Ok(df_out) => parse_df_root_pct(df_out),
+        CmdProbe.Failed(err) => {
+            any_probe_failed = true
+            facts.push(build_probe_alert_fact("df", host, err))
+            0
+        },
+        CmdProbe.Missing => 0,
     }
     facts.push(FactInput {
         entity_key: "host/resources",
@@ -498,40 +571,61 @@ pub fn run_collect_host(
         }),
     })
 
-    if run_cmd_stdout("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) is .Some(d_out) {
-        let dfacts = parse_docker_ps_facts(d_out)
-        for i in 0..dfacts.len() {
-            facts.push(FactInput {
-                entity_key: dfacts[i].entity_key.clone(),
-                kind: dfacts[i].kind.clone(),
-                payload_json: dfacts[i].payload_json.clone(),
-            })
-        }
+    match run_cmd_probe("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) {
+        CmdProbe.Ok(d_out) => {
+            let dfacts = parse_docker_ps_facts(d_out)
+            for i in 0..dfacts.len() {
+                facts.push(FactInput {
+                    entity_key: dfacts[i].entity_key.clone(),
+                    kind: dfacts[i].kind.clone(),
+                    payload_json: dfacts[i].payload_json.clone(),
+                })
+            }
+        },
+        CmdProbe.Failed(err) => {
+            any_probe_failed = true
+            facts.push(build_probe_alert_fact("docker", host, err))
+        },
+        CmdProbe.Missing => (),
     }
 
-    if run_cmd_stdout("systemctl", ["--failed", "--no-legend", "--plain"]) is .Some(s_out) {
-        let sfacts = parse_systemd_failed_facts(s_out)
-        for i in 0..sfacts.len() {
-            facts.push(FactInput {
-                entity_key: sfacts[i].entity_key.clone(),
-                kind: sfacts[i].kind.clone(),
-                payload_json: sfacts[i].payload_json.clone(),
-            })
-        }
+    match run_cmd_probe("systemctl", ["--failed", "--no-legend", "--plain"]) {
+        CmdProbe.Ok(s_out) => {
+            let sfacts = parse_systemd_failed_facts(s_out)
+            for i in 0..sfacts.len() {
+                facts.push(FactInput {
+                    entity_key: sfacts[i].entity_key.clone(),
+                    kind: sfacts[i].kind.clone(),
+                    payload_json: sfacts[i].payload_json.clone(),
+                })
+            }
+        },
+        CmdProbe.Failed(err) => {
+            any_probe_failed = true
+            facts.push(build_probe_alert_fact("systemctl", host, err))
+        },
+        CmdProbe.Missing => (),
     }
 
-    if run_cmd_stdout("apt", ["list", "--upgradable"]) is .Some(a_out) {
-        facts.push(parse_apt_security_updates(a_out))
+    match run_cmd_probe("apt", ["list", "--upgradable"]) {
+        CmdProbe.Ok(a_out) => facts.push(parse_apt_security_updates(a_out)),
+        CmdProbe.Failed(err) => {
+            any_probe_failed = true
+            facts.push(build_probe_alert_fact("apt", host, err))
+        },
+        CmdProbe.Missing => (),
     }
 
     for i in 0..tools.len {
         let tool = tools[i]
-        if run_cmd_stdout(tool, ["--version"]) is .Some(v_out) {
+        if run_cmd_probe(tool, ["--version"]) is CmdProbe.Ok(v_out) {
             facts.push(build_tool_version_fact(tool, v_out))
         }
     }
 
-    let envelope = build_ingest_json("host-snapshot@$host", host, interval_secs, now_secs, facts.view_of())
+    // Only replace full source snapshot when every installed probe succeeded so a failed daemon
+    // never silently prunes tracked service entities and clears active outage anomalies.
+    let envelope = build_ingest_json("host-snapshot@$host", host, interval_secs, now_secs, !any_probe_failed, facts.view_of())
     if dry_run || hub_url.is_empty() {
         std.sys.Stdio.write_out("$envelope\n") catch {
             std.sys.IoError { .. } => return 1,
@@ -573,7 +667,7 @@ pub fn run_collect_profiler(opts: ProfilerCollectOptions) -> u8 needs { std.sys.
         },
     }
     let facts = parse_profiler_markdown(opts.host, md)
-    let envelope = build_ingest_json("profiler@${opts.host}", opts.host, opts.interval_secs, now_secs, facts.view_of())
+    let envelope = build_ingest_json("profiler@${opts.host}", opts.host, opts.interval_secs, now_secs, true, facts.view_of())
     if opts.dry_run || opts.hub_url.is_empty() {
         std.sys.Stdio.write_out("$envelope\n") catch {
             std.sys.IoError { .. } => return 1,
@@ -613,12 +707,25 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
 
     let head_sha = opts.expected_sha.clone()
     let dirty_main = false
+    let any_probe_failed = false
     if !opts.checkout_path.is_empty() {
         if head_sha.is_empty() {
-            head_sha = (run_cmd_stdout("git", ["-C", opts.checkout_path.clone(), "rev-parse", "--short=12", "HEAD"]) ?? "").trim()
+            match run_cmd_probe("git", ["-C", opts.checkout_path.clone(), "rev-parse", "--short=12", "HEAD"]) {
+                CmdProbe.Ok(s) => head_sha = s.trim(),
+                CmdProbe.Failed(err) => {
+                    any_probe_failed = true
+                    facts.push(build_probe_alert_fact("git-rev-parse", opts.host, err))
+                },
+                CmdProbe.Missing => (),
+            }
         }
-        if run_cmd_stdout("git", ["-C", opts.checkout_path.clone(), "status", "--porcelain"]) is .Some(st) {
-            dirty_main = parse_git_status_dirty(st)
+        match run_cmd_probe("git", ["-C", opts.checkout_path.clone(), "status", "--porcelain"]) {
+            CmdProbe.Ok(st) => dirty_main = parse_git_status_dirty(st),
+            CmdProbe.Failed(err) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("git-status", opts.host, err))
+            },
+            CmdProbe.Missing => (),
         }
     }
 
@@ -626,18 +733,32 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
     let stalled_prs: i64 = 0
     let failing_ci: i64 = 0
     if !opts.repo.is_empty() {
-        if run_cmd_stdout("gh", ["run", "list", "-R", opts.repo.clone(), "--limit", "5", "--json", "status,conclusion"]) is .Some(runs_out) {
-            failing_ci = count_failing_ci_json(runs_out)
+        match run_cmd_probe("gh", ["run", "list", "-R", opts.repo.clone(), "--limit", "5", "--json", "status,conclusion"]) {
+            CmdProbe.Ok(runs_out) => failing_ci = count_failing_ci_json(runs_out),
+            CmdProbe.Failed(err) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("gh-run-list", opts.host, err))
+            },
+            CmdProbe.Missing => (),
         }
-        if run_cmd_stdout("gh", ["pr", "list", "-R", opts.repo.clone(), "--state", "open", "--json", "number"]) is .Some(prs_out) {
-            let (op, st) = count_prs_json(prs_out, 24)
-            open_prs = op
-            stalled_prs = st
+        match run_cmd_probe("gh", ["pr", "list", "-R", opts.repo.clone(), "--state", "open", "--json", "number,updatedAt"]) {
+            CmdProbe.Ok(prs_out) => {
+                let (op, st) = count_prs_json(prs_out, now_secs, 24)
+                open_prs = op
+                stalled_prs = st
+            },
+            CmdProbe.Failed(err) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("gh-pr-list", opts.host, err))
+            },
+            CmdProbe.Missing => (),
         }
     }
 
     let repo_label = if opts.repo.is_empty() { opts.checkout_path.clone() } else { opts.repo.clone() }
-    facts.push(build_repo_state_fact(repo_label, head_sha, open_prs, stalled_prs, failing_ci, dirty_main, 0))
+    if !any_probe_failed {
+        facts.push(build_repo_state_fact(repo_label, head_sha, open_prs, stalled_prs, failing_ci, dirty_main, 0))
+    }
 
     if !opts.service.is_empty() && !opts.deployed_sha.is_empty() {
         facts.push(build_deploy_target_fact(DeployTargetSpec {
@@ -648,7 +769,7 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
         }))
     }
 
-    let envelope = build_ingest_json("repo-drift@${opts.host}:$repo_label", opts.host, opts.interval_secs, now_secs, facts.view_of())
+    let envelope = build_ingest_json("repo-drift@${opts.host}:$repo_label", opts.host, opts.interval_secs, now_secs, !any_probe_failed, facts.view_of())
     if opts.dry_run || opts.hub_url.is_empty() {
         std.sys.Stdio.write_out("$envelope\n") catch {
             std.sys.IoError { .. } => return 1,

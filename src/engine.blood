@@ -46,25 +46,33 @@ priv struct SkewEvidence {
     versions: str,
 }
 
+priv const MAX_EXPECTED_INTERVAL_SECS: i64 = 604_800
+priv const MAX_STALE_GRACE_SECS: i64 = 86_400
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
 priv fn eval_sources(
     sources: [SourceRecord],
     now_secs: i64,
     cfg: ThresholdsConfig,
     mut out: Vec<AnomalyFinding>,
 ) {
+    let grace = clamp_i64(cfg.stale_grace_secs, 0, MAX_STALE_GRACE_SECS)
     for i in 0..sources.len {
         let s = sources[i]
-        if s.expected_interval_secs <= 0 {
+        if s.expected_interval_secs <= 0 || s.last_seen_at <= 0 || now_secs <= s.last_seen_at {
             continue
         }
-        let deadline = s.last_seen_at + s.expected_interval_secs + cfg.stale_grace_secs
-        if now_secs > deadline {
-            let lag = now_secs - s.last_seen_at
-            let sev = if lag >= s.expected_interval_secs * 3 { "critical" } else { "warn" }
+        let interval = clamp_i64(s.expected_interval_secs, 1, MAX_EXPECTED_INTERVAL_SECS)
+        let lag = now_secs - s.last_seen_at
+        if lag > interval + grace {
+            let sev = if lag >= interval * 3 { "critical" } else { "warn" }
             let ev = std.json.encode(StaleEvidence {
                 source_id: s.source_id.clone(),
                 lag_secs: lag,
-                expected_interval_secs: s.expected_interval_secs,
+                expected_interval_secs: interval,
                 last_seen_at: s.last_seen_at,
             })
             out.push(AnomalyFinding {

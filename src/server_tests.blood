@@ -157,3 +157,43 @@ test "parse_ipv4 handles loopback, wildcard, and rejects invalid addresses" {
     assert (try parse_ipv4("999.0.0.1")).is_err()
     assert (try parse_ipv4("not-an-ip")).is_err()
 }
+
+test "ingest bounds timestamps, rejects overflow intervals, stays atomic on bad facts, and honors manual resolve" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        // Seed one valid entity + transition at t=10000.
+        let seed = "{\"source_id\":\"s1\",\"host\":\"node-a\",\"expected_interval_secs\":300,\"observed_at\":10000,\"facts\":[{\"entity_key\":\"service/api\",\"kind\":\"service\",\"payload\":{\"name\":\"api\",\"status\":\"restarting\",\"healthy\":false}}]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, seed, 10000))?.starts_with("HTTP/1.1 200 ")
+
+        // Huge millisecond observed_at from a buggy collector must NOT wipe transitions or poison staleness.
+        let ms_bug = "{\"source_id\":\"s2\",\"host\":\"node-b\",\"expected_interval_secs\":300,\"observed_at\":1767000000000,\"facts\":[]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, ms_bug, 10050))?.starts_with("HTTP/1.1 200 ")
+        assert list_transitions(mut store, "node-a", "service/api", 10)?.len() == 1
+
+        // Overflowing expected_interval_secs is rejected with 400 (never traps).
+        let huge_int = "{\"source_id\":\"s3\",\"host\":\"node-c\",\"expected_interval_secs\":9000000000000000000,\"facts\":[]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, huge_int, 10050))?.starts_with("HTTP/1.1 400 ")
+
+        // Malformed second fact rolls back / commits nothing (atomic validation).
+        let bad_batch = "{\"source_id\":\"s4\",\"host\":\"node-d\",\"expected_interval_secs\":300,\"facts\":[{\"entity_key\":\"ok\",\"kind\":\"service\",\"payload\":{}},{\"entity_key\":\"\",\"kind\":\"service\",\"payload\":{}}]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, bad_batch, 10050))?.starts_with("HTTP/1.1 400 ")
+        assert get_entity(mut store, "node-d", "ok")?.is_none()
+
+        // Huge snooze duration is clamped cleanly (never overflows i64).
+        let huge_snz = dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/snooze", "", .None, "{\"duration_secs\":9000000000000000000}", 10060)
+        assert resp_body_str(move huge_snz)?.starts_with("HTTP/1.1 200 ")
+
+        // Manual resolve stays resolved across subsequent GET /v1/anomalies while evidence is unchanged.
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/resolve", "", .None, "{}", 10070))?.starts_with("HTTP/1.1 200 ")
+        let after_res = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 10080))?
+        assert after_res.contains("\r\n\r\n[]")
+    }
+}

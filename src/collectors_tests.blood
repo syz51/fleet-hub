@@ -81,8 +81,9 @@ test "repo CI, PR stall, dirty checkout, and deploy drift helpers round-trip thr
         let runs_json = "[{\"status\":\"completed\",\"conclusion\":\"success\"},{\"status\":\"completed\",\"conclusion\":\"failure\"}]"
         assert count_failing_ci_json(runs_json) == 1
 
-        let prs_json = "[{\"number\":10,\"age_hours\":5},{\"number\":11,\"age_hours\":36}]"
-        let (open_prs, stalled_prs) = count_prs_json(prs_json, 24)
+        let prs_json = "[{\"number\":10,\"updatedAt\":\"2026-12-30T04:00:00Z\"},{\"number\":11,\"updatedAt\":\"2026-12-28T00:00:00Z\"}]"
+        let now_2026_12_30 = 1798610400 // 2026-12-30T06:00:00Z
+        let (open_prs, stalled_prs) = count_prs_json(prs_json, now_2026_12_30, 24)
         assert open_prs == 2
         assert stalled_prs == 1
 
@@ -95,7 +96,7 @@ test "repo CI, PR stall, dirty checkout, and deploy drift helpers round-trip thr
                 deployed_sha: "def5678",
             }),
         ]
-        let envelope = build_ingest_json("repo-drift@node-a", "node-a", 900, 3000, facts)
+        let envelope = build_ingest_json("repo-drift@node-a", "node-a", 900, 3000, true, facts)
 
         let store = open_memory_store()?
         defer { close_store(move store) }
@@ -113,13 +114,20 @@ test "repo CI, PR stall, dirty checkout, and deploy drift helpers round-trip thr
 
         // Full snapshot replacement clears resolved profiler findings when digest flips RED -> GREEN.
         let red_facts = parse_profiler_markdown("node-a", "- [RED] DB_WAL: WAL > 512 MiB\n")
-        let red_env = build_ingest_json("profiler@node-a", "node-a", 300, 3100, red_facts.view_of())
+        let red_env = build_ingest_json("profiler@node-a", "node-a", 300, 3100, true, red_facts.view_of())
         let red_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, red_env, 3100))?
         assert red_resp.contains("\"active_anomalies\":5")
 
         let green_facts = parse_profiler_markdown("node-a", "overall_status: GREEN\n")
-        let green_env = build_ingest_json("profiler@node-a", "node-a", 300, 3200, green_facts.view_of())
+        let green_env = build_ingest_json("profiler@node-a", "node-a", 300, 3200, true, green_facts.view_of())
         let green_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, green_env, 3200))?
         assert green_resp.contains("\"active_anomalies\":4")
     }
+}
+
+test "format_curl_config escapes quotes and backslashes and rejects newlines" {
+    let safe = format_curl_config("tok\"en\\val")?
+    assert safe.contains("Authorization: Bearer tok\\\"en\\\\val")
+    assert (try format_curl_config("bad\nurl = https://evil")).is_err()
+    assert (try format_curl_config("bad\rheader")).is_err()
 }

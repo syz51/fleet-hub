@@ -41,6 +41,19 @@ test "stale collector triggers warn then critical as injected clock advances" {
     let crit_res = evaluate_anomalies(sources, entities.view_of(), 1180, cfg)
     assert crit_res.len() == 1
     assert crit_res[0].severity == "critical"
+
+    // Extreme expected_interval_secs clamps cleanly without i64 overflow traps.
+    let huge = [
+        SourceRecord {
+            source_id: "huge@node-x",
+            host: "node-x",
+            expected_interval_secs: 9_000_000_000_000_000_000,
+            last_seen_at: 1000,
+            last_status: "ok",
+            meta_json: "{}",
+        },
+    ]
+    assert evaluate_anomalies(huge, entities.view_of(), 2000, cfg).len() == 0
 }
 
 test "service health rule detects failed/unhealthy and ignores running healthy" {
