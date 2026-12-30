@@ -211,6 +211,10 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let security_hub_auth_errors_critical: i64 = 20
     let security_firewall_drop_warn: i64 = 10
     let security_firewall_drop_critical: i64 = 100
+    let security_audit_min_severity = "warn"
+    let security_audit_kev_always_critical = true
+    let security_audit_malware_always_critical = true
+    let security_audit_ignore_advisories = Vec.new<str>()
     let budget_token_spike_warn_pct: i64 = 200
     let budget_token_spike_critical_pct: i64 = 400
     let budget_token_spike_min_tokens: i64 = 0
@@ -667,6 +671,21 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "security.firewall_drop_warn ($security_firewall_drop_warn) must not exceed security.firewall_drop_critical ($security_firewall_drop_critical)" }
     }
 
+    if opt_table_field(doc, "root", "security_audit")? is .Some(sa_tbl) {
+        if opt_str_field(sa_tbl, "security_audit", "min_severity")? is .Some(s) {
+            security_audit_min_severity = validate_severity("security_audit", "min_severity", s)?
+        }
+        if opt_bool_field(sa_tbl, "security_audit", "kev_always_critical")? is .Some(v) {
+            security_audit_kev_always_critical = v
+        }
+        if opt_bool_field(sa_tbl, "security_audit", "malware_always_critical")? is .Some(v) {
+            security_audit_malware_always_critical = v
+        }
+        if opt_str_list_field(sa_tbl, "security_audit", "ignore_advisories")? is .Some(list) {
+            security_audit_ignore_advisories = list
+        }
+    }
+
     if opt_table_field(doc, "root", "mesh")? is .Some(msh) {
         if opt_i64_field(msh, "mesh", "key_expiry_warn_days")? is .Some(v) {
             mesh_key_expiry_warn_days = validate_range("mesh", "key_expiry_warn_days", v, 0, 3650)?
@@ -1098,6 +1117,10 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             security_hub_auth_errors_critical,
             security_firewall_drop_warn,
             security_firewall_drop_critical,
+            security_audit_min_severity,
+            security_audit_kev_always_critical,
+            security_audit_malware_always_critical,
+            security_audit_ignore_advisories,
             budget_token_spike_warn_pct,
             budget_token_spike_critical_pct,
             budget_token_spike_min_tokens,

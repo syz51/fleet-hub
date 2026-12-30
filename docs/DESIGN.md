@@ -83,6 +83,8 @@ Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package
 | `tailscale_status` / `tailscale_peer` | Tailscale backend state/health warnings, peer online & always-on status, direct vs active DERP relay mode, node key expiry timestamp | `tailscale_backend`, `tailscale_health`, `tailscale_peer_offline`, `tailscale_derp_relay`, `tailscale_key_expiry` |
 | `backup_status` | Backup target, backend (`restic`/`json`/`path`), status, fixed `last_success_ts`, snapshot ID/count, max-age thresholds | `backup_failed`, `backup_stale` |
 | `storage_pool` | Pool backend (`zfs`/`mount`/`object`/`json`), health state, used/quota/free bytes & %, optional `last_sync_ts` freshness | `storage_pool_unhealthy`, `storage_pool_quota`, `storage_pool_stale` |
+| `security_advisory` | Canonical CVE/GHSA/RUSTSEC/USN/DSA/AVG/MAL ID, aliases, sources, target, ecosystem, exact installed & fixed versions, exposure tier, CISA KEV / malware flags | `security_advisory` (exposure- & version-gated; KEV & malware always `critical`) |
+| `container_image_drift` | Container name, image tag, live vs expected digest, base OS version & EOL status | `container_image_drift` (digest drift or outdated/EOL base OS) |
 
 ## 6. Pure Deterministic Anomaly Engine
 
