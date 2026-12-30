@@ -1,0 +1,2574 @@
+namespace fleet_hub
+
+/// Maximum size read from a single mesh/backup/storage JSON or textfile input (2 MiB).
+pub const MAX_MESH_STORAGE_INPUT_BYTES: u64 = 2_097_152
+
+/// Maximum Tailscale health warning strings retained in a single status payload.
+pub const MAX_TAILSCALE_HEALTH_WARNINGS: u64 = 10
+
+/// One configured backup freshness target (`[[backups.targets]]` or CLI flags).
+pub struct BackupTargetSpec {
+    pub name: str,
+    pub backend: str = "json", // "restic" | "json" | "path"
+    pub path: str,
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+}
+
+/// One configured storage pool target (`[[storage.pools]]` or CLI flags).
+pub struct StoragePoolTargetSpec {
+    pub name: str,
+    pub backend: str = "json", // "json" | "path"
+    pub path: str,
+    pub freshness_file: str = "",
+    pub quota_gib: i64 = 0,
+    pub warn_pct: i64 = 0,
+    pub critical_pct: i64 = 0,
+    pub free_warn_gib: i64 = -1,
+    pub free_critical_gib: i64 = -1,
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+}
+
+/// Configuration for `fleet-hub collect mesh-storage`.
+pub struct MeshStorageCollectConfig {
+    pub host: str = "localhost",
+    pub source_id: str = "",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 300,
+
+    // Tailscale mesh settings
+    pub tailscale_enabled: bool = true,
+    pub tailscale_status_file: str = "",
+    pub always_on_peers: Vec<str> = [],
+    pub always_on_tags: Vec<str> = [],
+    pub allow_derp_peers: Vec<str> = [],
+    pub ignore_peers: Vec<str> = [],
+    pub key_expiry_warn_days: i64 = 14,
+    pub key_expiry_critical_days: i64 = 3,
+
+    // Backup freshness targets & defaults
+    pub backup_max_age_secs: i64 = 86_400,
+    pub backup_critical_age_secs: i64 = 172_800,
+    pub backup_targets: Vec<BackupTargetSpec> = [],
+
+    // Storage pool targets & defaults
+    pub probe_zpool: bool = false,
+    pub zpool_file: str = "",
+    pub pool_warn_pct: i64 = 80,
+    pub pool_critical_pct: i64 = 92,
+    pub pool_max_age_secs: i64 = 86_400,
+    pub storage_pools: Vec<StoragePoolTargetSpec> = [],
+}
+
+pub fn default_mesh_storage_config() -> MeshStorageCollectConfig {
+    MeshStorageCollectConfig {}
+}
+
+/// Top-level Tailscale node & mesh summary payload (`kind: "tailscale_status"`).
+@derive(std.Json)
+pub struct TailscaleStatusPayload {
+    pub backend_state: str,
+    pub version: str = "",
+    pub tailnet: str = "",
+    pub self_name: str = "",
+    pub healthy: bool = true,
+    pub health_warnings_count: i64 = 0,
+    pub health_warnings_summary: str = "",
+    pub health_warnings: Vec<str> = [],
+    pub peers_total: i64 = 0,
+    pub peers_online: i64 = 0,
+    pub always_on_offline: i64 = 0,
+    pub unexpected_derp_count: i64 = 0,
+    pub expiring_keys_count: i64 = 0,
+    pub error: str = "",
+}
+
+/// Per-peer Tailscale online, DERP relay, and node key expiry payload (`kind: "tailscale_peer"`).
+/// Volatile counters (`RxBytes`, `TxBytes`, `LastSeen`, `LastHandshake`) are intentionally omitted
+/// so steady-state heartbeats do not churn the SQLite `transitions` table.
+@derive(std.Json)
+pub struct TailscalePeerPayload {
+    pub name: str,
+    pub hostname: str = "",
+    pub dns_name: str = "",
+    pub os: str = "",
+    pub is_self: bool = false,
+    pub present: bool = true,
+    pub online: bool = false,
+    pub always_on: bool = false,
+    pub active: bool = false,
+    pub connection_mode: str = "idle",
+    pub active_derp_relay: str = "",
+    pub allow_derp: bool = false,
+    pub unexpected_derp: bool = false,
+    pub key_expiry_disabled: bool = false,
+    pub key_expired: bool = false,
+    pub key_expiry_at: str = "",
+    pub key_expiry_ts: i64 = 0,
+    pub key_expiry_warn_days: i64 = 14,
+    pub key_expiry_critical_days: i64 = 3,
+    pub tags: Vec<str> = [],
+}
+
+/// Structured backup freshness and health payload (`kind: "backup_status"`).
+/// Stores fixed `last_success_ts` rather than volatile `age_secs` to avoid transition churn.
+@derive(std.Json)
+pub struct BackupStatusPayload {
+    pub name: str,
+    pub backend: str = "json",
+    pub target: str = "",
+    pub status: str = "ok",
+    pub healthy: bool = true,
+    pub last_success_at: str = "",
+    pub last_success_ts: i64 = 0,
+    pub snapshot_id: str = "",
+    pub snapshot_count: i64 = -1,
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+    pub error: str = "",
+    pub detail: str = "",
+}
+
+/// Structured storage pool quota utilization and sync freshness payload (`kind: "storage_pool"`).
+@derive(std.Json)
+pub struct StoragePoolPayload {
+    pub name: str,
+    pub backend: str = "json",
+    pub target: str = "",
+    pub status: str = "ok",
+    pub healthy: bool = true,
+    pub used_bytes: i64 = -1,
+    pub quota_bytes: i64 = -1,
+    pub free_bytes: i64 = -1,
+    pub used_pct: i64 = -1,
+    pub warn_pct: i64 = 0,
+    pub critical_pct: i64 = 0,
+    pub free_warn_gib: i64 = -1,
+    pub free_critical_gib: i64 = -1,
+    pub freshness_tracked: bool = false,
+    pub last_sync_at: str = "",
+    pub last_sync_ts: i64 = 0,
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+    pub detail: str = "",
+}
+
+priv fn ms_trim_trailing_dot(s: str) -> str {
+    let clean = s.trim()
+    let end = clean.len()
+    while end > 0 && clean.byte(end - 1) == '.' {
+        end -= 1
+    }
+    clean[0..end].clone()
+}
+
+priv fn ms_short_dns_label(dns_name: str) -> str {
+    let trimmed = ms_trim_trailing_dot(dns_name)
+    if trimmed.is_empty() {
+        return ""
+    }
+    if (try trimmed.find(".")) is .Ok(dot_idx) {
+        if dot_idx > 0 {
+            return trimmed[0..dot_idx].clone()
+        }
+    }
+    trimmed
+}
+
+priv fn ms_list_contains_ci(items: [str], candidate: str) -> bool {
+    let target = std.text.ascii_lower_str(ms_trim_trailing_dot(candidate))
+    if target.is_empty() {
+        return false
+    }
+    for i in 0..items.len {
+        let item = std.text.ascii_lower_str(ms_trim_trailing_dot(items[i]))
+        if !item.is_empty() && item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ms_peer_matches_list(
+    items: [str],
+    name: str,
+    hostname: str,
+    dns_name: str,
+) -> bool {
+    ms_list_contains_ci(items, name) ||
+        ms_list_contains_ci(items, hostname) ||
+        ms_list_contains_ci(items, dns_name)
+}
+
+priv fn ms_any_tag_matches(peer_tags: [str], configured_tags: [str]) -> bool {
+    if configured_tags.len == 0 {
+        return false
+    }
+    for i in 0..peer_tags.len {
+        if ms_list_contains_ci(configured_tags, peer_tags[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ms_cur_str(obj: std.json.Cursor, key: str, fallback: str) -> str {
+    let v = obj.opt_str(key) catch {
+        std.json.Bad { .. } => return fallback.clone(),
+    }
+    if v is .Some(s) { s } else { fallback.clone() }
+}
+
+priv fn ms_cur_first_str(obj: std.json.Cursor, keys: [str]) -> str {
+    for i in 0..keys.len {
+        let s = ms_cur_str(obj, keys[i], "").trim()
+        if !s.is_empty() {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn ms_cur_bool(obj: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let v = obj.opt_bool(key) catch {
+        std.json.Bad { .. } => return fallback,
+    }
+    if v is .Some(b) { b } else { fallback }
+}
+
+priv fn ms_cur_opt_bool(obj: std.json.Cursor, key: str) -> Option<bool> {
+    obj.opt_bool(key) catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn ms_cur_opt_i64(obj: std.json.Cursor, key: str) -> Option<i64> {
+    let f_opt = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(fc) = f_opt else {
+        return .None
+    }
+    let k = fc.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match k {
+        std.json.Kind.Number => {
+            if (try fc.as_i64()) is .Ok(v) {
+                return .Some(v)
+            }
+            if (try fc.as_f64()) is .Ok(fv) {
+                return .Some(fv.to_i64())
+            }
+            .None
+        },
+        std.json.Kind.Str => {
+            let s = (try fc.as_str()).ok() ?? ""
+            let clean = s.trim()
+            let trimmed = if clean.ends_with("%") && clean.len() >= 2 {
+                clean[0..(clean.len() - 1)].trim()
+            } else {
+                clean
+            }
+            let parsed = std.num.parse_i64(trimmed) catch {
+                std.Malformed { .. } | std.Overflow => return .None,
+            }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+priv fn ms_cur_first_i64(obj: std.json.Cursor, keys: [str]) -> Option<i64> {
+    for i in 0..keys.len {
+        if ms_cur_opt_i64(obj, keys[i]) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn ms_read_str_array(arr_cur_init: std.json.Cursor, max_items: u64, sort_items: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = arr_cur_init
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != std.json.Kind.Array {
+        return out
+    }
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let s = elem.as_str() catch {
+            std.json.Bad { .. } => continue,
+        }
+        let clean = s.trim()
+        if !clean.is_empty() {
+            if max_items == 0 || out.len() < max_items {
+                out.push(clean)
+            }
+        }
+    }
+    if sort_items {
+        out.sort()
+    }
+    out
+}
+
+/// Parse an RFC3339 timestamp string or Unix epoch seconds/milliseconds into Unix epoch seconds.
+/// Returns `0` for empty strings, Go's zero time (`0001-01-01...`), or unparseable values.
+pub fn parse_timestamp_secs(raw: str) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("0001-01-01") || t.starts_with("0000-") {
+        return 0
+    }
+    if (try std.time.parse_rfc3339(t)) is .Ok(ts) {
+        let secs = ts.ns / 1_000_000_000
+        return if secs > 0 { secs } else { 0 }
+    }
+    let epoch = std.num.parse_i64(t) catch {
+        std.Malformed { .. } | std.Overflow => return 0,
+    }
+    if epoch <= 0 {
+        0
+    } else if epoch > 1_000_000_000_000 {
+        epoch / 1000
+    } else {
+        epoch
+    }
+}
+
+priv fn ms_cur_first_timestamp(obj: std.json.Cursor, keys: [str]) -> (i64, str) {
+    for i in 0..keys.len {
+        let f_opt = obj.opt_field(keys[i]) catch {
+            std.json.Bad { .. } => continue,
+        }
+        let .Some(fc) = f_opt else {
+            continue
+        }
+        let k = fc.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        match k {
+            std.json.Kind.Str => {
+                let s = (try fc.as_str()).ok() ?? ""
+                let trimmed = s.trim()
+                if !trimmed.is_empty() {
+                    let ts = parse_timestamp_secs(trimmed)
+                    if ts > 0 {
+                        return (ts, trimmed)
+                    }
+                }
+            },
+            std.json.Kind.Number => {
+                if (try fc.as_i64()) is .Ok(n) {
+                    if n > 0 {
+                        let secs = if n > 1_000_000_000_000 { n / 1000 } else { n }
+                        let formatted = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+                        return (secs, formatted)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    (0, "")
+}
+
+/// Compute `floor((used * 100) / quota)` clamped to `0..100` without `i64` multiplication overflow.
+pub fn compute_pct_safe(used: i64, quota: i64) -> i64 {
+    if quota <= 0 {
+        return -1
+    }
+    if used <= 0 {
+        return 0
+    }
+    if used >= quota {
+        return 100
+    }
+    let pct = if used <= 90_000_000_000_000_000 {
+        (used * 100) / quota
+    } else {
+        let q_scaled = quota / 1024
+        if q_scaled <= 0 {
+            100
+        } else {
+            ((used / 1024) * 100) / q_scaled
+        }
+    }
+    if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+}
+
+priv fn ms_gib_to_bytes_safe(gib: i64) -> i64 {
+    if gib < 0 {
+        return -1
+    }
+    let max_gib: i64 = 8_589_934_591 // i64::MAX / 1_073_741_824
+    let clamped = if gib > max_gib { max_gib } else { gib }
+    clamped * 1_073_741_824
+}
+
+priv fn ms_basename_stem(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let trimmed = norm.trim()
+    let end = trimmed.len()
+    while end > 1 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let clean = trimmed[0..end].clone()
+    let segs = clean.split("/")
+    let base = if segs.len() == 0 { "target" } else { segs[segs.len() - 1].clone() }
+    if base.ends_with(".json") && base.len() > 5 {
+        base[0..(base.len() - 5)].clone()
+    } else if base.ends_with(".txt") && base.len() > 4 {
+        base[0..(base.len() - 4)].clone()
+    } else if base.is_empty() {
+        "target"
+    } else {
+        base
+    }
+}
+
+priv fn ms_split_ws(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r' || line.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) != '\r' && line.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn ms_read_bounded_text(path: str) -> str needs { std.sys.Fs } fails { CollectorError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_MESH_STORAGE_INPUT_BYTES) catch {
+        e => fail CollectorError { message: "unable to read '$path': $e" },
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail CollectorError { message: "file '$path' is not valid UTF-8" },
+    }
+}
+
+priv fn ms_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if st.kind == std.sys.FileKind.Symlink {
+        let resolved = std.sys.Fs.resolve(path) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        let target_st = std.sys.Fs.stat(resolved) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        return .Some(target_st)
+    }
+    .Some(st)
+}
+
+// ============================================================================
+// 1. Tailscale Mesh Parser (`tailscale status --json`)
+// ============================================================================
+
+priv fn is_key_expiring_or_expired(
+    disabled: bool,
+    expired: bool,
+    expiry_ts: i64,
+    now_secs: i64,
+    warn_days: i64,
+    crit_days: i64,
+) -> bool {
+    if disabled {
+        return false
+    }
+    if expired {
+        return true
+    }
+    if expiry_ts <= 0 || now_secs <= 0 {
+        return false
+    }
+    if now_secs >= expiry_ts {
+        return true
+    }
+    let rem = expiry_ts - now_secs
+    (crit_days > 0 && rem <= crit_days * 86_400) ||
+        (warn_days > 0 && rem <= warn_days * 86_400)
+}
+
+priv fn parse_tailscale_node_obj(
+    obj: std.json.Cursor,
+    fallback_name: str,
+    is_self: bool,
+    backend_running: bool,
+    cfg: MeshStorageCollectConfig,
+) -> TailscalePeerPayload {
+    let hostname = ms_cur_str(obj, "HostName", "").trim()
+    let dns_name = ms_trim_trailing_dot(ms_cur_str(obj, "DNSName", ""))
+    let short_dns = ms_short_dns_label(dns_name)
+    let name = if !short_dns.is_empty() {
+        short_dns
+    } else if !hostname.is_empty() {
+        hostname.clone()
+    } else {
+        fallback_name.trim()
+    }
+    let os = ms_cur_str(obj, "OS", "").trim()
+    let online = ms_cur_bool(obj, "Online", is_self && backend_running)
+    let active = ms_cur_bool(obj, "Active", false)
+    let cur_addr = ms_cur_str(obj, "CurAddr", "").trim()
+    let relay = ms_cur_str(obj, "Relay", "").trim()
+
+    let tags = if (obj.opt_field("Tags") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        ms_read_str_array(tc, 32, true)
+    } else {
+        Vec.new<str>()
+    }
+
+    let always_on = ms_peer_matches_list(cfg.always_on_peers.view_of(), name, hostname, dns_name) ||
+        ms_any_tag_matches(tags.view_of(), cfg.always_on_tags.view_of())
+    let allow_derp = ms_peer_matches_list(cfg.allow_derp_peers.view_of(), name, hostname, dns_name)
+
+    let connection_mode = if is_self {
+        if online { "self" } else { "offline" }
+    } else if !online {
+        "offline"
+    } else if active && cur_addr.is_empty() && !relay.is_empty() {
+        "derp"
+    } else if active && !cur_addr.is_empty() {
+        "direct"
+    } else {
+        "idle"
+    }
+    let active_derp_relay = if connection_mode == "derp" { relay.clone() } else { "" }
+    let unexpected_derp = connection_mode == "derp" && !allow_derp
+
+    let key_expired = ms_cur_bool(obj, "Expired", false)
+    let raw_key_expiry = ms_cur_str(obj, "KeyExpiry", "").trim()
+    let key_expiry_ts = parse_timestamp_secs(raw_key_expiry)
+    let key_expiry_disabled = !key_expired && key_expiry_ts <= 0
+    let key_expiry_at = if key_expiry_disabled { "" } else { raw_key_expiry }
+
+    TailscalePeerPayload {
+        name,
+        hostname,
+        dns_name,
+        os,
+        is_self,
+        present: true,
+        online,
+        always_on,
+        active,
+        connection_mode,
+        active_derp_relay,
+        allow_derp,
+        unexpected_derp,
+        key_expiry_disabled,
+        key_expired,
+        key_expiry_at,
+        key_expiry_ts,
+        key_expiry_warn_days: cfg.key_expiry_warn_days,
+        key_expiry_critical_days: cfg.key_expiry_critical_days,
+        tags,
+    }
+}
+
+priv fn ms_record_seen_peer(mut seen: Set<str>, p: TailscalePeerPayload) {
+    let n = std.text.ascii_lower_str(ms_trim_trailing_dot(p.name))
+    if !n.is_empty() { let _ = seen.insert(n) }
+    let h = std.text.ascii_lower_str(ms_trim_trailing_dot(p.hostname))
+    if !h.is_empty() { let _ = seen.insert(h) }
+    let d = std.text.ascii_lower_str(ms_trim_trailing_dot(p.dns_name))
+    if !d.is_empty() { let _ = seen.insert(d) }
+}
+
+priv fn sort_facts_by_key(mut facts: Vec<FactInput>) {
+    facts.sort_by { a, b =>
+        if a.entity_key < b.entity_key {
+            Ordering.Less
+        } else if a.entity_key > b.entity_key {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+}
+
+priv fn ms_validate_json_doc(trimmed: str, label: str) -> std.json.Kind fails { CollectorError } {
+    if trimmed.is_empty() {
+        fail CollectorError { message: "empty JSON from $label" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let vcur = std.json.Cursor.new(bytes.view_of())
+    let kind = vcur.kind() catch {
+        e => fail CollectorError { message: "invalid JSON from $label: $e" },
+    }
+    vcur.skip_value() catch {
+        e => fail CollectorError { message: "malformed JSON from $label: $e" },
+    }
+    if !vcur.at_end() {
+        fail CollectorError { message: "trailing data after JSON value from $label" }
+    }
+    kind
+}
+
+/// Parse `tailscale status --json` output into `tailscale_status` and per-peer `tailscale_peer` facts.
+pub fn parse_tailscale_status_json(
+    raw_json: str,
+    cfg: MeshStorageCollectConfig,
+    now_secs: i64,
+) -> Vec<FactInput> fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    let kind = ms_validate_json_doc(trimmed, "tailscale status --json")?
+    if kind != std.json.Kind.Object {
+        fail CollectorError { message: "tailscale status --json returned non-object JSON" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let backend_state = ms_cur_str(cur, "BackendState", "Unknown").trim()
+    let backend_running = std.text.ascii_lower_str(backend_state) == "running"
+    let version = ms_cur_str(cur, "Version", "").trim()
+    let tailnet = if (cur.opt_field("CurrentTailnet") catch { std.json.Bad { .. } => .None }) is .Some(tc) {
+        ms_cur_str(tc, "Name", "").trim()
+    } else {
+        ""
+    }
+    let health_warnings = if (cur.opt_field("Health") catch { std.json.Bad { .. } => .None }) is .Some(hc) {
+        ms_read_str_array(hc, MAX_TAILSCALE_HEALTH_WARNINGS, false)
+    } else {
+        Vec.new<str>()
+    }
+
+    let peer_facts = Vec.new<FactInput>()
+    let seen_aliases = Set.new<str>()
+    let seen_entity_keys = Set.new<str>()
+    let self_name = ""
+    let peers_total: i64 = 0
+    let peers_online: i64 = 0
+    let always_on_offline: i64 = 0
+    let unexpected_derp_count: i64 = 0
+    let expiring_keys_count: i64 = 0
+
+    if (cur.opt_field("Self") catch { std.json.Bad { .. } => .None }) is .Some(sc) {
+        let sk = sc.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if sk == std.json.Kind.Object {
+            let sp = parse_tailscale_node_obj(sc, cfg.host, true, backend_running, cfg)
+            self_name = sp.name.clone()
+            ms_record_seen_peer(mut seen_aliases, sp)
+            if !ms_peer_matches_list(cfg.ignore_peers.view_of(), sp.name, sp.hostname, sp.dns_name) {
+                if is_key_expiring_or_expired(
+                    sp.key_expiry_disabled,
+                    sp.key_expired,
+                    sp.key_expiry_ts,
+                    now_secs,
+                    cfg.key_expiry_warn_days,
+                    cfg.key_expiry_critical_days,
+                ) {
+                    expiring_keys_count += 1
+                }
+                if sp.always_on && !sp.online {
+                    always_on_offline += 1
+                }
+                let seg = sanitize_entity_segment(sp.name)
+                let ekey = "mesh/peer:$seg"
+                let _ = seen_entity_keys.insert(ekey.clone())
+                peer_facts.push(FactInput {
+                    entity_key: ekey,
+                    kind: "tailscale_peer",
+                    payload_json: std.json.encode(sp),
+                })
+            }
+        }
+    }
+
+    if (cur.opt_field("Peer") catch { std.json.Bad { .. } => .None }) is .Some(pc_init) {
+        let pc = pc_init
+        let pk = pc.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if pk == std.json.Kind.Object {
+            loop {
+                let fld_opt = pc.next_field() catch {
+                    std.json.Bad { .. } => break,
+                }
+                let .Some(fld) = fld_opt else {
+                    break
+                }
+                let map_key = fld.key_str() catch {
+                    std.json.Bad { .. } => "peer",
+                }
+                let vk = fld.value.kind() catch {
+                    std.json.Bad { .. } => continue,
+                }
+                if vk != std.json.Kind.Object {
+                    continue
+                }
+                let peer = parse_tailscale_node_obj(fld.value, map_key, false, backend_running, cfg)
+                ms_record_seen_peer(mut seen_aliases, peer)
+                if ms_peer_matches_list(cfg.ignore_peers.view_of(), peer.name, peer.hostname, peer.dns_name) {
+                    continue
+                }
+                peers_total += 1
+                if peer.online {
+                    peers_online += 1
+                }
+                if peer.always_on && !peer.online {
+                    always_on_offline += 1
+                }
+                if peer.unexpected_derp && peer.online {
+                    unexpected_derp_count += 1
+                }
+                if is_key_expiring_or_expired(
+                    peer.key_expiry_disabled,
+                    peer.key_expired,
+                    peer.key_expiry_ts,
+                    now_secs,
+                    cfg.key_expiry_warn_days,
+                    cfg.key_expiry_critical_days,
+                ) {
+                    expiring_keys_count += 1
+                }
+                let base_seg = sanitize_entity_segment(peer.name)
+                let ekey = "mesh/peer:$base_seg"
+                if seen_entity_keys.contains(ekey) {
+                    let suffix = hash_payload("$map_key|${peer.dns_name}")
+                    let short_s = if suffix.len() > 8 { suffix[0..8].clone() } else { suffix }
+                    ekey = "mesh/peer:$base_seg-$short_s"
+                }
+                let _ = seen_entity_keys.insert(ekey.clone())
+                peer_facts.push(FactInput {
+                    entity_key: ekey,
+                    kind: "tailscale_peer",
+                    payload_json: std.json.encode(peer),
+                })
+            }
+        }
+    }
+
+    // Emit missing always-on peers explicitly so disappearing nodes surface as offline/missing anomalies.
+    for i in 0..cfg.always_on_peers.len() {
+        let req = ms_trim_trailing_dot(cfg.always_on_peers[i])
+        if req.is_empty() || ms_list_contains_ci(cfg.ignore_peers.view_of(), req) {
+            continue
+        }
+        let low = std.text.ascii_lower_str(req)
+        if !seen_aliases.contains(low) {
+            let _ = seen_aliases.insert(low)
+            always_on_offline += 1
+            let missing_peer = TailscalePeerPayload {
+                name: req.clone(),
+                hostname: req.clone(),
+                present: false,
+                online: false,
+                always_on: true,
+                connection_mode: "missing",
+                key_expiry_disabled: true,
+                key_expiry_warn_days: cfg.key_expiry_warn_days,
+                key_expiry_critical_days: cfg.key_expiry_critical_days,
+            }
+            let seg = sanitize_entity_segment(req)
+            let ekey = "mesh/peer:$seg"
+            let _ = seen_entity_keys.insert(ekey.clone())
+            peer_facts.push(FactInput {
+                entity_key: ekey,
+                kind: "tailscale_peer",
+                payload_json: std.json.encode(missing_peer),
+            })
+        }
+    }
+
+    sort_facts_by_key(mut peer_facts)
+
+    let warn_count = health_warnings.len().to_i64()
+    let warn_summary = if health_warnings.is_empty() {
+        ""
+    } else {
+        std.text.join(health_warnings, "; ")
+    }
+    let status_payload = TailscaleStatusPayload {
+        backend_state,
+        version,
+        tailnet,
+        self_name,
+        healthy: backend_running,
+        health_warnings_count: warn_count,
+        health_warnings_summary: warn_summary,
+        health_warnings,
+        peers_total,
+        peers_online,
+        always_on_offline,
+        unexpected_derp_count,
+        expiring_keys_count,
+    }
+
+    let out = Vec.with_capacity<FactInput>(peer_facts.len() + 1)
+    out.push(FactInput {
+        entity_key: "mesh/tailscale:self",
+        kind: "tailscale_status",
+        payload_json: std.json.encode(status_payload),
+    })
+    for i in 0..peer_facts.len() {
+        out.push(FactInput {
+            entity_key: peer_facts[i].entity_key.clone(),
+            kind: peer_facts[i].kind.clone(),
+            payload_json: peer_facts[i].payload_json.clone(),
+        })
+    }
+    out
+}
+
+priv fn build_tailscale_error_fact(backend_state: str, err: str) -> FactInput {
+    FactInput {
+        entity_key: "mesh/tailscale:self",
+        kind: "tailscale_status",
+        payload_json: std.json.encode(TailscaleStatusPayload {
+            backend_state: backend_state.clone(),
+            healthy: false,
+            error: err.clone(),
+        }),
+    }
+}
+
+// ============================================================================
+// 2. Backup Freshness Parsers (`restic snapshots --json`, generic JSON, path mtime)
+// ============================================================================
+
+/// Parse `restic snapshots --json` output into a single `backup_status` fact.
+pub fn parse_restic_snapshots_json(
+    name: str,
+    target: str,
+    raw_json: str,
+    max_age_secs: i64,
+    critical_age_secs: i64,
+) -> FactInput fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    let kind = ms_validate_json_doc(trimmed, "restic snapshots for '$name'")?
+    if kind != std.json.Kind.Array {
+        fail CollectorError { message: "restic snapshots JSON for '$name' must be an array" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let count: i64 = 0
+    let best_ts: i64 = 0
+    let best_time_str = ""
+    let best_id = ""
+
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            e => fail CollectorError { message: "malformed restic snapshot entry for '$name': $e" },
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let ek = elem.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        if ek != std.json.Kind.Object {
+            continue
+        }
+        count += 1
+        let (ts, ts_raw) = ms_cur_first_timestamp(elem, ["time", "timestamp", "created_at"])
+        let short_id = ms_cur_str(elem, "short_id", "").trim()
+        let full_id = ms_cur_str(elem, "id", "").trim()
+        let snap_id = if !short_id.is_empty() {
+            short_id
+        } else if full_id.len() > 8 {
+            full_id[0..8].clone()
+        } else {
+            full_id
+        }
+        if ts >= best_ts {
+            best_ts = ts
+            best_time_str = ts_raw
+            best_id = snap_id
+        }
+    }
+
+    let safe_target = sanitize_url_for_display(target)
+    let payload = if count == 0 || best_ts <= 0 {
+        BackupStatusPayload {
+            name: name.clone(),
+            backend: "restic",
+            target: safe_target,
+            status: "missing",
+            healthy: true,
+            last_success_at: "",
+            last_success_ts: 0,
+            snapshot_id: "",
+            snapshot_count: count,
+            max_age_secs,
+            critical_age_secs,
+            detail: if count == 0 {
+                "restic repository has 0 snapshots"
+            } else {
+                "restic snapshots lacked valid timestamps"
+            },
+        }
+    } else {
+        BackupStatusPayload {
+            name: name.clone(),
+            backend: "restic",
+            target: safe_target,
+            status: "ok",
+            healthy: true,
+            last_success_at: best_time_str,
+            last_success_ts: best_ts,
+            snapshot_id: best_id,
+            snapshot_count: count,
+            max_age_secs,
+            critical_age_secs,
+        }
+    }
+
+    FactInput {
+        entity_key: "backup/${sanitize_entity_segment(name)}",
+        kind: "backup_status",
+        payload_json: std.json.encode(payload),
+    }
+}
+
+priv fn looks_like_restic_snapshot(obj: std.json.Cursor) -> bool {
+    let has_time = (obj.opt_field("time") catch { std.json.Bad { .. } => .None }).is_some()
+    let has_restic_marker = (obj.opt_field("short_id") catch { std.json.Bad { .. } => .None }).is_some() ||
+        (obj.opt_field("paths") catch { std.json.Bad { .. } => .None }).is_some() ||
+        (obj.opt_field("tree") catch { std.json.Bad { .. } => .None }).is_some()
+    let has_generic_status = (obj.opt_field("status") catch { std.json.Bad { .. } => .None }).is_some() ||
+        (obj.opt_field("last_success_at") catch { std.json.Bad { .. } => .None }).is_some() ||
+        (obj.opt_field("last_backup_at") catch { std.json.Bad { .. } => .None }).is_some()
+    has_time && has_restic_marker && !has_generic_status
+}
+
+priv fn parse_one_backup_obj(
+    obj: std.json.Cursor,
+    default_name: str,
+    default_target: str,
+    default_max_age: i64,
+    default_crit_age: i64,
+) -> FactInput {
+    let name_raw = ms_cur_first_str(obj, ["name", "id", "job", "repo"])
+    let name = if name_raw.is_empty() { default_name.clone() } else { name_raw }
+    let backend_raw = ms_cur_first_str(obj, ["backend", "tool", "type"])
+    let backend = if backend_raw.is_empty() { "json" } else { backend_raw }
+    let target_raw = ms_cur_first_str(obj, ["target", "repo_url", "path"])
+    let target = sanitize_url_for_display(if target_raw.is_empty() { default_target } else { target_raw })
+
+    let status_raw = ms_cur_first_str(obj, ["status", "state"])
+    let status = if status_raw.is_empty() { "ok" } else { std.text.ascii_lower_str(status_raw) }
+    let default_healthy = status != "failed" && status != "error"
+    let healthy = ms_cur_opt_bool(obj, "healthy") ?? default_healthy
+
+    let (last_ts, last_at) = ms_cur_first_timestamp(
+        obj,
+        ["last_success_at", "last_backup_at", "completed_at", "timestamp", "time"],
+    )
+    let snapshot_id = ms_cur_first_str(obj, ["snapshot_id", "short_id"])
+    let snapshot_count = ms_cur_first_i64(obj, ["snapshot_count", "snapshots"]) ?? -1
+    let max_age_secs = ms_cur_first_i64(obj, ["max_age_secs", "warn_age_secs"]) ?? default_max_age
+    let critical_age_secs = ms_cur_opt_i64(obj, "critical_age_secs") ?? default_crit_age
+    let error = ms_cur_first_str(obj, ["error", "last_error"])
+    let detail = ms_cur_first_str(obj, ["detail", "summary"])
+
+    let eff_status = if last_ts <= 0 && status == "ok" && healthy {
+        "missing"
+    } else {
+        status
+    }
+
+    let payload = BackupStatusPayload {
+        name: name.clone(),
+        backend,
+        target,
+        status: eff_status,
+        healthy,
+        last_success_at: last_at,
+        last_success_ts: last_ts,
+        snapshot_id,
+        snapshot_count,
+        max_age_secs,
+        critical_age_secs,
+        error,
+        detail,
+    }
+    FactInput {
+        entity_key: "backup/${sanitize_entity_segment(name)}",
+        kind: "backup_status",
+        payload_json: std.json.encode(payload),
+    }
+}
+
+/// Parse generic backup status JSON (single object, array, `{"backups":[...]}`, or auto-detected restic snapshots).
+pub fn parse_backup_status_json(
+    default_name: str,
+    default_target: str,
+    raw_json: str,
+    default_max_age: i64,
+    default_crit_age: i64,
+) -> Vec<FactInput> fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    let kind = ms_validate_json_doc(trimmed, "backup JSON for '$default_name'")?
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let out = Vec.new<FactInput>()
+    match kind {
+        std.json.Kind.Object => {
+            if (cur.opt_field("backups") catch { std.json.Bad { .. } => .None }) is .Some(arr_init) {
+                let arr = arr_init
+                let ak = arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if ak == std.json.Kind.Array {
+                    let idx: u64 = 0
+                    loop {
+                        let elem_opt = arr.next_elem() catch {
+                            e => fail CollectorError { message: "malformed backup array entry: $e" },
+                        }
+                        let .Some(elem) = elem_opt else { break }
+                        let ek = elem.kind() catch { std.json.Bad { .. } => continue }
+                        if ek == std.json.Kind.Object {
+                            out.push(parse_one_backup_obj(
+                                elem,
+                                "$default_name-$idx",
+                                default_target,
+                                default_max_age,
+                                default_crit_age,
+                            ))
+                            idx += 1
+                        }
+                    }
+                    sort_facts_by_key(mut out)
+                    return out
+                }
+            }
+            out.push(parse_one_backup_obj(
+                cur,
+                default_name,
+                default_target,
+                default_max_age,
+                default_crit_age,
+            ))
+        },
+        std.json.Kind.Array => {
+            // Peek first element to auto-detect `restic snapshots --json` arrays.
+            let peek_cur = std.json.Cursor.new(bytes.view_of())
+            let first_opt = peek_cur.next_elem() catch {
+                e => fail CollectorError { message: "malformed backup JSON array: $e" },
+            }
+            if first_opt is .None {
+                out.push(parse_restic_snapshots_json(
+                    default_name,
+                    default_target,
+                    raw_json,
+                    default_max_age,
+                    default_crit_age,
+                )?)
+                return out
+            }
+            if first_opt is .Some(first_elem) {
+                let fk = first_elem.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if fk == std.json.Kind.Object && looks_like_restic_snapshot(first_elem) {
+                    out.push(parse_restic_snapshots_json(
+                        default_name,
+                        default_target,
+                        raw_json,
+                        default_max_age,
+                        default_crit_age,
+                    )?)
+                    return out
+                }
+            }
+            let idx: u64 = 0
+            loop {
+                let elem_opt = cur.next_elem() catch {
+                    e => fail CollectorError { message: "malformed backup JSON element: $e" },
+                }
+                let .Some(elem) = elem_opt else { break }
+                let ek = elem.kind() catch { std.json.Bad { .. } => continue }
+                if ek == std.json.Kind.Object {
+                    out.push(parse_one_backup_obj(
+                        elem,
+                        "$default_name-$idx",
+                        default_target,
+                        default_max_age,
+                        default_crit_age,
+                    ))
+                    idx += 1
+                }
+            }
+            sort_facts_by_key(mut out)
+        },
+        _ => fail CollectorError { message: "backup JSON for '$default_name' must be an object or array" },
+    }
+    out
+}
+
+/// Probe a local backup marker file or backup directory mtime for freshness.
+pub fn probe_backup_path(
+    name: str,
+    path: str,
+    max_age_secs: i64,
+    critical_age_secs: i64,
+) -> FactInput needs { std.sys.Fs } {
+    let st_opt = ms_stat_follow(path)
+    let .Some(st) = st_opt else {
+        return FactInput {
+            entity_key: "backup/${sanitize_entity_segment(name)}",
+            kind: "backup_status",
+            payload_json: std.json.encode(BackupStatusPayload {
+                name: name.clone(),
+                backend: "path",
+                target: path.clone(),
+                status: "missing",
+                healthy: true,
+                last_success_ts: 0,
+                snapshot_count: 0,
+                max_age_secs,
+                critical_age_secs,
+                detail: "backup path '$path' not found",
+            }),
+        }
+    }
+
+    if st.kind == std.sys.FileKind.Dir {
+        let entries = std.sys.Fs.list(path) catch {
+            e => {
+                return FactInput {
+                    entity_key: "backup/${sanitize_entity_segment(name)}",
+                    kind: "backup_status",
+                    payload_json: std.json.encode(BackupStatusPayload {
+                        name: name.clone(),
+                        backend: "path",
+                        target: path.clone(),
+                        status: "error",
+                        healthy: false,
+                        last_success_ts: 0,
+                        max_age_secs,
+                        critical_age_secs,
+                        error: "unable to list backup directory '$path': $e",
+                    }),
+                }
+            },
+        }
+        let newest_ns: i64 = 0
+        let count: i64 = 0
+        for i in 0..entries.len() {
+            let ename = entries[i].name
+            if ename.starts_with(".") {
+                continue
+            }
+            let child_path = std.path.join(path, ename)
+            if ms_stat_follow(child_path) is .Some(cst) {
+                count += 1
+                if cst.modified.ns > newest_ns {
+                    newest_ns = cst.modified.ns
+                }
+            }
+        }
+        if count == 0 || newest_ns <= 0 {
+            return FactInput {
+                entity_key: "backup/${sanitize_entity_segment(name)}",
+                kind: "backup_status",
+                payload_json: std.json.encode(BackupStatusPayload {
+                    name: name.clone(),
+                    backend: "path",
+                    target: path.clone(),
+                    status: "missing",
+                    healthy: true,
+                    last_success_ts: 0,
+                    snapshot_count: 0,
+                    max_age_secs,
+                    critical_age_secs,
+                    detail: "backup directory '$path' has no backup files",
+                }),
+            }
+        }
+        let newest_secs = newest_ns / 1_000_000_000
+        let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: newest_secs * 1_000_000_000 })
+        return FactInput {
+            entity_key: "backup/${sanitize_entity_segment(name)}",
+            kind: "backup_status",
+            payload_json: std.json.encode(BackupStatusPayload {
+                name: name.clone(),
+                backend: "path",
+                target: path.clone(),
+                status: "ok",
+                healthy: true,
+                last_success_at: ts_str,
+                last_success_ts: newest_secs,
+                snapshot_count: count,
+                max_age_secs,
+                critical_age_secs,
+            }),
+        }
+    }
+
+    let mtime_secs = st.modified.ns / 1_000_000_000
+    let ts_str = if mtime_secs > 0 {
+        std.time.format_rfc3339(std.time.Timestamp { ns: mtime_secs * 1_000_000_000 })
+    } else {
+        ""
+    }
+    FactInput {
+        entity_key: "backup/${sanitize_entity_segment(name)}",
+        kind: "backup_status",
+        payload_json: std.json.encode(BackupStatusPayload {
+            name: name.clone(),
+            backend: "path",
+            target: path.clone(),
+            status: if mtime_secs > 0 { "ok" } else { "missing" },
+            healthy: true,
+            last_success_at: ts_str,
+            last_success_ts: if mtime_secs > 0 { mtime_secs } else { 0 },
+            snapshot_count: 1,
+            max_age_secs,
+            critical_age_secs,
+        }),
+    }
+}
+
+// ============================================================================
+// 3. Storage Pool Quota & Freshness Parsers (`zpool list`, JSON, mount `df`)
+// ============================================================================
+
+/// Parse `zpool list -H -p -o name,size,alloc,free,cap,health` output into `storage_pool` facts.
+pub fn parse_zpool_list_output(
+    raw_text: str,
+    default_warn_pct: i64,
+    default_crit_pct: i64,
+) -> Vec<FactInput> {
+    let out = Vec.new<FactInput>()
+    let lines = raw_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let toks = ms_split_ws(line)
+        if toks.len() < 6 {
+            continue
+        }
+        if std.text.ascii_lower_str(toks[0]) == "name" && std.text.ascii_lower_str(toks[5]) == "health" {
+            continue
+        }
+        let pool_name = toks[0].clone()
+        let size_bytes = if toks[1] == "-" {
+            -1
+        } else {
+            std.num.parse_i64(toks[1]) catch {
+                std.Malformed { .. } | std.Overflow => -1,
+            }
+        }
+        let alloc_bytes = if toks[2] == "-" {
+            -1
+        } else {
+            std.num.parse_i64(toks[2]) catch {
+                std.Malformed { .. } | std.Overflow => -1,
+            }
+        }
+        let free_bytes = if toks[3] == "-" {
+            -1
+        } else {
+            std.num.parse_i64(toks[3]) catch {
+                std.Malformed { .. } | std.Overflow => -1,
+            }
+        }
+        let cap_raw = toks[4].trim()
+        let cap_num = if cap_raw.ends_with("%") && cap_raw.len() >= 2 {
+            cap_raw[0..(cap_raw.len() - 1)].clone()
+        } else {
+            cap_raw
+        }
+        let cap_pct = if cap_num == "-" {
+            compute_pct_safe(alloc_bytes, size_bytes)
+        } else {
+            std.num.parse_i64(cap_num) catch {
+                std.Malformed { .. } | std.Overflow => compute_pct_safe(alloc_bytes, size_bytes),
+            }
+        }
+        let health_low = std.text.ascii_lower_str(toks[5].trim())
+        let healthy = health_low == "online" || health_low == "ok" || health_low == "healthy"
+        let payload = StoragePoolPayload {
+            name: pool_name.clone(),
+            backend: "zfs",
+            target: pool_name.clone(),
+            status: health_low,
+            healthy,
+            used_bytes: alloc_bytes,
+            quota_bytes: size_bytes,
+            free_bytes,
+            used_pct: cap_pct,
+            warn_pct: default_warn_pct,
+            critical_pct: default_crit_pct,
+        }
+        out.push(FactInput {
+            entity_key: "storage/pool:${sanitize_entity_segment(pool_name)}",
+            kind: "storage_pool",
+            payload_json: std.json.encode(payload),
+        })
+    }
+    sort_facts_by_key(mut out)
+    out
+}
+
+priv fn parse_one_storage_pool_obj(
+    obj: std.json.Cursor,
+    default_name: str,
+    default_target: str,
+    default_warn_pct: i64,
+    default_crit_pct: i64,
+    default_max_age: i64,
+) -> FactInput {
+    let name_raw = ms_cur_first_str(obj, ["name", "pool", "id"])
+    let name = if name_raw.is_empty() { default_name.clone() } else { name_raw }
+    let backend_raw = ms_cur_first_str(obj, ["backend", "type"])
+    let backend = if backend_raw.is_empty() { "json" } else { backend_raw }
+    let target_raw = ms_cur_first_str(obj, ["target", "path", "bucket", "mount"])
+    let target = sanitize_url_for_display(if target_raw.is_empty() { default_target } else { target_raw })
+
+    let status_raw = ms_cur_first_str(obj, ["status", "health", "state"])
+    let status = if status_raw.is_empty() { "ok" } else { std.text.ascii_lower_str(status_raw) }
+    let default_healthy = match status {
+        "degraded" | "faulted" | "offline" | "unavail" | "suspended" | "removed" | "failed" | "error" => false,
+        _ => true,
+    }
+    let healthy = ms_cur_opt_bool(obj, "healthy") ?? default_healthy
+
+    let used_bytes = match ms_cur_first_i64(obj, ["used_bytes", "alloc_bytes"]) {
+        .Some(v) => v,
+        .None => match ms_cur_opt_i64(obj, "used_gib") {
+            .Some(g) => ms_gib_to_bytes_safe(g),
+            .None => -1,
+        },
+    }
+    let quota_bytes = match ms_cur_first_i64(obj, ["quota_bytes", "total_bytes", "capacity_bytes", "size_bytes"]) {
+        .Some(v) => v,
+        .None => match ms_cur_first_i64(obj, ["quota_gib", "total_gib", "capacity_gib"]) {
+            .Some(g) => ms_gib_to_bytes_safe(g),
+            .None => -1,
+        },
+    }
+    let free_bytes = match ms_cur_first_i64(obj, ["free_bytes", "available_bytes", "avail_bytes"]) {
+        .Some(v) => v,
+        .None => match ms_cur_first_i64(obj, ["free_gib", "available_gib"]) {
+            .Some(g) => ms_gib_to_bytes_safe(g),
+            .None => if quota_bytes >= 0 && used_bytes >= 0 {
+                if quota_bytes > used_bytes { quota_bytes - used_bytes } else { 0 }
+            } else {
+                -1
+            },
+        },
+    }
+    let used_pct = match ms_cur_first_i64(obj, ["used_pct", "utilization_pct", "cap_pct"]) {
+        .Some(v) => if v < 0 { 0 } else if v > 100 { 100 } else { v },
+        .None => compute_pct_safe(used_bytes, quota_bytes),
+    }
+
+    let warn_pct = ms_cur_opt_i64(obj, "warn_pct") ?? default_warn_pct
+    let critical_pct = ms_cur_opt_i64(obj, "critical_pct") ?? default_crit_pct
+    let free_warn_gib = ms_cur_opt_i64(obj, "free_warn_gib") ?? -1
+    let free_critical_gib = ms_cur_opt_i64(obj, "free_critical_gib") ?? -1
+
+    let sync_keys = ["last_sync_at", "last_updated_at", "synced_at", "checked_at", "timestamp"]
+    let has_sync_key = false
+    for sk in 0..sync_keys.len() {
+        if (obj.opt_field(sync_keys[sk]) catch { std.json.Bad { .. } => .None }).is_some() {
+            has_sync_key = true
+            break
+        }
+    }
+    let (last_sync_ts, last_sync_at) = ms_cur_first_timestamp(obj, sync_keys)
+    let explicit_max_age = ms_cur_opt_i64(obj, "max_age_secs")
+    let explicit_crit_age = ms_cur_opt_i64(obj, "critical_age_secs") ?? 0
+    let explicit_tracked = ms_cur_opt_bool(obj, "freshness_tracked")
+    let freshness_tracked = match explicit_tracked {
+        .Some(b) => b,
+        .None => has_sync_key || last_sync_ts > 0 || explicit_max_age.is_some(),
+    }
+    let max_age_secs = match explicit_max_age {
+        .Some(v) => v,
+        .None => if freshness_tracked { default_max_age } else { 0 },
+    }
+    let detail = ms_cur_first_str(obj, ["detail", "summary", "error"])
+
+    let payload = StoragePoolPayload {
+        name: name.clone(),
+        backend,
+        target,
+        status,
+        healthy,
+        used_bytes,
+        quota_bytes,
+        free_bytes,
+        used_pct,
+        warn_pct,
+        critical_pct,
+        free_warn_gib,
+        free_critical_gib,
+        freshness_tracked,
+        last_sync_at,
+        last_sync_ts,
+        max_age_secs,
+        critical_age_secs: explicit_crit_age,
+        detail,
+    }
+    FactInput {
+        entity_key: "storage/pool:${sanitize_entity_segment(name)}",
+        kind: "storage_pool",
+        payload_json: std.json.encode(payload),
+    }
+}
+
+/// Parse storage pool status JSON (single object, array, or `{"pools": [...]}`) into `storage_pool` facts.
+pub fn parse_storage_pool_json(
+    default_name: str,
+    default_target: str,
+    raw_json: str,
+    default_warn_pct: i64,
+    default_crit_pct: i64,
+    default_max_age: i64,
+) -> Vec<FactInput> fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    let kind = ms_validate_json_doc(trimmed, "storage pool JSON for '$default_name'")?
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let out = Vec.new<FactInput>()
+    match kind {
+        std.json.Kind.Object => {
+            if (cur.opt_field("pools") catch { std.json.Bad { .. } => .None }) is .Some(arr_init) {
+                let arr = arr_init
+                let ak = arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+                if ak == std.json.Kind.Array {
+                    let idx: u64 = 0
+                    loop {
+                        let elem_opt = arr.next_elem() catch {
+                            e => fail CollectorError { message: "malformed storage pool array entry: $e" },
+                        }
+                        let .Some(elem) = elem_opt else { break }
+                        let ek = elem.kind() catch { std.json.Bad { .. } => continue }
+                        if ek == std.json.Kind.Object {
+                            out.push(parse_one_storage_pool_obj(
+                                elem,
+                                "$default_name-$idx",
+                                default_target,
+                                default_warn_pct,
+                                default_crit_pct,
+                                default_max_age,
+                            ))
+                            idx += 1
+                        }
+                    }
+                    sort_facts_by_key(mut out)
+                    return out
+                }
+            }
+            out.push(parse_one_storage_pool_obj(
+                cur,
+                default_name,
+                default_target,
+                default_warn_pct,
+                default_crit_pct,
+                default_max_age,
+            ))
+        },
+        std.json.Kind.Array => {
+            let idx: u64 = 0
+            loop {
+                let elem_opt = cur.next_elem() catch {
+                    e => fail CollectorError { message: "malformed storage pool array element: $e" },
+                }
+                let .Some(elem) = elem_opt else { break }
+                let ek = elem.kind() catch { std.json.Bad { .. } => continue }
+                if ek == std.json.Kind.Object {
+                    out.push(parse_one_storage_pool_obj(
+                        elem,
+                        "$default_name-$idx",
+                        default_target,
+                        default_warn_pct,
+                        default_crit_pct,
+                        default_max_age,
+                    ))
+                    idx += 1
+                }
+            }
+            sort_facts_by_key(mut out)
+        },
+        _ => fail CollectorError { message: "storage pool JSON for '$default_name' must be an object or array" },
+    }
+    out
+}
+
+priv fn probe_storage_pool_path(
+    spec: StoragePoolTargetSpec,
+    cfg: MeshStorageCollectConfig,
+) -> (FactInput, bool) needs { std.sys.Fs, std.sys.Process } {
+    let eff_warn = if spec.warn_pct > 0 { spec.warn_pct } else { cfg.pool_warn_pct }
+    let eff_crit = if spec.critical_pct > 0 { spec.critical_pct } else { cfg.pool_critical_pct }
+    let freshness_tracked = !spec.freshness_file.is_empty()
+    let last_sync_ts: i64 = 0
+    let last_sync_at = ""
+    let sync_detail = ""
+    if freshness_tracked {
+        if ms_stat_follow(spec.freshness_file) is .Some(st) {
+            let ts = st.modified.ns / 1_000_000_000
+            if ts > 0 {
+                last_sync_ts = ts
+                last_sync_at = std.time.format_rfc3339(std.time.Timestamp { ns: ts * 1_000_000_000 })
+            }
+        } else {
+            sync_detail = "freshness marker '${spec.freshness_file}' not found"
+        }
+    }
+    let eff_max_age = if spec.max_age_secs > 0 {
+        spec.max_age_secs
+    } else if freshness_tracked {
+        cfg.pool_max_age_secs
+    } else {
+        0
+    }
+
+    match run_cmd_exec("df", ["-kP", spec.path.clone()]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            if parse_df_usage(stdout) is .Some(df) {
+                let total_bytes = ms_gib_to_bytes_safe(if spec.quota_gib > 0 { spec.quota_gib } else { df.total_gib })
+                let free_bytes = ms_gib_to_bytes_safe(df.free_gib)
+                let used_gib = if df.total_gib >= df.free_gib && df.free_gib >= 0 {
+                    df.total_gib - df.free_gib
+                } else {
+                    -1
+                }
+                let used_bytes = ms_gib_to_bytes_safe(used_gib)
+                let used_pct = if spec.quota_gib > 0 && used_bytes >= 0 && total_bytes > 0 {
+                    compute_pct_safe(used_bytes, total_bytes)
+                } else {
+                    df.used_pct
+                }
+                let payload = StoragePoolPayload {
+                    name: spec.name.clone(),
+                    backend: "mount",
+                    target: spec.path.clone(),
+                    status: "ok",
+                    healthy: true,
+                    used_bytes,
+                    quota_bytes: total_bytes,
+                    free_bytes,
+                    used_pct,
+                    warn_pct: eff_warn,
+                    critical_pct: eff_crit,
+                    free_warn_gib: spec.free_warn_gib,
+                    free_critical_gib: spec.free_critical_gib,
+                    freshness_tracked,
+                    last_sync_at,
+                    last_sync_ts,
+                    max_age_secs: eff_max_age,
+                    critical_age_secs: spec.critical_age_secs,
+                    detail: sync_detail,
+                }
+                return (FactInput {
+                    entity_key: "storage/pool:${sanitize_entity_segment(spec.name)}",
+                    kind: "storage_pool",
+                    payload_json: std.json.encode(payload),
+                }, false)
+            }
+            let err_payload = StoragePoolPayload {
+                name: spec.name.clone(),
+                backend: "mount",
+                target: spec.path.clone(),
+                status: "error",
+                healthy: false,
+                warn_pct: eff_warn,
+                critical_pct: eff_crit,
+                freshness_tracked,
+                last_sync_at,
+                last_sync_ts,
+                max_age_secs: eff_max_age,
+                critical_age_secs: spec.critical_age_secs,
+                detail: "unable to parse df -kP output for '${spec.path}'",
+            }
+            (FactInput {
+                entity_key: "storage/pool:${sanitize_entity_segment(spec.name)}",
+                kind: "storage_pool",
+                payload_json: std.json.encode(err_payload),
+            }, true)
+        },
+        CmdExecResult.Nonzero { stderr, .. } => {
+            let msg = if stderr.trim().is_empty() { "df -kP failed for '${spec.path}'" } else { stderr.trim() }
+            let err_payload = StoragePoolPayload {
+                name: spec.name.clone(),
+                backend: "mount",
+                target: spec.path.clone(),
+                status: "error",
+                healthy: false,
+                warn_pct: eff_warn,
+                critical_pct: eff_crit,
+                freshness_tracked,
+                last_sync_at,
+                last_sync_ts,
+                max_age_secs: eff_max_age,
+                critical_age_secs: spec.critical_age_secs,
+                detail: msg,
+            }
+            (FactInput {
+                entity_key: "storage/pool:${sanitize_entity_segment(spec.name)}",
+                kind: "storage_pool",
+                payload_json: std.json.encode(err_payload),
+            }, true)
+        },
+        CmdExecResult.Missing => {
+            let err_payload = StoragePoolPayload {
+                name: spec.name.clone(),
+                backend: "mount",
+                target: spec.path.clone(),
+                status: "error",
+                healthy: false,
+                warn_pct: eff_warn,
+                critical_pct: eff_crit,
+                detail: "df binary not found in PATH",
+            }
+            (FactInput {
+                entity_key: "storage/pool:${sanitize_entity_segment(spec.name)}",
+                kind: "storage_pool",
+                payload_json: std.json.encode(err_payload),
+            }, true)
+        },
+    }
+}
+
+// ============================================================================
+// 4. TOML & CLI Configuration Parsing
+// ============================================================================
+
+priv fn ms_toml_opt_table(tbl: toml.Value, section: str, key: str) -> Option<toml.Value> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Table { .. } => .Some(val),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a table" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn ms_toml_opt_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn ms_toml_opt_i64(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn ms_toml_opt_bool(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Bool { v } => .Some(v),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn ms_toml_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => {
+                            let clean = v.trim()
+                            if !clean.is_empty() {
+                                out.push(clean)
+                            }
+                        },
+                        _ => fail ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parse a `fleet-hub collect mesh-storage` TOML configuration document.
+pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectConfig fails { ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail ConfigError { message: "TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let cfg = default_mesh_storage_config()
+
+    if ms_toml_opt_table(doc, "root", "collector")? is .Some(col) {
+        if ms_toml_opt_str(col, "collector", "host")? is .Some(h) {
+            if h.trim().is_empty() {
+                fail ConfigError { message: "config field 'collector.host' must not be empty" }
+            }
+            cfg.host = h.trim()
+        }
+        if ms_toml_opt_str(col, "collector", "source_id")? is .Some(sid) {
+            cfg.source_id = sid.trim()
+        }
+        if ms_toml_opt_str(col, "collector", "hub_url")? is .Some(u) {
+            cfg.hub_url = u.trim()
+        }
+        if ms_toml_opt_i64(col, "collector", "interval_secs")? is .Some(iv) {
+            if iv < 10 || iv > 86_400 {
+                fail ConfigError { message: "config field 'collector.interval_secs' must be between 10 and 86400 (got $iv)" }
+            }
+            cfg.interval_secs = iv
+        }
+    }
+
+    if ms_toml_opt_table(doc, "root", "tailscale")? is .Some(ts) {
+        if ms_toml_opt_bool(ts, "tailscale", "enabled")? is .Some(b) {
+            cfg.tailscale_enabled = b
+        }
+        if ms_toml_opt_str(ts, "tailscale", "status_file")? is .Some(p) {
+            cfg.tailscale_status_file = p.trim()
+        }
+        if ms_toml_opt_str_list(ts, "tailscale", "always_on_peers")? is .Some(l) {
+            cfg.always_on_peers = l
+        }
+        if ms_toml_opt_str_list(ts, "tailscale", "always_on_tags")? is .Some(l) {
+            cfg.always_on_tags = l
+        }
+        if ms_toml_opt_str_list(ts, "tailscale", "allow_derp_peers")? is .Some(l) {
+            cfg.allow_derp_peers = l
+        }
+        if ms_toml_opt_str_list(ts, "tailscale", "ignore_peers")? is .Some(l) {
+            cfg.ignore_peers = l
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "key_expiry_warn_days")? is .Some(v) {
+            if v < 0 || v > 3650 {
+                fail ConfigError { message: "config field 'tailscale.key_expiry_warn_days' must be between 0 and 3650 (got $v)" }
+            }
+            cfg.key_expiry_warn_days = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "key_expiry_critical_days")? is .Some(v) {
+            if v < 0 || v > 3650 {
+                fail ConfigError { message: "config field 'tailscale.key_expiry_critical_days' must be between 0 and 3650 (got $v)" }
+            }
+            cfg.key_expiry_critical_days = v
+        }
+    }
+    if cfg.key_expiry_warn_days > 0 && cfg.key_expiry_critical_days > cfg.key_expiry_warn_days {
+        fail ConfigError { message: "tailscale.key_expiry_critical_days (${cfg.key_expiry_critical_days}) must not exceed key_expiry_warn_days (${cfg.key_expiry_warn_days})" }
+    }
+
+    if ms_toml_opt_table(doc, "root", "backups")? is .Some(bk) {
+        if ms_toml_opt_i64(bk, "backups", "max_age_secs")? is .Some(v) {
+            if v < 0 || v > 31_536_000 {
+                fail ConfigError { message: "config field 'backups.max_age_secs' must be between 0 and 31536000 (got $v)" }
+            }
+            cfg.backup_max_age_secs = v
+        }
+        if ms_toml_opt_i64(bk, "backups", "critical_age_secs")? is .Some(v) {
+            if v < 0 || v > 31_536_000 {
+                fail ConfigError { message: "config field 'backups.critical_age_secs' must be between 0 and 31536000 (got $v)" }
+            }
+            cfg.backup_critical_age_secs = v
+        }
+        if bk.get("targets") is .Some(tval) {
+            match tval {
+                toml.Value.Array { items } => {
+                    for i in 0..items.len() {
+                        let sec = "backups.targets[$i]"
+                        let entry = items[i]
+                        if !(entry is toml.Value.Table { .. }) {
+                            fail ConfigError { message: "config field '$sec' must be a table" }
+                        }
+                        let path = (ms_toml_opt_str(entry, sec, "path")? ?? "").trim()
+                        if path.is_empty() {
+                            fail ConfigError { message: "config field '${sec}.path' is required" }
+                        }
+                        let raw_name = (ms_toml_opt_str(entry, sec, "name")? ?? "").trim()
+                        let name = if raw_name.is_empty() { ms_basename_stem(path) } else { raw_name }
+                        let backend = std.text.ascii_lower_str((ms_toml_opt_str(entry, sec, "backend")? ?? "json").trim())
+                        if backend != "json" && backend != "restic" && backend != "path" {
+                            fail ConfigError { message: "config field '${sec}.backend' must be json, restic, or path (got '$backend')" }
+                        }
+                        let max_age = ms_toml_opt_i64(entry, sec, "max_age_secs")? ?? 0
+                        let crit_age = ms_toml_opt_i64(entry, sec, "critical_age_secs")? ?? 0
+                        if max_age < 0 || crit_age < 0 {
+                            fail ConfigError { message: "config section '$sec' age thresholds must be >= 0" }
+                        }
+                        if max_age > 0 && crit_age > 0 && crit_age < max_age {
+                            fail ConfigError { message: "config section '$sec' critical_age_secs must be >= max_age_secs" }
+                        }
+                        cfg.backup_targets.push(BackupTargetSpec {
+                            name,
+                            backend,
+                            path,
+                            max_age_secs: max_age,
+                            critical_age_secs: crit_age,
+                        })
+                    }
+                },
+                _ => fail ConfigError { message: "config field 'backups.targets' must be an array of tables" },
+            }
+        }
+    }
+    if cfg.backup_max_age_secs > 0 && cfg.backup_critical_age_secs > 0 && cfg.backup_critical_age_secs < cfg.backup_max_age_secs {
+        fail ConfigError { message: "backups.critical_age_secs (${cfg.backup_critical_age_secs}) must be >= backups.max_age_secs (${cfg.backup_max_age_secs})" }
+    }
+
+    if ms_toml_opt_table(doc, "root", "storage")? is .Some(st) {
+        if ms_toml_opt_bool(st, "storage", "probe_zpool")? is .Some(b) {
+            cfg.probe_zpool = b
+        }
+        if ms_toml_opt_str(st, "storage", "zpool_file")? is .Some(p) {
+            cfg.zpool_file = p.trim()
+        }
+        if ms_toml_opt_i64(st, "storage", "warn_pct")? is .Some(v) {
+            if v < 1 || v > 100 {
+                fail ConfigError { message: "config field 'storage.warn_pct' must be between 1 and 100 (got $v)" }
+            }
+            cfg.pool_warn_pct = v
+        }
+        if ms_toml_opt_i64(st, "storage", "critical_pct")? is .Some(v) {
+            if v < 1 || v > 100 {
+                fail ConfigError { message: "config field 'storage.critical_pct' must be between 1 and 100 (got $v)" }
+            }
+            cfg.pool_critical_pct = v
+        }
+        if ms_toml_opt_i64(st, "storage", "max_age_secs")? is .Some(v) {
+            if v < 0 || v > 31_536_000 {
+                fail ConfigError { message: "config field 'storage.max_age_secs' must be between 0 and 31536000 (got $v)" }
+            }
+            cfg.pool_max_age_secs = v
+        }
+        if st.get("pools") is .Some(pval) {
+            match pval {
+                toml.Value.Array { items } => {
+                    for i in 0..items.len() {
+                        let sec = "storage.pools[$i]"
+                        let entry = items[i]
+                        if !(entry is toml.Value.Table { .. }) {
+                            fail ConfigError { message: "config field '$sec' must be a table" }
+                        }
+                        let path = (ms_toml_opt_str(entry, sec, "path")? ?? "").trim()
+                        if path.is_empty() {
+                            fail ConfigError { message: "config field '${sec}.path' is required" }
+                        }
+                        let raw_name = (ms_toml_opt_str(entry, sec, "name")? ?? "").trim()
+                        let name = if raw_name.is_empty() { ms_basename_stem(path) } else { raw_name }
+                        let backend = std.text.ascii_lower_str((ms_toml_opt_str(entry, sec, "backend")? ?? "json").trim())
+                        if backend != "json" && backend != "path" {
+                            fail ConfigError { message: "config field '${sec}.backend' must be json or path (got '$backend')" }
+                        }
+                        let freshness_file = (ms_toml_opt_str(entry, sec, "freshness_file")? ?? "").trim()
+                        let quota_gib = ms_toml_opt_i64(entry, sec, "quota_gib")? ?? 0
+                        let warn_pct = ms_toml_opt_i64(entry, sec, "warn_pct")? ?? 0
+                        let crit_pct = ms_toml_opt_i64(entry, sec, "critical_pct")? ?? 0
+                        let free_warn_gib = ms_toml_opt_i64(entry, sec, "free_warn_gib")? ?? -1
+                        let free_crit_gib = ms_toml_opt_i64(entry, sec, "free_critical_gib")? ?? -1
+                        let max_age = ms_toml_opt_i64(entry, sec, "max_age_secs")? ?? 0
+                        let crit_age = ms_toml_opt_i64(entry, sec, "critical_age_secs")? ?? 0
+                        if warn_pct < 0 || warn_pct > 100 || crit_pct < 0 || crit_pct > 100 {
+                            fail ConfigError { message: "config section '$sec' warn_pct/critical_pct must be between 0 and 100" }
+                        }
+                        if warn_pct > 0 && crit_pct > 0 && warn_pct > crit_pct {
+                            fail ConfigError { message: "config section '$sec' warn_pct must not exceed critical_pct" }
+                        }
+                        if quota_gib < 0 || max_age < 0 || crit_age < 0 {
+                            fail ConfigError { message: "config section '$sec' quota/age fields must be >= 0" }
+                        }
+                        cfg.storage_pools.push(StoragePoolTargetSpec {
+                            name,
+                            backend,
+                            path,
+                            freshness_file,
+                            quota_gib,
+                            warn_pct,
+                            critical_pct: crit_pct,
+                            free_warn_gib,
+                            free_critical_gib: free_crit_gib,
+                            max_age_secs: max_age,
+                            critical_age_secs: crit_age,
+                        })
+                    }
+                },
+                _ => fail ConfigError { message: "config field 'storage.pools' must be an array of tables" },
+            }
+        }
+    }
+    if cfg.pool_warn_pct > cfg.pool_critical_pct {
+        fail ConfigError { message: "storage.warn_pct (${cfg.pool_warn_pct}) must not exceed storage.critical_pct (${cfg.pool_critical_pct})" }
+    }
+
+    cfg
+}
+
+/// Read and parse a mesh-storage collector TOML file from disk.
+pub fn load_mesh_storage_collector_config(path: str) -> MeshStorageCollectConfig needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "unable to read mesh-storage config '$path'" },
+        std.Malformed { .. } => fail ConfigError { message: "mesh-storage config '$path' is not valid UTF-8" },
+    }
+    parse_mesh_storage_collector_toml(text)?
+}
+
+priv fn parse_name_eq_path(raw: str) -> (str, str) fails { ConfigError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail ConfigError { message: "target path specification must not be empty" }
+    }
+    if (try s.find("=")) is .Ok(eq_idx) {
+        let name = s[0..eq_idx].trim()
+        let path = s[(eq_idx + 1)..s.len()].trim()
+        if name.is_empty() || path.is_empty() {
+            fail ConfigError { message: "invalid NAME=PATH specification: '$raw'" }
+        }
+        return (name, path)
+    }
+    (ms_basename_stem(s), s)
+}
+
+priv fn parse_backup_path_cli(raw: str) -> BackupTargetSpec fails { ConfigError } {
+    let (name, rest) = parse_name_eq_path(raw)?
+    // Optional trailing `:MAX_AGE_SECS` when right-hand side is an integer.
+    let path = rest.clone()
+    let max_age: i64 = 0
+    let last_colon: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest.byte(i) == ':' {
+            last_colon = .Some(i)
+        }
+    }
+    if last_colon is .Some(ci) {
+        let tail = rest[(ci + 1)..rest.len()].trim()
+        if !tail.is_empty() {
+            let parsed_opt: Option<i64> = try std.num.parse_i64(tail)
+            if parsed_opt is .Some(parsed_age) {
+                if parsed_age < 0 {
+                    fail ConfigError { message: "invalid negative max_age_secs in --backup-path '$raw'" }
+                }
+                path = rest[0..ci].trim()
+                max_age = parsed_age
+            }
+        }
+    }
+    if path.is_empty() {
+        fail ConfigError { message: "empty path in --backup-path '$raw'" }
+    }
+    BackupTargetSpec {
+        name,
+        backend: "path",
+        path,
+        max_age_secs: max_age,
+    }
+}
+
+priv fn parse_pool_path_cli(raw: str) -> StoragePoolTargetSpec fails { ConfigError } {
+    let (name, rest) = parse_name_eq_path(raw)?
+    // Optional trailing `:WARN_PCT:CRIT_PCT`
+    let path = rest.clone()
+    let warn_pct: i64 = 0
+    let crit_pct: i64 = 0
+    let colons = Vec.new<u64>()
+    for i in 0..rest.len() {
+        if rest.byte(i) == ':' {
+            colons.push(i)
+        }
+    }
+    if colons.len() >= 2 {
+        let c1 = colons[colons.len() - 2]
+        let c2 = colons[colons.len() - 1]
+        let w_s = rest[(c1 + 1)..c2].trim()
+        let c_s = rest[(c2 + 1)..rest.len()].trim()
+        let w_opt: Option<i64> = try std.num.parse_i64(w_s)
+        let c_opt: Option<i64> = try std.num.parse_i64(c_s)
+        if w_opt is .Some(wv) && c_opt is .Some(cv) {
+            if wv < 1 || wv > 100 || cv < 1 || cv > 100 || wv > cv {
+                fail ConfigError { message: "invalid warn:critical percentages in --pool-path '$raw'" }
+            }
+            path = rest[0..c1].trim()
+            warn_pct = wv
+            crit_pct = cv
+        }
+    }
+    if path.is_empty() {
+        fail ConfigError { message: "empty path in --pool-path '$raw'" }
+    }
+    StoragePoolTargetSpec {
+        name,
+        backend: "path",
+        path,
+        warn_pct,
+        critical_pct: crit_pct,
+    }
+}
+
+/// Parse `fleet-hub collect mesh-storage` CLI arguments (slice after `"mesh-storage"`).
+pub fn build_mesh_storage_collect_config(
+    ms_args: [str],
+) -> (MeshStorageCollectConfig, bool) needs { std.sys.Fs } fails { ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_source_id: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_ts_enabled: Option<bool> = .None
+    let cli_ts_file: Option<str> = .None
+    let cli_always_on = Vec.new<str>()
+    let cli_always_on_tags = Vec.new<str>()
+    let cli_allow_derp = Vec.new<str>()
+    let cli_ignore_peers = Vec.new<str>()
+    let cli_key_warn: Option<i64> = .None
+    let cli_key_crit: Option<i64> = .None
+    let cli_backup_max_age: Option<i64> = .None
+    let cli_backups = Vec.new<BackupTargetSpec>()
+    let cli_probe_zpool: Option<bool> = .None
+    let cli_zpool_file: Option<str> = .None
+    let cli_pool_warn: Option<i64> = .None
+    let cli_pool_crit: Option<i64> = .None
+    let cli_pool_max_age: Option<i64> = .None
+    let cli_pools = Vec.new<StoragePoolTargetSpec>()
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < ms_args.len {
+        let a = ms_args[i]
+        if a == "--config" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--config requires a file path" } }
+            config_path = ms_args[i + 1].clone()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--host requires a hostname" } }
+            cli_host = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--source-id requires a source id" } }
+            cli_source_id = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--hub requires a URL" } }
+            cli_hub = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--interval requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --interval '${ms_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 {
+                fail ConfigError { message: "--interval must be between 10 and 86400 (got $n)" }
+            }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--no-tailscale" {
+            cli_ts_enabled = .Some(false)
+            i += 1
+        } else if a == "--tailscale-status-file" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--tailscale-status-file requires a file path" } }
+            cli_ts_file = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--always-on-peer" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--always-on-peer requires a peer name" } }
+            cli_always_on.push(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--always-on-tag" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--always-on-tag requires a tag" } }
+            cli_always_on_tags.push(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--allow-derp-peer" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--allow-derp-peer requires a peer name" } }
+            cli_allow_derp.push(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--ignore-peer" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--ignore-peer requires a peer name" } }
+            cli_ignore_peers.push(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--key-expiry-warn-days" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--key-expiry-warn-days requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --key-expiry-warn-days '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 3650 {
+                fail ConfigError { message: "--key-expiry-warn-days must be between 0 and 3650 (got $n)" }
+            }
+            cli_key_warn = .Some(n)
+            i += 2
+        } else if a == "--key-expiry-critical-days" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--key-expiry-critical-days requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --key-expiry-critical-days '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 3650 {
+                fail ConfigError { message: "--key-expiry-critical-days must be between 0 and 3650 (got $n)" }
+            }
+            cli_key_crit = .Some(n)
+            i += 2
+        } else if a == "--backup-json" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--backup-json requires [NAME=]PATH" } }
+            let (name, path) = parse_name_eq_path(ms_args[i + 1])?
+            cli_backups.push(BackupTargetSpec { name, backend: "json", path })
+            i += 2
+        } else if a == "--restic-json" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--restic-json requires [NAME=]PATH" } }
+            let (name, path) = parse_name_eq_path(ms_args[i + 1])?
+            cli_backups.push(BackupTargetSpec { name, backend: "restic", path })
+            i += 2
+        } else if a == "--backup-path" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--backup-path requires NAME=PATH[:MAX_AGE_SECS]" } }
+            cli_backups.push(parse_backup_path_cli(ms_args[i + 1])?)
+            i += 2
+        } else if a == "--backup-max-age-secs" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--backup-max-age-secs requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --backup-max-age-secs '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 31_536_000 {
+                fail ConfigError { message: "--backup-max-age-secs must be between 0 and 31536000 (got $n)" }
+            }
+            cli_backup_max_age = .Some(n)
+            i += 2
+        } else if a == "--pool-json" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--pool-json requires [NAME=]PATH" } }
+            let (name, path) = parse_name_eq_path(ms_args[i + 1])?
+            cli_pools.push(StoragePoolTargetSpec { name, backend: "json", path })
+            i += 2
+        } else if a == "--pool-path" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--pool-path requires NAME=PATH[:WARN:CRIT]" } }
+            cli_pools.push(parse_pool_path_cli(ms_args[i + 1])?)
+            i += 2
+        } else if a == "--zpool-file" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--zpool-file requires a file path" } }
+            cli_zpool_file = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--probe-zpool" {
+            cli_probe_zpool = .Some(true)
+            i += 1
+        } else if a == "--pool-warn-pct" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--pool-warn-pct requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --pool-warn-pct '${ms_args[i + 1]}'" },
+            }
+            if n < 1 || n > 100 {
+                fail ConfigError { message: "--pool-warn-pct must be between 1 and 100 (got $n)" }
+            }
+            cli_pool_warn = .Some(n)
+            i += 2
+        } else if a == "--pool-critical-pct" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--pool-critical-pct requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --pool-critical-pct '${ms_args[i + 1]}'" },
+            }
+            if n < 1 || n > 100 {
+                fail ConfigError { message: "--pool-critical-pct must be between 1 and 100 (got $n)" }
+            }
+            cli_pool_crit = .Some(n)
+            i += 2
+        } else if a == "--pool-max-age-secs" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--pool-max-age-secs requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --pool-max-age-secs '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 31_536_000 {
+                fail ConfigError { message: "--pool-max-age-secs must be between 0 and 31536000 (got $n)" }
+            }
+            cli_pool_max_age = .Some(n)
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail ConfigError { message: "unknown collect mesh-storage option: '$a'" }
+        }
+    }
+
+    let cfg = if !config_path.is_empty() {
+        load_mesh_storage_collector_config(config_path)?
+    } else {
+        default_mesh_storage_config()
+    }
+    if cli_host is .Some(h) {
+        if h.is_empty() { fail ConfigError { message: "--host must not be empty" } }
+        cfg.host = h
+    }
+    if cli_source_id is .Some(sid) { cfg.source_id = sid }
+    if cli_hub is .Some(u) { cfg.hub_url = u }
+    if cli_interval is .Some(iv) { cfg.interval_secs = iv }
+    if cli_ts_enabled is .Some(b) { cfg.tailscale_enabled = b }
+    if cli_ts_file is .Some(p) { cfg.tailscale_status_file = p }
+    if cli_key_warn is .Some(v) { cfg.key_expiry_warn_days = v }
+    if cli_key_crit is .Some(v) { cfg.key_expiry_critical_days = v }
+    if cli_backup_max_age is .Some(v) { cfg.backup_max_age_secs = v }
+    if cli_probe_zpool is .Some(b) { cfg.probe_zpool = b }
+    if cli_zpool_file is .Some(p) { cfg.zpool_file = p }
+    if cli_pool_warn is .Some(v) { cfg.pool_warn_pct = v }
+    if cli_pool_crit is .Some(v) { cfg.pool_critical_pct = v }
+    if cli_pool_max_age is .Some(v) { cfg.pool_max_age_secs = v }
+    for j in 0..cli_always_on.len() {
+        if !cli_always_on[j].is_empty() { cfg.always_on_peers.push(cli_always_on[j].clone()) }
+    }
+    for j in 0..cli_always_on_tags.len() {
+        if !cli_always_on_tags[j].is_empty() { cfg.always_on_tags.push(cli_always_on_tags[j].clone()) }
+    }
+    for j in 0..cli_allow_derp.len() {
+        if !cli_allow_derp[j].is_empty() { cfg.allow_derp_peers.push(cli_allow_derp[j].clone()) }
+    }
+    for j in 0..cli_ignore_peers.len() {
+        if !cli_ignore_peers[j].is_empty() { cfg.ignore_peers.push(cli_ignore_peers[j].clone()) }
+    }
+    for j in 0..cli_backups.len() {
+        cfg.backup_targets.push(BackupTargetSpec {
+            name: cli_backups[j].name.clone(),
+            backend: cli_backups[j].backend.clone(),
+            path: cli_backups[j].path.clone(),
+            max_age_secs: cli_backups[j].max_age_secs,
+            critical_age_secs: cli_backups[j].critical_age_secs,
+        })
+    }
+    for j in 0..cli_pools.len() {
+        cfg.storage_pools.push(StoragePoolTargetSpec {
+            name: cli_pools[j].name.clone(),
+            backend: cli_pools[j].backend.clone(),
+            path: cli_pools[j].path.clone(),
+            freshness_file: cli_pools[j].freshness_file.clone(),
+            quota_gib: cli_pools[j].quota_gib,
+            warn_pct: cli_pools[j].warn_pct,
+            critical_pct: cli_pools[j].critical_pct,
+            free_warn_gib: cli_pools[j].free_warn_gib,
+            free_critical_gib: cli_pools[j].free_critical_gib,
+            max_age_secs: cli_pools[j].max_age_secs,
+            critical_age_secs: cli_pools[j].critical_age_secs,
+        })
+    }
+
+    if cfg.key_expiry_warn_days > 0 && cfg.key_expiry_critical_days > cfg.key_expiry_warn_days {
+        fail ConfigError { message: "--key-expiry-critical-days (${cfg.key_expiry_critical_days}) must not exceed --key-expiry-warn-days (${cfg.key_expiry_warn_days})" }
+    }
+    if cfg.pool_warn_pct > cfg.pool_critical_pct {
+        fail ConfigError { message: "--pool-warn-pct (${cfg.pool_warn_pct}) must not exceed --pool-critical-pct (${cfg.pool_critical_pct})" }
+    }
+    (cfg, dry_run)
+}
+
+// ============================================================================
+// 5. Collector Orchestration & CLI Entrypoint
+// ============================================================================
+
+/// Collect all configured Tailscale mesh, backup freshness, and storage pool facts.
+/// Returns `(facts, any_probe_failed)`; when `any_probe_failed` is true, the caller sets
+/// `replace_source = false` so transient probe failures never prune previously tracked entities.
+pub fn collect_mesh_storage_facts(
+    cfg: MeshStorageCollectConfig,
+    now_secs: i64,
+) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+    let facts = Vec.new<FactInput>()
+    let any_probe_failed = false
+
+    // 1. Tailscale mesh probe (file fixture or live `tailscale status --json`)
+    if cfg.tailscale_enabled {
+        let ts_raw_opt: Option<str> = .None
+        if !cfg.tailscale_status_file.is_empty() {
+            let read_res = try ms_read_bounded_text(cfg.tailscale_status_file)
+            match read_res {
+                .Ok(text) => ts_raw_opt = .Some(text),
+                .Err(e) => {
+                    any_probe_failed = true
+                    facts.push(build_tailscale_error_fact("Unreadable", e.message))
+                },
+            }
+        } else {
+            match run_cmd_exec("tailscale", ["status", "--json"]) {
+                CmdExecResult.Ok { stdout, .. } => ts_raw_opt = .Some(stdout),
+                CmdExecResult.Nonzero { exit_code, stderr, stdout } => {
+                    any_probe_failed = true
+                    let err_detail = if !stderr.trim().is_empty() {
+                        stderr.trim()
+                    } else if !stdout.trim().is_empty() {
+                        stdout.trim()
+                    } else {
+                        "tailscale status --json exited with code $exit_code"
+                    }
+                    facts.push(build_tailscale_error_fact("Error", err_detail))
+                },
+                CmdExecResult.Missing => {
+                    any_probe_failed = true
+                    facts.push(build_tailscale_error_fact("Missing", "tailscale binary not found in PATH"))
+                },
+            }
+        }
+        if ts_raw_opt is .Some(raw_ts) {
+            let parsed_res = try parse_tailscale_status_json(raw_ts, cfg, now_secs)
+            match parsed_res {
+                .Ok(ts_facts) => {
+                    for i in 0..ts_facts.len() {
+                        facts.push(FactInput {
+                            entity_key: ts_facts[i].entity_key.clone(),
+                            kind: ts_facts[i].kind.clone(),
+                            payload_json: ts_facts[i].payload_json.clone(),
+                        })
+                    }
+                },
+                .Err(e) => {
+                    any_probe_failed = true
+                    facts.push(build_tailscale_error_fact("ParseError", e.message))
+                },
+            }
+        }
+    }
+
+    // 2. Backup freshness targets
+    for i in 0..cfg.backup_targets.len() {
+        let tgt = cfg.backup_targets[i]
+        let eff_max = if tgt.max_age_secs > 0 { tgt.max_age_secs } else { cfg.backup_max_age_secs }
+        let eff_crit = if tgt.critical_age_secs > 0 {
+            tgt.critical_age_secs
+        } else if tgt.max_age_secs > 0 {
+            tgt.max_age_secs * 2
+        } else {
+            cfg.backup_critical_age_secs
+        }
+        if tgt.backend == "path" {
+            facts.push(probe_backup_path(tgt.name, tgt.path, eff_max, eff_crit))
+        } else {
+            let read_res = try ms_read_bounded_text(tgt.path)
+            match read_res {
+                .Ok(raw_text) => {
+                    if tgt.backend == "restic" {
+                        match (try parse_restic_snapshots_json(tgt.name, tgt.path, raw_text, eff_max, eff_crit)) {
+                            .Ok(f) => facts.push(f),
+                            .Err(e) => {
+                                any_probe_failed = true
+                                facts.push(FactInput {
+                                    entity_key: "backup/${sanitize_entity_segment(tgt.name)}",
+                                    kind: "backup_status",
+                                    payload_json: std.json.encode(BackupStatusPayload {
+                                        name: tgt.name.clone(),
+                                        backend: "restic",
+                                        target: sanitize_url_for_display(tgt.path),
+                                        status: "error",
+                                        healthy: false,
+                                        max_age_secs: eff_max,
+                                        critical_age_secs: eff_crit,
+                                        error: e.message,
+                                    }),
+                                })
+                            },
+                        }
+                    } else {
+                        match (try parse_backup_status_json(tgt.name, tgt.path, raw_text, eff_max, eff_crit)) {
+                            .Ok(bfacts) => {
+                                for k in 0..bfacts.len() {
+                                    facts.push(FactInput {
+                                        entity_key: bfacts[k].entity_key.clone(),
+                                        kind: bfacts[k].kind.clone(),
+                                        payload_json: bfacts[k].payload_json.clone(),
+                                    })
+                                }
+                            },
+                            .Err(e) => {
+                                any_probe_failed = true
+                                facts.push(FactInput {
+                                    entity_key: "backup/${sanitize_entity_segment(tgt.name)}",
+                                    kind: "backup_status",
+                                    payload_json: std.json.encode(BackupStatusPayload {
+                                        name: tgt.name.clone(),
+                                        backend: "json",
+                                        target: sanitize_url_for_display(tgt.path),
+                                        status: "error",
+                                        healthy: false,
+                                        max_age_secs: eff_max,
+                                        critical_age_secs: eff_crit,
+                                        error: e.message,
+                                    }),
+                                })
+                            },
+                        }
+                    }
+                },
+                .Err(e) => {
+                    any_probe_failed = true
+                    facts.push(FactInput {
+                        entity_key: "backup/${sanitize_entity_segment(tgt.name)}",
+                        kind: "backup_status",
+                        payload_json: std.json.encode(BackupStatusPayload {
+                            name: tgt.name.clone(),
+                            backend: tgt.backend.clone(),
+                            target: sanitize_url_for_display(tgt.path),
+                            status: "error",
+                            healthy: false,
+                            max_age_secs: eff_max,
+                            critical_age_secs: eff_crit,
+                            error: e.message,
+                        }),
+                    })
+                },
+            }
+        }
+    }
+
+    // 3. ZFS pools (file fixture or live `zpool list`)
+    if !cfg.zpool_file.is_empty() {
+        match (try ms_read_bounded_text(cfg.zpool_file)) {
+            .Ok(raw_zp) => {
+                let zfacts = parse_zpool_list_output(raw_zp, cfg.pool_warn_pct, cfg.pool_critical_pct)
+                for i in 0..zfacts.len() {
+                    facts.push(FactInput {
+                        entity_key: zfacts[i].entity_key.clone(),
+                        kind: zfacts[i].kind.clone(),
+                        payload_json: zfacts[i].payload_json.clone(),
+                    })
+                }
+            },
+            .Err(e) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("zpool-file", cfg.host, e.message))
+            },
+        }
+    } else if cfg.probe_zpool {
+        match run_cmd_exec("zpool", ["list", "-H", "-p", "-o", "name,size,alloc,free,cap,health"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                let zfacts = parse_zpool_list_output(stdout, cfg.pool_warn_pct, cfg.pool_critical_pct)
+                for i in 0..zfacts.len() {
+                    facts.push(FactInput {
+                        entity_key: zfacts[i].entity_key.clone(),
+                        kind: zfacts[i].kind.clone(),
+                        payload_json: zfacts[i].payload_json.clone(),
+                    })
+                }
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                any_probe_failed = true
+                let msg = if stderr.trim().is_empty() { "zpool list failed" } else { stderr.trim() }
+                facts.push(build_probe_alert_fact("zpool", cfg.host, msg))
+            },
+            CmdExecResult.Missing => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("zpool", cfg.host, "zpool binary not found in PATH"))
+            },
+        }
+    }
+
+    // 4. Configured storage pools (JSON or local mount path)
+    for i in 0..cfg.storage_pools.len() {
+        let pool = cfg.storage_pools[i]
+        let eff_warn = if pool.warn_pct > 0 { pool.warn_pct } else { cfg.pool_warn_pct }
+        let eff_crit = if pool.critical_pct > 0 { pool.critical_pct } else { cfg.pool_critical_pct }
+        let eff_age = if pool.max_age_secs > 0 { pool.max_age_secs } else { cfg.pool_max_age_secs }
+        if pool.backend == "path" {
+            let (pf, failed) = probe_storage_pool_path(pool, cfg)
+            if failed { any_probe_failed = true }
+            facts.push(pf)
+        } else {
+            match (try ms_read_bounded_text(pool.path)) {
+                .Ok(raw_text) => {
+                    match (try parse_storage_pool_json(pool.name, pool.path, raw_text, eff_warn, eff_crit, eff_age)) {
+                        .Ok(pfacts) => {
+                            for k in 0..pfacts.len() {
+                                facts.push(FactInput {
+                                    entity_key: pfacts[k].entity_key.clone(),
+                                    kind: pfacts[k].kind.clone(),
+                                    payload_json: pfacts[k].payload_json.clone(),
+                                })
+                            }
+                        },
+                        .Err(e) => {
+                            any_probe_failed = true
+                            facts.push(FactInput {
+                                entity_key: "storage/pool:${sanitize_entity_segment(pool.name)}",
+                                kind: "storage_pool",
+                                payload_json: std.json.encode(StoragePoolPayload {
+                                    name: pool.name.clone(),
+                                    backend: "json",
+                                    target: sanitize_url_for_display(pool.path),
+                                    status: "error",
+                                    healthy: false,
+                                    warn_pct: eff_warn,
+                                    critical_pct: eff_crit,
+                                    detail: e.message,
+                                }),
+                            })
+                        },
+                    }
+                },
+                .Err(e) => {
+                    any_probe_failed = true
+                    facts.push(FactInput {
+                        entity_key: "storage/pool:${sanitize_entity_segment(pool.name)}",
+                        kind: "storage_pool",
+                        payload_json: std.json.encode(StoragePoolPayload {
+                            name: pool.name.clone(),
+                            backend: "json",
+                            target: sanitize_url_for_display(pool.path),
+                            status: "error",
+                            healthy: false,
+                            warn_pct: eff_warn,
+                            critical_pct: eff_crit,
+                            detail: e.message,
+                        }),
+                    })
+                },
+            }
+        }
+    }
+
+    (facts, any_probe_failed)
+}
+
+/// CLI entry point for `fleet-hub collect mesh-storage`.
+pub fn run_collect_mesh_storage(
+    cfg: MeshStorageCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let (facts, any_probe_failed) = collect_mesh_storage_facts(cfg, now_secs)
+    let source_id = if cfg.source_id.is_empty() {
+        "mesh-storage@${cfg.host}"
+    } else {
+        cfg.source_id.clone()
+    }
+    let envelope = build_ingest_json(
+        source_id,
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !any_probe_failed,
+        facts.view_of(),
+    )
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = post_ingest_json(cfg.hub_url, token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect mesh-storage error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

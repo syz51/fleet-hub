@@ -211,6 +211,13 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let security_hub_auth_errors_critical: i64 = 20
     let security_firewall_drop_warn: i64 = 10
     let security_firewall_drop_critical: i64 = 100
+    let mesh_key_expiry_warn_days: i64 = 14
+    let mesh_key_expiry_critical_days: i64 = 3
+    let backup_max_age_secs: i64 = 86_400
+    let backup_critical_age_secs: i64 = 172_800
+    let storage_pool_warn_pct: i64 = 80
+    let storage_pool_critical_pct: i64 = 92
+    let storage_pool_max_age_secs: i64 = 86_400
     let flapping = FlappingConfig {}
     let maintenance_windows = Vec.new<MaintenanceWindowConfig>()
     let notifications = NotificationsConfig {}
@@ -641,6 +648,42 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "security.firewall_drop_warn ($security_firewall_drop_warn) must not exceed security.firewall_drop_critical ($security_firewall_drop_critical)" }
     }
 
+    if opt_table_field(doc, "root", "mesh")? is .Some(msh) {
+        if opt_i64_field(msh, "mesh", "key_expiry_warn_days")? is .Some(v) {
+            mesh_key_expiry_warn_days = validate_range("mesh", "key_expiry_warn_days", v, 0, 3650)?
+        }
+        if opt_i64_field(msh, "mesh", "key_expiry_critical_days")? is .Some(v) {
+            mesh_key_expiry_critical_days = validate_range("mesh", "key_expiry_critical_days", v, 0, 3650)?
+        }
+    }
+    if mesh_key_expiry_warn_days > 0 && mesh_key_expiry_critical_days > mesh_key_expiry_warn_days {
+        fail ConfigError { message: "mesh.key_expiry_critical_days ($mesh_key_expiry_critical_days) must not exceed mesh.key_expiry_warn_days ($mesh_key_expiry_warn_days)" }
+    }
+
+    if opt_table_field(doc, "root", "storage")? is .Some(stg) {
+        if opt_i64_field(stg, "storage", "backup_max_age_secs")? is .Some(v) {
+            backup_max_age_secs = validate_range("storage", "backup_max_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(stg, "storage", "backup_critical_age_secs")? is .Some(v) {
+            backup_critical_age_secs = validate_range("storage", "backup_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(stg, "storage", "pool_warn_pct")? is .Some(v) {
+            storage_pool_warn_pct = validate_pct("storage", "pool_warn_pct", v)?
+        }
+        if opt_i64_field(stg, "storage", "pool_critical_pct")? is .Some(v) {
+            storage_pool_critical_pct = validate_pct("storage", "pool_critical_pct", v)?
+        }
+        if opt_i64_field(stg, "storage", "pool_max_age_secs")? is .Some(v) {
+            storage_pool_max_age_secs = validate_range("storage", "pool_max_age_secs", v, 0, 31_536_000)?
+        }
+    }
+    if backup_max_age_secs > 0 && backup_critical_age_secs > 0 && backup_critical_age_secs < backup_max_age_secs {
+        fail ConfigError { message: "storage.backup_critical_age_secs ($backup_critical_age_secs) must not be less than storage.backup_max_age_secs ($backup_max_age_secs)" }
+    }
+    if storage_pool_warn_pct > storage_pool_critical_pct {
+        fail ConfigError { message: "storage.pool_warn_pct ($storage_pool_warn_pct) must not exceed storage.pool_critical_pct ($storage_pool_critical_pct)" }
+    }
+
     if opt_table_field(doc, "root", "flapping")? is .Some(flp) {
         if opt_bool_field(flp, "flapping", "enabled")? is .Some(v) {
             flapping.enabled = v
@@ -951,6 +994,13 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             security_hub_auth_errors_critical,
             security_firewall_drop_warn,
             security_firewall_drop_critical,
+            mesh_key_expiry_warn_days,
+            mesh_key_expiry_critical_days,
+            backup_max_age_secs,
+            backup_critical_age_secs,
+            storage_pool_warn_pct,
+            storage_pool_critical_pct,
+            storage_pool_max_age_secs,
             flapping,
             maintenance_windows,
         },

@@ -142,6 +142,13 @@ pub struct ThresholdsConfig {
     pub security_hub_auth_errors_critical: i64 = 20,
     pub security_firewall_drop_warn: i64 = 10,
     pub security_firewall_drop_critical: i64 = 100,
+    pub mesh_key_expiry_warn_days: i64 = 14,
+    pub mesh_key_expiry_critical_days: i64 = 3,
+    pub backup_max_age_secs: i64 = 86_400,
+    pub backup_critical_age_secs: i64 = 172_800,
+    pub storage_pool_warn_pct: i64 = 80,
+    pub storage_pool_critical_pct: i64 = 92,
+    pub storage_pool_max_age_secs: i64 = 86_400,
     pub flapping: FlappingConfig = FlappingConfig {},
     pub maintenance_windows: Vec<MaintenanceWindowConfig> = [],
 }

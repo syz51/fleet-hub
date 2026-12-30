@@ -80,6 +80,9 @@ Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package
 | `repo_state` | Repo slug, default branch SHA, open PR count, stalled PRs (>24h), failing CI count, dirty worktrees | `ci_failing`, `pr_stalled`, `worktree_hygiene` |
 | `deploy_target` | Service name, repo slug, expected `main` SHA, live deployed SHA/digest | `deploy_drift` (`expected_sha != deployed_sha`) |
 | `schedule_run` | Job ID, host, exit code, duration, warnings array, overdue flag | `schedule_failed`, `schedule_overdue`, `schedule_silent_warning` |
+| `tailscale_status` / `tailscale_peer` | Tailscale backend state/health warnings, peer online & always-on status, direct vs active DERP relay mode, node key expiry timestamp | `tailscale_backend`, `tailscale_health`, `tailscale_peer_offline`, `tailscale_derp_relay`, `tailscale_key_expiry` |
+| `backup_status` | Backup target, backend (`restic`/`json`/`path`), status, fixed `last_success_ts`, snapshot ID/count, max-age thresholds | `backup_failed`, `backup_stale` |
+| `storage_pool` | Pool backend (`zfs`/`mount`/`object`/`json`), health state, used/quota/free bytes & %, optional `last_sync_ts` freshness | `storage_pool_unhealthy`, `storage_pool_quota`, `storage_pool_stale` |
 
 ## 6. Pure Deterministic Anomaly Engine
 
