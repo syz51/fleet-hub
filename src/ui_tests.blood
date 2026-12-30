@@ -1,0 +1,16 @@
+namespace fleet_hub
+
+test "render_ui_html includes triage filter chips, URL state sync, clustering, and hover timestamps" {
+    let html = render_ui_html()
+    assert html.starts_with("<!doctype html>")
+    assert html.contains("id=\"state-chips\"")
+    assert html.contains("id=\"facet-bar\"")
+    assert html.contains("URLSearchParams")
+    assert html.contains("data-filter-kind=\"severity\"")
+    assert html.contains("data-filter-kind=\"category\"")
+    assert html.contains("data-filter-kind=\"host\"")
+    assert html.contains("data-toggle-cluster=")
+    assert html.contains("Critical ·")
+    assert html.contains("class=\"rel-time\"")
+    assert html.contains("All clear")
+}
