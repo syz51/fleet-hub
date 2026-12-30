@@ -26,6 +26,7 @@ priv fn usage_text() -> str {
       fleet-hub collect security [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--snapshot-file PATH] [--snapshot-dir DIR] [--sshd-log PATH] [--vault-log PATH] [--ci-guard-log PATH] [--hub-auth-log PATH] [--nft-file PATH] [--ufw-status-file PATH] [--ufw-raw-file PATH] [--ufw-log PATH] [--state-file PATH] [--expected-drop-rule PAT]... [--expected-drop-port PORT]... [--protected-port PORT]... [--protected-interface IFACE]... [--max-samples N] [--dry-run]
       fleet-hub collect prometheus --host NAME [--alertmanager-url URL] [--prometheus-url URL] [--watchdog-name NAME] [--no-require-watchdog] [--ignore-job JOB]... [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect agent-board --host NAME [--hub URL] [--interval SECS] [--board-bin PATH | --board-url URL] [--board-token-env ENV] [--runs-limit N] [--run-window-secs SECS] [--stuck-run-secs SECS] [--stale-lease-secs SECS] [--device-stale-secs SECS] [--schedule-json PATH]... [--no-local-schedules] [--watch-log [HOST=]PATH]... [--log-window-secs SECS] [--log-warn-threshold N] [--log-error-threshold N] [--deploy-train-json PATH] [--deploy-train-max-age-secs SECS] [--no-check-blockers] [--dry-run]
+      fleet-hub collect budget [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]
       fleet-hub collect cockpit [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--since SPEC] [--session-limit N] [--source NAME]... [--worktree-root DIR]... [--schedule-config PATH] [--schedule-state-dir DIR] [--orca-query QUERY]... [--stuck-age-secs SECS] [--loop-threshold N] [--worktree-stale-secs SECS] [--no-session-search] [--no-orca] [--no-worktrees] [--no-schedule] [--dry-run]
       fleet-hub --version | -V
       fleet-hub --help | -h
@@ -588,7 +589,7 @@ pub fn build_agent_board_collect_config(
 
 priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     if args.len < 2 {
-        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|security|prometheus|agent-board|cockpit> [options]")
+        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|security|prometheus|agent-board|budget|cockpit> [options]")
         return 2
     }
     let sub = args[1]
@@ -658,6 +659,19 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
         }
         opts.token = token
         return run_collect_agent_board(opts)
+    }
+    if sub == "budget" {
+        let b_args = Vec.new<str>()
+        for k in 2..args.len {
+            b_args.push(args[k].clone())
+        }
+        let (cfg, dry_run) = build_budget_collect_config(b_args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 2
+            },
+        }
+        return run_collect_budget(cfg, token, dry_run)
     }
     if sub == "cockpit" {
         let ck_args = Vec.new<str>()
@@ -802,7 +816,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run,
         }),
         _ => {
-            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, security, prometheus, agent-board, or cockpit)")
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, security, prometheus, agent-board, budget, or cockpit)")
             2
         },
     }

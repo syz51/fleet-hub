@@ -575,3 +575,130 @@ test "eval_agent_board_device skips token_only offline/mismatch and static sched
     assert findings[0].summary.contains("disk-pressure=true")
     assert !findings[0].summary.contains("role=control")
 }
+
+test "eval_token_burn detects baseline vs spike ratios, absolute daily thresholds, and min floors" {
+    let now: i64 = 1_760_000_000
+    let fresh = now - 600
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Healthy baseline (1.2x tokens, 1.1x cost, below daily ceilings) -> 0 anomalies.
+        mk_entity("node-a", "budget/token:project:healthy-app", "token_burn", "{\"scope\":\"healthy-app\",\"scope_type\":\"project\",\"window\":\"daily\",\"tokens_total\":1200000,\"tokens_baseline\":1000000,\"cost_cents\":1100,\"cost_baseline_cents\":1000,\"currency\":\"USD\",\"observed_at\":$fresh}"),
+        // 2.5x token spike -> warn.
+        mk_entity("node-a", "budget/token:project:spike-warn", "token_burn", "{\"scope\":\"spike-warn\",\"scope_type\":\"project\",\"window\":\"daily\",\"tokens_total\":2500000,\"tokens_baseline\":1000000,\"cost_cents\":800,\"cost_baseline_cents\":700,\"currency\":\"USD\",\"observed_at\":$fresh}"),
+        // 4.5x cost spike -> critical (checks USD dollar formatting).
+        mk_entity("node-b", "budget/token:task:ops-42", "token_burn", "{\"scope\":\"ops-42\",\"scope_type\":\"task\",\"window\":\"rolling_24h\",\"tokens_total\":1500000,\"tokens_baseline\":1000000,\"cost_cents\":2250,\"cost_baseline_cents\":500,\"currency\":\"USD\",\"observed_at\":$fresh}"),
+        // Absolute daily token ceiling without baseline -> critical.
+        mk_entity("node-a", "budget/token:host:node-a", "token_burn", "{\"scope\":\"node-a\",\"scope_type\":\"host\",\"window\":\"daily\",\"tokens_total\":180000000,\"tokens_baseline\":0,\"cost_cents\":6500,\"cost_baseline_cents\":0,\"currency\":\"USD\",\"observed_at\":$fresh}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 3
+
+    assert findings[0].dedup_key == "token_burn:node-a:spike-warn"
+    assert findings[0].severity == "warn"
+    assert findings[0].category == "budget"
+    assert findings[0].summary.contains("2.50x baseline")
+
+    assert findings[1].dedup_key == "token_burn:node-b:ops-42"
+    assert findings[1].severity == "critical"
+    assert findings[1].summary.contains("4.50x baseline")
+    assert findings[1].summary.contains("$22.50")
+    assert findings[1].summary.contains("$5.00")
+
+    assert findings[2].dedup_key == "token_burn:node-a:node-a"
+    assert findings[2].severity == "critical"
+    assert findings[2].summary.contains("tokens=180000000 >= critical 150000000")
+    assert findings[2].summary.contains("$65.00 >= warn $50.00")
+
+    // Minimum token floor suppresses tiny baseline spikes when configured.
+    let noisy_only = [
+        mk_entity("node-a", "budget/token:project:tiny", "token_burn", "{\"scope\":\"tiny\",\"tokens_total\":5000,\"tokens_baseline\":1000,\"observed_at\":$fresh}"),
+    ]
+    let cfg_floor = default_thresholds()
+    cfg_floor.budget_token_spike_min_tokens = 100_000
+    assert evaluate_anomalies(sources.view_of(), noisy_only, now, cfg_floor).len() == 0
+}
+
+test "eval_ai_quota, eval_ci_quota, and eval_cloud_budget cover Gemini 429, Actions/CircleCI, COS, and GDrive" {
+    let now: i64 = 1_760_000_000
+    let fresh = now - 300
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Healthy AI, CI, and Cloud -> 0 anomalies.
+        mk_entity("node-a", "budget/ai:antigravity-ok", "ai_quota", "{\"provider\":\"antigravity\",\"model\":\"ok\",\"exhausted\":false,\"http_429_count\":1,\"quota_used_pct\":45,\"observed_at\":$fresh}"),
+        mk_entity("node-a", "budget/ci:github_actions:ok-org", "ci_quota", "{\"provider\":\"github_actions\",\"account\":\"ok-org\",\"unit\":\"minutes\",\"period\":\"monthly\",\"total_quota\":2000,\"used\":800,\"remaining\":1200,\"observed_at\":$fresh}"),
+        mk_entity("node-a", "budget/cloud:gdrive:ok-upload:upload_daily", "cloud_budget", "{\"provider\":\"gdrive\",\"resource\":\"ok-upload\",\"metric\":\"upload_daily\",\"unit\":\"gb\",\"used\":400,\"limit\":750,\"observed_at\":$fresh}"),
+        // Antigravity/Gemini 429 burst -> warn.
+        mk_entity("node-a", "budget/ai:antigravity:gemini-neon", "ai_quota", "{\"provider\":\"antigravity\",\"model\":\"gemini-neon\",\"exhausted\":false,\"http_429_count\":8,\"quota_used_pct\":60,\"observed_at\":$fresh}"),
+        // Antigravity/Gemini quota exhaustion -> critical.
+        mk_entity("node-a", "budget/ai:gemini:pro", "ai_quota", "{\"provider\":\"gemini\",\"model\":\"pro\",\"exhausted\":true,\"http_429_count\":25,\"remaining_pct\":0,\"reset_at\":\"2026-12-31T00:00:00Z\",\"observed_at\":$fresh}"),
+        // GitHub Actions monthly minutes low headroom (15% remaining) -> warn.
+        mk_entity("node-a", "budget/ci:github_actions:example-org", "ci_quota", "{\"provider\":\"github_actions\",\"account\":\"example-org\",\"unit\":\"minutes\",\"period\":\"monthly\",\"total_quota\":2000,\"used\":1700,\"observed_at\":$fresh}"),
+        // CircleCI rolling credits below absolute critical floor (no total_quota) -> critical.
+        mk_entity("node-a", "budget/ci:circleci:example-org", "ci_quota", "{\"provider\":\"circleci\",\"account\":\"example-org\",\"unit\":\"credits\",\"period\":\"rolling_30d\",\"remaining\":800,\"remaining_warn_floor\":5000,\"remaining_critical_floor\":1000,\"observed_at\":$fresh}"),
+        // COS noncurrent-version bloat (45%) + egress spend (90% of CNY budget) -> warn.
+        mk_entity("node-a", "budget/cloud:cos:archive-bucket:egress", "cloud_budget", "{\"provider\":\"cos\",\"resource\":\"archive-bucket\",\"metric\":\"egress\",\"unit\":\"gb\",\"used\":1000,\"noncurrent_gb\":450,\"spend_cents\":4500,\"budget_cents\":5000,\"currency\":\"CNY\",\"observed_at\":$fresh}"),
+        // Google Drive 750 GB/day upload cap breach (720/750 = 96%) -> critical.
+        mk_entity("node-a", "budget/cloud:gdrive:daily-upload:upload_daily", "cloud_budget", "{\"provider\":\"gdrive\",\"resource\":\"daily-upload\",\"metric\":\"upload_daily\",\"unit\":\"gb\",\"used\":720,\"limit\":750,\"observed_at\":$fresh}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 6
+
+    assert findings[0].dedup_key == "ai_quota:node-a:antigravity/gemini-neon"
+    assert findings[0].severity == "warn"
+    assert findings[0].summary.contains("http_429=8")
+
+    assert findings[1].dedup_key == "ai_quota:node-a:gemini/pro"
+    assert findings[1].severity == "critical"
+    assert findings[1].title == "AI quota exhausted: gemini/pro"
+    assert findings[1].summary.contains("quota exhausted")
+    assert findings[1].summary.contains("reset_at=2026-12-31T00:00:00Z")
+
+    assert findings[2].dedup_key == "ci_quota:node-a:github_actions/example-org"
+    assert findings[2].severity == "warn"
+    assert findings[2].summary.contains("15% remaining")
+
+    assert findings[3].dedup_key == "ci_quota:node-a:circleci/example-org"
+    assert findings[3].severity == "critical"
+    assert findings[3].summary.contains("800 credits remaining")
+
+    assert findings[4].dedup_key == "cloud_budget:node-a:cos:archive-bucket:egress"
+    assert findings[4].severity == "warn"
+    assert findings[4].summary.contains("CNY 45.00")
+    assert findings[4].summary.contains("noncurrent versions 45%")
+
+    assert findings[5].dedup_key == "cloud_budget:node-a:gdrive:daily-upload:upload_daily"
+    assert findings[5].severity == "critical"
+    assert findings[5].summary.contains("96%")
+    assert findings[5].summary.contains("720/750 gb")
+}
+
+test "budget evaluator raises missing and stale telemetry anomalies without false quota alerts" {
+    let now: i64 = 1_760_100_000
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Missing CI telemetry with remaining=0 must ONLY emit missing-telemetry warn, not exhausted critical.
+        mk_entity("node-a", "budget/ci:missing-github", "ci_quota", "{\"provider\":\"github_actions\",\"account\":\"example-org\",\"remaining\":0,\"telemetry_missing\":true,\"telemetry_error\":\"telemetry file missing or unreadable: gh-actions.json\"}"),
+        // Stale token burn telemetry (36h old > 24h default, < 72h critical) -> warn.
+        mk_entity("node-a", "budget/token:project:old-proj", "token_burn", "{\"scope\":\"old-proj\",\"tokens_total\":500000,\"tokens_baseline\":500000,\"observed_at\":${now - 129_600}}"),
+        // Severely stale cloud budget with custom 1h max_age (4h old >= 3x max_age) -> critical.
+        mk_entity("node-a", "budget/cloud:gdrive:daily:upload_daily", "cloud_budget", "{\"provider\":\"gdrive\",\"resource\":\"daily\",\"metric\":\"upload_daily\",\"used\":100,\"limit\":750,\"observed_at\":${now - 14_400},\"max_age_secs\":3600}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 3
+
+    assert findings[0].dedup_key == "budget_telemetry_missing:node-a:budget/ci:missing-github"
+    assert findings[0].severity == "warn"
+    assert findings[0].category == "budget"
+    assert findings[0].summary.contains("gh-actions.json")
+
+    assert findings[1].dedup_key == "budget_telemetry_stale:node-a:budget/token:project:old-proj"
+    assert findings[1].severity == "warn"
+    assert findings[1].title.contains("Stale token burn telemetry")
+
+    assert findings[2].dedup_key == "budget_telemetry_stale:node-a:budget/cloud:gdrive:daily:upload_daily"
+    assert findings[2].severity == "critical"
+    assert findings[2].summary.contains("max age 1h")
+}
