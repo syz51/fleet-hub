@@ -489,6 +489,16 @@ pub fn render_ui_html() -> str {
     color: #fecaca;
     font-size: 13px;
   }
+  .warn-banner {
+    display: none;
+    margin-bottom: 14px;
+    padding: 10px 14px;
+    border-radius: 8px;
+    background: var(--warn-soft);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+    font-size: 13px;
+  }
   .empty-filter {
     padding: 28px 18px;
     text-align: center;
@@ -520,6 +530,7 @@ pub fn render_ui_html() -> str {
   <div id="err-banner" class="err-banner"></div>
 
   <section id="anomalies-view">
+    <div id="truncation-banner" class="warn-banner" role="alert"></div>
     <div class="toolbar">
       <div id="state-chips" class="tabs" role="group" aria-label="Anomaly state"></div>
       <div id="view-controls" class="view-controls"></div>
@@ -581,6 +592,8 @@ const state = {
   entitySources: new Map(),
   sourcesCount: 0,
   entitiesCount: 0,
+  healthActiveAnomalies: 0,
+  healthCriticalAnomalies: 0,
   loaded: false,
   refreshSeq: 0,
 };
@@ -761,8 +774,15 @@ function clusterKeyFor(a) {
   return anomalySourceFamily(a) + "::" + (a.category || "other");
 }
 
-function sortAnomalies(items) {
+function sortAnomalies(items, tab) {
   return items.slice().sort((a, b) => {
+    if (tab === "resolved") {
+      const resd = (b.resolved_at || 0) - (a.resolved_at || 0);
+      if (resd !== 0) return resd;
+      const rd = (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0);
+      if (rd !== 0) return rd;
+      return (b.id || 0) - (a.id || 0);
+    }
     const rd = (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0);
     if (rd !== 0) return rd;
     const td = (a.first_seen_at || 0) - (b.first_seen_at || 0);
@@ -828,7 +848,7 @@ function computeViewModel() {
     if (state.category && a.category !== state.category) return false;
     if (state.host && a.host !== state.host) return false;
     return true;
-  }));
+  }), state.tab);
 
   const criticalItems = [];
   const otherItems = [];
@@ -986,19 +1006,37 @@ function renderCluster(group) {
 function renderAll() {
   const vm = computeViewModel();
 
-  const activeCount = vm.stateCounts.active;
-  const hasCrit = state.allAnomalies.some(a => a.state === "active" && a.severity === "critical");
+  const loadedActiveCount = vm.stateCounts.active;
+  const effectiveActiveCount = Math.max(loadedActiveCount, state.healthActiveAnomalies);
+  const isActiveTruncated = state.healthActiveAnomalies > loadedActiveCount;
+  const hasCrit = state.healthCriticalAnomalies > 0 || state.allAnomalies.some(a => a.state === "active" && a.severity === "critical");
   const dot = document.getElementById("status-dot");
   const label = document.getElementById("status-label");
-  dot.className = "dot" + (hasCrit ? " crit" : activeCount > 0 ? " warn" : "");
-  label.textContent = activeCount > 0
-    ? (activeCount + " active anomal" + (activeCount === 1 ? "y" : "ies"))
+  dot.className = "dot" + (hasCrit ? " crit" : effectiveActiveCount > 0 ? " warn" : "");
+  label.textContent = effectiveActiveCount > 0
+    ? (effectiveActiveCount + " active anomal" + (effectiveActiveCount === 1 ? "y" : "ies"))
     : "all clear";
+
+  const truncEl = document.getElementById("truncation-banner");
+  if (isActiveTruncated) {
+    const hiddenCount = state.healthActiveAnomalies - loadedActiveCount;
+    const critNote = state.healthCriticalAnomalies > 0
+      ? (" (" + state.healthCriticalAnomalies + " critical reported)")
+      : "";
+    truncEl.textContent = "Showing " + loadedActiveCount + " of " + state.healthActiveAnomalies +
+      " active anomalies" + critNote + "; " + hiddenCount +
+      " additional active anomal" + (hiddenCount === 1 ? "y is" : "ies are") +
+      " truncated by the UI query limit. Use the API or CLI query with filters/offset to inspect all.";
+    truncEl.style.display = "block";
+  } else {
+    truncEl.style.display = "none";
+    truncEl.textContent = "";
+  }
 
   // 1. State filter chips
   const stateChipsEl = document.getElementById("state-chips");
   stateChipsEl.innerHTML = VALID_STATES.map(st => {
-    const cnt = vm.stateCounts[st] || 0;
+    const cnt = st === "active" ? effectiveActiveCount : (vm.stateCounts[st] || 0);
     const active = state.tab === st;
     const zeroClass = (!active && cnt === 0) ? " zero" : "";
     return `<button class="chip${active ? " active" : ""}${zeroClass}" data-filter-kind="state" data-filter-value="${st}" aria-pressed="${active ? "true" : "false"}" type="button">
@@ -1077,6 +1115,8 @@ function renderAll() {
     const parts = [];
     if (hasDimensionFilters()) {
       parts.push("Showing " + vm.filtered.length + " of " + vm.inState.length + " " + state.tab + " anomalies");
+    } else if (state.tab === "active" && isActiveTruncated) {
+      parts.push("Showing " + vm.filtered.length + " of " + state.healthActiveAnomalies + " active anomalies");
     } else {
       parts.push(vm.filtered.length + " " + state.tab + " anomal" + (vm.filtered.length === 1 ? "y" : "ies"));
     }
@@ -1097,10 +1137,17 @@ function renderAll() {
   const root = document.getElementById("anomaly-list");
   if (vm.filtered.length === 0) {
     if (state.tab === "active" && !hasDimensionFilters()) {
-      root.innerHTML = `<div class="all-clear">
-        <h1>All clear</h1>
-        <p>0 active anomalies across ${state.sourcesCount} collector source(s) and ${state.entitiesCount} tracked entit${state.entitiesCount === 1 ? "y" : "ies"}.</p>
-      </div>`;
+      if (effectiveActiveCount > 0) {
+        root.innerHTML = `<div class="box empty-filter">
+          <div>${effectiveActiveCount} active anomal${effectiveActiveCount === 1 ? "y" : "ies"} reported by /v1/healthz, but none are present in the loaded slice.</div>
+          <button data-act-ui="refresh" type="button">Refresh</button>
+        </div>`;
+      } else {
+        root.innerHTML = `<div class="all-clear">
+          <h1>All clear</h1>
+          <p>0 active anomalies across ${state.sourcesCount} collector source(s) and ${state.entitiesCount} tracked entit${state.entitiesCount === 1 ? "y" : "ies"}.</p>
+        </div>`;
+      }
     } else {
       root.innerHTML = `<div class="box empty-filter">
         <div>No ${esc(state.tab)} anomalies match the current filter.</div>
@@ -1145,14 +1192,30 @@ async function refresh() {
   const seq = ++state.refreshSeq;
   try {
     showErr("");
-    const [health, allAnomalies] = await Promise.all([
+    const [health, openAnomalies, resolvedAnomalies] = await Promise.all([
       api("/v1/healthz"),
-      api("/v1/anomalies?state=all"),
+      api("/v1/anomalies?state=open&limit=1000"),
+      api("/v1/anomalies?state=resolved&limit=200"),
     ]);
     if (seq !== state.refreshSeq) return;
 
+    const seenIds = new Set();
+    const combinedAnomalies = [];
+    for (const a of (Array.isArray(openAnomalies) ? openAnomalies : [])) {
+      if (a && !seenIds.has(a.id)) {
+        seenIds.add(a.id);
+        combinedAnomalies.push(a);
+      }
+    }
+    for (const a of (Array.isArray(resolvedAnomalies) ? resolvedAnomalies : [])) {
+      if (a && !seenIds.has(a.id)) {
+        seenIds.add(a.id);
+        combinedAnomalies.push(a);
+      }
+    }
+
     const entitySources = new Map();
-    if (allAnomalies.length > 0) {
+    if (combinedAnomalies.length > 0) {
       try {
         const entities = await api("/v1/entities");
         if (seq !== state.refreshSeq) return;
@@ -1164,9 +1227,11 @@ async function refresh() {
       } catch (_) {}
     }
 
-    state.sourcesCount = health.sources_count || 0;
-    state.entitiesCount = health.entities_count || 0;
-    state.allAnomalies = Array.isArray(allAnomalies) ? allAnomalies : [];
+    state.sourcesCount = Number(health.sources_count) || 0;
+    state.entitiesCount = Number(health.entities_count) || 0;
+    state.healthActiveAnomalies = Number(health.active_anomalies) || 0;
+    state.healthCriticalAnomalies = Number(health.critical_anomalies) || 0;
+    state.allAnomalies = combinedAnomalies;
     state.entitySources = entitySources;
     state.loaded = true;
 
@@ -1277,6 +1342,10 @@ document.addEventListener("click", async (ev) => {
       state.host = "";
       syncUrl(true);
       renderAll();
+      return;
+    }
+    if (act === "refresh") {
+      await refresh();
       return;
     }
   }
