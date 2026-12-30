@@ -414,3 +414,19 @@ test "service_state and macOS runner host_resources rules evaluate power, sleep 
     assert res[3].dedup_key == "resource_pressure:mac-a:apfs_snapshots"
     assert res[3].severity == "warn"
 }
+
+test "eval_schedule_run scopes dedup_key by manager when present to avoid system/user collisions" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "schedule/systemd:backup.timer", "schedule_run", "{\"job\":\"backup.timer\",\"manager\":\"systemd\",\"exit_code\":1,\"overdue\":true}"),
+        mk_entity("node-a", "schedule/systemd-user:backup.timer", "schedule_run", "{\"job\":\"backup.timer\",\"manager\":\"systemd-user\",\"exit_code\":2,\"overdue\":true}"),
+        mk_entity("node-a", "schedule/legacy", "schedule_run", "{\"job\":\"legacy\",\"exit_code\":1,\"overdue\":false}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert res.len() == 5
+    assert res[0].dedup_key == "schedule_failed:node-a:systemd:backup.timer"
+    assert res[1].dedup_key == "schedule_overdue:node-a:systemd:backup.timer"
+    assert res[2].dedup_key == "schedule_failed:node-a:systemd-user:backup.timer"
+    assert res[3].dedup_key == "schedule_overdue:node-a:systemd-user:backup.timer"
+    assert res[4].dedup_key == "schedule_failed:node-a:legacy"
+}

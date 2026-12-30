@@ -771,6 +771,9 @@ priv fn eval_deploy_target(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
 
 priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     let job = json_str(e.payload_json, "job", e.entity_key)
+    let manager = json_str(e.payload_json, "manager", "")
+    let dedup_target = if manager.is_empty() { job.clone() } else { "$manager:$job" }
+    let mgr_tag = if manager.is_empty() { "" } else { " ($manager)" }
     let exit_code = json_i64(e.payload_json, "exit_code", 0)
     let overdue = json_bool(e.payload_json, "overdue", false)
     let warn_count = json_i64(e.payload_json, "warnings_count", 0)
@@ -780,12 +783,12 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     if exit_code != 0 {
         let res_tag = if !last_result.is_empty() && last_result != "success" { " (result=$last_result)" } else { "" }
         out.push(AnomalyFinding {
-            dedup_key: "schedule_failed:${e.host}:$job",
+            dedup_key: "schedule_failed:${e.host}:$dedup_target",
             severity: "critical",
             category: "schedule",
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
-            title: "Scheduled job failed: $job on ${e.host}",
+            title: "Scheduled job failed: $job$mgr_tag on ${e.host}",
             summary: "Job '$job' exited with code $exit_code$res_tag",
             evidence_json: e.payload_json.clone(),
         })
@@ -796,12 +799,12 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
             "Job '$job' exited 0 with $warn_count warning(s): $warn_summary"
         }
         out.push(AnomalyFinding {
-            dedup_key: "schedule_warning:${e.host}:$job",
+            dedup_key: "schedule_warning:${e.host}:$dedup_target",
             severity: "warn",
             category: "schedule",
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
-            title: "Scheduled job warnings: $job on ${e.host}",
+            title: "Scheduled job warnings: $job$mgr_tag on ${e.host}",
             summary: detail,
             evidence_json: e.payload_json.clone(),
         })
@@ -814,12 +817,12 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
             "Job '$job' missed its scheduled run window on ${e.host}: $warn_summary"
         }
         out.push(AnomalyFinding {
-            dedup_key: "schedule_overdue:${e.host}:$job",
+            dedup_key: "schedule_overdue:${e.host}:$dedup_target",
             severity: "warn",
             category: "schedule",
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
-            title: "Scheduled job overdue: $job on ${e.host}",
+            title: "Scheduled job overdue: $job$mgr_tag on ${e.host}",
             summary: ov_summary,
             evidence_json: e.payload_json.clone(),
         })

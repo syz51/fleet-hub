@@ -40,6 +40,9 @@ pub struct ScheduleCollectConfig {
     pub systemd_watch_units: Vec<str> = [],
     pub systemd_watch_timers: Vec<str> = [],
     pub systemd_oneshot_units: Vec<str> = [],
+    pub systemd_user_watch_units: Vec<str> = [],
+    pub systemd_user_watch_timers: Vec<str> = [],
+    pub systemd_user_oneshot_units: Vec<str> = [],
     pub timer_max_age_secs: i64 = 0,
     pub timer_grace_secs: i64 = 300,
     pub timer_max_ages: Vec<TimerMaxAgeRule> = [],
@@ -907,60 +910,93 @@ pub fn parse_docker_daemon_status(exit_code: i64, stdout: str, stderr: str) -> F
 // 3. Linux systemd timers and oneshot/daemon units (`systemctl`)
 // ============================================================================
 
-/// Parse a systemd relative duration string (e.g. `"1 day 15h ago"`, `"16min left"`, `"2 weeks 3 days"`, `"43s"`)
+priv fn systemd_unit_multiplier(unit: str) -> Option<i64> {
+    match unit {
+        "y" | "yr" | "year" | "years" => .Some(31_536_000),
+        "mon" | "month" | "months" => .Some(2_592_000),
+        "w" | "week" | "weeks" => .Some(604_800),
+        "d" | "day" | "days" => .Some(86_400),
+        "h" | "hr" | "hour" | "hours" => .Some(3_600),
+        "m" | "min" | "minute" | "minutes" => .Some(60),
+        "s" | "sec" | "second" | "seconds" => .Some(1),
+        "ms" | "msec" | "us" | "usec" | "µs" | "ns" => .Some(0),
+        _ => .None,
+    }
+}
+
+/// Try to consume a single systemd duration component starting at `toks[idx]`
+/// (either attached like `"16min"` / `"15h"` / `"2s"` or two tokens like `"4" "days"`).
+/// Returns `.Some((tokens_consumed, seconds))` or `.None` if `toks[idx]` is not a span component.
+priv fn consume_systemd_span_component(toks: [str], idx: u64) -> Option<(u64, i64)> {
+    if idx >= toks.len {
+        return .None
+    }
+    let tok = std.text.ascii_lower_str(toks[idx])
+    let d_end: u64 = 0
+    while d_end < tok.len() && tok.byte(d_end) >= '0' && tok.byte(d_end) <= '9' {
+        d_end += 1
+    }
+    if d_end == 0 {
+        return .None
+    }
+    let val = std.num.parse_i64(tok[0..d_end].clone()) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    if d_end < tok.len() {
+        let unit = tok[d_end..tok.len()].clone()
+        let .Some(mult) = systemd_unit_multiplier(unit) else {
+            return .None
+        }
+        return .Some((1, val * mult))
+    }
+    if idx + 1 < toks.len {
+        let next_unit = std.text.ascii_lower_str(toks[idx + 1])
+        let .Some(mult) = systemd_unit_multiplier(next_unit) else {
+            return .None
+        }
+        return .Some((2, val * mult))
+    }
+    .None
+}
+
+/// Parse a systemd relative duration string (e.g. `"1 day 15h ago"`, `"16min left"`, `"3h 47min"`, `"now"`, `"43s"`)
 /// into total seconds.
 pub fn parse_systemd_span_secs(raw: str) -> Option<i64> {
     let toks = sc_tokens(raw)
     if toks.is_empty() {
         return .None
     }
+    if toks.len() == 1 {
+        let low0 = std.text.ascii_lower_str(toks[0])
+        if low0 == "now" {
+            return .Some(0)
+        }
+        if low0 == "n/a" || low0 == "-" {
+            return .None
+        }
+    }
+    let tview = toks.view_of()
     let total: i64 = 0
     let matched = false
     let i: u64 = 0
     while i < toks.len() {
         let tok = std.text.ascii_lower_str(toks[i])
         if tok == "left" || tok == "ago" {
+            if !matched {
+                return .None
+            }
             i += 1
             continue
         }
         if tok == "n/a" || tok == "-" {
             return .None
         }
-
-        // Split leading digits from optional attached unit suffix (e.g. "16min", "15h", "43s", "500ms").
-        let d_end: u64 = 0
-        while d_end < tok.len() && tok.byte(d_end) >= '0' && tok.byte(d_end) <= '9' {
-            d_end += 1
-        }
-        if d_end == 0 {
+        let .Some((consumed, secs_part)) = consume_systemd_span_component(tview, i) else {
             return .None
         }
-        let val = std.num.parse_i64(tok[0..d_end].clone()) catch {
-            std.Malformed { .. } | std.Overflow => return .None,
-        }
-        let unit = if d_end < tok.len() {
-            tok[d_end..tok.len()].clone()
-        } else if i + 1 < toks.len() {
-            i += 1
-            std.text.ascii_lower_str(toks[i])
-        } else {
-            return .None
-        }
-
-        let mult: i64 = match unit {
-            "y" | "yr" | "year" | "years" => 31_536_000,
-            "month" | "months" => 2_592_000,
-            "w" | "week" | "weeks" => 604_800,
-            "d" | "day" | "days" => 86_400,
-            "h" | "hr" | "hour" | "hours" => 3_600,
-            "m" | "min" | "minute" | "minutes" => 60,
-            "s" | "sec" | "second" | "seconds" => 1,
-            "ms" | "us" => 0,
-            _ => return .None,
-        }
-        total += val * mult
+        total += secs_part
         matched = true
-        i += 1
+        i += consumed
     }
     if matched { .Some(total) } else { .None }
 }
@@ -1060,38 +1096,73 @@ priv fn consume_systemd_ts_field(toks: [str], start: u64) -> (u64, str, i64) {
     (start + 1, t0.clone(), 0)
 }
 
+priv fn is_systemd_ts_start(toks: [str], idx: u64) -> bool {
+    if idx >= toks.len {
+        return false
+    }
+    let t0 = toks[idx]
+    if t0 == "n/a" || t0 == "-" || t0.starts_with("@") {
+        return true
+    }
+    if idx + 3 < toks.len && is_iso_date_tok(toks[idx + 1]) && is_hms_tok(toks[idx + 2]) {
+        return true
+    }
+    idx + 2 < toks.len && is_iso_date_tok(t0) && is_hms_tok(toks[idx + 1])
+}
+
 priv fn consume_systemd_rel_field(toks: [str], start: u64) -> (u64, i64, bool) {
     if start >= toks.len {
         return (start, -1, false)
     }
-    let t0 = toks[start]
+    let t0 = std.text.ascii_lower_str(toks[start])
     if t0 == "n/a" || t0 == "-" {
         return (start + 1, -1, false)
     }
+    if t0 == "now" {
+        let secs = parse_systemd_span_secs("now") ?? 0
+        return (start + 1, secs, false)
+    }
+
     let parts = Vec.new<str>()
-    let idx = start
     let is_past = false
+    let idx = start
     while idx < toks.len {
-        let tk = toks[idx]
-        let low = std.text.ascii_lower_str(tk)
-        parts.push(tk.clone())
-        idx += 1
+        let low = std.text.ascii_lower_str(toks[idx])
         if low == "left" {
-            is_past = false
+            if !parts.is_empty() {
+                parts.push(toks[idx].clone())
+                idx += 1
+                is_past = false
+            }
             break
         }
         if low == "ago" {
-            is_past = true
+            if !parts.is_empty() {
+                parts.push(toks[idx].clone())
+                idx += 1
+                is_past = true
+            }
             break
         }
-        // Safety bound if malformed without terminator.
-        if parts.len() >= 8 {
+        if !parts.is_empty() && is_systemd_ts_start(toks, idx) {
             break
         }
+        let .Some((consumed, _)) = consume_systemd_span_component(toks, idx) else {
+            break
+        }
+        for k in 0..consumed {
+            parts.push(toks[idx + k].clone())
+        }
+        idx += consumed
     }
-    let joined = std.text.join(parts, " ")
-    let secs = parse_systemd_span_secs(joined) ?? -1
-    (idx, secs, is_past)
+    if !parts.is_empty() {
+        let secs = parse_systemd_span_secs(std.text.join(parts, " ")) ?? -1
+        (idx, secs, is_past)
+    } else if is_systemd_ts_start(toks, start) {
+        (start, -1, false)
+    } else {
+        (start + 1, -1, false)
+    }
 }
 
 /// Parse `systemctl list-timers --all --no-pager --no-legend` output into structured timer entries.
@@ -1279,13 +1350,21 @@ pub fn parse_systemctl_failed_unit_names(failed_out: str) -> Vec<str> {
     out
 }
 
-priv fn lookup_timer_max_age(timer: str, default_max: i64, overrides: [TimerMaxAgeRule]) -> i64 {
+priv fn lookup_timer_max_age(manager: str, timer: str, default_max: i64, overrides: [TimerMaxAgeRule]) -> i64 {
+    let scope_prefix = if manager == "systemd-user" { "user:" } else { "system:" }
+    let scoped_short = "$scope_prefix$timer"
+    let scoped_mgr = "$manager:$timer"
+    let fallback: Option<i64> = .None
     for i in 0..overrides.len {
-        if overrides[i].timer == timer {
+        let k = overrides[i].timer.trim()
+        if k == scoped_short || k == scoped_mgr {
             return overrides[i].max_age_secs
         }
+        if k == timer {
+            fallback = .Some(overrides[i].max_age_secs)
+        }
     }
-    default_max
+    fallback ?? default_max
 }
 
 priv fn show_unit_has_failure(u: SystemdShowUnit) -> (bool, i64, str) {
@@ -1349,7 +1428,7 @@ pub fn evaluate_systemd_state(
     for i in 0..timer_names.len() {
         let tname = timer_names[i]
         let is_watched = sc_contains(watch_timers, tname)
-        let max_age = lookup_timer_max_age(tname, default_max_age_secs, timer_max_ages)
+        let max_age = lookup_timer_max_age(manager, tname, default_max_age_secs, timer_max_ages)
         let grace = if timer_grace_secs < 0 { 0 } else { timer_grace_secs }
 
         let activates = ""
@@ -1740,11 +1819,21 @@ pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fai
         if !(sd_val is toml.Value.Table { .. }) {
             fail ConfigError { message: "schedule config 'systemd' must be a table" }
         }
+        let user_explicit = false
         if sc_opt_bool(sd_val, "systemd", "system")? is .Some(v) { cfg.systemd_system = v }
-        if sc_opt_bool(sd_val, "systemd", "user")? is .Some(v) { cfg.systemd_user = v }
+        if sc_opt_bool(sd_val, "systemd", "user")? is .Some(v) {
+            cfg.systemd_user = v
+            user_explicit = true
+        }
         if sc_opt_str_list(sd_val, "systemd", "watch_units")? is .Some(v) { cfg.systemd_watch_units = v }
         if sc_opt_str_list(sd_val, "systemd", "watch_timers")? is .Some(v) { cfg.systemd_watch_timers = v }
         if sc_opt_str_list(sd_val, "systemd", "oneshot_units")? is .Some(v) { cfg.systemd_oneshot_units = v }
+        if sc_opt_str_list(sd_val, "systemd", "user_watch_units")? is .Some(v) { cfg.systemd_user_watch_units = v }
+        if sc_opt_str_list(sd_val, "systemd", "user_watch_timers")? is .Some(v) { cfg.systemd_user_watch_timers = v }
+        if sc_opt_str_list(sd_val, "systemd", "user_oneshot_units")? is .Some(v) { cfg.systemd_user_oneshot_units = v }
+        if !user_explicit && has_user_scoped_systemd_watches(cfg) {
+            cfg.systemd_user = true
+        }
         if sc_opt_i64(sd_val, "systemd", "timer_max_age_secs")? is .Some(v) {
             if v < 0 || v > 31_536_000 {
                 fail ConfigError { message: "schedule config 'systemd.timer_max_age_secs' must be 0..31536000 (got $v)" }
@@ -1826,6 +1915,9 @@ pub fn build_schedule_collect_config(
     let cli_watch_units = Vec.new<str>()
     let cli_watch_timers = Vec.new<str>()
     let cli_oneshot_units = Vec.new<str>()
+    let cli_user_watch_units = Vec.new<str>()
+    let cli_user_watch_timers = Vec.new<str>()
+    let cli_user_oneshot_units = Vec.new<str>()
     let cli_timer_max_age: Option<i64> = .None
     let cli_timer_grace: Option<i64> = .None
     let dry_run = false
@@ -1933,6 +2025,9 @@ pub fn build_schedule_collect_config(
         } else if a == "--systemd-user" {
             cli_systemd_user = .Some(true)
             i += 1
+        } else if a == "--no-systemd-user" {
+            cli_systemd_user = .Some(false)
+            i += 1
         } else if a == "--no-systemd-system" {
             cli_systemd_system = .Some(false)
             i += 1
@@ -1947,6 +2042,18 @@ pub fn build_schedule_collect_config(
         } else if a == "--systemd-oneshot" {
             if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-oneshot requires a unit name" } }
             cli_oneshot_units.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-user-unit" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-user-unit requires a unit name" } }
+            cli_user_watch_units.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-user-timer" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-user-timer requires a timer unit name" } }
+            cli_user_watch_timers.push(sc_args[i + 1].clone())
+            i += 2
+        } else if a == "--systemd-user-oneshot" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--systemd-user-oneshot requires a unit name" } }
+            cli_user_oneshot_units.push(sc_args[i + 1].clone())
             i += 2
         } else if a == "--timer-max-age-secs" {
             if i + 1 >= sc_args.len { fail ConfigError { message: "--timer-max-age-secs requires an integer" } }
@@ -2004,6 +2111,17 @@ pub fn build_schedule_collect_config(
     for j in 0..cli_watch_units.len() { cfg.systemd_watch_units.push(cli_watch_units[j].clone()) }
     for j in 0..cli_watch_timers.len() { cfg.systemd_watch_timers.push(cli_watch_timers[j].clone()) }
     for j in 0..cli_oneshot_units.len() { cfg.systemd_oneshot_units.push(cli_oneshot_units[j].clone()) }
+    for j in 0..cli_user_watch_units.len() { cfg.systemd_user_watch_units.push(cli_user_watch_units[j].clone()) }
+    for j in 0..cli_user_watch_timers.len() { cfg.systemd_user_watch_timers.push(cli_user_watch_timers[j].clone()) }
+    for j in 0..cli_user_oneshot_units.len() { cfg.systemd_user_oneshot_units.push(cli_user_oneshot_units[j].clone()) }
+    if cli_systemd_user.is_none() && (
+        !cli_user_watch_units.is_empty() || !cli_user_watch_timers.is_empty() || !cli_user_oneshot_units.is_empty() ||
+        sc_list_has_prefix(cli_watch_units.view_of(), "user:") ||
+        sc_list_has_prefix(cli_watch_timers.view_of(), "user:") ||
+        sc_list_has_prefix(cli_oneshot_units.view_of(), "user:")
+    ) {
+        cfg.systemd_user = true
+    }
 
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "--battery-critical-pct (${cfg.battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.battery_warn_pct})" }
@@ -2057,60 +2175,63 @@ pub fn probe_macos_runner_facts(
     cfg: ScheduleCollectConfig,
     mut facts: Vec<FactInput>,
 ) -> bool needs { std.sys.Process } {
-    if !cfg.macos_runner_enabled {
+    if !cfg.macos_runner_enabled && cfg.container_vms.is_empty() {
         return false
     }
     let any_failed = false
-    let power_opt: Option<MacPowerStatus> = .None
-    let sleep_opt: Option<MacSleepPolicy> = .None
-    let apfs_opt: Option<ApfsSnapshotStats> = .None
 
-    match run_cmd_exec("pmset", ["-g", "batt"]) {
-        CmdExecResult.Ok { stdout, .. } => {
-            power_opt = .Some(parse_pmset_batt(stdout))
-        },
-        CmdExecResult.Nonzero { stderr, .. } => {
-            any_failed = true
-            let err = if stderr.trim().is_empty() { "pmset -g batt failed" } else { stderr.trim() }
-            facts.push(build_probe_alert_fact("pmset-batt", cfg.host, err))
-        },
-        CmdExecResult.Missing => (),
-    }
+    if cfg.macos_runner_enabled {
+        let power_opt: Option<MacPowerStatus> = .None
+        let sleep_opt: Option<MacSleepPolicy> = .None
+        let apfs_opt: Option<ApfsSnapshotStats> = .None
 
-    match run_cmd_exec("pmset", ["-g"]) {
-        CmdExecResult.Ok { stdout, .. } => {
-            sleep_opt = .Some(parse_pmset_settings(
-                stdout,
-                PmsetPolicySpec {
-                    expect_sleep_zero: cfg.expect_sleep_zero,
-                    expect_disksleep_zero: cfg.expect_disksleep_zero,
-                    custom_expects: cfg.pmset_expect.clone(),
-                },
-            ))
-        },
-        CmdExecResult.Nonzero { stderr, .. } => {
-            any_failed = true
-            let err = if stderr.trim().is_empty() { "pmset -g failed" } else { stderr.trim() }
-            facts.push(build_probe_alert_fact("pmset", cfg.host, err))
-        },
-        CmdExecResult.Missing => (),
-    }
+        match run_cmd_exec("pmset", ["-g", "batt"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                power_opt = .Some(parse_pmset_batt(stdout))
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                any_failed = true
+                let err = if stderr.trim().is_empty() { "pmset -g batt failed" } else { stderr.trim() }
+                facts.push(build_probe_alert_fact("pmset-batt", cfg.host, err))
+            },
+            CmdExecResult.Missing => (),
+        }
 
-    let mount = if cfg.apfs_mount.trim().is_empty() { "/" } else { cfg.apfs_mount.trim() }
-    match run_cmd_exec("tmutil", ["listlocalsnapshots", mount]) {
-        CmdExecResult.Ok { stdout, .. } => {
-            apfs_opt = .Some(parse_tmutil_local_snapshots(stdout))
-        },
-        CmdExecResult.Nonzero { stderr, .. } => {
-            any_failed = true
-            let err = if stderr.trim().is_empty() { "tmutil listlocalsnapshots failed" } else { stderr.trim() }
-            facts.push(build_probe_alert_fact("tmutil", cfg.host, err))
-        },
-        CmdExecResult.Missing => (),
-    }
+        match run_cmd_exec("pmset", ["-g"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                sleep_opt = .Some(parse_pmset_settings(
+                    stdout,
+                    PmsetPolicySpec {
+                        expect_sleep_zero: cfg.expect_sleep_zero,
+                        expect_disksleep_zero: cfg.expect_disksleep_zero,
+                        custom_expects: cfg.pmset_expect.clone(),
+                    },
+                ))
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                any_failed = true
+                let err = if stderr.trim().is_empty() { "pmset -g failed" } else { stderr.trim() }
+                facts.push(build_probe_alert_fact("pmset", cfg.host, err))
+            },
+            CmdExecResult.Missing => (),
+        }
 
-    if power_opt.is_some() || sleep_opt.is_some() || apfs_opt.is_some() {
-        facts.push(build_macos_runner_fact(power_opt, sleep_opt, apfs_opt, cfg))
+        let mount = if cfg.apfs_mount.trim().is_empty() { "/" } else { cfg.apfs_mount.trim() }
+        match run_cmd_exec("tmutil", ["listlocalsnapshots", mount]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                apfs_opt = .Some(parse_tmutil_local_snapshots(stdout))
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                any_failed = true
+                let err = if stderr.trim().is_empty() { "tmutil listlocalsnapshots failed" } else { stderr.trim() }
+                facts.push(build_probe_alert_fact("tmutil", cfg.host, err))
+            },
+            CmdExecResult.Missing => (),
+        }
+
+        if power_opt.is_some() || sleep_opt.is_some() || apfs_opt.is_some() {
+            facts.push(build_macos_runner_fact(power_opt, sleep_opt, apfs_opt, cfg))
+        }
     }
 
     for i in 0..cfg.container_vms.len() {
@@ -2170,6 +2291,97 @@ pub fn probe_macos_runner_facts(
     any_failed
 }
 
+priv fn sc_list_has_prefix(items: [str], prefix: str) -> bool {
+    for i in 0..items.len {
+        let s = items[i].trim()
+        if s.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_user_scoped_systemd_watches(cfg: ScheduleCollectConfig) -> bool {
+    !cfg.systemd_user_watch_units.is_empty() ||
+        !cfg.systemd_user_watch_timers.is_empty() ||
+        !cfg.systemd_user_oneshot_units.is_empty() ||
+        sc_list_has_prefix(cfg.systemd_watch_units.view_of(), "user:") ||
+        sc_list_has_prefix(cfg.systemd_watch_timers.view_of(), "user:") ||
+        sc_list_has_prefix(cfg.systemd_oneshot_units.view_of(), "user:")
+}
+
+priv fn filter_scoped_systemd_names(
+    items: [str],
+    user_items: [str],
+    is_user: bool,
+    both_enabled: bool,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0..items.len {
+        let s = items[i].trim()
+        if s.is_empty() {
+            continue
+        }
+        if s.starts_with("user:") {
+            if is_user {
+                let name = s[5..s.len()].trim()
+                sc_push_unique(mut out, name)
+            }
+        } else if s.starts_with("system:") {
+            if !is_user {
+                let name = s[7..s.len()].trim()
+                sc_push_unique(mut out, name)
+            }
+        } else if !is_user || !both_enabled {
+            sc_push_unique(mut out, s)
+        }
+    }
+    if is_user {
+        for i in 0..user_items.len {
+            let s = user_items[i].trim()
+            if s.is_empty() || s.starts_with("system:") {
+                continue
+            }
+            let name = if s.starts_with("user:") {
+                s[5..s.len()].trim()
+            } else {
+                s
+            }
+            sc_push_unique(mut out, name)
+        }
+    }
+    out
+}
+
+/// Resolve the watched daemon units, timers, and oneshot units that apply to the requested systemd scope.
+/// When both system and user scopes are enabled, unprefixed `systemd_watch_*` entries apply only to system
+/// scope while `systemd_user_watch_*` and explicit `"user:<unit>"` entries apply only to user scope.
+pub fn resolve_systemd_scope_watches(
+    is_user: bool,
+    cfg: ScheduleCollectConfig,
+) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let both_enabled = cfg.systemd_system && cfg.systemd_user
+    let watch_units = filter_scoped_systemd_names(
+        cfg.systemd_watch_units.view_of(),
+        cfg.systemd_user_watch_units.view_of(),
+        is_user,
+        both_enabled,
+    )
+    let watch_timers = filter_scoped_systemd_names(
+        cfg.systemd_watch_timers.view_of(),
+        cfg.systemd_user_watch_timers.view_of(),
+        is_user,
+        both_enabled,
+    )
+    let oneshot_units = filter_scoped_systemd_names(
+        cfg.systemd_oneshot_units.view_of(),
+        cfg.systemd_user_oneshot_units.view_of(),
+        is_user,
+        both_enabled,
+    )
+    (watch_units, watch_timers, oneshot_units)
+}
+
 priv fn probe_systemd_scope(
     is_user: bool,
     cfg: ScheduleCollectConfig,
@@ -2177,6 +2389,7 @@ priv fn probe_systemd_scope(
     mut facts: Vec<FactInput>,
 ) -> bool needs { std.sys.Process } {
     let manager = if is_user { "systemd-user" } else { "systemd" }
+    let (scope_watch_units, scope_watch_timers, scope_oneshot_units) = resolve_systemd_scope_watches(is_user, cfg)
     let any_failed = false
 
     let timer_args = Vec.new<str>()
@@ -2235,14 +2448,14 @@ priv fn probe_systemd_scope(
     for i in 0..failed_units.len() {
         sc_push_unique(mut show_targets, failed_units[i].clone())
     }
-    for i in 0..cfg.systemd_watch_units.len() {
-        sc_push_unique(mut show_targets, cfg.systemd_watch_units[i].trim())
+    for i in 0..scope_watch_units.len() {
+        sc_push_unique(mut show_targets, scope_watch_units[i].clone())
     }
-    for i in 0..cfg.systemd_watch_timers.len() {
-        sc_push_unique(mut show_targets, cfg.systemd_watch_timers[i].trim())
+    for i in 0..scope_watch_timers.len() {
+        sc_push_unique(mut show_targets, scope_watch_timers[i].clone())
     }
-    for i in 0..cfg.systemd_oneshot_units.len() {
-        sc_push_unique(mut show_targets, cfg.systemd_oneshot_units[i].trim())
+    for i in 0..scope_oneshot_units.len() {
+        sc_push_unique(mut show_targets, scope_oneshot_units[i].clone())
     }
 
     let show_units = Vec.new<SystemdShowUnit>()
@@ -2275,9 +2488,9 @@ priv fn probe_systemd_scope(
         timers.view_of(),
         failed_units.view_of(),
         show_units.view_of(),
-        cfg.systemd_watch_units.view_of(),
-        cfg.systemd_watch_timers.view_of(),
-        cfg.systemd_oneshot_units.view_of(),
+        scope_watch_units.view_of(),
+        scope_watch_timers.view_of(),
+        scope_oneshot_units.view_of(),
         now_secs,
         cfg.timer_max_age_secs,
         cfg.timer_grace_secs,

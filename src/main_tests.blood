@@ -485,6 +485,9 @@ test "build_schedule_collect_config loads TOML and merges CLI overrides" {
             "--container-vm", "colima",
             "--systemd-user",
             "--systemd-timer", "backup.timer",
+            "--systemd-user-unit", "agent.service",
+            "--systemd-user-timer", "config-sync.timer",
+            "--systemd-user-oneshot", "config-sync.service",
             "--timer-max-age-secs", "7200",
             "--dry-run",
         ])?
@@ -498,7 +501,17 @@ test "build_schedule_collect_config loads TOML and merges CLI overrides" {
         assert sc.container_vms.len() == 1
         assert sc.systemd_user == true
         assert sc.systemd_watch_timers.len() == 1
+        assert sc.systemd_user_watch_units.len() == 1
+        assert sc.systemd_user_watch_timers.len() == 1
+        assert sc.systemd_user_oneshot_units.len() == 1
         assert sc.timer_max_age_secs == 7200
+
+        // Passing --systemd-user-timer auto-enables systemd_user unless --no-systemd-user is given.
+        let (auto_u, _) = build_schedule_collect_config(["--systemd-user-timer", "sync.timer"])?
+        assert auto_u.systemd_user == true
+        let (no_u, _) = build_schedule_collect_config(["--systemd-user-timer", "sync.timer", "--no-systemd-user"])?
+        assert no_u.systemd_user == false
+
         assert (try build_schedule_collect_config(["--unknown-flag"])).is_err()
     }
 }
