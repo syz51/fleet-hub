@@ -88,6 +88,10 @@ Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package
 | `deploy_drift` | Container image digest, service build commit, or installed binary version vs configured `origin/main` or upstream release | `deploy_drift` (running version/digest/commit lags target) |
 | `security_advisory` | Canonical CVE/GHSA/RUSTSEC/USN/DSA/AVG/MAL ID, aliases, sources, target, ecosystem, exact installed & fixed versions, exposure tier, CISA KEV / malware flags | `security_advisory` (exposure- & version-gated; KEV & malware always `critical`) |
 | `container_image_drift` | Container name, image tag, live vs expected digest, base OS version & EOL status | `container_image_drift` (digest drift or outdated/EOL base OS) |
+| `http_probe` | HTTP/HTTPS status code, latency, body marker match, TLS verification, and remote TLS cert `notAfter` days remaining (via system `curl`/`openssl`) | `http_probe_failed`, `http_probe_latency`, `tls_cert_expiry` |
+| `cert_expiry` | Local client/mTLS/server X.509 certificate expiry (`notAfter`, days remaining, subject/issuer; strictly refuses private key paths) | `cert_expiry` (missing/invalid/expired or below warn/critical days remaining) |
+| `auth_probe` | Non-secret CLI/OAuth auth probe status (e.g. `gh auth status`), exit code, optional expiry timestamp, strictly redacted summary | `auth_probe` (logged out, invalid/expired session, or approaching expiry) |
+| `secret_delivery` | Vault `/v1/sys/health` seal/init/standby state, secret-agent unit health, and metadata-only (`stat()`/`lstat()`) rendered template freshness/size | `secret_delivery_vault`, `secret_delivery_agent`, `secret_delivery_template` |
 
 ## 6. Pure Deterministic Anomaly Engine
 

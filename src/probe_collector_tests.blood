@@ -1,0 +1,766 @@
+namespace fleet_hub
+
+priv fn mk_probe_entity(host: str, fact: FactInput, now: i64) -> EntityRecord {
+    let h = hash_payload(fact.payload_json)
+    EntityRecord {
+        host: host.clone(),
+        entity_key: fact.entity_key.clone(),
+        source_id: "probe@$host",
+        kind: fact.kind.clone(),
+        payload_json: fact.payload_json.clone(),
+        payload_hash: h,
+        first_seen_at: now,
+        last_seen_at: now,
+        updated_at: now,
+    }
+}
+
+test "probe date, duration, and URL parsers handle OpenSSL, RFC3339, IPv6, and credentials" {
+    // OpenSSL format with double space on single-digit day
+    let ts1 = parse_openssl_date_secs("notAfter=May  5 12:00:00 2027 GMT")
+    assert ts1 == 1_809_518_400
+
+    let ts2 = parse_openssl_date_secs("expire date: Dec 31 23:59:59 2026 UTC")
+    assert ts2 == 1_798_761_599
+
+    let ts3 = parse_openssl_date_secs("2027-01-15T00:00:00Z")
+    assert ts3 > 1_798_761_599
+
+    let ts4 = parse_openssl_date_secs("2027-01-15 06:30:00 UTC")
+    assert ts4 == ts3 + 23_400
+
+    assert parse_openssl_date_secs("not-a-date") == 0
+
+    // Floor division for days remaining (positive, zero, and negative boundaries)
+    assert floor_days_remaining(1_000_000, 1_000_000 + 86_400 * 10) == 10
+    assert floor_days_remaining(1_000_000, 1_000_000 + 86_399) == 0
+    assert floor_days_remaining(1_000_000, 1_000_000 - 1) == -1
+    assert floor_days_remaining(1_000_000, 1_000_000 - 86_400) == -1
+    assert floor_days_remaining(1_000_000, 1_000_000 - 86_401) == -2
+
+    // Compact durations
+    assert parse_probe_duration_secs("3600") == 3600
+    assert parse_probe_duration_secs("72h") == 259_200
+    assert parse_probe_duration_secs("14d") == 1_209_600
+    assert parse_probe_duration_secs("2h30m15s") == 9_015
+    assert parse_probe_duration_secs("bogus") == -1
+
+    // URL target extraction
+    let u1 = parse_probe_url_target("https://api.example.com/healthz")
+    assert u1.valid && u1.is_https && u1.host == "api.example.com" && u1.port == 443
+
+    let u2 = parse_probe_url_target("https://[::1]:8443/v1/sys/health")
+    assert u2.valid && u2.is_https && u2.host == "::1" && u2.port == 8443
+
+    let u3 = parse_probe_url_target("http://user:pass@127.0.0.1:9490/v1/healthz")
+    assert u3.valid && !u3.is_https && u3.host == "127.0.0.1" && u3.port == 9490
+
+    let u4 = parse_probe_url_target("ftp://example.com")
+    assert !u4.valid
+}
+
+test "probe redaction and URL sanitizer strip tokens, JWTs, PEM keys, and URL credentials" {
+    let clean_url = sanitize_probe_url("https://svc-user:supersecretpass@api.example.com/health?format=json&token=my_secret_tok_999&api_key=k123456")
+    assert !clean_url.contains("supersecretpass")
+    assert !clean_url.contains("my_secret_tok_999")
+    assert !clean_url.contains("k123456")
+    assert clean_url.contains("format=json")
+    assert clean_url.contains("[REDACTED]")
+
+    let fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue123456"
+    let gh_prefix = "ghp_"
+    let fake_gh = "${gh_prefix}1234567890abcdef1234567890abcdef"
+    let vault_prefix = "hvs."
+    let fake_vault = "${vault_prefix}CAESIJfakeVaultTokenValue99999"
+    let raw = "auth failed Bearer $fake_jwt token=$fake_gh x-vault-token: $fake_vault access_token=oauth_secret_abc"
+    let scrubbed = redact_probe_text(raw, 240)
+    assert !scrubbed.contains(fake_jwt)
+    assert !scrubbed.contains(fake_gh)
+    assert !scrubbed.contains(fake_vault)
+    assert !scrubbed.contains("oauth_secret_abc")
+
+    let begin_hdr = "-----BEGIN "
+    let end_hdr = "-----END "
+    let key_lbl = "PRIVATE KEY-----"
+    let pem_key = "${begin_hdr}${key_lbl}\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n${end_hdr}${key_lbl}"
+    assert redact_probe_text(pem_key, 240) == "[REDACTED_PRIVATE_KEY]"
+}
+
+test "HTTP/TLS probe distinguishes healthy, non-2xx, timeout, and expiring TLS fixtures with zero secret leakage" {
+    let now: i64 = 1_760_000_000
+    let sources: Vec<SourceRecord> = []
+
+    // 1. Healthy HTTPS endpoint with 60 days remaining on TLS cert -> 0 anomalies.
+    let spec_ok = HttpProbeSpec {
+        name: "api-health",
+        url: "https://user:topsecret@api.example.com/healthz?token=supersecret123",
+        expect_body_substring: "ok",
+        latency_warn_ms: 1000,
+    }
+    let curl_ok = parse_curl_probe_output(
+        "{\"status\":\"ok\",\"secret\":\"DO_NOT_LEAK_BODY_SECRET\"}\n__FLEET_HUB_PROBE_CURL__\n200\n0.042\n0\n",
+        "",
+        0,
+        [],
+        "ok",
+        10,
+        false,
+    )
+    let cert_ok = parse_openssl_x509_output(
+        "notAfter=Dec 10 00:00:00 2025 GMT\nsubject=CN = api.example.com\nissuer=CN = Example CA\n",
+        now,
+    )
+    assert curl_ok.healthy && curl_ok.status_code == 200 && curl_ok.latency_ms == 42
+    assert cert_ok.valid && !cert_ok.expired && cert_ok.days_remaining > 30
+
+    let fact_ok = build_http_probe_fact(spec_ok, curl_ok, .Some(cert_ok), 14, 3, 0)
+    // Verify URL credentials, query tokens, and HTTP response body never leak into the fact.
+    assert !fact_ok.payload_json.contains("topsecret")
+    assert !fact_ok.payload_json.contains("supersecret123")
+    assert !fact_ok.payload_json.contains("DO_NOT_LEAK_BODY_SECRET")
+
+    let healthy_entities = [mk_probe_entity("node-a", fact_ok, now)]
+    assert evaluate_anomalies(sources.view_of(), healthy_entities, now, default_thresholds()).is_empty()
+
+    // 2. Failing HTTP 503 endpoint.
+    let spec_503 = HttpProbeSpec { name: "app-503", url: "https://app.example.com/healthz" }
+    let curl_503 = parse_curl_probe_output("service unavailable\n__FLEET_HUB_PROBE_CURL__\n503\n0.115\n0\n", "", 0, [], "", 10, false)
+    assert !curl_503.healthy && curl_503.status_code == 503
+    let fact_503 = build_http_probe_fact(spec_503, curl_503, .None, 14, 3, 0)
+
+    // 3. Timed-out HTTP endpoint (curl exit 28).
+    let spec_to = HttpProbeSpec { name: "slow-api", url: "https://slow.example.com/healthz", timeout_secs: 5 }
+    let curl_to = parse_curl_probe_output("", "curl: (28) Operation timed out after 5001 ms", 28, [], "", 5, false)
+    assert !curl_to.healthy && curl_to.timed_out
+    let fact_to = build_http_probe_fact(spec_to, curl_to, .None, 14, 3, 0)
+
+    // 3b. Self-signed endpoint with insecure_skip_verify=true and non-zero curl ssl_verify_result (18) must succeed.
+    let spec_insecure = HttpProbeSpec {
+        name: "self-signed-ok",
+        url: "https://internal.example.local/healthz",
+        insecure_skip_verify: true,
+    }
+    let curl_insecure = parse_curl_probe_output("ok\n__FLEET_HUB_PROBE_CURL__\n200\n0.031\n18\n", "", 0, [], "", 10, true)
+    assert curl_insecure.healthy && curl_insecure.ssl_verify_ok && curl_insecure.error.is_empty()
+    let fact_insecure = build_http_probe_fact(spec_insecure, curl_insecure, .None, 14, 3, 0)
+    assert evaluate_anomalies(sources.view_of(), [mk_probe_entity("node-a", fact_insecure, now)], now, default_thresholds()).is_empty()
+
+    // 3c. Same non-zero ssl_verify_result with insecure_skip_verify=false must fail TLS verification.
+    let spec_strict_fail = HttpProbeSpec {
+        name: "strict-tls-fail",
+        url: "https://bad-cert.example.local/healthz",
+        insecure_skip_verify: false,
+    }
+    let curl_strict_fail = parse_curl_probe_output("ok\n__FLEET_HUB_PROBE_CURL__\n200\n0.031\n18\n", "", 0, [], "", 10, false)
+    assert !curl_strict_fail.healthy && !curl_strict_fail.ssl_verify_ok
+    let fact_strict_fail = build_http_probe_fact(spec_strict_fail, curl_strict_fail, .None, 14, 3, 0)
+    let strict_findings = evaluate_anomalies(sources.view_of(), [mk_probe_entity("node-a", fact_strict_fail, now)], now, default_thresholds())
+    assert strict_findings.len() == 1
+    assert strict_findings[0].dedup_key == "http_probe_failed:node-a:strict-tls-fail"
+    assert strict_findings[0].severity == "critical"
+    assert strict_findings[0].title.contains("TLS verification failed")
+
+    // 4. Healthy HTTP 200 but expiring remote TLS cert (10d warn and 2d critical).
+    let spec_warn_tls = HttpProbeSpec { name: "edge-warn", url: "https://edge-warn.example.com/" }
+    let cert_warn = ParsedCertInfo {
+        valid: true,
+        expired: false,
+        not_after: "2025-10-19T00:00:00Z",
+        not_after_ts: now + 10 * 86_400,
+        days_remaining: 10,
+        subject: "CN=edge-warn.example.com",
+        issuer: "CN=Example CA",
+    }
+    let fact_warn_tls = build_http_probe_fact(spec_warn_tls, curl_ok, .Some(cert_warn), 14, 3, 0)
+
+    let spec_crit_tls = HttpProbeSpec { name: "edge-crit", url: "https://edge-crit.example.com/" }
+    let cert_crit = ParsedCertInfo {
+        valid: true,
+        expired: false,
+        not_after: "2025-10-11T00:00:00Z",
+        not_after_ts: now + 2 * 86_400,
+        days_remaining: 2,
+        subject: "CN=edge-crit.example.com",
+        issuer: "CN=Example CA",
+    }
+    let fact_crit_tls = build_http_probe_fact(spec_crit_tls, curl_ok, .Some(cert_crit), 14, 3, 0)
+
+    let entities = [
+        mk_probe_entity("node-a", fact_503, now),
+        mk_probe_entity("node-a", fact_to, now),
+        mk_probe_entity("node-a", fact_warn_tls, now),
+        mk_probe_entity("node-a", fact_crit_tls, now),
+    ]
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 4
+
+    assert findings[0].dedup_key == "http_probe_failed:node-a:app-503"
+    assert findings[0].severity == "critical"
+    assert findings[0].category == "availability"
+
+    assert findings[1].dedup_key == "http_probe_failed:node-a:slow-api"
+    assert findings[1].severity == "critical"
+    assert findings[1].title.contains("timed out")
+
+    assert findings[2].dedup_key == "tls_cert_expiry:node-a:edge-warn"
+    assert findings[2].severity == "warn"
+    assert findings[2].category == "security"
+
+    assert findings[3].dedup_key == "tls_cert_expiry:node-a:edge-crit"
+    assert findings[3].severity == "critical"
+    assert findings[3].category == "security"
+}
+
+test "PEM extractor ignores private keys and local mTLS cert probe refuses private key paths with zero exec calls" {
+    let now: i64 = 1_760_000_000
+    let sources: Vec<SourceRecord> = []
+
+    // PEM extraction grabs only CERTIFICATE block.
+    let s_client_out = "CONNECTED(00000003)\n-----BEGIN CERTIFICATE-----\nMIIBFAKECERTDATA\n-----END CERTIFICATE-----\nVerify return code: 0 (ok)\n"
+    let extracted = extract_pem_certificate(s_client_out)
+    assert extracted is .Some(pem) && pem.starts_with("-----BEGIN CERTIFICATE-----") && pem.ends_with("-----END CERTIFICATE-----")
+    assert extract_pem_certificate("no cert here") is .None
+
+    // Private key paths must be rejected BEFORE any filesystem or openssl call.
+    let forbidden = [
+        "/etc/certs/client.key",
+        "/etc/certs/privkey.pem",
+        "/etc/certs/client-key.pem",
+        "/etc/certs/service_key.pem",
+        "/etc/ssl/private/app.pem",
+        "/home/ops/.ssh/id_ed25519",
+        "/opt/app/keystore.p12",
+        "/etc/certs/../secret.pem",
+    ]
+    let audit = CertProbeAudit {}
+    for i in 0..forbidden.len {
+        assert is_private_key_path(forbidden[i])
+        let (f, failed) = probe_cert_path_with_runner(
+            CertExpirySpec { name: "bad-$i", path: forbidden[i].clone() },
+            now,
+            14,
+            3,
+            mut audit,
+        ) {
+            _ => .Ok("notAfter=Dec 31 00:00:00 2030 GMT\n")
+        }
+        assert failed
+        assert f.payload_json.contains("refused private key")
+    }
+    assert audit.exec_calls == 0
+    assert audit.rejected_paths.len() == forbidden.len
+
+    // Public cert files are allowed and evaluated against warn/critical thresholds.
+    assert !is_private_key_path("/etc/certs/mtls-client.crt")
+    assert !is_private_key_path("/etc/certs/mtls-client.pem")
+
+    let (f_ok, fail_ok) = probe_cert_path_with_runner(
+        CertExpirySpec { name: "client-ok", path: "/etc/certs/client-ok.crt", cert_kind: "mtls" },
+        now,
+        14,
+        3,
+        mut audit,
+    ) {
+        _ => .Ok("notAfter=Dec 20 00:00:00 2025 GMT\nsubject=CN = node-a-mtls\nissuer=CN = Fleet CA\n")
+    }
+    assert !fail_ok
+    let (f_warn, fail_warn) = probe_cert_path_with_runner(
+        CertExpirySpec { name: "client-warn", path: "/etc/certs/client-warn.crt", cert_kind: "mtls" },
+        now,
+        14,
+        3,
+        mut audit,
+    ) {
+        _ => .Ok("notAfter=Oct 19 00:00:00 2025 GMT\nsubject=CN = node-a-mtls\nissuer=CN = Fleet CA\n")
+    }
+    assert !fail_warn
+    let (f_exp, fail_exp) = probe_cert_path_with_runner(
+        CertExpirySpec { name: "client-expired", path: "/etc/certs/client-expired.crt", cert_kind: "mtls" },
+        now,
+        14,
+        3,
+        mut audit,
+    ) {
+        _ => .Ok("notAfter=Oct 01 00:00:00 2025 GMT\nsubject=CN = node-a-mtls\nissuer=CN = Fleet CA\n")
+    }
+    assert !fail_exp
+    assert audit.exec_calls == 3
+
+    let entities = [
+        mk_probe_entity("node-a", f_ok, now),
+        mk_probe_entity("node-a", f_warn, now),
+        mk_probe_entity("node-a", f_exp, now),
+    ]
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 2
+    assert findings[0].dedup_key == "cert_expiry:node-a:client-warn"
+    assert findings[0].severity == "warn"
+    assert findings[1].dedup_key == "cert_expiry:node-a:client-expired"
+    assert findings[1].severity == "critical"
+}
+
+test "real openssl x509 inspects temporary self-signed cert and refuses sibling private key" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-probe-cert-")?
+        defer { let _ = try tmp.close() }
+
+        let cert_path = std.path.join(tmp.path(), "client-mtls.crt")
+        let key_path = std.path.join(tmp.path(), "client-mtls.key")
+
+        let gen = run_cmd_exec("openssl", [
+            "req", "-x509", "-newkey", "rsa:2048",
+            "-keyout", key_path.clone(),
+            "-out", cert_path.clone(),
+            "-days", "10",
+            "-nodes",
+            "-subj", "/CN=node-a.example.local",
+        ])
+        // Only assert live openssl x509 behavior when openssl is installed.
+        if gen is CmdExecResult.Ok { .. } {
+            let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+            let (cert_fact, cert_failed) = probe_cert_target(
+                CertExpirySpec { name: "node-a-mtls", path: cert_path, cert_kind: "mtls" },
+                now_secs,
+                14,
+                3,
+            )
+            assert !cert_failed
+            let decoded = std.json.decode<CertExpiryPayload>(cert_fact.payload_json)?
+            assert decoded.exists && decoded.valid && !decoded.expired
+            assert decoded.days_remaining >= 8 && decoded.days_remaining <= 10
+            assert decoded.subject.contains("node-a.example.local")
+            assert !cert_fact.payload_json.contains("PRIVATE KEY")
+
+            // Pointing at the sibling `.key` file must be refused cleanly with zero leakage.
+            let (key_fact, key_failed) = probe_cert_target(
+                CertExpirySpec { name: "bad-key", path: key_path, cert_kind: "mtls" },
+                now_secs,
+                14,
+                3,
+            )
+            assert key_failed
+            assert key_fact.payload_json.contains("refused private key")
+            assert !key_fact.payload_json.contains("BEGIN")
+        }
+    }
+}
+
+test "CLI and OAuth auth probes detect healthy, expired, logged-out, and expiring sessions with zero secret leakage" {
+    let now: i64 = 1_760_000_000
+    let sources: Vec<SourceRecord> = []
+
+    // 1. Healthy `gh auth status` fixture (with a fake token line that must never leak).
+    let gho_prefix = "gho_"
+    let leaked_gh_tok = "${gho_prefix}abcdef1234567890abcdef1234567890"
+    let gh_ok_out = "github.com\n  ✓ Logged in to github.com account ci-bot (keyring)\n  - Token: $leaked_gh_tok\n"
+    let (f_gh_ok, fail_gh_ok) = evaluate_auth_probe_output(
+        AuthProbeSpec { name: "gh-ok", provider: "github", command: ["gh", "auth", "status"] },
+        0,
+        gh_ok_out,
+        "",
+        now,
+        7,
+        1,
+    )
+    assert !fail_gh_ok
+    assert !f_gh_ok.payload_json.contains(leaked_gh_tok)
+
+    // 2. Expired/invalid `gh auth status` fixture.
+    let gh_bad_err = "github.com\n  X Failed to log in to github.com account ci-bot (default)\n  - The token in default is invalid: Bearer $leaked_gh_tok\n"
+    let (f_gh_bad, fail_gh_bad) = evaluate_auth_probe_output(
+        AuthProbeSpec { name: "gh-bad", provider: "github", command: ["gh", "auth", "status"] },
+        1,
+        "",
+        gh_bad_err,
+        now,
+        7,
+        1,
+    )
+    assert fail_gh_bad
+    assert !f_gh_bad.payload_json.contains(leaked_gh_tok)
+
+    // 3. OAuth JSON status fixture containing secrets + expiring soon (4 days -> warn).
+    let oauth_warn_json = """
+        {
+          "authenticated": true,
+          "healthy": true,
+          "account": "bot@example.com",
+          "expires_at": ${now + 4 * 86_400},
+          "access_token": "ya29.SUPER_SECRET_ACCESS_TOKEN_XYZ",
+          "refresh_token": "1//SUPER_SECRET_REFRESH_TOKEN_XYZ",
+          "client_secret": "GOCSPX-SUPER_SECRET_CLIENT"
+        }
+    """
+    let (f_oauth_warn, fail_oauth_warn) = evaluate_auth_probe_output(
+        AuthProbeSpec { name: "oauth-warn", provider: "oauth" },
+        0,
+        oauth_warn_json,
+        "",
+        now,
+        7,
+        1,
+    )
+    assert !fail_oauth_warn
+    assert !f_oauth_warn.payload_json.contains("SUPER_SECRET_ACCESS_TOKEN")
+    assert !f_oauth_warn.payload_json.contains("SUPER_SECRET_REFRESH_TOKEN")
+    assert !f_oauth_warn.payload_json.contains("SUPER_SECRET_CLIENT")
+
+    // 4. Expired OAuth JSON status fixture (expired 2h ago -> critical).
+    let oauth_exp_json = """
+        {
+          "authenticated": true,
+          "healthy": true,
+          "expires_at": ${now - 7200},
+          "access_token": "ya29.EXPIRED_SECRET_ABC"
+        }
+    """
+    let (f_oauth_exp, fail_oauth_exp) = evaluate_auth_probe_output(
+        AuthProbeSpec { name: "oauth-exp", provider: "oauth" },
+        0,
+        oauth_exp_json,
+        "",
+        now,
+        7,
+        1,
+    )
+    assert fail_oauth_exp
+    assert !f_oauth_exp.payload_json.contains("EXPIRED_SECRET_ABC")
+
+    let entities = [
+        mk_probe_entity("node-a", f_gh_ok, now),
+        mk_probe_entity("node-a", f_gh_bad, now),
+        mk_probe_entity("node-a", f_oauth_warn, now),
+        mk_probe_entity("node-a", f_oauth_exp, now),
+    ]
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 3
+    assert findings[0].dedup_key == "auth_probe:node-a:gh-bad"
+    assert findings[0].severity == "warn"
+    assert !findings[0].summary.contains(leaked_gh_tok)
+
+    assert findings[1].dedup_key == "auth_probe:node-a:oauth-warn"
+    assert findings[1].severity == "warn"
+    assert findings[1].title.contains("expiring soon")
+
+    assert findings[2].dedup_key == "auth_probe:node-a:oauth-exp"
+    assert findings[2].severity == "critical"
+    assert findings[2].title.contains("expired")
+}
+
+test "Vault and secret-delivery probes detect sealed Vault, unhealthy agent, and stale/empty templates without reading secrets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-probe-sec-")?
+        defer { let _ = try tmp.close() }
+
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+        let sources: Vec<SourceRecord> = []
+
+        // Write a rendered secret template containing a secret sentinel value; probe must NEVER read its bytes.
+        let fresh_tpl = std.path.join(tmp.path(), "app-secrets.env")
+        let secret_sentinel = "DB_PASSWORD=ULTRA_SECRET_RENDERED_VALUE_987654321"
+        std.sys.write_text(fresh_tpl, "$secret_sentinel\n")?
+
+        let empty_tpl = std.path.join(tmp.path(), "empty-secrets.env")
+        std.sys.write_text(empty_tpl, "")?
+
+        let missing_tpl = std.path.join(tmp.path(), "missing-secrets.env")
+
+        // 1. Healthy Vault (200 unsealed) + active systemd agent + fresh rendered template -> 0 anomalies.
+        let v_ok = parse_vault_health_json("{\"initialized\":true,\"sealed\":false,\"standby\":false,\"version\":\"1.17.2\",\"cluster_name\":\"prod\"}", 200, true)
+        assert v_ok.healthy && !v_ok.sealed && v_ok.initialized
+
+        let (ag_ok, ag_st, ag_err) = parse_agent_unit_status("active\n", 0, "systemd")
+        assert ag_ok && ag_st == "active" && ag_err.is_empty()
+
+        let tpl_ok = probe_rendered_template_stat_only(
+            RenderedTemplateSpec { name: "app-env", path: fresh_tpl.clone(), max_age_secs: 3600, min_bytes: 1 },
+            now_secs,
+            86_400,
+            172_800,
+        )
+        assert tpl_ok.exists && tpl_ok.status == "ok" && tpl_ok.size_bytes > 0
+
+        let (fact_ok, failed_ok) = build_secret_delivery_fact(move SecretDeliveryInputs {
+            name: "vault-prod",
+            vault_checked: true,
+            vault_res: v_ok,
+            allow_standby: true,
+            agent_checked: true,
+            agent_unit: "vault-agent.service",
+            agent_manager: "systemd",
+            agent_active: ag_ok,
+            agent_state: ag_st,
+            agent_error: ag_err,
+            templates: [tpl_ok],
+        })
+        assert !failed_ok
+        // Prove zero secret leakage from the rendered secret template.
+        assert !fact_ok.payload_json.contains("ULTRA_SECRET_RENDERED_VALUE")
+        assert !fact_ok.payload_json.contains("DB_PASSWORD")
+
+        let ok_entities = [mk_probe_entity("node-a", fact_ok, now_secs)]
+        assert evaluate_anomalies(sources.view_of(), ok_entities, now_secs, default_thresholds()).is_empty()
+
+        // 2. Standby Vault (429): allowed by default, warns when allow_standby=false.
+        let v_standby_ok = parse_vault_health_json("{\"initialized\":true,\"sealed\":false,\"standby\":true}", 429, true)
+        assert v_standby_ok.healthy
+        let v_standby_warn = parse_vault_health_json("{\"initialized\":true,\"sealed\":false,\"standby\":true}", 429, false)
+        assert !v_standby_warn.healthy
+
+        // 2b. Empty, non-JSON, truncated JSON, and unrelated JSON payloads must fail closed.
+        let v_empty_file = parse_vault_health_json("", 0, true)
+        assert !v_empty_file.healthy && !v_empty_file.reachable && !v_empty_file.error.is_empty()
+        let v_bad_file = parse_vault_health_json("not-json-at-all", 0, true)
+        assert !v_bad_file.healthy && !v_bad_file.reachable && !v_bad_file.error.is_empty()
+        let v_http200_html = parse_vault_health_json("<html><body>200 OK</body></html>", 200, true)
+        assert !v_http200_html.healthy && !v_http200_html.error.is_empty()
+        let v_http200_empty = parse_vault_health_json("", 200, true)
+        assert !v_http200_empty.healthy && !v_http200_empty.error.is_empty()
+        let v_http200_unrelated = parse_vault_health_json("{\"status\":\"ok\"}", 200, true)
+        assert !v_http200_unrelated.healthy && !v_http200_unrelated.error.is_empty()
+        let v_http200_trunc = parse_vault_health_json("{\"initialized\":true,\"sealed\":false", 200, true)
+        assert !v_http200_trunc.healthy && !v_http200_trunc.error.is_empty()
+        let v_http429_plain = parse_vault_health_json("Too Many Requests", 429, true)
+        assert !v_http429_plain.healthy && !v_http429_plain.error.is_empty()
+
+        let (fact_bad_vault, failed_bad_vault) = build_secret_delivery_fact(move SecretDeliveryInputs {
+            name: "vault-html",
+            vault_checked: true,
+            vault_res: v_http200_html,
+            allow_standby: true,
+        })
+        assert failed_bad_vault
+        let bad_vault_findings = evaluate_anomalies(sources.view_of(), [mk_probe_entity("node-a", fact_bad_vault, now_secs)], now_secs, default_thresholds())
+        assert bad_vault_findings.len() == 1
+        assert bad_vault_findings[0].dedup_key == "secret_delivery_vault:node-a:vault-html"
+        assert bad_vault_findings[0].severity == "critical"
+
+        // 3. Sealed Vault (503) + failed agent unit + stale, empty, and missing rendered templates.
+        let v_sealed = parse_vault_health_json("{\"initialized\":true,\"sealed\":true,\"standby\":true,\"version\":\"1.17.2\"}", 503, true)
+        assert !v_sealed.healthy && v_sealed.sealed
+
+        let (ag_bad, ag_bad_st, ag_bad_err) = parse_agent_unit_status("failed\n", 3, "systemd")
+        assert !ag_bad && ag_bad_st == "failed"
+
+        // Simulate stale rendered template by probing with a future `now_secs` (+40h > 24h max, < 48h crit -> warn).
+        let future_now = now_secs + 144_000
+        let tpl_stale = probe_rendered_template_stat_only(
+            RenderedTemplateSpec { name: "app-stale", path: fresh_tpl.clone(), max_age_secs: 86_400, critical_age_secs: 172_800, min_bytes: 1 },
+            future_now,
+            86_400,
+            172_800,
+        )
+        assert tpl_stale.status == "stale"
+
+        let tpl_empty = probe_rendered_template_stat_only(
+            RenderedTemplateSpec { name: "app-empty", path: empty_tpl, max_age_secs: 86_400, min_bytes: 1 },
+            now_secs,
+            86_400,
+            172_800,
+        )
+        assert tpl_empty.status == "empty"
+
+        let tpl_missing = probe_rendered_template_stat_only(
+            RenderedTemplateSpec { name: "app-missing", path: missing_tpl, max_age_secs: 86_400, min_bytes: 1 },
+            now_secs,
+            86_400,
+            172_800,
+        )
+        assert !tpl_missing.exists && tpl_missing.status == "missing"
+
+        let (fact_bad, failed_bad) = build_secret_delivery_fact(move SecretDeliveryInputs {
+            name: "vault-prod",
+            vault_checked: true,
+            vault_res: v_sealed,
+            allow_standby: true,
+            agent_checked: true,
+            agent_unit: "vault-agent.service",
+            agent_manager: "systemd",
+            agent_active: ag_bad,
+            agent_state: ag_bad_st,
+            agent_error: ag_bad_err,
+            templates: [tpl_stale, tpl_empty, tpl_missing],
+        })
+        assert failed_bad
+        assert !fact_bad.payload_json.contains("ULTRA_SECRET_RENDERED_VALUE")
+
+        let bad_entities = [mk_probe_entity("node-a", fact_bad, future_now)]
+        let findings = evaluate_anomalies(sources.view_of(), bad_entities, future_now, default_thresholds())
+        assert findings.len() == 5
+
+        assert findings[0].dedup_key == "secret_delivery_vault:node-a:vault-prod"
+        assert findings[0].severity == "critical"
+        assert findings[0].title.contains("Vault sealed")
+
+        assert findings[1].dedup_key == "secret_delivery_agent:node-a:vault-prod"
+        assert findings[1].severity == "critical"
+        assert findings[1].title.contains("vault-agent.service")
+
+        assert findings[2].dedup_key == "secret_delivery_template:node-a:vault-prod:app-stale"
+        assert findings[2].severity == "warn"
+        assert findings[2].title.contains("stale")
+
+        assert findings[3].dedup_key == "secret_delivery_template:node-a:vault-prod:app-empty"
+        assert findings[3].severity == "critical"
+        assert findings[3].title.contains("empty")
+
+        assert findings[4].dedup_key == "secret_delivery_template:node-a:vault-prod:app-missing"
+        assert findings[4].severity == "critical"
+        assert findings[4].title.contains("unhealthy")
+    }
+}
+
+test "probe collector TOML parser validates config sections and threshold ordering" {
+    let raw = """
+        host = "node-a"
+        interval_secs = 120
+
+        [probe]
+        cert_warn_days = 21
+        cert_critical_days = 5
+        auth_warn_days = 10
+        auth_critical_days = 2
+        secret_template_max_age_secs = 43200
+        secret_template_critical_age_secs = 86400
+
+        [[probe.http]]
+        name = "hub-health"
+        url = "https://hub.example.com/v1/healthz"
+        expected_statuses = [200, 204]
+        timeout_secs = 8
+        latency_warn_ms = 500
+        expect_body_substring = "ok"
+
+        [[probe.certs]]
+        name = "client-mtls"
+        path = "/etc/certs/client.crt"
+        kind = "mtls"
+        warn_days = 30
+        critical_days = 7
+
+        [[probe.auth]]
+        name = "gh"
+        provider = "github"
+        command = ["gh", "auth", "status"]
+
+        [[probe.secret_delivery]]
+        name = "vault-main"
+        vault_addr = "https://127.0.0.1:8200"
+        agent_unit = "vault-agent.service"
+        agent_manager = "systemd"
+        templates = [
+            { name = "tokens", path = "/run/secrets/tokens.toml", max_age_secs = 3600, min_bytes = 10 }
+        ]
+    """
+    let cfg = parse_probe_collector_toml(raw)?
+    assert cfg.host == "node-a"
+    assert cfg.interval_secs == 120
+    assert cfg.cert_warn_days == 21
+    assert cfg.cert_critical_days == 5
+    assert cfg.auth_warn_days == 10
+    assert cfg.auth_critical_days == 2
+    assert cfg.http_targets.len() == 1
+    assert cfg.http_targets[0].expected_statuses.len() == 2
+    assert cfg.cert_targets.len() == 1
+    assert cfg.cert_targets[0].warn_days == 30
+    assert cfg.auth_targets.len() == 1
+    assert cfg.secret_delivery_targets.len() == 1
+    assert cfg.secret_delivery_targets[0].templates.len() == 1
+    assert cfg.secret_delivery_targets[0].templates[0].max_age_secs == 3600
+
+    // Reject inverted thresholds and invalid URL schemes.
+    assert (try parse_probe_collector_toml("[probe]\ncert_warn_days = 3\ncert_critical_days = 10\n")).is_err()
+    assert (try parse_probe_collector_toml("[[probe.http]]\nurl = \"ftp://bad.example.com\"\n")).is_err()
+    assert (try parse_probe_collector_toml("[[probe.auth]]\nname = \"empty\"\n")).is_err()
+}
+
+test "collect_probe_facts runs end-to-end on local fixtures and rejects forbidden secret status files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-probe-e2e-")?
+        defer { let _ = try tmp.close() }
+
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+        let auth_file = std.path.join(tmp.path(), "oauth-status.json")
+        std.sys.write_text(auth_file, "{\"authenticated\":true,\"healthy\":true,\"account\":\"ci-bot\",\"expires_at\":${now_secs + 30 * 86_400},\"access_token\":\"LEAK_CHECK_OAUTH_999\"}\n")?
+
+        let vault_file = std.path.join(tmp.path(), "vault-health.json")
+        std.sys.write_text(vault_file, "{\"initialized\":true,\"sealed\":false,\"standby\":false,\"version\":\"1.18.0\"}\n")?
+
+        let vault_empty_file = std.path.join(tmp.path(), "vault-empty.json")
+        std.sys.write_text(vault_empty_file, "")?
+
+        let vault_corrupt_file = std.path.join(tmp.path(), "vault-corrupt.json")
+        std.sys.write_text(vault_corrupt_file, "<html>not vault</html>\n")?
+
+        let agent_file = std.path.join(tmp.path(), "agent-status.txt")
+        std.sys.write_text(agent_file, "active\n")?
+
+        let tpl_file = std.path.join(tmp.path(), "rendered.env")
+        std.sys.write_text(tpl_file, "API_KEY=LEAK_CHECK_TPL_SECRET_999\n")?
+
+        // Forbidden secret path should be refused by `read_security_file_isolated` with zero leakage.
+        let forbidden_env = std.path.join(tmp.path(), ".env")
+        std.sys.write_text(forbidden_env, "SUPER_SECRET=LEAK_CHECK_FORBIDDEN_999\n")?
+
+        let cfg = ProbeCollectConfig {
+            host: "node-a",
+            auth_targets: [
+                AuthProbeSpec { name: "oauth-ok", provider: "oauth", status_file: auth_file },
+                AuthProbeSpec { name: "bad-env", provider: "cli", status_file: forbidden_env },
+            ],
+            secret_delivery_targets: [
+                SecretDeliverySpec {
+                    name: "vault-local",
+                    vault_health_file: vault_file,
+                    agent_unit: "vault-agent.service",
+                    agent_manager: "systemd",
+                    agent_status_file: agent_file,
+                    templates: [
+                        RenderedTemplateSpec { name: "rendered-env", path: tpl_file, max_age_secs: 3600, min_bytes: 1 },
+                    ],
+                },
+                SecretDeliverySpec {
+                    name: "vault-empty",
+                    vault_health_file: vault_empty_file,
+                },
+                SecretDeliverySpec {
+                    name: "vault-corrupt",
+                    vault_health_file: vault_corrupt_file,
+                },
+            ],
+        }
+
+        let (facts, any_failed) = collect_probe_facts(cfg, now_secs)
+        assert any_failed == true
+        assert facts.len() == 5
+        assert facts[0].kind == "auth_probe"
+        assert facts[1].kind == "auth_probe"
+        assert facts[2].kind == "secret_delivery"
+        assert facts[3].kind == "secret_delivery"
+        assert facts[4].kind == "secret_delivery"
+
+        for i in 0..facts.len() {
+            assert !facts[i].payload_json.contains("LEAK_CHECK_OAUTH_999")
+            assert !facts[i].payload_json.contains("LEAK_CHECK_TPL_SECRET_999")
+            assert !facts[i].payload_json.contains("LEAK_CHECK_FORBIDDEN_999")
+        }
+        assert facts[1].payload_json.contains("refused to open forbidden secret")
+
+        // Empty and non-JSON vault_health_file targets must fail closed and emit critical anomalies.
+        let empty_p = std.json.decode<SecretDeliveryPayload>(facts[3].payload_json)?
+        assert !empty_p.healthy && !empty_p.vault_reachable && !empty_p.vault_error.is_empty()
+        let corrupt_p = std.json.decode<SecretDeliveryPayload>(facts[4].payload_json)?
+        assert !corrupt_p.healthy && !corrupt_p.vault_reachable && !corrupt_p.vault_error.is_empty()
+
+        let sources: Vec<SourceRecord> = []
+        let bad_vault_findings = evaluate_anomalies(
+            sources.view_of(),
+            [mk_probe_entity("node-a", facts[3], now_secs), mk_probe_entity("node-a", facts[4], now_secs)],
+            now_secs,
+            default_thresholds(),
+        )
+        assert bad_vault_findings.len() == 2
+        assert bad_vault_findings[0].severity == "critical"
+        assert bad_vault_findings[1].severity == "critical"
+    }
+}

@@ -249,6 +249,13 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let state_dir_entries_critical: i64 = 2000
     let config_sync_max_age_secs: i64 = 86_400
     let config_sync_critical_age_secs: i64 = 172_800
+    let probe_cert_warn_days: i64 = 14
+    let probe_cert_critical_days: i64 = 3
+    let probe_http_latency_warn_ms: i64 = 0
+    let probe_auth_warn_days: i64 = 7
+    let probe_auth_critical_days: i64 = 1
+    let probe_secret_template_max_age_secs: i64 = 86_400
+    let probe_secret_template_critical_age_secs: i64 = 172_800
     let flapping = FlappingConfig {}
     let maintenance_windows = Vec.new<MaintenanceWindowConfig>()
     let notifications = NotificationsConfig {}
@@ -769,6 +776,39 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         fail ConfigError { message: "drift.config_sync_critical_age_secs ($config_sync_critical_age_secs) must not be less than drift.config_sync_max_age_secs ($config_sync_max_age_secs)" }
     }
 
+    if opt_table_field(doc, "root", "probe")? is .Some(prb) {
+        if opt_i64_field(prb, "probe", "cert_warn_days")? is .Some(v) {
+            probe_cert_warn_days = validate_range("probe", "cert_warn_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "cert_critical_days")? is .Some(v) {
+            probe_cert_critical_days = validate_range("probe", "cert_critical_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "http_latency_warn_ms")? is .Some(v) {
+            probe_http_latency_warn_ms = validate_range("probe", "http_latency_warn_ms", v, 0, 600_000)?
+        }
+        if opt_i64_field(prb, "probe", "auth_warn_days")? is .Some(v) {
+            probe_auth_warn_days = validate_range("probe", "auth_warn_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "auth_critical_days")? is .Some(v) {
+            probe_auth_critical_days = validate_range("probe", "auth_critical_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "secret_template_max_age_secs")? is .Some(v) {
+            probe_secret_template_max_age_secs = validate_range("probe", "secret_template_max_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(prb, "probe", "secret_template_critical_age_secs")? is .Some(v) {
+            probe_secret_template_critical_age_secs = validate_range("probe", "secret_template_critical_age_secs", v, 0, 31_536_000)?
+        }
+    }
+    if probe_cert_warn_days > 0 && probe_cert_critical_days > probe_cert_warn_days {
+        fail ConfigError { message: "probe.cert_critical_days ($probe_cert_critical_days) must not exceed probe.cert_warn_days ($probe_cert_warn_days)" }
+    }
+    if probe_auth_warn_days > 0 && probe_auth_critical_days > probe_auth_warn_days {
+        fail ConfigError { message: "probe.auth_critical_days ($probe_auth_critical_days) must not exceed probe.auth_warn_days ($probe_auth_warn_days)" }
+    }
+    if probe_secret_template_max_age_secs > 0 && probe_secret_template_critical_age_secs > 0 && probe_secret_template_critical_age_secs < probe_secret_template_max_age_secs {
+        fail ConfigError { message: "probe.secret_template_critical_age_secs ($probe_secret_template_critical_age_secs) must not be less than probe.secret_template_max_age_secs ($probe_secret_template_max_age_secs)" }
+    }
+
     if opt_table_field(doc, "root", "budget")? is .Some(bdg) {
         if opt_i64_field(bdg, "budget", "token_spike_warn_pct")? is .Some(v) {
             budget_token_spike_warn_pct = validate_range("budget", "token_spike_warn_pct", v, 0, 100_000)?
@@ -1202,6 +1242,13 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             state_dir_entries_critical,
             config_sync_max_age_secs,
             config_sync_critical_age_secs,
+            probe_cert_warn_days,
+            probe_cert_critical_days,
+            probe_http_latency_warn_ms,
+            probe_auth_warn_days,
+            probe_auth_critical_days,
+            probe_secret_template_max_age_secs,
+            probe_secret_template_critical_age_secs,
             flapping,
             maintenance_windows,
         },

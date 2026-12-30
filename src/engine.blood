@@ -3227,6 +3227,517 @@ priv fn eval_deploy_drift(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     }
 }
 
+priv fn eval_http_probe(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let url = json_str(e.payload_json, "url", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let timed_out = json_bool(e.payload_json, "timed_out", false)
+    let status_code = json_i64(e.payload_json, "status_code", 0)
+    let latency_ms = json_i64(e.payload_json, "latency_ms", 0)
+    let p_lat = json_i64(e.payload_json, "latency_warn_ms", 0)
+    let eff_lat = if p_lat > 0 { p_lat } else { cfg.probe_http_latency_warn_ms }
+    let ssl_ok = json_bool(e.payload_json, "ssl_verify_ok", true)
+    let body_ok = json_bool(e.payload_json, "body_matched", true)
+    let err = json_str(e.payload_json, "error", "")
+    let sev = normalize_severity(json_str(e.payload_json, "severity", "critical"))
+
+    let url_tag = if url.is_empty() { "" } else { " ($url)" }
+    if !healthy || timed_out || !ssl_ok || !body_ok || !err.is_empty() {
+        let title = if timed_out {
+            "HTTP probe timed out: $name on ${e.host}"
+        } else if !ssl_ok {
+            "HTTPS TLS verification failed: $name on ${e.host}"
+        } else if status_code > 0 && (status_code < 200 || status_code >= 300) {
+            "HTTP probe failed ($status_code): $name on ${e.host}"
+        } else {
+            "HTTP probe failed: $name on ${e.host}"
+        }
+        let summary = if !err.is_empty() {
+            "Endpoint '$name'$url_tag failed: $err"
+        } else if status_code > 0 {
+            "Endpoint '$name'$url_tag returned HTTP $status_code"
+        } else {
+            "Endpoint '$name'$url_tag is unhealthy"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "http_probe_failed:${e.host}:$name",
+            severity: sev,
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if eff_lat > 0 && latency_ms >= eff_lat {
+        out.push(AnomalyFinding {
+            dedup_key: "http_probe_latency:${e.host}:$name",
+            severity: "warn",
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "HTTP probe high latency: $name (${latency_ms}ms) on ${e.host}",
+            summary: "Endpoint '$name'$url_tag responded in ${latency_ms}ms (>= warn ${eff_lat}ms)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let tls_checked = json_bool(e.payload_json, "tls_checked", false)
+    if !tls_checked {
+        return
+    }
+    let tls_err = json_str(e.payload_json, "tls_error", "")
+    let tls_expired = json_bool(e.payload_json, "tls_expired", false)
+    let tls_not_after = json_str(e.payload_json, "tls_not_after", "")
+    let tls_not_after_ts = json_i64(e.payload_json, "tls_not_after_ts", 0)
+    let tls_days_rem = json_i64(e.payload_json, "tls_days_remaining", 0)
+    let p_warn = json_i64(e.payload_json, "cert_warn_days", 0)
+    let p_crit = json_i64(e.payload_json, "cert_critical_days", 0)
+    let warn_days = if p_warn > 0 { p_warn } else { cfg.probe_cert_warn_days }
+    let crit_days = if p_crit > 0 { p_crit } else { cfg.probe_cert_critical_days }
+
+    if !tls_err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "tls_cert_expiry:${e.host}:$name",
+            severity: "warn",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "TLS certificate inspection failed: $name on ${e.host}",
+            summary: "Unable to inspect remote TLS certificate for '$name'$url_tag: $tls_err",
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let exp_tag = if tls_not_after.is_empty() { "" } else { " (notAfter=$tls_not_after)" }
+    if tls_expired || (tls_not_after_ts > 0 && now_secs > 0 && now_secs >= tls_not_after_ts) || (tls_not_after_ts <= 0 && tls_days_rem <= 0) {
+        out.push(AnomalyFinding {
+            dedup_key: "tls_cert_expiry:${e.host}:$name",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "TLS certificate expired: $name on ${e.host}",
+            summary: "Remote TLS certificate for '$name'$url_tag has expired$exp_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let rem_secs: i64 = if tls_not_after_ts > 0 && now_secs > 0 {
+        tls_not_after_ts - now_secs
+    } else {
+        tls_days_rem * 86_400
+    }
+    let cert_sev = if crit_days > 0 && rem_secs <= crit_days * 86_400 {
+        "critical"
+    } else if warn_days > 0 && rem_secs <= warn_days * 86_400 {
+        "warn"
+    } else {
+        ""
+    }
+    if !cert_sev.is_empty() {
+        let rem_str = format_days_or_hours(rem_secs)
+        out.push(AnomalyFinding {
+            dedup_key: "tls_cert_expiry:${e.host}:$name",
+            severity: cert_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "TLS certificate expiring soon: $name ($rem_str) on ${e.host}",
+            summary: "Remote TLS certificate for '$name'$url_tag expires in $rem_str$exp_tag (warn <= ${warn_days}d, critical <= ${crit_days}d)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_cert_expiry(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let cert_kind = json_str(e.payload_json, "cert_kind", "mtls")
+    let exists = json_bool(e.payload_json, "exists", true)
+    let valid = json_bool(e.payload_json, "valid", true)
+    let optional = json_bool(e.payload_json, "optional", false)
+    let err = json_str(e.payload_json, "error", "")
+    let expired = json_bool(e.payload_json, "expired", false)
+    let not_after = json_str(e.payload_json, "not_after", "")
+    let not_after_ts = json_i64(e.payload_json, "not_after_ts", 0)
+    let days_rem = json_i64(e.payload_json, "days_remaining", 0)
+    let p_warn = json_i64(e.payload_json, "warn_days", 0)
+    let p_crit = json_i64(e.payload_json, "critical_days", 0)
+    let warn_days = if p_warn > 0 { p_warn } else { cfg.probe_cert_warn_days }
+    let crit_days = if p_crit > 0 { p_crit } else { cfg.probe_cert_critical_days }
+
+    if !exists && optional && err.is_empty() {
+        return
+    }
+    if !exists || !valid || !err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "cert_expiry:${e.host}:$name",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Certificate probe failed ($cert_kind): $name on ${e.host}",
+            summary: if !err.is_empty() { err } else { "Certificate '$name' ($cert_kind) is missing or invalid" },
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let exp_tag = if not_after.is_empty() { "" } else { " (notAfter=$not_after)" }
+    if expired || (not_after_ts > 0 && now_secs > 0 && now_secs >= not_after_ts) || (not_after_ts <= 0 && days_rem <= 0) {
+        out.push(AnomalyFinding {
+            dedup_key: "cert_expiry:${e.host}:$name",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Certificate expired ($cert_kind): $name on ${e.host}",
+            summary: "Local $cert_kind certificate '$name' on ${e.host} has expired$exp_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let rem_secs: i64 = if not_after_ts > 0 && now_secs > 0 {
+        not_after_ts - now_secs
+    } else {
+        days_rem * 86_400
+    }
+    let sev = if crit_days > 0 && rem_secs <= crit_days * 86_400 {
+        "critical"
+    } else if warn_days > 0 && rem_secs <= warn_days * 86_400 {
+        "warn"
+    } else {
+        ""
+    }
+    if !sev.is_empty() {
+        let rem_str = format_days_or_hours(rem_secs)
+        out.push(AnomalyFinding {
+            dedup_key: "cert_expiry:${e.host}:$name",
+            severity: sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Certificate expiring soon ($cert_kind): $name ($rem_str) on ${e.host}",
+            summary: "Local $cert_kind certificate '$name' on ${e.host} expires in $rem_str$exp_tag (warn <= ${warn_days}d, critical <= ${crit_days}d)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_auth_probe(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let provider = json_str(e.payload_json, "provider", "cli")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let authenticated = json_bool(e.payload_json, "authenticated", true)
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "ok").trim())
+    let has_expiry = json_bool(e.payload_json, "has_expiry", false)
+    let expires_at = json_str(e.payload_json, "expires_at", "")
+    let expires_ts = json_i64(e.payload_json, "expires_ts", 0)
+    let days_rem = json_i64(e.payload_json, "days_remaining", 0)
+    let p_warn = json_i64(e.payload_json, "warn_days", 0)
+    let p_crit = json_i64(e.payload_json, "critical_days", 0)
+    let warn_days = if p_warn > 0 { p_warn } else { cfg.probe_auth_warn_days }
+    let crit_days = if p_crit > 0 { p_crit } else { cfg.probe_auth_critical_days }
+    let base_sev = normalize_severity(json_str(e.payload_json, "severity", "warn"))
+    let summary = json_str(e.payload_json, "summary", "")
+    let err = json_str(e.payload_json, "error", "")
+
+    if !healthy || !authenticated || !err.is_empty() {
+        let sev = if status == "expired" {
+            "critical"
+        } else {
+            base_sev
+        }
+        let title = if status == "expired" {
+            "Auth session expired ($provider): $name on ${e.host}"
+        } else {
+            "Auth probe unhealthy ($provider): $name on ${e.host}"
+        }
+        let detail = if !err.is_empty() {
+            err
+        } else if !summary.is_empty() {
+            summary
+        } else {
+            "CLI/OAuth probe '$name' ($provider) reported status='$status'"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "auth_probe:${e.host}:$name",
+            severity: sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    if !has_expiry {
+        return
+    }
+    let exp_tag = if expires_at.is_empty() { "" } else { " (expires=$expires_at)" }
+    if (expires_ts > 0 && now_secs > 0 && now_secs >= expires_ts) || (expires_ts <= 0 && days_rem <= 0) {
+        out.push(AnomalyFinding {
+            dedup_key: "auth_probe:${e.host}:$name",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Auth session expired ($provider): $name on ${e.host}",
+            summary: "CLI/OAuth credential '$name' ($provider) on ${e.host} has expired$exp_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let rem_secs: i64 = if expires_ts > 0 && now_secs > 0 {
+        expires_ts - now_secs
+    } else {
+        days_rem * 86_400
+    }
+    let exp_sev = if crit_days > 0 && rem_secs <= crit_days * 86_400 {
+        "critical"
+    } else if warn_days > 0 && rem_secs <= warn_days * 86_400 {
+        "warn"
+    } else {
+        ""
+    }
+    if !exp_sev.is_empty() {
+        let rem_str = format_days_or_hours(rem_secs)
+        out.push(AnomalyFinding {
+            dedup_key: "auth_probe:${e.host}:$name",
+            severity: exp_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Auth session expiring soon ($provider): $name ($rem_str) on ${e.host}",
+            summary: "CLI/OAuth credential '$name' ($provider) on ${e.host} expires in $rem_str$exp_tag (warn <= ${warn_days}d, critical <= ${crit_days}d)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_secret_delivery(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let payload = std.json.decode<SecretDeliveryPayload>(e.payload_json) catch {
+        std.json.Bad { .. } => SecretDeliveryPayload {
+            name: json_str(e.payload_json, "name", e.entity_key),
+            healthy: json_bool(e.payload_json, "healthy", true),
+            vault_checked: json_bool(e.payload_json, "vault_checked", false),
+            vault_reachable: json_bool(e.payload_json, "vault_reachable", true),
+            vault_http_status: json_i64(e.payload_json, "vault_http_status", 0),
+            vault_initialized: json_bool(e.payload_json, "vault_initialized", true),
+            vault_sealed: json_bool(e.payload_json, "vault_sealed", false),
+            vault_standby: json_bool(e.payload_json, "vault_standby", false),
+            vault_allow_standby: json_bool(e.payload_json, "vault_allow_standby", true),
+            vault_error: json_str(e.payload_json, "vault_error", ""),
+            agent_checked: json_bool(e.payload_json, "agent_checked", false),
+            agent_unit: json_str(e.payload_json, "agent_unit", ""),
+            agent_manager: json_str(e.payload_json, "agent_manager", ""),
+            agent_active: json_bool(e.payload_json, "agent_active", true),
+            agent_state: json_str(e.payload_json, "agent_state", ""),
+            agent_error: json_str(e.payload_json, "agent_error", ""),
+            error: json_str(e.payload_json, "error", ""),
+        },
+    }
+    let name = if payload.name.trim().is_empty() { e.entity_key.clone() } else { payload.name.trim() }
+    let emitted = false
+
+    // 1. Vault seal / health status.
+    if payload.vault_checked {
+        if !payload.vault_reachable || !payload.vault_error.is_empty() {
+            emitted = true
+            out.push(AnomalyFinding {
+                dedup_key: "secret_delivery_vault:${e.host}:$name",
+                severity: "critical",
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Vault health check failed: $name on ${e.host}",
+                summary: if !payload.vault_error.is_empty() {
+                    payload.vault_error.clone()
+                } else {
+                    "Vault endpoint '$name' is unreachable (HTTP ${payload.vault_http_status})"
+                },
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if !payload.vault_initialized {
+            emitted = true
+            out.push(AnomalyFinding {
+                dedup_key: "secret_delivery_vault:${e.host}:$name",
+                severity: "critical",
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Vault uninitialized: $name on ${e.host}",
+                summary: "Vault '$name' on ${e.host} reports initialized=false (HTTP ${payload.vault_http_status})",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if payload.vault_sealed {
+            emitted = true
+            out.push(AnomalyFinding {
+                dedup_key: "secret_delivery_vault:${e.host}:$name",
+                severity: "critical",
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Vault sealed: $name on ${e.host}",
+                summary: "Vault '$name' on ${e.host} is sealed (HTTP ${payload.vault_http_status})",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if payload.vault_standby && !payload.vault_allow_standby {
+            emitted = true
+            out.push(AnomalyFinding {
+                dedup_key: "secret_delivery_vault:${e.host}:$name",
+                severity: "warn",
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Vault in unexpected standby: $name on ${e.host}",
+                summary: "Vault '$name' on ${e.host} is in standby mode while active node is required",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+
+    // 2. Secret-agent unit health.
+    if payload.agent_checked && (!payload.agent_active || !payload.agent_error.is_empty()) {
+        emitted = true
+        let unit_label = if payload.agent_unit.is_empty() { name.clone() } else { payload.agent_unit.clone() }
+        let detail = if !payload.agent_error.is_empty() {
+            payload.agent_error.clone()
+        } else {
+            "Secret agent unit '$unit_label' (${payload.agent_manager}) is '${payload.agent_state}'"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "secret_delivery_agent:${e.host}:$name",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Secret agent unhealthy: $unit_label on ${e.host}",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 3. Rendered secret template freshness / existence / non-empty size (metadata only).
+    for i in 0..payload.templates.len() {
+        let tpl = payload.templates[i]
+        let tpl_name = if tpl.name.trim().is_empty() { "template-$i" } else { tpl.name.trim() }
+        if !tpl.exists && tpl.optional && tpl.error.is_empty() {
+            continue
+        }
+        if tpl.broken_symlink || !tpl.exists || !tpl.error.is_empty() {
+            emitted = true
+            let detail = if !tpl.error.is_empty() {
+                tpl.error.clone()
+            } else if tpl.broken_symlink {
+                "Rendered template '$tpl_name' symlink is broken (${tpl.path})"
+            } else {
+                "Rendered template '$tpl_name' is missing (${tpl.path})"
+            }
+            out.push(AnomalyFinding {
+                dedup_key: "secret_delivery_template:${e.host}:$name:$tpl_name",
+                severity: "critical",
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Rendered secret template unhealthy: $tpl_name on ${e.host}",
+                summary: detail,
+                evidence_json: e.payload_json.clone(),
+            })
+            continue
+        }
+        if tpl.min_bytes > 0 && tpl.size_bytes < tpl.min_bytes {
+            emitted = true
+            out.push(AnomalyFinding {
+                dedup_key: "secret_delivery_template:${e.host}:$name:$tpl_name",
+                severity: "critical",
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Rendered secret template empty: $tpl_name on ${e.host}",
+                summary: "Rendered template '$tpl_name' (${tpl.path}) is ${tpl.size_bytes}B (< min ${tpl.min_bytes}B)",
+                evidence_json: e.payload_json.clone(),
+            })
+            continue
+        }
+
+        let age = if tpl.mtime_ts > 0 && now_secs > tpl.mtime_ts {
+            now_secs - tpl.mtime_ts
+        } else {
+            tpl.age_secs
+        }
+        let eff_max = if tpl.max_age_secs > 0 { tpl.max_age_secs } else { cfg.probe_secret_template_max_age_secs }
+        let eff_crit = if tpl.critical_age_secs > 0 {
+            tpl.critical_age_secs
+        } else if tpl.max_age_secs > 0 {
+            tpl.max_age_secs * 2
+        } else {
+            cfg.probe_secret_template_critical_age_secs
+        }
+        let tpl_sev = if eff_crit > 0 && age >= eff_crit {
+            "critical"
+        } else if eff_max > 0 && age > eff_max {
+            "warn"
+        } else {
+            ""
+        }
+        if !tpl_sev.is_empty() {
+            emitted = true
+            let age_str = format_duration_compact(age)
+            let max_str = format_duration_compact(eff_max)
+            out.push(AnomalyFinding {
+                dedup_key: "secret_delivery_template:${e.host}:$name:$tpl_name",
+                severity: tpl_sev,
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Rendered secret template stale: $tpl_name ($age_str) on ${e.host}",
+                summary: "Rendered template '$tpl_name' (${tpl.path}) last updated $age_str ago (max age $max_str)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+
+    if !emitted && (!payload.healthy || !payload.error.is_empty()) {
+        out.push(AnomalyFinding {
+            dedup_key: "secret_delivery:${e.host}:$name",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Secret delivery unhealthy: $name on ${e.host}",
+            summary: if !payload.error.is_empty() { payload.error } else { "Secret delivery target '$name' reported unhealthy state" },
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 priv fn eval_security_advisory(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
     if json_bool(e.payload_json, "gated", false) {
         return
@@ -3391,6 +3902,10 @@ pub fn evaluate_anomalies(
             "runner_parity_skills" => eval_runner_parity_skills(e, mut out),
             "config_sync" => eval_config_sync(e, now_secs, cfg, mut out),
             "runner_parity_projects" => eval_runner_parity_projects(e, mut out),
+            "http_probe" => eval_http_probe(e, now_secs, cfg, mut out),
+            "cert_expiry" => eval_cert_expiry(e, now_secs, cfg, mut out),
+            "auth_probe" => eval_auth_probe(e, now_secs, cfg, mut out),
+            "secret_delivery" => eval_secret_delivery(e, now_secs, cfg, mut out),
             _ => (),
         }
     }

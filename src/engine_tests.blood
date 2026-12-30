@@ -767,6 +767,49 @@ test "drift evaluators flag WAL bloat, state dir bloat, runner parity drift, con
     assert findings[7].host == "fleet"
 }
 
+test "probe evaluators flag failing HTTP, expiring TLS/mTLS certs, expired auth, and sealed/stale secret delivery" {
+    let now: i64 = 1_760_300_000
+    let sources: Vec<SourceRecord> = []
+    let cfg = parse_config_toml("""
+        [probe]
+        cert_warn_days = 14
+        cert_critical_days = 3
+        http_latency_warn_ms = 500
+        auth_warn_days = 7
+        auth_critical_days = 1
+        secret_template_max_age_secs = 3600
+        secret_template_critical_age_secs = 7200
+    """)?.thresholds
+
+    let entities = [
+        mk_entity("node-a", "probe/http:api", "http_probe", "{\"name\":\"api\",\"url\":\"https://api.example.com/healthz\",\"healthy\":false,\"status_code\":502,\"error\":\"unexpected HTTP status 502\"}"),
+        mk_entity("node-a", "probe/http:slow-tls", "http_probe", "{\"name\":\"slow-tls\",\"url\":\"https://edge.example.com/\",\"healthy\":true,\"status_code\":200,\"latency_ms\":750,\"tls_checked\":true,\"tls_not_after_ts\":${now + 2 * 86_400}}"),
+        mk_entity("node-a", "probe/cert:client", "cert_expiry", "{\"name\":\"client\",\"cert_kind\":\"mtls\",\"exists\":true,\"valid\":true,\"not_after_ts\":${now + 10 * 86_400}}"),
+        mk_entity("node-a", "probe/auth:gh", "auth_probe", "{\"name\":\"gh\",\"provider\":\"github\",\"healthy\":false,\"authenticated\":false,\"status\":\"expired\",\"error\":\"token expired\"}"),
+        mk_entity("node-a", "probe/secret_delivery:vault", "secret_delivery", "{\"name\":\"vault\",\"healthy\":false,\"vault_checked\":true,\"vault_reachable\":true,\"vault_initialized\":true,\"vault_sealed\":true,\"agent_checked\":true,\"agent_unit\":\"vault-agent\",\"agent_manager\":\"systemd\",\"agent_active\":false,\"agent_state\":\"inactive\",\"templates\":[{\"name\":\"tokens\",\"path\":\"/run/secrets/tokens.toml\",\"exists\":true,\"size_bytes\":128,\"min_bytes\":1,\"mtime_ts\":${now - 9000}}]}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, cfg)
+    assert findings.len() == 8
+
+    assert findings[0].dedup_key == "http_probe_failed:node-a:api"
+    assert findings[0].severity == "critical"
+    assert findings[1].dedup_key == "http_probe_latency:node-a:slow-tls"
+    assert findings[1].severity == "warn"
+    assert findings[2].dedup_key == "tls_cert_expiry:node-a:slow-tls"
+    assert findings[2].severity == "critical"
+    assert findings[3].dedup_key == "cert_expiry:node-a:client"
+    assert findings[3].severity == "warn"
+    assert findings[4].dedup_key == "auth_probe:node-a:gh"
+    assert findings[4].severity == "critical"
+    assert findings[5].dedup_key == "secret_delivery_vault:node-a:vault"
+    assert findings[5].severity == "critical"
+    assert findings[6].dedup_key == "secret_delivery_agent:node-a:vault"
+    assert findings[6].severity == "critical"
+    assert findings[7].dedup_key == "secret_delivery_template:node-a:vault:tokens"
+    assert findings[7].severity == "critical"
+}
+
 test "eval_security_advisory and eval_container_image_drift enforce severity floor, waivers, KEV/malware escalation, and image drift" {
     let now: i64 = 1_760_200_000
     let sources: Vec<SourceRecord> = []

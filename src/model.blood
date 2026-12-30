@@ -180,6 +180,13 @@ pub struct ThresholdsConfig {
     pub state_dir_entries_critical: i64 = 2000,
     pub config_sync_max_age_secs: i64 = 86_400,
     pub config_sync_critical_age_secs: i64 = 172_800,
+    pub probe_cert_warn_days: i64 = 14,
+    pub probe_cert_critical_days: i64 = 3,
+    pub probe_http_latency_warn_ms: i64 = 0,
+    pub probe_auth_warn_days: i64 = 7,
+    pub probe_auth_critical_days: i64 = 1,
+    pub probe_secret_template_max_age_secs: i64 = 86_400,
+    pub probe_secret_template_critical_age_secs: i64 = 172_800,
     pub flapping: FlappingConfig = FlappingConfig {},
     pub maintenance_windows: Vec<MaintenanceWindowConfig> = [],
 }
