@@ -659,3 +659,120 @@ test "collect_drift_facts runs end-to-end healthy fixture with zero anomalies" {
         assert evaluate_anomalies(sources.view_of(), entities.view_of(), now, default_thresholds()).len() == 0
     }
 }
+
+test "build_drift_collect_config raises critical_age_secs when --config-sync-max-age-secs exceeds default" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-maxage-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let now: i64 = 1_760_000_000
+        let status_ok = tmp.join("status-ok.json")?
+        std.sys.write_text(status_ok, "{\"status\":\"ok\",\"healthy\":true,\"last_sync_ts\":${now - 200_000}}")?
+
+        // Passing --config-sync-max-age-secs > default critical (172800) must raise critical_age_secs
+        // so eval_config_sync does not fire critical before max_age_secs is reached.
+        let (cfg_hi, _) = build_drift_collect_config([
+            "--config-sync-status", status_ok.clone(),
+            "--config-sync-max-age-secs", "259200",
+        ])?
+        assert cfg_hi.config_sync_max_age_secs == 259_200
+        assert cfg_hi.config_sync_critical_age_secs == 518_400
+        assert cfg_hi.config_sync_critical_age_secs >= cfg_hi.config_sync_max_age_secs
+        assert cfg_hi.config_sync_targets.len() == 1
+        assert cfg_hi.config_sync_targets[0].max_age_secs == 259_200
+        assert cfg_hi.config_sync_targets[0].critical_age_secs == 518_400
+
+        let sources: Vec<SourceRecord> = []
+        let (ok_fact, ok_failed) = probe_config_sync_target(
+            cfg_hi.config_sync_targets[0],
+            "runner",
+            cfg_hi.config_sync_max_age_secs,
+            cfg_hi.config_sync_critical_age_secs,
+        )
+        assert !ok_failed
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", ok_fact)], now, default_thresholds()).len() == 0
+
+        // Between max_age_secs (259200) and critical_age_secs (518400) -> warn.
+        let status_warn = tmp.join("status-warn.json")?
+        std.sys.write_text(status_warn, "{\"status\":\"ok\",\"healthy\":true,\"last_sync_ts\":${now - 300_000}}")?
+        let (cfg_warn, _) = build_drift_collect_config([
+            "--config-sync-status", status_warn,
+            "--config-sync-max-age-secs", "259200",
+        ])?
+        let (warn_fact, _) = probe_config_sync_target(
+            cfg_warn.config_sync_targets[0],
+            "runner",
+            cfg_warn.config_sync_max_age_secs,
+            cfg_warn.config_sync_critical_age_secs,
+        )
+        let warn_findings = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", warn_fact)], now, default_thresholds())
+        assert warn_findings.len() == 1
+        assert warn_findings[0].severity == "warn"
+
+        // At or beyond raised critical_age_secs (518400) -> critical.
+        let status_crit = tmp.join("status-crit.json")?
+        std.sys.write_text(status_crit, "{\"status\":\"ok\",\"healthy\":true,\"last_sync_ts\":${now - 520_000}}")?
+        let (cfg_crit, _) = build_drift_collect_config([
+            "--config-sync-status", status_crit,
+            "--config-sync-max-age-secs", "259200",
+        ])?
+        let (crit_fact, _) = probe_config_sync_target(
+            cfg_crit.config_sync_targets[0],
+            "runner",
+            cfg_crit.config_sync_max_age_secs,
+            cfg_crit.config_sync_critical_age_secs,
+        )
+        let crit_findings = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", crit_fact)], now, default_thresholds())
+        assert crit_findings.len() == 1
+        assert crit_findings[0].severity == "critical"
+
+        // Boundary at 172800 raises critical to 345600; small value keeps default 172800; 0 sets critical to 0.
+        let (cfg_eq, _) = build_drift_collect_config(["--config-sync-max-age-secs", "172800"])?
+        assert cfg_eq.config_sync_max_age_secs == 172_800
+        assert cfg_eq.config_sync_critical_age_secs == 345_600
+
+        let (cfg_lo, _) = build_drift_collect_config(["--config-sync-max-age-secs", "3600"])?
+        assert cfg_lo.config_sync_max_age_secs == 3_600
+        assert cfg_lo.config_sync_critical_age_secs == 172_800
+
+        let (cfg_zero, _) = build_drift_collect_config(["--config-sync-max-age-secs", "0"])?
+        assert cfg_zero.config_sync_max_age_secs == 0
+        assert cfg_zero.config_sync_critical_age_secs == 0
+    }
+}
+
+test "deploy_versions_match in version mode does not treat numeric calendar versions as hex SHA prefixes" {
+    // Purely numeric >=7-digit calendar versions must compare as versions, not hex prefixes.
+    assert !deploy_versions_match("20261230", "202612301", "version")
+    assert !deploy_versions_match("202612301", "20261230", "version")
+    assert !deploy_versions_match("202612301 (abcdef12)", "20261230", "version")
+    assert deploy_versions_match("20261230", "20261230", "version")
+    assert deploy_versions_match("v20261230", "20261230", "version")
+    assert deploy_versions_match("20261230", "v20261230", "version")
+    assert deploy_versions_match("20261230 (abcdef12)", "20261230", "version")
+    assert deploy_versions_match("0.0.27 (#fcb6d629)", "v0.0.27", "version")
+
+    // Auto and prefix modes continue to support hex SHA prefix matching.
+    assert deploy_versions_match("abcdef12", "abcdef1234567890", "auto")
+    assert deploy_versions_match("abcdef12", "abcdef1234567890", "prefix")
+
+    // End-to-end deploy drift probe with compare_mode="version" flags calendar version mismatch.
+    provide { std.sys.Host } {
+        let (fact, failed) = probe_deploy_drift_target(DeployDriftTargetSpec {
+            name: "calver-svc",
+            target_kind: "service",
+            running_version: "20261230",
+            expected_version: "202612301",
+            compare_mode: "version",
+        })
+        assert !failed
+        assert fact.payload_json.contains("\"drifted\":true")
+        let sources: Vec<SourceRecord> = []
+        let findings = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", fact)], 1_760_000_000, default_thresholds())
+        assert findings.len() == 1
+        assert findings[0].dedup_key == "deploy_drift:node-a:calver-svc"
+    }
+}
