@@ -1,0 +1,61 @@
+# fleet-hub
+
+**Track every granular detail across your fleet; show only what is anomalous or going wrong.**
+
+`fleet-hub` is a centralized fleet observability hub built in [Blood](https://blood-lang.org/) (`anomalyco/blood` `v0.0.27`). Hosts, schedulers, profilers, and repo/CI adapters push structured snapshots and events into a single SQLite-backed store with automatic change-diff history. A pure, deterministic anomaly engine evaluates every signal continuously, and a minimal web UI renders **only active anomalies**—hiding healthy noise while keeping every underlying detail searchable and queryable via HTTP API for humans and coding agents.
+
+## Why anomaly-only visibility?
+
+Traditional dashboards drown real problems in dozens of green cards across multiple tabs, while soft operational drift (deploy lag, version skew across hosts, silent scheduled-job warnings, stalled PRs, stale collectors, profiler anomalies) ends up trapped in ad-hoc scripts or daily LLM checklists.
+
+`fleet-hub` separates **collection** from **attention**:
+
+1. **Collect everything:** Every host, service, package version, container digest, schedule, PR, and profiler finding is stored as a typed entity snapshot, with an append-only transition log whenever a payload changes.
+2. **Silence is an anomaly:** Every source declares an `expected_interval_secs` heartbeat. If a collector stops reporting, `source_stale` fires automatically.
+3. **Display only anomalies:** When the fleet is healthy, the web UI shows a calm **"All clear"** banner. When something breaks or drifts, it presents a tight, prioritized anomaly queue with elapsed time, evidence/diffs, and Ack/Snooze controls. Full entity state and change history live one click (or API call) away in the inspector.
+
+## Quick start
+
+Requires [Blood `0.0.27`](https://blood-lang.org/).
+
+```sh
+blood check
+blood lint
+blood test
+blood build -o ./fleet-hub
+./fleet-hub --port 9490 --db ./fleet-hub.db
+```
+
+Then open `http://127.0.0.1:9490/`.
+
+## HTTP API overview
+
+| Method & Path | Purpose |
+| --- | --- |
+| `POST /v1/ingest` | Ingest a batch of typed facts/events + source heartbeat (optional bearer auth) |
+| `GET /v1/anomalies` | List anomalies (defaults to `state=active`; filter by `state`, `severity`, `category`, `host`) |
+| `POST /v1/anomalies/{id}/ack` | Acknowledge an active anomaly |
+| `POST /v1/anomalies/{id}/snooze` | Snooze an anomaly for a bounded duration |
+| `POST /v1/anomalies/{id}/resolve` | Manually resolve an anomaly |
+| `GET /v1/entities` | List tracked entities across hosts (optional `host`, `kind`, `q` filters) |
+| `GET /v1/entities/{host}/{key}` | Inspect full granular payload + change-diff transition history for one entity |
+| `GET /v1/sources` | Inspect collector freshness and missed heartbeats |
+| `GET /v1/healthz` | Liveness and store health check |
+| `GET /metrics` | Prometheus exposition metrics for self-monitoring |
+| `GET /` | Minimal anomaly-only web UI |
+
+## Public vs. private deployment split
+
+This repository contains strictly generic, open-source software and example configurations (`config.example.toml`). Host-specific deployment configs, live repo/host lists, Tailscale/reverse-proxy wiring, and ingest tokens belong in your private infrastructure repository—never commit private hostnames, tailnet domains, IPs, or credentials here.
+
+Run the public-repo hygiene check locally:
+
+```sh
+python3 scripts/check_public_hygiene.py
+```
+
+## Documentation
+
+- [Design & architecture](docs/DESIGN.md)
+- [Agent & contributor guide](AGENTS.md)
+- [Example configuration](config.example.toml)

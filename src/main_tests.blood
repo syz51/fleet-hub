@@ -1,0 +1,6 @@
+namespace fleet_hub
+
+test "version and banner format cleanly" {
+    assert version() == "0.1.0"
+    assert format_banner() == "fleet-hub 0.1.0\n"
+}

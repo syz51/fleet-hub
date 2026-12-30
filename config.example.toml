@@ -1,0 +1,19 @@
+# Example generic fleet-hub configuration.
+# Copy to config.local.toml (gitignored) or keep live configs in a private infra repo.
+
+[server]
+bind = "127.0.0.1"
+port = 9490
+db_path = "./fleet-hub.db"
+# Optional: name of environment variable holding bearer token for POST /v1/ingest
+# and anomaly mutation endpoints (ack/snooze/resolve).
+ingest_token_env = "FLEET_HUB_INGEST_TOKEN"
+
+[thresholds]
+disk_warn_pct = 85
+disk_critical_pct = 92
+memory_warn_pct = 90
+memory_critical_pct = 96
+stale_grace_secs = 30
+pr_stalled_hours = 24
+transition_retention_days = 30

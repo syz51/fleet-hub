@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  blood-and-hygiene:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.27"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Public repository hygiene check
+        run: |
+          python3 -m unittest scripts/test_check_public_hygiene.py
+          python3 scripts/check_public_hygiene.py
+          git diff --check
+
+      - name: Install Clang and Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Blood check, lint, test, and build
+        env:
+          BLOOD_CPU: generic
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+          blood build -o ./fleet-hub
+          ./fleet-hub --help || true

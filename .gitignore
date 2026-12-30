@@ -1,0 +1,20 @@
+# Blood build & store artifacts
+.blood/
+.blood-store/
+*.k2
+fleet-hub
+target/
+
+# Local runtime state & private configs
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+config.local.toml
+.env
+.env.*
+
+# Python & OS noise
+__pycache__/
+*.pyc
+.DS_Store
