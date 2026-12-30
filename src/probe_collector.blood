@@ -914,6 +914,7 @@ pub fn parse_curl_probe_output(
     expected_statuses: [i64],
     expect_body_substring: str,
     timeout_secs: i64,
+    insecure_skip_verify: bool,
 ) -> HttpCurlResult {
     let body = ""
     let status_code: i64 = 0
@@ -969,7 +970,7 @@ pub fn parse_curl_probe_output(
             timed_out: false,
             status_code,
             latency_ms,
-            ssl_verify_ok: !is_tls_err && ssl_verify_code == 0,
+            ssl_verify_ok: !is_tls_err && (insecure_skip_verify || ssl_verify_code == 0),
             body_matched: expect_body_substring.is_empty(),
             tls_handshake_reached: is_tls_err,
             error: msg,
@@ -982,7 +983,7 @@ pub fn parse_curl_probe_output(
             timed_out: false,
             status_code,
             latency_ms,
-            ssl_verify_ok: ssl_verify_code == 0,
+            ssl_verify_ok: insecure_skip_verify || ssl_verify_code == 0,
             body_matched: expect_body_substring.is_empty(),
             tls_handshake_reached: false,
             error: "curl did not return an HTTP status code",
@@ -995,9 +996,12 @@ pub fn parse_curl_probe_output(
     } else {
         body.contains(expect_body_substring)
     }
+    let ssl_ok = insecure_skip_verify || ssl_verify_code == 0
 
     let err = if !status_ok {
         "unexpected HTTP status $status_code"
+    } else if !ssl_ok {
+        "TLS verification failed (ssl_verify_result=$ssl_verify_code)"
     } else if !body_ok {
         "response body missing expected marker"
     } else {
@@ -1005,11 +1009,11 @@ pub fn parse_curl_probe_output(
     }
 
     HttpCurlResult {
-        healthy: status_ok && body_ok,
+        healthy: status_ok && body_ok && ssl_ok,
         timed_out: false,
         status_code,
         latency_ms,
-        ssl_verify_ok: ssl_verify_code == 0,
+        ssl_verify_ok: ssl_ok,
         body_matched: body_ok,
         tls_handshake_reached: true,
         error: err,
@@ -1298,6 +1302,7 @@ pub fn probe_http_target(
         spec.expected_statuses.view_of(),
         spec.expect_body_substring,
         timeout,
+        spec.insecure_skip_verify,
     )
 
     let tls_info: Option<ParsedCertInfo> = if target.is_https && spec.check_tls && !curl_res.timed_out && curl_res.tls_handshake_reached {
@@ -1911,35 +1916,33 @@ pub fn parse_vault_health_json(
     let version = ""
     let cluster_name = ""
     let parsed_obj = false
+    let has_initialized = false
+    let has_sealed = false
 
-    if trimmed.starts_with("{") {
-        let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
-        if (try cur.kind()) is .Ok(std.json.Kind.Object) {
-            parsed_obj = true
-            if prb_json_opt_bool(cur, "initialized") is .Some(b) { initialized = b }
-            if prb_json_opt_bool(cur, "sealed") is .Some(b) { sealed = b }
-            if prb_json_opt_bool(cur, "standby") is .Some(b) { standby = b }
-            if prb_json_opt_bool(cur, "performance_standby") is .Some(b) {
-                if b { standby = true }
+    if !trimmed.is_empty() {
+        if (try std.json.Value.parse(trimmed)) is .Ok(val) {
+            if val.is_object() {
+                parsed_obj = true
+                let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+                if prb_json_opt_bool(cur, "initialized") is .Some(b) {
+                    initialized = b
+                    has_initialized = true
+                }
+                if prb_json_opt_bool(cur, "sealed") is .Some(b) {
+                    sealed = b
+                    has_sealed = true
+                }
+                if prb_json_opt_bool(cur, "standby") is .Some(b) { standby = b }
+                if prb_json_opt_bool(cur, "performance_standby") is .Some(b) {
+                    if b { standby = true }
+                }
+                if prb_json_opt_str(cur, "version") is .Some(v) {
+                    version = redact_probe_text(v, 64)
+                }
+                if prb_json_opt_str(cur, "cluster_name") is .Some(c) {
+                    cluster_name = redact_probe_text(c, 80)
+                }
             }
-            if prb_json_opt_str(cur, "version") is .Some(v) {
-                version = redact_probe_text(v, 64)
-            }
-            if prb_json_opt_str(cur, "cluster_name") is .Some(c) {
-                cluster_name = redact_probe_text(c, 80)
-            }
-        }
-    }
-
-    if !parsed_obj && http_status <= 0 {
-        return VaultHealthResult {
-            reachable: false,
-            http_status,
-            initialized: false,
-            sealed: false,
-            standby: false,
-            healthy: false,
-            error: "Vault health payload is empty or invalid JSON",
         }
     }
 
@@ -1956,6 +1959,43 @@ pub fn parse_vault_health_json(
             cluster_name,
             healthy: false,
             error: "unexpected Vault /v1/sys/health HTTP status $http_status",
+        }
+    }
+
+    let requires_json_fields = http_status == 0 || http_status == 200 ||
+        http_status == 429 || http_status == 472 || http_status == 473
+    if requires_json_fields && !parsed_obj {
+        let msg = if http_status <= 0 {
+            "Vault health payload is empty or invalid JSON"
+        } else {
+            "Vault /v1/sys/health HTTP $http_status payload is empty or invalid JSON"
+        }
+        return VaultHealthResult {
+            reachable: http_status > 0,
+            http_status,
+            initialized: false,
+            sealed: false,
+            standby: false,
+            healthy: false,
+            error: msg,
+        }
+    }
+    if requires_json_fields && (!has_initialized || !has_sealed) {
+        let msg = if http_status <= 0 {
+            "Vault health payload missing required initialized/sealed fields"
+        } else {
+            "Vault /v1/sys/health HTTP $http_status payload missing required initialized/sealed fields"
+        }
+        return VaultHealthResult {
+            reachable: http_status > 0,
+            http_status,
+            initialized: false,
+            sealed: false,
+            standby: false,
+            version,
+            cluster_name,
+            healthy: false,
+            error: msg,
         }
     }
 
@@ -2217,7 +2257,7 @@ priv fn probe_vault_health_live(
                 error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN),
             },
         }
-        return parse_vault_health_json(raw, 200, spec.allow_standby)
+        return parse_vault_health_json(raw, 0, spec.allow_standby)
     }
 
     let addr = spec.vault_addr.trim()
@@ -2916,6 +2956,7 @@ pub fn build_probe_collect_config(
     let cli_auth_warn: Option<i64> = .None
     let cli_auth_crit: Option<i64> = .None
     let cli_tpl_max: Option<i64> = .None
+    let cli_tpl_crit: Option<i64> = .None
     let cli_http = Vec.new<HttpProbeSpec>()
     let cli_certs = Vec.new<CertExpirySpec>()
     let cli_auth = Vec.new<AuthProbeSpec>()
@@ -3065,6 +3106,13 @@ pub fn build_probe_collect_config(
             }
             cli_tpl_max = .Some(prb_validate_range("cli", "template-max-age-secs", n, 0, 31_536_000)?)
             i += 2
+        } else if a == "--template-critical-age-secs" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--template-critical-age-secs requires an integer" } }
+            let n = std.num.parse_i64(probe_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --template-critical-age-secs '${probe_args[i + 1]}'" },
+            }
+            cli_tpl_crit = .Some(prb_validate_range("cli", "template-critical-age-secs", n, 0, 31_536_000)?)
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -3086,13 +3134,22 @@ pub fn build_probe_collect_config(
     if cli_cert_crit is .Some(v) { cfg.cert_critical_days = v }
     if cli_auth_warn is .Some(v) { cfg.auth_warn_days = v }
     if cli_auth_crit is .Some(v) { cfg.auth_critical_days = v }
-    if cli_tpl_max is .Some(v) { cfg.secret_template_max_age_secs = v }
+    if cli_tpl_max is .Some(v) {
+        cfg.secret_template_max_age_secs = v
+        if cli_tpl_crit is .None && v > 0 && cfg.secret_template_critical_age_secs > 0 && cfg.secret_template_critical_age_secs < v {
+            cfg.secret_template_critical_age_secs = if v <= 15_768_000 { v * 2 } else { 31_536_000 }
+        }
+    }
+    if cli_tpl_crit is .Some(v) { cfg.secret_template_critical_age_secs = v }
 
     if cfg.cert_warn_days > 0 && cfg.cert_critical_days > cfg.cert_warn_days {
         fail ConfigError { message: "cert_critical_days (${cfg.cert_critical_days}) must not exceed cert_warn_days (${cfg.cert_warn_days})" }
     }
     if cfg.auth_warn_days > 0 && cfg.auth_critical_days > cfg.auth_warn_days {
         fail ConfigError { message: "auth_critical_days (${cfg.auth_critical_days}) must not exceed auth_warn_days (${cfg.auth_warn_days})" }
+    }
+    if cfg.secret_template_max_age_secs > 0 && cfg.secret_template_critical_age_secs > 0 && cfg.secret_template_critical_age_secs < cfg.secret_template_max_age_secs {
+        fail ConfigError { message: "secret_template_critical_age_secs (${cfg.secret_template_critical_age_secs}) must not be less than secret_template_max_age_secs (${cfg.secret_template_max_age_secs})" }
     }
 
     for item in move cli_http { cfg.http_targets.push(move item) }

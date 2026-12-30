@@ -104,6 +104,7 @@ test "HTTP/TLS probe distinguishes healthy, non-2xx, timeout, and expiring TLS f
         [],
         "ok",
         10,
+        false,
     )
     let cert_ok = parse_openssl_x509_output(
         "notAfter=Dec 10 00:00:00 2025 GMT\nsubject=CN = api.example.com\nissuer=CN = Example CA\n",
@@ -123,15 +124,41 @@ test "HTTP/TLS probe distinguishes healthy, non-2xx, timeout, and expiring TLS f
 
     // 2. Failing HTTP 503 endpoint.
     let spec_503 = HttpProbeSpec { name: "app-503", url: "https://app.example.com/healthz" }
-    let curl_503 = parse_curl_probe_output("service unavailable\n__FLEET_HUB_PROBE_CURL__\n503\n0.115\n0\n", "", 0, [], "", 10)
+    let curl_503 = parse_curl_probe_output("service unavailable\n__FLEET_HUB_PROBE_CURL__\n503\n0.115\n0\n", "", 0, [], "", 10, false)
     assert !curl_503.healthy && curl_503.status_code == 503
     let fact_503 = build_http_probe_fact(spec_503, curl_503, .None, 14, 3, 0)
 
     // 3. Timed-out HTTP endpoint (curl exit 28).
     let spec_to = HttpProbeSpec { name: "slow-api", url: "https://slow.example.com/healthz", timeout_secs: 5 }
-    let curl_to = parse_curl_probe_output("", "curl: (28) Operation timed out after 5001 ms", 28, [], "", 5)
+    let curl_to = parse_curl_probe_output("", "curl: (28) Operation timed out after 5001 ms", 28, [], "", 5, false)
     assert !curl_to.healthy && curl_to.timed_out
     let fact_to = build_http_probe_fact(spec_to, curl_to, .None, 14, 3, 0)
+
+    // 3b. Self-signed endpoint with insecure_skip_verify=true and non-zero curl ssl_verify_result (18) must succeed.
+    let spec_insecure = HttpProbeSpec {
+        name: "self-signed-ok",
+        url: "https://internal.example.local/healthz",
+        insecure_skip_verify: true,
+    }
+    let curl_insecure = parse_curl_probe_output("ok\n__FLEET_HUB_PROBE_CURL__\n200\n0.031\n18\n", "", 0, [], "", 10, true)
+    assert curl_insecure.healthy && curl_insecure.ssl_verify_ok && curl_insecure.error.is_empty()
+    let fact_insecure = build_http_probe_fact(spec_insecure, curl_insecure, .None, 14, 3, 0)
+    assert evaluate_anomalies(sources.view_of(), [mk_probe_entity("node-a", fact_insecure, now)], now, default_thresholds()).is_empty()
+
+    // 3c. Same non-zero ssl_verify_result with insecure_skip_verify=false must fail TLS verification.
+    let spec_strict_fail = HttpProbeSpec {
+        name: "strict-tls-fail",
+        url: "https://bad-cert.example.local/healthz",
+        insecure_skip_verify: false,
+    }
+    let curl_strict_fail = parse_curl_probe_output("ok\n__FLEET_HUB_PROBE_CURL__\n200\n0.031\n18\n", "", 0, [], "", 10, false)
+    assert !curl_strict_fail.healthy && !curl_strict_fail.ssl_verify_ok
+    let fact_strict_fail = build_http_probe_fact(spec_strict_fail, curl_strict_fail, .None, 14, 3, 0)
+    let strict_findings = evaluate_anomalies(sources.view_of(), [mk_probe_entity("node-a", fact_strict_fail, now)], now, default_thresholds())
+    assert strict_findings.len() == 1
+    assert strict_findings[0].dedup_key == "http_probe_failed:node-a:strict-tls-fail"
+    assert strict_findings[0].severity == "critical"
+    assert strict_findings[0].title.contains("TLS verification failed")
 
     // 4. Healthy HTTP 200 but expiring remote TLS cert (10d warn and 2d critical).
     let spec_warn_tls = HttpProbeSpec { name: "edge-warn", url: "https://edge-warn.example.com/" }
@@ -480,6 +507,34 @@ test "Vault and secret-delivery probes detect sealed Vault, unhealthy agent, and
         let v_standby_warn = parse_vault_health_json("{\"initialized\":true,\"sealed\":false,\"standby\":true}", 429, false)
         assert !v_standby_warn.healthy
 
+        // 2b. Empty, non-JSON, truncated JSON, and unrelated JSON payloads must fail closed.
+        let v_empty_file = parse_vault_health_json("", 0, true)
+        assert !v_empty_file.healthy && !v_empty_file.reachable && !v_empty_file.error.is_empty()
+        let v_bad_file = parse_vault_health_json("not-json-at-all", 0, true)
+        assert !v_bad_file.healthy && !v_bad_file.reachable && !v_bad_file.error.is_empty()
+        let v_http200_html = parse_vault_health_json("<html><body>200 OK</body></html>", 200, true)
+        assert !v_http200_html.healthy && !v_http200_html.error.is_empty()
+        let v_http200_empty = parse_vault_health_json("", 200, true)
+        assert !v_http200_empty.healthy && !v_http200_empty.error.is_empty()
+        let v_http200_unrelated = parse_vault_health_json("{\"status\":\"ok\"}", 200, true)
+        assert !v_http200_unrelated.healthy && !v_http200_unrelated.error.is_empty()
+        let v_http200_trunc = parse_vault_health_json("{\"initialized\":true,\"sealed\":false", 200, true)
+        assert !v_http200_trunc.healthy && !v_http200_trunc.error.is_empty()
+        let v_http429_plain = parse_vault_health_json("Too Many Requests", 429, true)
+        assert !v_http429_plain.healthy && !v_http429_plain.error.is_empty()
+
+        let (fact_bad_vault, failed_bad_vault) = build_secret_delivery_fact(move SecretDeliveryInputs {
+            name: "vault-html",
+            vault_checked: true,
+            vault_res: v_http200_html,
+            allow_standby: true,
+        })
+        assert failed_bad_vault
+        let bad_vault_findings = evaluate_anomalies(sources.view_of(), [mk_probe_entity("node-a", fact_bad_vault, now_secs)], now_secs, default_thresholds())
+        assert bad_vault_findings.len() == 1
+        assert bad_vault_findings[0].dedup_key == "secret_delivery_vault:node-a:vault-html"
+        assert bad_vault_findings[0].severity == "critical"
+
         // 3. Sealed Vault (503) + failed agent unit + stale, empty, and missing rendered templates.
         let v_sealed = parse_vault_health_json("{\"initialized\":true,\"sealed\":true,\"standby\":true,\"version\":\"1.17.2\"}", 503, true)
         assert !v_sealed.healthy && v_sealed.sealed
@@ -631,6 +686,12 @@ test "collect_probe_facts runs end-to-end on local fixtures and rejects forbidde
         let vault_file = std.path.join(tmp.path(), "vault-health.json")
         std.sys.write_text(vault_file, "{\"initialized\":true,\"sealed\":false,\"standby\":false,\"version\":\"1.18.0\"}\n")?
 
+        let vault_empty_file = std.path.join(tmp.path(), "vault-empty.json")
+        std.sys.write_text(vault_empty_file, "")?
+
+        let vault_corrupt_file = std.path.join(tmp.path(), "vault-corrupt.json")
+        std.sys.write_text(vault_corrupt_file, "<html>not vault</html>\n")?
+
         let agent_file = std.path.join(tmp.path(), "agent-status.txt")
         std.sys.write_text(agent_file, "active\n")?
 
@@ -658,15 +719,25 @@ test "collect_probe_facts runs end-to-end on local fixtures and rejects forbidde
                         RenderedTemplateSpec { name: "rendered-env", path: tpl_file, max_age_secs: 3600, min_bytes: 1 },
                     ],
                 },
+                SecretDeliverySpec {
+                    name: "vault-empty",
+                    vault_health_file: vault_empty_file,
+                },
+                SecretDeliverySpec {
+                    name: "vault-corrupt",
+                    vault_health_file: vault_corrupt_file,
+                },
             ],
         }
 
         let (facts, any_failed) = collect_probe_facts(cfg, now_secs)
         assert any_failed == true
-        assert facts.len() == 3
+        assert facts.len() == 5
         assert facts[0].kind == "auth_probe"
         assert facts[1].kind == "auth_probe"
         assert facts[2].kind == "secret_delivery"
+        assert facts[3].kind == "secret_delivery"
+        assert facts[4].kind == "secret_delivery"
 
         for i in 0..facts.len() {
             assert !facts[i].payload_json.contains("LEAK_CHECK_OAUTH_999")
@@ -674,5 +745,22 @@ test "collect_probe_facts runs end-to-end on local fixtures and rejects forbidde
             assert !facts[i].payload_json.contains("LEAK_CHECK_FORBIDDEN_999")
         }
         assert facts[1].payload_json.contains("refused to open forbidden secret")
+
+        // Empty and non-JSON vault_health_file targets must fail closed and emit critical anomalies.
+        let empty_p = std.json.decode<SecretDeliveryPayload>(facts[3].payload_json)?
+        assert !empty_p.healthy && !empty_p.vault_reachable && !empty_p.vault_error.is_empty()
+        let corrupt_p = std.json.decode<SecretDeliveryPayload>(facts[4].payload_json)?
+        assert !corrupt_p.healthy && !corrupt_p.vault_reachable && !corrupt_p.vault_error.is_empty()
+
+        let sources: Vec<SourceRecord> = []
+        let bad_vault_findings = evaluate_anomalies(
+            sources.view_of(),
+            [mk_probe_entity("node-a", facts[3], now_secs), mk_probe_entity("node-a", facts[4], now_secs)],
+            now_secs,
+            default_thresholds(),
+        )
+        assert bad_vault_findings.len() == 2
+        assert bad_vault_findings[0].severity == "critical"
+        assert bad_vault_findings[1].severity == "critical"
     }
 }

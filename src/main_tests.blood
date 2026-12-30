@@ -991,6 +991,48 @@ test "parse_config_toml loads [security_audit] section and build_security_audit_
     }
 }
 
+test "build_cockpit_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ck-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("cockpit.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            interval_secs = 240
+            since = "12h"
+            loop_threshold = 4
+            worktree_roots = ["/var/worktrees"]
+            check_orca = true
+        """)?
+
+        let (ck, dry) = build_cockpit_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--since", "48h",
+            "--source", "board",
+            "--worktree-root", "/tmp/extra-wt",
+            "--no-orca",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert ck.host == "node-override"
+        assert ck.interval_secs == 240
+        assert ck.since == "48h"
+        assert ck.loop_threshold == 4
+        assert ck.sources.len() == 1
+        assert ck.worktree_roots.len() == 2
+        assert ck.check_orca == false
+
+        assert (try build_cockpit_collect_config(["--unknown-flag"])).is_err()
+        assert (try build_cockpit_collect_config(["--loop-threshold", "1"])).is_err()
+    }
+}
+
 test "build_probe_collect_config parses TOML and merges CLI overrides" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("fleet-hub-probe-cli-")?
@@ -1036,6 +1078,31 @@ test "build_probe_collect_config parses TOML and merges CLI overrides" {
         assert cfg.secret_delivery_targets[0].templates.len() == 1
         assert cfg.secret_delivery_targets[0].templates[0].max_age_secs == 3600
 
+        // Overriding only --template-max-age-secs above default critical (172800) scales critical >= max_age.
+        let (scaled, _) = build_probe_collect_config(["--template-max-age-secs", "259200"])?
+        assert scaled.secret_template_max_age_secs == 259200
+        assert scaled.secret_template_critical_age_secs == 518400
+        let tpl_path = std.path.join(tmp.path(), "scaled-tpl.env")
+        std.sys.write_text(tpl_path, "KEY=VAL\n")?
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+        let tpl_status = probe_rendered_template_stat_only(
+            RenderedTemplateSpec { name: "scaled", path: tpl_path, min_bytes: 1 },
+            now_secs + 200_000,
+            scaled.secret_template_max_age_secs,
+            scaled.secret_template_critical_age_secs,
+        )
+        assert tpl_status.status == "ok"
+
+        // Explicit --template-critical-age-secs works when >= max_age and rejects inverted bounds.
+        let (explicit_tpl, _) = build_probe_collect_config([
+            "--template-max-age-secs", "259200",
+            "--template-critical-age-secs", "300000",
+        ])?
+        assert explicit_tpl.secret_template_max_age_secs == 259200
+        assert explicit_tpl.secret_template_critical_age_secs == 300000
+
+        assert (try build_probe_collect_config(["--template-max-age-secs", "259200", "--template-critical-age-secs", "100000"])).is_err()
+        assert (try build_probe_collect_config(["--template-critical-age-secs", "3600"])).is_err()
         assert (try build_probe_collect_config(["--unknown-flag"])).is_err()
         assert (try build_probe_collect_config(["--http", "ftp://bad.example.com"])).is_err()
         assert (try build_probe_collect_config(["--cert-warn-days", "2", "--cert-critical-days", "5"])).is_err()
