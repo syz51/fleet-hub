@@ -206,6 +206,19 @@ state_dir_entries_critical = 2000
 config_sync_max_age_secs = 86400
 config_sync_critical_age_secs = 172800
 
+[probe]
+# TLS and client/mTLS X.509 certificate expiry thresholds (days remaining; 0 disables).
+cert_warn_days = 14
+cert_critical_days = 3
+# Optional global HTTP probe latency warning threshold (milliseconds; 0 disables unless set per endpoint).
+http_latency_warn_ms = 0
+# Non-secret CLI/OAuth auth expiry warning/critical thresholds (days remaining; 0 disables).
+auth_warn_days = 7
+auth_critical_days = 1
+# Rendered secret template freshness thresholds (seconds; measured via stat() mtime only; 0 disables).
+secret_template_max_age_secs = 86400
+secret_template_critical_age_secs = 172800
+
 [flapping]
 # Enable flapping dampening to hold rapidly oscillating anomalies open instead of churning open/resolve.
 enabled = false

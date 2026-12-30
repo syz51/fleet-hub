@@ -29,6 +29,7 @@ priv fn usage_text() -> str {
       fleet-hub collect budget [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]
       fleet-hub collect mesh-storage [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--no-tailscale] [--tailscale-status-file PATH] [--always-on-peer NAME]... [--always-on-tag TAG]... [--allow-derp-peer NAME]... [--ignore-peer NAME]... [--key-expiry-warn-days N] [--key-expiry-critical-days N] [--backup-json [NAME=]PATH]... [--restic-json [NAME=]PATH]... [--backup-path NAME=PATH[:MAX_AGE_SECS]]... [--backup-max-age-secs N] [--pool-json [NAME=]PATH]... [--pool-path NAME=PATH[:WARN:CRIT]]... [--zpool-file PATH] [--probe-zpool] [--pool-warn-pct N] [--pool-critical-pct N] [--pool-max-age-secs N] [--dry-run]
       fleet-hub collect drift [--config PATH] [--host NAME] [--role ROLE] [--source-id ID] [--hub URL] [--interval SECS] [--sqlite [NAME=]PATH]... [--state-dir [NAME=]PATH]... [--require-tool NAME]... [--path-override PATH] [--shell SH] [--skill-dir DIR]... [--require-skill NAME]... [--config-sync-path DIR] [--config-sync-status PATH] [--config-sync-expected-sha SHA] [--config-sync-max-age-secs N] [--runner-config PATH] [--active-boards-file PATH] [--active-board SLUG]... [--retired-board SLUG]... [--dry-run]
+      fleet-hub collect probe [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--http [NAME=]URL]... [--cert [NAME=]PATH]... [--gh-auth] [--auth-file [NAME=]PATH]... [--vault-addr URL] [--vault-health-file PATH] [--secret-agent-unit UNIT] [--secret-template [NAME=]PATH[:MAX_AGE_SECS]]... [--cert-warn-days N] [--cert-critical-days N] [--auth-warn-days N] [--auth-critical-days N] [--template-max-age-secs N] [--dry-run]
       fleet-hub --version | -V
       fleet-hub --help | -h
 
@@ -590,7 +591,7 @@ pub fn build_agent_board_collect_config(
 
 priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     if args.len < 2 {
-        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|security|prometheus|agent-board|budget|mesh-storage|drift> [options]")
+        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|security|prometheus|agent-board|budget|mesh-storage|drift|probe> [options]")
         return 2
     }
     let sub = args[1]
@@ -699,6 +700,19 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             },
         }
         return run_collect_drift(cfg, token, dry_run)
+    }
+    if sub == "probe" {
+        let prb_args = Vec.new<str>()
+        for k in 2..args.len {
+            prb_args.push(args[k].clone())
+        }
+        let (cfg, dry_run) = build_probe_collect_config(prb_args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 2
+            },
+        }
+        return run_collect_probe(cfg, token, dry_run)
     }
 
     let host = "localhost"
@@ -830,7 +844,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run,
         }),
         _ => {
-            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, security, prometheus, agent-board, budget, mesh-storage, or drift)")
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, security, prometheus, agent-board, budget, mesh-storage, drift, or probe)")
             2
         },
     }

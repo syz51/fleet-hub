@@ -915,3 +915,54 @@ test "build_drift_collect_config loads TOML and merges CLI overrides" {
         assert (try build_drift_collect_config(["--interval", "5"])).is_err()
     }
 }
+
+test "build_probe_collect_config parses TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-probe-cli-")?
+        defer { let _ = try tmp.close() }
+        let cfg_path = std.path.join(tmp.path(), "probe.toml")
+        std.sys.write_text(cfg_path, """
+            host = "node-base"
+            interval_secs = 180
+
+            [probe]
+            cert_warn_days = 14
+            cert_critical_days = 3
+
+            [[probe.http]]
+            name = "api"
+            url = "https://api.example.com/healthz"
+
+            [[probe.certs]]
+            name = "mtls"
+            path = "/etc/certs/client.crt"
+        """)?
+
+        let (cfg, dry) = build_probe_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--http", "web=https://web.example.com/healthz",
+            "--cert", "ca=/etc/certs/ca.crt",
+            "--gh-auth",
+            "--vault-addr", "https://127.0.0.1:8200",
+            "--secret-agent-unit", "vault-agent.service",
+            "--secret-template", "tokens=/run/secrets/tokens.toml:3600",
+            "--cert-warn-days", "21",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.host == "node-override"
+        assert cfg.cert_warn_days == 21
+        assert cfg.http_targets.len() == 2
+        assert cfg.cert_targets.len() == 2
+        assert cfg.auth_targets.len() == 1
+        assert cfg.auth_targets[0].name == "gh"
+        assert cfg.secret_delivery_targets.len() == 1
+        assert cfg.secret_delivery_targets[0].templates.len() == 1
+        assert cfg.secret_delivery_targets[0].templates[0].max_age_secs == 3600
+
+        assert (try build_probe_collect_config(["--unknown-flag"])).is_err()
+        assert (try build_probe_collect_config(["--http", "ftp://bad.example.com"])).is_err()
+        assert (try build_probe_collect_config(["--cert-warn-days", "2", "--cert-critical-days", "5"])).is_err()
+    }
+}

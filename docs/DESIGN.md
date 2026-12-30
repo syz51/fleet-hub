@@ -86,6 +86,10 @@ Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package
 | `sqlite_state` / `state_dir` | Metadata-only (`stat()`/`lstat()`) SQLite DB + `-wal` sizes and temp/state directory entry/stale/size counts | `state_bloat` (WAL/DB MB or directory entry/inode thresholds exceeded) |
 | `runner_parity_tools` / `runner_parity_skills` / `config_sync` / `runner_parity_projects` | Non-interactive `PATH` tools, skill symlinks, direct/symlinked dotfiles/`config-sync` freshness & SHA, and runner `[projects]` git checkouts vs active/retired boards (with per-role exceptions) | `runner_parity_drift` (missing tools/skills/broken symlinks, stale/dirty/misaligned `config-sync` across hosts, missing/non-git/retired `[projects]` mappings) |
 | `deploy_drift` | Container image digest, service build commit, or installed binary version vs configured `origin/main` or upstream release | `deploy_drift` (running version/digest/commit lags target) |
+| `http_probe` | HTTP/HTTPS status code, latency, body marker match, TLS verification, and remote TLS cert `notAfter` days remaining (via system `curl`/`openssl`) | `http_probe_failed`, `http_probe_latency`, `tls_cert_expiry` |
+| `cert_expiry` | Local client/mTLS/server X.509 certificate expiry (`notAfter`, days remaining, subject/issuer; strictly refuses private key paths) | `cert_expiry` (missing/invalid/expired or below warn/critical days remaining) |
+| `auth_probe` | Non-secret CLI/OAuth auth probe status (e.g. `gh auth status`), exit code, optional expiry timestamp, strictly redacted summary | `auth_probe` (logged out, invalid/expired session, or approaching expiry) |
+| `secret_delivery` | Vault `/v1/sys/health` seal/init/standby state, secret-agent unit health, and metadata-only (`stat()`/`lstat()`) rendered template freshness/size | `secret_delivery_vault`, `secret_delivery_agent`, `secret_delivery_template` |
 
 ## 6. Pure Deterministic Anomaly Engine
 
