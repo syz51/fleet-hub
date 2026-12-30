@@ -526,6 +526,68 @@ test "parse_config_toml validates [security] thresholds and build_security_colle
     }
 }
 
+test "build_schedule_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sched-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("schedule.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "mac-a"
+            interval_secs = 180
+
+            [launchd]
+            prefixes = ["com.example."]
+            keepalive_labels = ["com.example.watchdog"]
+
+            [macos_runner]
+            enabled = true
+            apfs_snapshots_warn = 12
+            apfs_snapshots_critical = 30
+        """)?
+
+        let (sc, dry) = build_schedule_collect_config([
+            "--config", cfg_path,
+            "--host", "mac-override",
+            "--launchd-label", "com.example.sync",
+            "--container-vm", "colima",
+            "--systemd-user",
+            "--systemd-timer", "backup.timer",
+            "--systemd-user-unit", "agent.service",
+            "--systemd-user-timer", "config-sync.timer",
+            "--systemd-user-oneshot", "config-sync.service",
+            "--timer-max-age-secs", "7200",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert sc.host == "mac-override"
+        assert sc.interval_secs == 180
+        assert sc.launchd_prefixes.len() == 1
+        assert sc.launchd_labels.len() == 1
+        assert sc.launchd_keepalive_labels.len() == 1
+        assert sc.macos_runner_enabled == true
+        assert sc.container_vms.len() == 1
+        assert sc.systemd_user == true
+        assert sc.systemd_watch_timers.len() == 1
+        assert sc.systemd_user_watch_units.len() == 1
+        assert sc.systemd_user_watch_timers.len() == 1
+        assert sc.systemd_user_oneshot_units.len() == 1
+        assert sc.timer_max_age_secs == 7200
+
+        // Passing --systemd-user-timer auto-enables systemd_user unless --no-systemd-user is given.
+        let (auto_u, _) = build_schedule_collect_config(["--systemd-user-timer", "sync.timer"])?
+        assert auto_u.systemd_user == true
+        let (no_u, _) = build_schedule_collect_config(["--systemd-user-timer", "sync.timer", "--no-systemd-user"])?
+        assert no_u.systemd_user == false
+
+        assert (try build_schedule_collect_config(["--unknown-flag"])).is_err()
+    }
+}
+
 test "build_agent_board_collect_config parses flags and rejects invalid inputs" {
     let opts = build_agent_board_collect_config([
         "--host", "node-a",

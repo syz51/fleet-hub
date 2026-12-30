@@ -69,8 +69,8 @@ Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package
 
 | `kind` | Granular details tracked | Anomaly rules triggered |
 | --- | --- | --- |
-| `host_resources` | CPU/load, RAM used/avail %, root disk used %, OOM kill count, kernel/OS | `resource_pressure` (disk >= 85% warn / >= 92% crit; RAM >= 90% warn; OOM delta > 0 crit) |
-| `service` | Unit/container name, manager (`systemd`/`systemd-user`/`launchd`/`docker`), status, healthy flag, optional `expected_stopped` flag | `service_unhealthy` (inactive/failed/unhealthy/restarting; skips allowlisted expected-stopped containers when cleanly stopped) |
+| `host_resources` | CPU/load, RAM used/avail %, root disk used %, OOM kill count, kernel/OS, macOS runner AC/battery, `pmset` sleep policy, APFS local snapshot count | `resource_pressure` (disk >= 85% warn / >= 92% crit; RAM >= 90% warn; OOM delta > 0 crit; APFS local snapshot bloat), `runner_power` (unplugged AC / low battery), `runner_sleep_policy` (power-management drift) |
+| `service` / `service_state` | Unit/container/LaunchAgent/container-VM name, manager (`systemd`/`systemd-user`/`launchd`/`docker`/`colima`), status, healthy flag, optional `pid`, `exit_code`, `keep_alive`, `loaded`, `expected_stopped` | `service_unhealthy` (inactive/failed/crashed/unloaded/missing/unhealthy/restarting; skips allowlisted expected-stopped containers when cleanly stopped) |
 | `tool_version` | Tool name, version string, host | `version_skew` (same tool differs across active hosts) |
 | `os_updates` | Package manager (`apt`/`pacman`/`softwareupdate`), pending security/critical/total counts, restart flag, package list | `security_updates` (security or critical count > 0) |
 | `vm_state` | On-demand VM name, runtime (`docker`/`libvirt`/`qemu`), running state & duration, storage NoCoW (`+C`) check, optional eval-license days left | `vm_leak`, `vm_nocow`, `vm_license` |
