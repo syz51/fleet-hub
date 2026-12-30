@@ -254,6 +254,9 @@ test "parse_workstation_collector_toml parses full collector config and rejects 
         check_ufw = true
         check_thermal = true
         rapl_min_power_uw = 15000000
+        state_file = "/var/lib/fleet-hub/ws-state.json"
+        runaway_cpu_pct = 120
+        runaway_min_secs = 600
 
         [[vms]]
         name = "win-vm"
@@ -280,6 +283,9 @@ test "parse_workstation_collector_toml parses full collector config and rejects 
     assert cfg.expected_stopped_containers.len() == 1
     assert cfg.check_ufw == true
     assert cfg.rapl_min_power_uw == 15_000_000
+    assert cfg.state_file == "/var/lib/fleet-hub/ws-state.json"
+    assert cfg.runaway_cpu_pct == 120
+    assert cfg.runaway_min_secs == 600
     assert cfg.vms.len() == 1
     assert cfg.vms[0].name == "win-vm"
     assert cfg.vms[0].require_nocow == true
@@ -291,6 +297,8 @@ test "parse_workstation_collector_toml parses full collector config and rejects 
     assert (try parse_workstation_collector_toml("[[vms]]\nname = \"x\"\nruntime = \"xen\"\n")).is_err()
     assert (try parse_workstation_collector_toml("[[hooks]]\nname = \"x\"\n")).is_err()
     assert (try parse_workstation_collector_toml("[collector]\ninterval_secs = 2\n")).is_err()
+    assert (try parse_workstation_collector_toml("[collector]\nrunaway_cpu_pct = 0\n")).is_err()
+    assert (try parse_workstation_collector_toml("[collector]\nrunaway_min_secs = -1\n")).is_err()
 }
 
 test "workstation facts end-to-end ingest raises expected anomalies and clears resolved ones" {
@@ -425,7 +433,7 @@ test "live workstation probes execute cleanly on current host (OS updates, therm
             ].to_vec(),
         }
         let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-        let (facts, _failed) = collect_workstation_facts(cfg, now_secs)
+        let (facts, _next_state, _failed) = collect_workstation_facts(cfg, now_secs)
 
         let saw_resources = false
         let saw_updates = false
@@ -457,5 +465,330 @@ test "live workstation probes execute cleanly on current host (OS updates, therm
         if run_cmd_exec("pmset", ["-g", "therm"]) is CmdExecResult.Ok { .. } {
             assert saw_thermal == true
         }
+    }
+}
+
+priv fn fake_cmd_ok(stdout: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: stdout.clone(), stderr: "" }
+}
+
+priv fn fake_cmd_fail(code: u8, stderr: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: stderr.clone() }
+}
+
+priv layer FakeMacosWorkstationProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        let a1 = if cmd.args.len() > 1 { cmd.args[1] } else { "" }
+        if prog == "uname" && a0 == "-s" {
+            return fake_cmd_ok("Darwin\n")
+        }
+        if prog == "uname" && a0 == "-r" {
+            return fake_cmd_ok("24.3.0\n")
+        }
+        if prog == "df" && a0 == "-kP" && a1 == "/System/Volumes/Data" {
+            return fake_cmd_ok("Filesystem   1024-blocks      Used Available Capacity  Mounted on\n/dev/disk3s5   239362496 137471548  32505856    85%    /System/Volumes/Data\n")
+        }
+        if prog == "df" && a0 == "-i" && a1 == "/System/Volumes/Data" {
+            return fake_cmd_ok("Filesystem   512-blocks      Used Available Capacity iused     ifree %iused  Mounted on\n/dev/disk3s5  478724992 274943096 152539432    65% 2053301 762697160    4%   /System/Volumes/Data\n")
+        }
+        if prog == "vm_stat" {
+            return fake_cmd_ok("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                   190622.\nPages active:                                 275486.\nPages wired down:                             115502.\nPages purgeable:                                2414.\nAnonymous pages:                              321671.\nPages occupied by compressor:                 155408.\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "hw.memsize" {
+            return fake_cmd_ok("17179869184\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "vm.swapusage" {
+            return fake_cmd_ok("total = 1024.00M  used = 380.88M  free = 643.12M  (encrypted)\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "hw.ncpu" {
+            return fake_cmd_ok("10\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "vm.loadavg" {
+            return fake_cmd_ok("{ 4.63 3.15 4.56 }\n")
+        }
+        if prog == "ps" && a0 == "-eo" {
+            return fake_cmd_ok("  202 185.4 00:15:30 /opt/app/bin/worker-loop\n")
+        }
+        if prog == "restic" && a0 == "--version" {
+            return fake_cmd_fail(1, "unknown flag: --version")
+        }
+        if prog == "restic" && a0 == "version" {
+            return fake_cmd_ok("restic 0.20.0 compiled with go1.27.4 on darwin/arm64\n")
+        }
+        if prog == "broken-tool" && a0 == "--version" {
+            return fake_cmd_fail(2, "flag --version rejected")
+        }
+        if prog == "broken-tool" && a0 == "version" {
+            return fake_cmd_fail(2, "subcommand version rejected")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv layer FakeLinuxWorkstationProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        let a1 = if cmd.args.len() > 1 { cmd.args[1] } else { "" }
+        if prog == "uname" && a0 == "-s" {
+            return fake_cmd_ok("Linux\n")
+        }
+        if prog == "uname" && a0 == "-r" {
+            return fake_cmd_ok("6.12.20-arch1-1\n")
+        }
+        if prog == "df" && a0 == "-kP" && a1 == "/" {
+            return fake_cmd_ok("Filesystem     1024-blocks     Used Available Capacity Mounted on\n/dev/nvme0n1p2    60917248 28114944  32802304      47% /\n")
+        }
+        if prog == "df" && a0 == "-Pi" && a1 == "/" {
+            return fake_cmd_ok("Filesystem     Inodes IUsed IFree IUse% Mounted on\n/dev/nvme0n1p2      0     0     0     - /\n")
+        }
+        if prog == "btrfs" && a0 == "filesystem" && a1 == "usage" {
+            return fake_cmd_ok("Overall:\n    Device unallocated:             3221225472\nMetadata,DUP: Size:4294967296, Used:3865470566 (90.00%)\n")
+        }
+        if prog == "ps" && a0 == "-eo" {
+            return fake_cmd_ok("  404   4.1 05-00:00:00 /sbin/init\n")
+        }
+        if prog == "restic" && a0 == "--version" {
+            return fake_cmd_fail(1, "unknown flag: --version")
+        }
+        if prog == "restic" && a0 == "version" {
+            return fake_cmd_ok("restic 0.20.0 compiled with go1.27.4 on linux/amd64\n")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "collect workstation reports macOS /System/Volumes/Data, real RAM/OOM/load, restic fallback, and tool alerts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeMacosWorkstationProcess } {
+            std.sys.Fs.make_dir_all("/System/Volumes/Data")?
+            std.sys.Fs.make_dir_all("/Library/Logs/DiagnosticReports")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-28.ips", "{}")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-29.ips", "{}")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-30.ips", "{}")?
+            std.sys.Fs.make_dir_all("/tmp/ws-state")?
+            std.sys.write_text("/tmp/ws-state/mac.json", "{\"has_oom\":true,\"oom_total\":1,\"cgroup_counters\":[]}")?
+
+            // 1. Default state paths for host and workstation collectors stay distinct.
+            let host_state_p = default_collector_state_path("host-state", "mac-ws")
+            let ws_state_p = default_collector_state_path("workstation-state", "mac-ws")
+            assert host_state_p != ws_state_p
+            assert ws_state_p.ends_with("workstation-state-mac-ws.json")
+
+            // 2. Healthy run with restic fallback -> no probe failures, replace_source=true.
+            let ok_cfg = WorkstationCollectConfig {
+                host: "mac-ws",
+                tools: ["restic"].to_vec(),
+                systemd_user: false,
+                check_thermal: false,
+                state_file: "/tmp/ws-state/mac.json",
+            }
+            let (ok_facts, ok_next_state, ok_failed) = collect_workstation_facts(ok_cfg, 1798632000)
+            assert ok_failed == false
+            assert ok_next_state.has_oom == true
+            assert ok_next_state.oom_total == 3
+            let saw_res = false
+            let saw_restic = false
+            for i in 0..ok_facts.len() {
+                let f = ok_facts[i]
+                if f.entity_key == "host/resources" {
+                    saw_res = true
+                    assert f.payload_json.contains("\"kernel\":\"24.3.0\"")
+                    assert f.payload_json.contains("\"os_family\":\"macos\"")
+                    assert f.payload_json.contains("\"mount\":\"/System/Volumes/Data\"")
+                    assert f.payload_json.contains("\"fstype\":\"apfs\"")
+                    assert f.payload_json.contains("\"disk_used_pct\":85")
+                    assert f.payload_json.contains("\"disk_free_gib\":31")
+                    assert f.payload_json.contains("\"disk_total_gib\":228")
+                    assert f.payload_json.contains("\"inode_used_pct\":4")
+                    assert f.payload_json.contains("\"mem_used_pct\":56")
+                    assert f.payload_json.contains("\"swap_used_pct\":37")
+                    assert f.payload_json.contains("\"oom_kills_delta\":2")
+                    assert f.payload_json.contains("\"cpu_count\":10")
+                    assert f.payload_json.contains("\"load_5m_x100\":315")
+                    assert f.payload_json.contains("\"load_15m_x100\":456")
+                    assert f.payload_json.contains("\"runaway_cpu_count\":1")
+                    assert f.payload_json.contains("worker-loop(pid=202,185%,15m)")
+                }
+                if f.entity_key == "tool/restic" {
+                    saw_restic = true
+                    assert f.payload_json.contains("\"version\":\"0.20.0\"")
+                    assert f.payload_json.contains("\"os_family\":\"macos\"")
+                }
+            }
+            assert saw_res == true
+            assert saw_restic == true
+
+            // 2. Dry-run envelope with broken + missing tools emits probe/tool alerts and disables replace_source.
+            let bad_cfg = WorkstationCollectConfig {
+                host: "mac-ws",
+                tools: ["restic", "broken-tool", "missing-tool"].to_vec(),
+                systemd_user: false,
+                check_thermal: false,
+                state_file: "/tmp/ws-state/mac.json",
+            }
+            let rc = provide { std.sys.Stdio.Capture } {
+                let code = run_collect_workstation(bad_cfg, "", true)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert code == 0
+                assert out.contains("\"source_id\":\"host-workstation@mac-ws\"")
+                assert out.contains("\"replace_source\":false")
+                assert out.contains("\"mount\":\"/System/Volumes/Data\"")
+                assert out.contains("\"entity_key\":\"tool/restic\"")
+                assert out.contains("\"entity_key\":\"probe/tool:broken-tool\"")
+                assert out.contains("flag --version rejected")
+                assert out.contains("subcommand version rejected")
+                assert out.contains("\"entity_key\":\"probe/tool:missing-tool\"")
+                assert out.contains("tool 'missing-tool' not found in PATH")
+                code
+            }
+            assert rc == 0
+        }
+    }
+}
+
+test "collect workstation reports Linux Btrfs, real /proc RAM/OOM/load/PSI, and restic fallback" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeLinuxWorkstationProcess } {
+            std.sys.Fs.make_dir_all("/proc/pressure")?
+            std.sys.write_text("/proc/mounts", "/dev/nvme0n1p2 / btrfs rw,relatime,ssd 0 0\n")?
+            std.sys.write_text("/proc/meminfo", "MemTotal: 16384000 kB\nMemAvailable: 2457600 kB\nSwapTotal: 4194304 kB\nSwapFree: 838860 kB\n")?
+            std.sys.write_text("/proc/vmstat", "nr_free_pages 12345\noom_kill 10\n")?
+            std.sys.write_text("/proc/cpuinfo", "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n")?
+            std.sys.write_text("/proc/loadavg", "1.25 4.50 3.05 2/412 12345\n")?
+            std.sys.write_text("/proc/pressure/io", "some avg10=1.00 avg60=24.60 avg300=10.00 total=12345\nfull avg10=0.50 avg60=18.40 avg300=5.00 total=6789\n")?
+            std.sys.write_text("/proc/pressure/memory", "some avg10=1.00 avg60=12.10 avg300=5.00 total=100\nfull avg10=0.50 avg60=4.20 avg300=2.00 total=50\n")?
+            std.sys.Fs.make_dir_all("/tmp/ws-state")?
+            std.sys.write_text("/tmp/ws-state/linux.json", "{\"has_oom\":true,\"oom_total\":7,\"cgroup_counters\":[]}")?
+
+            let cfg = WorkstationCollectConfig {
+                host: "linux-ws",
+                tools: ["restic"].to_vec(),
+                systemd_user: false,
+                check_thermal: false,
+                state_file: "/tmp/ws-state/linux.json",
+            }
+            let (facts, next_state, failed) = collect_workstation_facts(cfg, 1798632000)
+            assert failed == false
+            assert next_state.has_oom == true
+            assert next_state.oom_total == 10
+            let saw_res = false
+            let saw_restic = false
+            for i in 0..facts.len() {
+                let f = facts[i]
+                if f.entity_key == "host/resources" {
+                    saw_res = true
+                    assert f.payload_json.contains("\"kernel\":\"6.12.20-arch1-1\"")
+                    assert f.payload_json.contains("\"os_family\":\"linux\"")
+                    assert f.payload_json.contains("\"mount\":\"/\"")
+                    assert f.payload_json.contains("\"fstype\":\"btrfs\"")
+                    assert f.payload_json.contains("\"disk_used_pct\":47")
+                    assert f.payload_json.contains("\"disk_free_gib\":31")
+                    assert f.payload_json.contains("\"disk_total_gib\":58")
+                    assert f.payload_json.contains("\"inode_used_pct\":-1")
+                    assert f.payload_json.contains("\"btrfs_metadata_used_pct\":90")
+                    assert f.payload_json.contains("\"btrfs_unallocated_gib\":3")
+                    assert f.payload_json.contains("\"mem_used_pct\":85")
+                    assert f.payload_json.contains("\"swap_used_pct\":80")
+                    assert f.payload_json.contains("\"oom_kills_delta\":3")
+                    assert f.payload_json.contains("\"cpu_count\":4")
+                    assert f.payload_json.contains("\"load_5m_x100\":450")
+                    assert f.payload_json.contains("\"load_15m_x100\":305")
+                    assert f.payload_json.contains("\"psi_io_some_pct\":25")
+                    assert f.payload_json.contains("\"psi_io_full_pct\":18")
+                    assert f.payload_json.contains("\"psi_mem_some_pct\":12")
+                    assert f.payload_json.contains("\"psi_mem_full_pct\":4")
+                }
+                if f.entity_key == "tool/restic" {
+                    saw_restic = true
+                    assert f.payload_json.contains("\"version\":\"0.20.0\"")
+                    assert f.payload_json.contains("\"os_family\":\"linux\"")
+                }
+            }
+            assert saw_res == true
+            assert saw_restic == true
+        }
+    }
+}
+
+test "run_collect_workstation live host probe handles version fallback, real CPU/memory, and missing tool alert" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ws-tool-probe-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let fake_restic = tmp.join("fake-restic.sh")?
+        std.sys.write_text(fake_restic, "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"restic 0.20.0 compiled with go1.27.4 on linux/amd64\"; exit 0; fi\necho \"unknown flag: $1\" >&2\nexit 1\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_restic)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let state_file = tmp.join("ws-state.json")?
+        let rc = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_workstation(
+                WorkstationCollectConfig {
+                    host: "ws-live-test",
+                    tools: [fake_restic.clone(), "nonexistent-ws-tool-xyz-999"].to_vec(),
+                    systemd_user: false,
+                    check_thermal: false,
+                    state_file: state_file.clone(),
+                },
+                "",
+                true,
+            )
+            let captured = std.sys.Stdio.Capture.stdout_text()?
+            assert code == 0
+            assert captured.contains("\"entity_key\":\"host/resources\"")
+            assert captured.contains("\"replace_source\":false")
+            assert captured.contains("\"version\":\"0.20.0\"")
+            assert captured.contains("\"entity_key\":\"probe/tool:nonexistent-ws-tool-xyz-999\"")
+            assert !captured.contains("\"cpu_count\":0")
+            assert !captured.contains("\"disk_total_gib\":0")
+            code
+        }
+        assert rc == 0
     }
 }
