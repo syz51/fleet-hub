@@ -12,11 +12,13 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-linux-x86_64:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       BLOOD_VERSION: "0.0.27"
       BLOOD_CPU: generic
@@ -52,8 +54,15 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" fleet-hub-linux-x86_64 SHA256SUMS.txt --clobber
           else
@@ -61,3 +70,133 @@ jobs:
               --title "fleet-hub ${TAG}" \
               --notes "Linux x86-64 release built with Blood ${BLOOD_VERSION} (BLOOD_CPU=generic)."
           fi
+
+  release-container:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.release_meta.outputs.image }}
+      tag: ${{ steps.release_meta.outputs.tag }}
+      digest: ${{ steps.push.outputs.digest }}
+      image_ref: ${{ steps.verify_published.outputs.image_ref }}
+    env:
+      BLOOD_VERSION: "0.0.27"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Public repository hygiene check
+        run: |
+          python3 -m unittest scripts/test_check_public_hygiene.py
+          python3 scripts/check_public_hygiene.py
+
+      - name: Resolve release image metadata
+        id: release_meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${REF_NAME}"
+          fi
+          if ! printf '%s' "${TAG}" | grep -Eq '^v[0-9A-Za-z][0-9A-Za-z._-]{0,126}$'; then
+            echo "Invalid release tag: '${TAG}'" >&2
+            exit 1
+          fi
+          IMAGE="ghcr.io/$(printf '%s' "${REPO}" | tr '[:upper:]' '[:lower:]')"
+          IS_STABLE="false"
+          if printf '%s' "${TAG}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            IS_STABLE="true"
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "image=${IMAGE}"
+            echo "is_stable=${IS_STABLE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Extract OCI metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.release_meta.outputs.image }}
+          flavor: |
+            latest=false
+          tags: |
+            type=raw,value=${{ steps.release_meta.outputs.tag }}
+            type=raw,value=latest,enable=${{ steps.release_meta.outputs.is_stable }}
+          labels: |
+            org.opencontainers.image.title=fleet-hub
+            org.opencontainers.image.description=Centralized fleet observability hub with anomaly-only UI
+            org.opencontainers.image.version=${{ steps.release_meta.outputs.tag }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: fleet-hub:release-smoke
+          build-args: |
+            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=container-linux-amd64
+          cache-to: type=gha,mode=max,scope=container-linux-amd64
+
+      - name: Smoke-test built container against /v1/healthz
+        run: ./scripts/smoke_test_container.sh fleet-hub:release-smoke
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push container image to GHCR
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=container-linux-amd64
+
+      - name: Verify published GHCR image by immutable digest
+        id: verify_published
+        env:
+          IMAGE: ${{ steps.release_meta.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          if ! printf '%s' "${DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "Expected immutable sha256 digest from push step, got: '${DIGEST}'" >&2
+            exit 1
+          fi
+          IMAGE_REF="${IMAGE}@${DIGEST}"
+          echo "image_ref=${IMAGE_REF}" >> "${GITHUB_OUTPUT}"
+          echo "Published immutable image reference: ${IMAGE_REF}"
+          docker rmi -f fleet-hub:release-smoke >/dev/null 2>&1 || true
+          docker pull "${IMAGE_REF}"
+          ./scripts/smoke_test_container.sh "${IMAGE_REF}"
+          {
+            echo "### Published Container Image"
+            echo ""
+            echo "- **Immutable digest:** \`${IMAGE_REF}\`"
+            echo "- **Tags:**"
+            printf '%s\n' "${TAGS}" | while IFS= read -r t; do
+              [ -n "${t}" ] && echo "  - \`${t}\`"
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"
