@@ -1,0 +1,2178 @@
+namespace fleet_hub
+
+/// Maximum default input file size read by the security collector (2 MiB).
+pub const DEFAULT_SECURITY_MAX_INPUT_BYTES: u64 = 2_097_152
+/// Hard ceiling on input file size read by the security collector (4 MiB).
+pub const MAX_SECURITY_INPUT_BYTES: u64 = 4_194_304
+/// Maximum default redacted sample lines retained per security signal.
+pub const DEFAULT_SECURITY_MAX_SAMPLES: u64 = 5
+/// Hard ceiling on redacted sample lines retained per security signal.
+pub const MAX_SECURITY_SAMPLES: u64 = 20
+/// Maximum default length of a single redacted sample line.
+pub const DEFAULT_SECURITY_MAX_SAMPLE_LEN: u64 = 200
+/// Hard ceiling on a single redacted sample line.
+pub const MAX_SECURITY_SAMPLE_LEN: u64 = 300
+/// Maximum firewall unexpected-drop rule entries emitted per snapshot.
+pub const DEFAULT_MAX_DROP_RULES: u64 = 20
+/// Hard ceiling on firewall unexpected-drop rule entries emitted per snapshot.
+pub const MAX_DROP_RULES: u64 = 50
+
+/// Structured summary of host security log signals (`kind: "security_logs"`).
+@derive(std.Json)
+pub struct SecurityLogsPayload {
+    pub sshd_anomalies: i64 = 0,
+    pub sshd_root_attempts: i64 = 0,
+    pub sshd_valid_user_failures: i64 = 0,
+    pub sshd_password_accepts: i64 = 0,
+    pub sshd_max_auth_exceeded: i64 = 0,
+    pub sshd_breakin_warnings: i64 = 0,
+    pub sshd_fatal_errors: i64 = 0,
+    pub sshd_scanner_noise_suppressed: i64 = 0,
+    pub vault_auth_denials_401: i64 = 0,
+    pub vault_auth_denials_403: i64 = 0,
+    pub vault_auth_other_errors: i64 = 0,
+    pub vault_auth_total: i64 = 0,
+    pub ci_guard_refusals: i64 = 0,
+    pub hub_auth_errors_401: i64 = 0,
+    pub hub_auth_errors_403: i64 = 0,
+    pub hub_auth_other_errors: i64 = 0,
+    pub hub_auth_total: i64 = 0,
+    pub total_security_events: i64 = 0,
+    pub suppressed_noise_total: i64 = 0,
+    pub sshd_samples: Vec<str> = [],
+    pub vault_samples: Vec<str> = [],
+    pub ci_guard_samples: Vec<str> = [],
+    pub hub_auth_samples: Vec<str> = [],
+}
+
+/// One unexpected firewall rule/chain drop delta entry.
+@derive(std.Json)
+pub struct FirewallDropDelta {
+    pub backend: str,
+    pub rule_key: str,
+    pub delta_packets: i64 = 0,
+    pub total_packets: i64 = 0,
+    pub detail: str = "",
+}
+
+/// Structured summary of `nftables` + `ufw` firewall drop deltas (`kind: "firewall_drops"`).
+@derive(std.Json)
+pub struct FirewallDropsPayload {
+    pub backend: str = "none",
+    pub ufw_checked: bool = false,
+    pub ufw_active: bool = true,
+    pub ufw_default_incoming: str = "",
+    pub nft_rules_tracked: i64 = 0,
+    pub ufw_rules_tracked: i64 = 0,
+    pub nft_unexpected_drop_delta: i64 = 0,
+    pub nft_expected_drop_delta: i64 = 0,
+    pub ufw_unexpected_drop_delta: i64 = 0,
+    pub ufw_expected_drop_delta: i64 = 0,
+    pub ufw_scanner_noise_suppressed: i64 = 0,
+    pub unexpected_drop_delta_total: i64 = 0,
+    pub baseline_initialized: bool = false,
+    pub unexpected_drops: Vec<FirewallDropDelta> = [],
+    pub samples: Vec<str> = [],
+}
+
+/// Monotonic packet/byte counter observed for a firewall drop/reject rule.
+@derive(std.Json)
+pub struct FirewallCounterEntry {
+    pub backend: str,
+    pub rule_key: str,
+    pub comment: str = "",
+    pub packets: i64 = 0,
+    pub bytes: i64 = 0,
+}
+
+/// Persisted counter state between collector ticks so drop deltas survive restarts.
+@derive(std.Json)
+pub struct SecurityCollectorState {
+    pub initialized: bool = false,
+    pub counters: Vec<FirewallCounterEntry> = [],
+}
+
+/// Configuration for `fleet-hub collect security`.
+pub struct SecurityCollectConfig {
+    pub host: str = "localhost",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 300,
+    pub snapshot_file: str = "",
+    pub snapshot_dir: str = "",
+    pub sshd_log: str = "",
+    pub vault_log: str = "",
+    pub ci_guard_log: str = "",
+    pub hub_auth_log: str = "",
+    pub nft_file: str = "",
+    pub ufw_status_file: str = "",
+    pub ufw_raw_file: str = "",
+    pub ufw_log: str = "",
+    pub state_file: str = "",
+    pub expected_drop_rules: Vec<str> = [],
+    pub expected_drop_ports: Vec<i64> = [],
+    pub protected_ports: Vec<i64> = [],
+    pub protected_interfaces: Vec<str> = [],
+    pub max_samples: u64 = DEFAULT_SECURITY_MAX_SAMPLES,
+    pub max_sample_len: u64 = DEFAULT_SECURITY_MAX_SAMPLE_LEN,
+    pub max_drop_rules: u64 = DEFAULT_MAX_DROP_RULES,
+    pub max_input_bytes: u64 = DEFAULT_SECURITY_MAX_INPUT_BYTES,
+}
+
+pub fn default_security_config() -> SecurityCollectConfig {
+    SecurityCollectConfig {}
+}
+
+/// Parsed raw text sections collected from a least-privilege helper snapshot or individual files.
+pub struct SecuritySnapshotInputs {
+    pub sshd_log: str = "",
+    pub vault_log: str = "",
+    pub ci_guard_log: str = "",
+    pub hub_auth_log: str = "",
+    pub nftables_text: str = "",
+    pub ufw_status_text: str = "",
+    pub ufw_raw_text: str = "",
+    pub ufw_log_text: str = "",
+}
+
+/// Audit log used to verify zero-byte-open isolation on forbidden secret paths.
+pub struct SecurityReadAudit {
+    pub opened_paths: Vec<str> = [],
+    pub rejected_paths: Vec<str> = [],
+    pub open_calls: u64 = 0,
+    pub bytes_opened: u64 = 0,
+}
+
+/// Parsed `sshd` security log summary.
+pub struct SshdLogSummary {
+    pub anomalies: i64 = 0,
+    pub root_attempts: i64 = 0,
+    pub valid_user_failures: i64 = 0,
+    pub password_accepts: i64 = 0,
+    pub max_auth_exceeded: i64 = 0,
+    pub breakin_warnings: i64 = 0,
+    pub fatal_errors: i64 = 0,
+    pub scanner_noise_suppressed: i64 = 0,
+    pub samples: Vec<str> = [],
+}
+
+/// Parsed Vault / Vault-Agent auth denial summary.
+pub struct VaultAuthSummary {
+    pub denied_401: i64 = 0,
+    pub denied_403: i64 = 0,
+    pub other_errors: i64 = 0,
+    pub total_denials: i64 = 0,
+    pub samples: Vec<str> = [],
+}
+
+/// Parsed CI runner guard refusal summary.
+pub struct CiGuardSummary {
+    pub refusals: i64 = 0,
+    pub samples: Vec<str> = [],
+}
+
+/// Parsed hub auth error summary.
+pub struct HubAuthSummary {
+    pub errors_401: i64 = 0,
+    pub errors_403: i64 = 0,
+    pub other_errors: i64 = 0,
+    pub total_errors: i64 = 0,
+    pub samples: Vec<str> = [],
+}
+
+/// Parsed UFW status verbose summary.
+pub struct UfwStatusSummary {
+    pub checked: bool = false,
+    pub active: bool = true,
+    pub default_incoming: str = "",
+    pub logging: str = "",
+}
+
+/// Parsed UFW kernel drop log summary.
+pub struct UfwLogDropSummary {
+    pub unexpected_drops: i64 = 0,
+    pub scanner_noise_suppressed: i64 = 0,
+    pub deltas: Vec<FirewallDropDelta> = [],
+    pub samples: Vec<str> = [],
+}
+
+priv fn sec_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn sec_contains_str(items: [str], needle: str) -> bool {
+    for i in 0..items.len {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sec_contains_i64(items: [i64], needle: i64) -> bool {
+    for i in 0..items.len {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == '.'
+}
+
+priv fn is_token_value_byte(b: u8) -> bool {
+    if b <= ' ' || b >= 127 {
+        return false
+    }
+    b != '"' && b != '\'' && b != ',' && b != ';' && b != ')' && b != ']' && b != '}'
+}
+
+priv fn is_base64_or_hex_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+        b == '+' || b == '/' || b == '=' || b == '_' || b == '-'
+}
+
+priv fn sec_basename(path: str) -> str {
+    let norm = path.replace("\\", "/")
+    let trimmed = norm.trim()
+    let end = trimmed.len()
+    while end > 1 && trimmed.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let clean = trimmed[0..end].clone()
+    let segs = clean.split("/")
+    if segs.len() == 0 {
+        ""
+    } else {
+        segs[segs.len() - 1].clone()
+    }
+}
+
+/// Returns `true` if `path` points to a secret file, credential directory, or path traversal
+/// that the unprivileged security collector must refuse to open (0 bytes opened).
+pub fn is_forbidden_secret_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() {
+        return true
+    }
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 0 {
+            return true
+        }
+    }
+    let norm = std.text.ascii_lower_str(trimmed.replace("\\", "/"))
+    let segs = norm.split("/")
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg == ".." {
+            return true
+        }
+        if seg == ".ssh" || seg == ".gnupg" || seg == ".aws" || seg == ".kube" || seg == ".vault" {
+            return true
+        }
+    }
+
+    if norm == "/etc/shadow" || norm.starts_with("/etc/shadow") ||
+        norm == "/etc/gshadow" || norm.starts_with("/etc/gshadow") ||
+        norm == "/etc/sudoers" || norm.starts_with("/etc/sudoers") ||
+        norm == "/etc/vault" || norm.starts_with("/etc/vault/") ||
+        norm == "/etc/vault.d" || norm.starts_with("/etc/vault.d/") ||
+        norm == "/etc/fleet-hub" || norm.starts_with("/etc/fleet-hub/") ||
+        norm == "/etc/ssl/private" || norm.starts_with("/etc/ssl/private/") ||
+        norm == "/etc/letsencrypt" || norm.starts_with("/etc/letsencrypt/") ||
+        norm == "/run/secrets" || norm.starts_with("/run/secrets/") ||
+        norm == "/var/lib/vault" || norm.starts_with("/var/lib/vault/") ||
+        norm == "/root" || norm.starts_with("/root/") ||
+        norm.contains("/etc/shadow") || norm.contains("/etc/vault") ||
+        norm.contains("/etc/fleet-hub/") || norm.contains("/run/secrets/") ||
+        norm.contains("/ssl/private/") {
+        return true
+    }
+
+    let base = std.text.ascii_lower_str(sec_basename(norm))
+    if base.is_empty() {
+        return true
+    }
+    if base == ".env" || base.starts_with(".env.") || base == "env" ||
+        base == "shadow" || base == "gshadow" ||
+        base == "id_rsa" || base == "id_ed25519" || base == "id_ecdsa" || base == "id_dsa" ||
+        base == "authorized_keys" || base == "known_hosts" ||
+        base == "vault-token" || base == ".vault-token" || base == "vault.hcl" ||
+        base == "credentials" || base == "credentials.json" ||
+        base == "secrets.toml" || base == "secrets.yaml" || base == "secrets.yml" ||
+        base == "secret.txt" || base == "token.txt" {
+        return true
+    }
+    if base.ends_with(".key") || base.ends_with(".pem") || base.ends_with(".p12") ||
+        base.ends_with(".pfx") || base.ends_with(".jks") || base.ends_with(".kdbx") ||
+        base.ends_with(".secret") || base.ends_with(".token") || base.ends_with(".env") {
+        return true
+    }
+    false
+}
+
+/// Validate a collector input or state path before any filesystem call occurs.
+pub fn validate_security_input_path(path: str) fails { CollectorError } {
+    if is_forbidden_secret_path(path) {
+        fail CollectorError { message: "refused to open forbidden secret or traversal path: '$path'" }
+    }
+}
+
+/// Testable zero-byte-open isolation gate: validates `path` before invoking `read_fn`.
+/// Used both in production (`read_security_file_isolated`) and in zero-byte-open isolation tests.
+pub fn read_security_file_with_reader(
+    path: str,
+    mut audit: SecurityReadAudit,
+    read_fn: (str) -> Result<str, CollectorError>,
+) -> Result<str, CollectorError> {
+    if is_forbidden_secret_path(path) {
+        audit.rejected_paths.push(path.clone())
+        return .Err(CollectorError { message: "refused to open forbidden secret or traversal path: '$path'" })
+    }
+    audit.open_calls += 1
+    audit.opened_paths.push(path.clone())
+    match read_fn(path) {
+        .Ok(content) => {
+            audit.bytes_opened += content.len()
+            .Ok(content)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn open_and_read_security_fd(
+    path: str,
+    cap: u64,
+) -> str needs { std.sys.Fs } fails { CollectorError } {
+    // Refuse symlinks before opening a single byte (even if the target looks harmless,
+    // and doubly so if the target points to a secret file).
+    let link_res = try std.sys.Fs.read_link(path)
+    if link_res is .Ok(target) {
+        fail CollectorError { message: "refused symlink security input '$path' -> '$target'" }
+    }
+    let resolved_res = try std.sys.Fs.resolve(path)
+    if resolved_res is .Ok(resolved) {
+        if is_forbidden_secret_path(resolved) {
+            fail CollectorError { message: "refused security input resolving to secret path: '$path'" }
+        }
+    }
+
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail CollectorError { message: "unable to open security input '$path'" },
+    }
+    defer {
+        let _ = try std.sys.Fs.close(move fd)
+    }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => fail CollectorError { message: "unable to stat security input '$path'" },
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail CollectorError { message: "security input '$path' is not a regular file" }
+    }
+
+    let buf = std.bytes.Bytes.new()
+    let read_total: u64 = 0
+    while read_total < cap {
+        let remaining = cap - read_total
+        let chunk_max = if remaining > 65536 { 65536 } else { remaining }
+        let n = std.sys.Fs.read_some_max(fd, mut buf, chunk_max) catch {
+            std.sys.IoError { .. } => fail CollectorError { message: "I/O error reading security input '$path'" },
+        }
+        if n == 0 {
+            break
+        }
+        read_total += n
+    }
+    let raw_bytes = std.bytes.Bytes.into_vec(move buf)
+    // Decode UTF-8 losslessly if valid, or fall back to ASCII-safe byte scrubbing so
+    // binary/malformed scanner garbage never crashes the collector.
+    std.text.from_utf8(raw_bytes) catch {
+        std.Malformed { .. } => sanitize_non_utf8_bytes(raw_bytes.view_of()),
+    }
+}
+
+/// Read a security textfile with strict least-privilege isolation:
+/// 1) Reject forbidden secret paths and traversal segments BEFORE any filesystem call.
+/// 2) Reject symlinks (via `read_link` / `resolve` check + kernel `O_NOFOLLOW`).
+/// 3) Open non-blocking (`ReadNonBlockNoFollow`), verify regular file, and cap read bytes.
+pub fn read_security_file_isolated(
+    path: str,
+    max_bytes: u64,
+) -> str needs { std.sys.Fs } fails { CollectorError } {
+    let cap = sec_clamp_u64(max_bytes, 1024, MAX_SECURITY_INPUT_BYTES)
+    let audit = SecurityReadAudit {}
+    let res = read_security_file_with_reader(path, mut audit) {
+        p => try open_and_read_security_fd(p, cap)
+    }
+    match res {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn sanitize_non_utf8_bytes(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' || b == '\t' || (b >= 32 && b < 127) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "[non-utf8]",
+    }
+}
+
+priv fn sanitize_control_chars(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let prev_space = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b < 32 || b == 127 {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = b == ' '
+        }
+    }
+    let cleaned = out.to_str() catch {
+        std.Malformed { .. } => sanitize_non_utf8_bytes(std.bytes.of_str(line).view_of()),
+    }
+    cleaned.trim()
+}
+
+priv fn truncate_utf8_sample(s: str, max_len: u64) -> str {
+    let cap = sec_clamp_u64(max_len, 32, MAX_SECURITY_SAMPLE_LEN)
+    if s.len() <= cap {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(cap - 3)
+    "${s[0..cut]}..."
+}
+
+priv fn redact_after_prefix(s: str, prefix_lower: str, replacement: str) -> str {
+    let cur = s.clone()
+    let search_from: u64 = 0
+    while search_from < cur.len() {
+        let low = std.text.ascii_lower_str(cur)
+        let idx = low.find_from(prefix_lower, search_from) catch {
+            NotFound => break,
+        }
+        // Ensure prefix is not mid-identifier when prefix starts with an ASCII letter.
+        if idx > 0 && is_ascii_word_byte(prefix_lower.byte(0)) && is_ascii_word_byte(cur.byte(idx - 1)) {
+            search_from = idx + 1
+            continue
+        }
+        let val_start = idx + prefix_lower.len()
+        let val_end = val_start
+        // Skip optional leading quotes/spaces right after `=` or `:`.
+        while val_end < cur.len() && cur.byte(val_end) == ' ' {
+            val_end += 1
+        }
+        let quote_char: u8 = 0
+        if val_end < cur.len() && (cur.byte(val_end) == '"' || cur.byte(val_end) == '\'') {
+            quote_char = cur.byte(val_end)
+            val_end += 1
+        }
+        let tok_start = val_end
+        if quote_char != 0 {
+            while val_end < cur.len() && cur.byte(val_end) != quote_char {
+                if cur.byte(val_end) == '\\' && val_end + 1 < cur.len() {
+                    val_end += 2
+                } else {
+                    val_end += 1
+                }
+            }
+        } else {
+            while val_end < cur.len() && is_token_value_byte(cur.byte(val_end)) {
+                val_end += 1
+            }
+        }
+        if val_end <= tok_start {
+            search_from = val_start
+            continue
+        }
+        let rebuilt = cur[0..tok_start].clone()
+        rebuilt.push(replacement)
+        rebuilt.push(cur[val_end..cur.len()])
+        cur = rebuilt
+        search_from = tok_start + replacement.len()
+    }
+    cur
+}
+
+priv fn redact_token_prefix(s: str, tok_prefix: str, min_tail_len: u64, replacement: str) -> str {
+    let cur = s.clone()
+    let search_from: u64 = 0
+    while search_from < cur.len() {
+        let idx = cur.find_from(tok_prefix, search_from) catch {
+            NotFound => break,
+        }
+        if idx > 0 && is_ascii_word_byte(cur.byte(idx - 1)) {
+            search_from = idx + 1
+            continue
+        }
+        let end = idx + tok_prefix.len()
+        while end < cur.len() && is_token_value_byte(cur.byte(end)) {
+            end += 1
+        }
+        let tail_len = end - (idx + tok_prefix.len())
+        if tail_len < min_tail_len {
+            search_from = idx + tok_prefix.len()
+            continue
+        }
+        let rebuilt = cur[0..idx].clone()
+        rebuilt.push(replacement)
+        rebuilt.push(cur[end..cur.len()])
+        cur = rebuilt
+        search_from = idx + replacement.len()
+    }
+    cur
+}
+
+priv fn has_hex_escape_burst(tok: str) -> bool {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 3 < tok.len() {
+        if tok.byte(i) == '\\' && (tok.byte(i + 1) == 'x' || tok.byte(i + 1) == 'X') {
+            count += 1
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    count >= 2
+}
+
+priv fn looks_like_opaque_payload_token(tok: str) -> bool {
+    if tok.len() < 40 {
+        return false
+    }
+    // Preserve paths or dotted host/service names unless unusually long and opaque.
+    if tok.contains("://") || tok.starts_with("/") {
+        return false
+    }
+    let digits: u64 = 0
+    let uppers: u64 = 0
+    let lowers: u64 = 0
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if !is_base64_or_hex_byte(b) {
+            return false
+        }
+        if b >= '0' && b <= '9' {
+            digits += 1
+        } else if b >= 'A' && b <= 'Z' {
+            uppers += 1
+        } else if b >= 'a' && b <= 'z' {
+            lowers += 1
+        }
+    }
+    // Mixed alphanumeric / base64 / hex blob of >= 40 chars is almost certainly a token or payload.
+    let classes: u64 = (if digits > 0 { 1 } else { 0 }) +
+        (if uppers > 0 { 1 } else { 0 }) +
+        (if lowers > 0 { 1 } else { 0 })
+    classes >= 2 || tok.len() >= 48
+}
+
+priv fn redact_opaque_tokens(s: str) -> str {
+    let parts = s.split(" ")
+    let out = Vec.with_capacity<str>(parts.len())
+    for i in 0..parts.len() {
+        let tok = parts[i]
+        if has_hex_escape_burst(tok) {
+            out.push("[REDACTED_PAYLOAD]")
+        } else if looks_like_opaque_payload_token(tok) {
+            out.push("[REDACTED_TOKEN]")
+        } else {
+            out.push(tok.clone())
+        }
+    }
+    std.text.join(out, " ")
+}
+
+/// Scrub secrets, auth tokens, private-key markers, and opaque scanner payloads from a log line,
+/// returning a bounded single-line sample safe for storage and display.
+pub fn redact_security_line(line: str, max_len: u64) -> str {
+    let s = sanitize_control_chars(line)
+    if s.is_empty() {
+        return ""
+    }
+    let low = std.text.ascii_lower_str(s)
+    if low.contains("-----begin ") && low.contains("private key-----") {
+        return "[REDACTED_PRIVATE_KEY]"
+    }
+
+    // Header / auth-scheme redaction.
+    s = redact_after_prefix(s, "bearer ", "[REDACTED]")
+    s = redact_after_prefix(s, "basic ", "[REDACTED]")
+    s = redact_after_prefix(s, "x-vault-token:", "[REDACTED]")
+    s = redact_after_prefix(s, "x-api-key:", "[REDACTED]")
+    s = redact_after_prefix(s, "x-auth-token:", "[REDACTED]")
+    s = redact_after_prefix(s, "authorization:", "[REDACTED]")
+
+    // Key=value and JSON "key":"value" secret fields.
+    let kv_prefixes = [
+        "token=", "token:", "\"token\":",
+        "client_token=", "client_token:", "\"client_token\":",
+        "wrapping_token=", "wrapping_token:", "\"wrapping_token\":",
+        "password=", "password:", "\"password\":",
+        "passwd=", "passwd:", "\"passwd\":",
+        "secret=", "secret:", "\"secret\":",
+        "secret_id=", "secret_id:", "\"secret_id\":",
+        "role_id=", "role_id:", "\"role_id\":",
+        "api_key=", "api_key:", "\"api_key\":",
+        "apikey=", "apikey:", "\"apikey\":",
+        "access_key=", "access_key:", "\"access_key\":",
+        "private_key=", "private_key:", "\"private_key\":",
+        "cookie=", "cookie:", "\"cookie\":",
+        "session_id=", "session_id:", "\"session_id\":",
+    ]
+    for i in 0..kv_prefixes.len {
+        s = redact_after_prefix(s, kv_prefixes[i], "[REDACTED]")
+    }
+
+    // Known secret token prefixes (Vault, GitHub, AWS, Slack, API keys).
+    s = redact_token_prefix(s, "hvs.", 6, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "hvb.", 6, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "hvr.", 6, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "s.", 20, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "ghp_", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "gho_", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "ghu_", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "ghs_", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "ghr_", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "github_pat_", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "AKIA", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "ASIA", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "sk-", 16, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "xoxb-", 12, "[REDACTED_TOKEN]")
+    s = redact_token_prefix(s, "xoxp-", 12, "[REDACTED_TOKEN]")
+
+    s = redact_opaque_tokens(s)
+    truncate_utf8_sample(s, max_len)
+}
+
+priv fn push_bounded_sample(mut samples: Vec<str>, line: str, max_samples: u64, max_len: u64) {
+    let cap = sec_clamp_u64(max_samples, 0, MAX_SECURITY_SAMPLES)
+    if samples.len() >= cap {
+        return
+    }
+    let red = redact_security_line(line, max_len)
+    if !red.is_empty() && !sec_contains_str(samples.view_of(), red) {
+        samples.push(red)
+    }
+}
+
+/// Returns `true` when an `sshd` log line is routine internet-scanner preauth noise.
+pub fn is_sshd_scanner_noise(line: str) -> bool {
+    let low = std.text.ascii_lower_str(line)
+    if low.contains("possible break-in attempt") || low.contains("root login refused") {
+        return false
+    }
+    low.contains("invalid user ") ||
+        low.contains("did not receive identification string") ||
+        low.contains("kex_exchange_identification") ||
+        low.contains("banner exchange:") ||
+        low.contains("bad protocol version identification") ||
+        low.contains("unable to negotiate with ") ||
+        low.contains("no matching key exchange method") ||
+        low.contains("no matching host key type") ||
+        low.contains("no matching cipher") ||
+        low.contains("timeout before authentication") ||
+        low.contains("connection closed by authenticating user") ||
+        low.contains("connection closed by invalid user") ||
+        (low.contains("connection closed by ") && low.contains("[preauth]")) ||
+        (low.contains("connection reset by ") && low.contains("[preauth]")) ||
+        (low.contains("received disconnect from ") && low.contains("[preauth]")) ||
+        (low.contains("disconnected from ") && low.contains("[preauth]"))
+}
+
+/// Summarize `sshd` security log lines while suppressing noisy scanner payloads.
+pub fn parse_sshd_logs(raw: str, max_samples: u64, max_sample_len: u64) -> SshdLogSummary {
+    let out = SshdLogSummary {}
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if is_sshd_scanner_noise(line) {
+            out.scanner_noise_suppressed += 1
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        let anomalous = false
+
+        if low.contains("possible break-in attempt") || low.contains("not allowed because") {
+            out.breakin_warnings += 1
+            anomalous = true
+        } else if low.contains("fatal:") || low.contains("bad configuration option") ||
+            low.contains("could not load host key") ||
+            (low.contains("permissions ") && low.contains("are too open")) {
+            out.fatal_errors += 1
+            anomalous = true
+        } else if low.contains("accepted password for ") || low.contains("accepted keyboard-interactive") {
+            out.password_accepts += 1
+            if low.contains(" for root ") {
+                out.root_attempts += 1
+            }
+            anomalous = true
+        } else if low.contains("root login refused") ||
+            low.contains("failed password for root ") ||
+            low.contains("failed publickey for root ") ||
+            low.contains("accepted publickey for root ") {
+            out.root_attempts += 1
+            anomalous = true
+        } else if low.contains("maximum authentication attempts exceeded") ||
+            low.contains("too many authentication failures") ||
+            low.contains("pam: authentication failure") {
+            out.max_auth_exceeded += 1
+            anomalous = true
+        } else if low.contains("failed password for ") || low.contains("failed publickey for ") {
+            out.valid_user_failures += 1
+            anomalous = true
+        }
+
+        if anomalous {
+            out.anomalies += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        }
+    }
+    out
+}
+
+priv fn line_has_http_code(low: str, code: str) -> bool {
+    low.contains("status=$code") ||
+        low.contains("status: $code") ||
+        low.contains("code: $code") ||
+        low.contains("code=$code") ||
+        low.contains("http $code") ||
+        low.contains("http/$code") ||
+        low.contains("\"status_code\":$code") ||
+        low.contains("\"status_code\": $code") ||
+        low.contains("\"status\":$code") ||
+        low.contains("\"status\": $code") ||
+        low.contains(" $code ") ||
+        low.ends_with(" $code")
+}
+
+/// Summarize Vault and Vault-Agent authentication denials (`401`/`403` and auth failures).
+pub fn parse_vault_auth_logs(raw: str, max_samples: u64, max_sample_len: u64) -> VaultAuthSummary {
+    let out = VaultAuthSummary {}
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        let is_401 = line_has_http_code(low, "401") || low.contains("401 unauthorized")
+        let is_403 = line_has_http_code(low, "403") || low.contains("403 forbidden") || low.contains("permission denied")
+        let is_other_auth = low.contains("error authenticating") ||
+            low.contains("invalid token") ||
+            low.contains("bad token") ||
+            low.contains("token expired") ||
+            low.contains("missing client token") ||
+            low.contains("auth.handler") && (low.contains("error") || low.contains("denied")) ||
+            low.contains("authentication failed") ||
+            (low.contains("approle") && (low.contains("denied") || low.contains("invalid") || low.contains("failed")))
+
+        if is_401 {
+            out.denied_401 += 1
+            out.total_denials += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        } else if is_403 {
+            out.denied_403 += 1
+            out.total_denials += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        } else if is_other_auth {
+            out.other_errors += 1
+            out.total_denials += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        }
+    }
+    out
+}
+
+/// Summarize CI runner / workflow guard refusals.
+pub fn parse_ci_guard_logs(raw: str, max_samples: u64, max_sample_len: u64) -> CiGuardSummary {
+    let out = CiGuardSummary {}
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        let matched = low.contains("guard refused") ||
+            low.contains("guard_refused") ||
+            low.contains("guard blocked") ||
+            low.contains("guard denied") ||
+            low.contains("refused by guard") ||
+            low.contains("blocked by guard") ||
+            low.contains("policy denied") ||
+            low.contains("policy refused") ||
+            low.contains("policy refusal") ||
+            low.contains("hook declined") ||
+            low.contains("hook denied") ||
+            low.contains("hook blocked") ||
+            low.contains("sandbox violation") ||
+            low.contains("disallowed command") ||
+            (low.contains("runner guard") && (low.contains("refus") || low.contains("block") || low.contains("deni") || low.contains("reject"))) ||
+            (low.contains("guard-") && (low.contains("refus") || low.contains("block") || low.contains("deni") || low.contains("reject")))
+        if matched {
+            out.refusals += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        }
+    }
+    out
+}
+
+/// Summarize hub authentication/authorization errors (`401`/`403` and invalid bearer tokens).
+pub fn parse_hub_auth_logs(raw: str, max_samples: u64, max_sample_len: u64) -> HubAuthSummary {
+    let out = HubAuthSummary {}
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        let is_401 = line_has_http_code(low, "401") ||
+            low.contains("401 unauthorized") ||
+            low.contains("missing or invalid bearer token") ||
+            low.contains("invalid ingest token") ||
+            low.contains("invalid read token") ||
+            low.contains("unauthorized ingest") ||
+            low.contains("bearer token rejected")
+        let is_403 = line_has_http_code(low, "403") || low.contains("403 forbidden")
+        let is_other = low.contains("authentication failed") || low.contains("auth denied")
+
+        if is_401 {
+            out.errors_401 += 1
+            out.total_errors += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        } else if is_403 {
+            out.errors_403 += 1
+            out.total_errors += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        } else if is_other {
+            out.other_errors += 1
+            out.total_errors += 1
+            push_bounded_sample(mut out.samples, line, max_samples, max_sample_len)
+        }
+    }
+    out
+}
+
+priv fn sec_split_ws(line: str) -> Vec<str> {
+    let normalized = line.replace("\t", " ")
+    let raw = normalized.split(" ")
+    let out = Vec.new<str>()
+    for i in 0..raw.len() {
+        let tok = raw[i].trim()
+        if !tok.is_empty() {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+priv fn extract_quoted_after(line: str, marker: str) -> str {
+    let idx = line.find(marker) catch {
+        NotFound => return "",
+    }
+    let start = idx + marker.len()
+    let rest = line[start..line.len()].trim()
+    if !rest.starts_with("\"") {
+        return ""
+    }
+    let inner = rest[1..rest.len()].clone()
+    let end = inner.find("\"") catch {
+        NotFound => return inner,
+    }
+    inner[0..end].clone()
+}
+
+priv fn extract_i64_after_token(toks: [str], keyword: str) -> Option<i64> {
+    for i in 0..toks.len {
+        if toks[i] == keyword && i + 1 < toks.len {
+            let cleaned = toks[i + 1].replace(",", "").replace(";", "").replace("}", "")
+            let parsed = std.num.parse_i64(cleaned) catch {
+                std.Malformed { .. } | std.Overflow => return .None,
+            }
+            return .Some(parsed)
+        }
+    }
+    .None
+}
+
+priv fn normalize_nft_rule_label(line: str) -> str {
+    let toks = sec_split_ws(line)
+    let kept = Vec.new<str>()
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t == "counter" {
+            i += 1
+            if i < toks.len() && toks[i] == "packets" { i += 2 }
+            if i < toks.len() && toks[i] == "bytes" { i += 2 }
+            continue
+        }
+        if t == "comment" {
+            break
+        }
+        if kept.len() < 8 {
+            kept.push(t.clone())
+        }
+        i += 1
+    }
+    let joined = std.text.join(kept, "_")
+    if joined.len() > 80 {
+        let cut = joined.floor_char_boundary(80)
+        joined[0..cut].clone()
+    } else {
+        joined
+    }
+}
+
+priv fn nft_cursor_str(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    cur.str_or(key, fallback) catch {
+        std.json.Bad { .. } => fallback,
+    }
+}
+
+priv fn unique_rule_key(mut seen: Map<str, u64>, base_key: str) -> str {
+    if seen.remove(base_key) is .Some(prev) {
+        let n = prev + 1
+        let candidate = "$base_key#$n"
+        while seen.contains(candidate) {
+            n += 1
+            candidate = "$base_key#$n"
+        }
+        seen.insert(base_key.clone(), n)
+        seen.insert(candidate.clone(), 1)
+        candidate
+    } else {
+        seen.insert(base_key.clone(), 1)
+        base_key
+    }
+}
+
+priv fn parse_nftables_json(raw: str) -> Vec<FirewallCounterEntry> {
+    let out = Vec.new<FirewallCounterEntry>()
+    let seen_keys = Map.new<str, u64>()
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt = root.opt_field("nftables") catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(arr) = arr_opt else {
+        return out
+    }
+    while (arr.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(item) {
+        if (item.opt_field("counter") catch { std.json.Bad { .. } => .None }) is .Some(cobj) {
+            let family = nft_cursor_str(cobj, "family", "inet")
+            let table = nft_cursor_str(cobj, "table", "filter")
+            let name = nft_cursor_str(cobj, "name", "")
+            let packets = cobj.i64_or("packets", 0) catch { std.json.Bad { .. } => 0 }
+            let byte_cnt = cobj.i64_or("bytes", 0) catch { std.json.Bad { .. } => 0 }
+            if !name.is_empty() {
+                let rule_key = unique_rule_key(mut seen_keys, "nft:counter/$family/$table/$name")
+                out.push(FirewallCounterEntry {
+                    backend: "nftables",
+                    rule_key,
+                    comment: name,
+                    packets,
+                    bytes: byte_cnt,
+                })
+            }
+            continue
+        }
+        if (item.opt_field("rule") catch { std.json.Bad { .. } => .None }) is .Some(robj) {
+            let family = nft_cursor_str(robj, "family", "inet")
+            let table = nft_cursor_str(robj, "table", "filter")
+            let chain = nft_cursor_str(robj, "chain", "input")
+            let handle = robj.i64_or("handle", 0) catch { std.json.Bad { .. } => 0 }
+            let comment = nft_cursor_str(robj, "comment", "")
+            let has_counter = false
+            let has_drop = false
+            let packets: i64 = 0
+            let byte_cnt: i64 = 0
+
+            if (robj.opt_field("expr") catch { std.json.Bad { .. } => .None }) is .Some(exprs_val) {
+                let exprs = exprs_val
+                while (exprs.next_elem() catch { std.json.Bad { .. } => .None }) is .Some(ex) {
+                    if (ex.opt_field("counter") catch { std.json.Bad { .. } => .None }) is .Some(cnt) {
+                        has_counter = true
+                        packets = cnt.i64_or("packets", 0) catch { std.json.Bad { .. } => 0 }
+                        byte_cnt = cnt.i64_or("bytes", 0) catch { std.json.Bad { .. } => 0 }
+                    }
+                    if (ex.get_field("drop") catch { std.json.Bad { .. } => .None }) is .Some(_) {
+                        has_drop = true
+                    }
+                    if (ex.get_field("reject") catch { std.json.Bad { .. } => .None }) is .Some(_) {
+                        has_drop = true
+                    }
+                }
+            }
+            if has_counter && has_drop {
+                let label = if !comment.is_empty() {
+                    comment.clone()
+                } else if handle > 0 {
+                    "handle-$handle"
+                } else {
+                    "rule-${out.len()}"
+                }
+                let rule_key = unique_rule_key(mut seen_keys, "nft:$family/$table/$chain/$label")
+                out.push(FirewallCounterEntry {
+                    backend: "nftables",
+                    rule_key,
+                    comment,
+                    packets,
+                    bytes: byte_cnt,
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_nftables_text(raw: str) -> Vec<FirewallCounterEntry> {
+    let out = Vec.new<FirewallCounterEntry>()
+    let seen_keys = Map.new<str, u64>()
+    let cur_family = "inet"
+    let cur_table = "filter"
+    let cur_chain = ""
+    let in_named_counter = ""
+    let lines = raw.lines()
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let toks = sec_split_ws(line)
+        if toks.len() == 0 {
+            continue
+        }
+        if toks[0] == "table" && toks.len() >= 3 {
+            cur_family = toks[1].clone()
+            cur_table = toks[2].replace("{", "")
+            cur_chain = ""
+            in_named_counter = ""
+            continue
+        }
+        if toks[0] == "chain" && toks.len() >= 2 {
+            cur_chain = toks[1].replace("{", "")
+            in_named_counter = ""
+            continue
+        }
+        if toks[0] == "counter" && toks.len() >= 2 && toks[1] != "packets" {
+            let cname = toks[1].replace("{", "")
+            if extract_i64_after_token(toks.view_of(), "packets") is .Some(pkts) {
+                let byte_cnt = extract_i64_after_token(toks.view_of(), "bytes") ?? 0
+                let rule_key = unique_rule_key(mut seen_keys, "nft:counter/$cur_family/$cur_table/$cname")
+                out.push(FirewallCounterEntry {
+                    backend: "nftables",
+                    rule_key,
+                    comment: cname,
+                    packets: pkts,
+                    bytes: byte_cnt,
+                })
+            } else {
+                in_named_counter = cname
+            }
+            continue
+        }
+        if !in_named_counter.is_empty() {
+            if extract_i64_after_token(toks.view_of(), "packets") is .Some(pkts) {
+                let byte_cnt = extract_i64_after_token(toks.view_of(), "bytes") ?? 0
+                let rule_key = unique_rule_key(mut seen_keys, "nft:counter/$cur_family/$cur_table/$in_named_counter")
+                out.push(FirewallCounterEntry {
+                    backend: "nftables",
+                    rule_key,
+                    comment: in_named_counter.clone(),
+                    packets: pkts,
+                    bytes: byte_cnt,
+                })
+            }
+            if line.contains("}") {
+                in_named_counter = ""
+            }
+            continue
+        }
+        if line == "}" {
+            if !cur_chain.is_empty() {
+                cur_chain = ""
+            }
+            continue
+        }
+        // Inline drop/reject rule with counter.
+        let low = std.text.ascii_lower_str(line)
+        let is_drop_rule = low.contains(" drop") || low.ends_with("drop") ||
+            low.contains(" reject") || low.ends_with("reject")
+        if is_drop_rule && low.contains("counter") {
+            if extract_i64_after_token(toks.view_of(), "packets") is .Some(pkts) {
+                let byte_cnt = extract_i64_after_token(toks.view_of(), "bytes") ?? 0
+                let comment = extract_quoted_after(line, "comment")
+                let label = if !comment.is_empty() {
+                    comment.clone()
+                } else {
+                    normalize_nft_rule_label(line)
+                }
+                let chain_name = if cur_chain.is_empty() { "unknown" } else { cur_chain.clone() }
+                let rule_key = unique_rule_key(mut seen_keys, "nft:$cur_family/$cur_table/$chain_name/$label")
+                out.push(FirewallCounterEntry {
+                    backend: "nftables",
+                    rule_key,
+                    comment,
+                    packets: pkts,
+                    bytes: byte_cnt,
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Parse `nft -j list ruleset` (JSON) or `nft list ruleset` / `nft list counters` (text)
+/// into monotonic firewall counter entries.
+pub fn parse_nftables_counters(raw: str) -> Vec<FirewallCounterEntry> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return Vec.new<FirewallCounterEntry>()
+    }
+    if trimmed.starts_with("{") {
+        parse_nftables_json(trimmed)
+    } else {
+        parse_nftables_text(trimmed)
+    }
+}
+
+/// Parse `ufw status verbose` into active state and default incoming policy.
+pub fn parse_ufw_status_summary(raw: str) -> UfwStatusSummary {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return UfwStatusSummary {}
+    }
+    let out = UfwStatusSummary {
+        checked: true,
+        active: false,
+    }
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("status:") {
+            let st = low[7..low.len()].trim()
+            out.active = st == "active" || st.starts_with("active ")
+        } else if low.starts_with("default:") {
+            let rest = low[8..low.len()].trim()
+            let parts = rest.split(",")
+            for p in 0..parts.len() {
+                let seg = parts[p].trim()
+                if seg.contains("(incoming)") {
+                    out.default_incoming = seg.replace("(incoming)", "").trim()
+                }
+            }
+        } else if low.starts_with("logging:") {
+            out.logging = line[8..line.len()].trim()
+        }
+    }
+    out
+}
+
+priv fn parse_iptables_count_token(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let last = s.byte(s.len() - 1)
+    let mult: i64 = if last == 'K' || last == 'k' {
+        1_000
+    } else if last == 'M' || last == 'm' {
+        1_000_000
+    } else if last == 'G' || last == 'g' {
+        1_000_000_000
+    } else {
+        1
+    }
+    let num_s = if mult == 1 { s } else { s[0..(s.len() - 1)].clone() }
+    let base = std.num.parse_i64(num_s) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    if base < 0 {
+        return .None
+    }
+    .Some(base * mult)
+}
+
+priv fn extract_iptables_count_after_token(toks: [str], keyword: str) -> Option<i64> {
+    for i in 0..toks.len {
+        if toks[i] == keyword && i + 1 < toks.len {
+            let cleaned = toks[i + 1].replace(",", "").replace(";", "").replace("}", "").replace(")", "")
+            return parse_iptables_count_token(cleaned)
+        }
+    }
+    .None
+}
+
+priv fn parse_ufw_section_header(line: str) -> Option<(str, str)> {
+    let low = std.text.ascii_lower_str(line.trim())
+    let fam = if low.starts_with("ipv6") {
+        "ipv6"
+    } else if low.starts_with("ipv4") {
+        "ipv4"
+    } else {
+        return .None
+    }
+    let rest = low[4..low.len()].trim()
+    if rest.is_empty() || rest == ":" {
+        return .Some((fam, "filter"))
+    }
+    if rest.starts_with("(") {
+        let close_idx = rest.find(")") catch {
+            NotFound => return .None,
+        }
+        let tbl = rest[1..close_idx].trim()
+        let trailing = rest[(close_idx + 1)..rest.len()].trim()
+        if !tbl.is_empty() && (trailing.is_empty() || trailing == ":") {
+            return .Some((fam, tbl))
+        }
+    }
+    .None
+}
+
+/// Parse `ufw show raw` (`iptables -L -n -v` / `ip6tables -L -n -v` output) into
+/// drop/reject packet counter entries, scoped by IPv4/IPv6 family and table header.
+pub fn parse_ufw_raw_counters(raw: str) -> Vec<FirewallCounterEntry> {
+    let out = Vec.new<FirewallCounterEntry>()
+    let seen_keys = Map.new<str, u64>()
+    let cur_family = ""
+    let cur_table = ""
+    let cur_chain = ""
+    let rule_idx: u64 = 0
+    let in_col_idx: u64 = 5
+    let lines = raw.lines()
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if parse_ufw_section_header(line) is .Some((fam, tbl)) {
+            cur_family = fam
+            cur_table = tbl
+            cur_chain = ""
+            rule_idx = 0
+            in_col_idx = 5
+            continue
+        }
+        let toks = sec_split_ws(line)
+        if toks.len() < 3 {
+            continue
+        }
+        if toks[0] == "Chain" {
+            cur_chain = toks[1].clone()
+            rule_idx = 0
+            in_col_idx = 5
+            // Capture chain default DROP policy counter if present:
+            // e.g. `Chain INPUT (policy DROP 42 packets, 2520 bytes)`
+            let low = std.text.ascii_lower_str(line)
+            if low.contains("(policy drop") {
+                if extract_iptables_count_after_token(toks.view_of(), "DROP") is .Some(pkts) {
+                    let byte_cnt = extract_iptables_count_after_token(toks.view_of(), "packets,") ?? 0
+                    let scope = if cur_family.is_empty() {
+                        cur_chain.clone()
+                    } else {
+                        "$cur_family/$cur_table/$cur_chain"
+                    }
+                    let rule_key = unique_rule_key(mut seen_keys, "ufw:$scope/policy-drop")
+                    out.push(FirewallCounterEntry {
+                        backend: "ufw",
+                        rule_key,
+                        comment: "policy-drop",
+                        packets: pkts,
+                        bytes: byte_cnt,
+                    })
+                }
+            }
+            continue
+        }
+        if toks[0] == "pkts" || toks[0] == "num" {
+            for c in 3..toks.len() {
+                if toks[c] == "in" {
+                    in_col_idx = c
+                    break
+                }
+            }
+            continue
+        }
+        let pkts_opt = parse_iptables_count_token(toks[0])
+        let bytes_opt = parse_iptables_count_token(toks[1])
+        let (.Some(pkts), .Some(byte_cnt)) = (pkts_opt, bytes_opt) else {
+            continue
+        }
+        let target = toks[2]
+        let target_low = std.text.ascii_lower_str(target)
+        let is_drop_target = target_low == "drop" ||
+            target_low == "reject" ||
+            target_low.contains("deny") ||
+            target_low.contains("drop") ||
+            target_low.contains("reject")
+        if !is_drop_target {
+            continue
+        }
+        rule_idx += 1
+        let comment = extract_quoted_after(line, "/*")
+        if comment.is_empty() && line.contains("/*") && line.contains("*/") {
+            let s_idx = line.find("/*") catch { NotFound => 0 }
+            let e_idx = line.find("*/") catch { NotFound => line.len() }
+            if e_idx > s_idx + 2 {
+                comment = line[(s_idx + 2)..e_idx].trim()
+            }
+        }
+        let proto = if toks.len() > 3 { toks[3].clone() } else { "all" }
+        let in_if = if toks.len() > in_col_idx { toks[in_col_idx].clone() } else { "*" }
+        let label = if !comment.is_empty() {
+            comment.clone()
+        } else {
+            "$target:$proto:$in_if:#$rule_idx"
+        }
+        let chain_name = if cur_chain.is_empty() { "ufw" } else { cur_chain.clone() }
+        let scope = if cur_family.is_empty() {
+            chain_name
+        } else {
+            "$cur_family/$cur_table/$chain_name"
+        }
+        let rule_key = unique_rule_key(mut seen_keys, "ufw:$scope/$label")
+        out.push(FirewallCounterEntry {
+            backend: "ufw",
+            rule_key,
+            comment,
+            packets: pkts,
+            bytes: byte_cnt,
+        })
+    }
+    out
+}
+
+priv fn extract_kv_field(line: str, key_eq: str) -> str {
+    let idx = line.find(key_eq) catch {
+        NotFound => return "",
+    }
+    let start = idx + key_eq.len()
+    let end = start
+    while end < line.len() && line.byte(end) != ' ' && line.byte(end) != '\t' && line.byte(end) != '\r' && line.byte(end) != '\n' {
+        end += 1
+    }
+    line[start..end].clone()
+}
+
+priv fn is_default_expected_scanner_port(port: i64) -> bool {
+    match port {
+        22 | 23 | 80 | 443 | 445 | 3389 | 5900 | 8080 | 8443 => true,
+        _ => false,
+    }
+}
+
+priv fn is_protected_interface(iface: str, extra: [str]) -> bool {
+    if iface.is_empty() {
+        return false
+    }
+    let low = std.text.ascii_lower_str(iface)
+    if sec_contains_str(extra, iface) || sec_contains_str(extra, low) {
+        return true
+    }
+    low == "lo" ||
+        low.starts_with("tailscale") ||
+        low.starts_with("wg") ||
+        low.starts_with("docker") ||
+        low.starts_with("br-") ||
+        low.starts_with("virbr") ||
+        low.starts_with("veth")
+}
+
+/// Summarize kernel `[UFW BLOCK]` log lines into expected scanner drops vs unexpected drops.
+pub fn parse_ufw_drop_logs(
+    raw: str,
+    cfg: SecurityCollectConfig,
+    max_samples: u64,
+    max_sample_len: u64,
+) -> UfwLogDropSummary {
+    let out = UfwLogDropSummary {}
+    let counts_by_key = Map.new<str, i64>()
+    let key_order = Vec.new<str>()
+    let lines = raw.lines()
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if !line.contains("[UFW BLOCK]") && !line.contains("[UFW DENY]") {
+            continue
+        }
+        let in_if = extract_kv_field(line, "IN=")
+        let out_if = extract_kv_field(line, "OUT=")
+        let proto = extract_kv_field(line, "PROTO=")
+        let dpt_s = extract_kv_field(line, "DPT=")
+        let dpt: i64 = if dpt_s.is_empty() {
+            -1
+        } else {
+            std.num.parse_i64(dpt_s) catch {
+                std.Malformed { .. } | std.Overflow => -1,
+            }
+        }
+
+        let is_egress = !out_if.is_empty()
+        let is_prot_if = is_protected_interface(in_if, cfg.protected_interfaces.view_of())
+        let is_prot_port = dpt > 0 && sec_contains_i64(cfg.protected_ports.view_of(), dpt)
+        let is_expected_port = if cfg.expected_drop_ports.len() > 0 {
+            dpt > 0 && sec_contains_i64(cfg.expected_drop_ports.view_of(), dpt)
+        } else {
+            dpt > 0 && is_default_expected_scanner_port(dpt)
+        }
+        let proto_low = std.text.ascii_lower_str(proto)
+
+        if !is_egress && !is_prot_if && !is_prot_port && (is_expected_port || proto_low == "icmp") {
+            out.scanner_noise_suppressed += 1
+            continue
+        }
+
+        out.unexpected_drops += 1
+        let dir_label = if is_egress { "out=$out_if" } else if !in_if.is_empty() { "in=$in_if" } else { "in=unknown" }
+        let port_label = if dpt > 0 { "dpt=$dpt" } else { "dpt=none" }
+        let proto_label = if proto.is_empty() { "unknown" } else { proto.clone() }
+        let rkey = "ufw-log:$dir_label/$proto_label/$port_label"
+
+        if counts_by_key.remove(rkey) is .Some(prev_c) {
+            counts_by_key.insert(rkey.clone(), prev_c + 1)
+        } else {
+            key_order.push(rkey.clone())
+            counts_by_key.insert(rkey.clone(), 1)
+        }
+        // Emit compact redacted summary without raw scanner payloads or full source IPs.
+        let sample_line = "UFW BLOCK $dir_label proto=$proto_label $port_label src=[redacted]"
+        push_bounded_sample(mut out.samples, sample_line, max_samples, max_sample_len)
+    }
+
+    let max_rules = sec_clamp_u64(cfg.max_drop_rules, 1, MAX_DROP_RULES)
+    for i in 0..key_order.len() {
+        if out.deltas.len() >= max_rules {
+            break
+        }
+        let k = key_order[i]
+        let cnt = counts_by_key.lookup(k) ?? 0
+        out.deltas.push(FirewallDropDelta {
+            backend: "ufw",
+            rule_key: k.clone(),
+            delta_packets: cnt,
+            total_packets: cnt,
+            detail: "kernel UFW BLOCK window count",
+        })
+    }
+    out
+}
+
+priv fn has_word_boundary_match(haystack_low: str, needle_low: str) -> bool {
+    if needle_low.is_empty() {
+        return false
+    }
+    let from: u64 = 0
+    while from < haystack_low.len() {
+        let idx = haystack_low.find_from(needle_low, from) catch {
+            NotFound => return false,
+        }
+        let left_ok = if idx == 0 {
+            true
+        } else {
+            let b = haystack_low.byte(idx - 1)
+            !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'))
+        }
+        let end = idx + needle_low.len()
+        let right_ok = if end >= haystack_low.len() {
+            true
+        } else {
+            let b = haystack_low.byte(end)
+            !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9'))
+        }
+        if left_ok && right_ok {
+            return true
+        }
+        from = idx + 1
+    }
+    false
+}
+
+priv fn is_expected_drop_rule(rule_key: str, comment: str, extra_patterns: [str]) -> bool {
+    let key_low = std.text.ascii_lower_str(rule_key)
+    let com_low = std.text.ascii_lower_str(comment)
+    for i in 0..extra_patterns.len {
+        let pat = std.text.ascii_lower_str(extra_patterns[i].trim())
+        if !pat.is_empty() && (key_low.contains(pat) || com_low.contains(pat)) {
+            return true
+        }
+    }
+    if has_word_boundary_match(key_low, "unexpected") || has_word_boundary_match(com_low, "unexpected") {
+        return false
+    }
+    let defaults = [
+        "expected", "scanner", "bogon", "martian", "portscan",
+        "noise", "wan-scan", "internet-default-drop",
+    ]
+    for i in 0..defaults.len {
+        let pat = defaults[i]
+        if has_word_boundary_match(key_low, pat) || has_word_boundary_match(com_low, pat) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lookup_prev_counter(prev: SecurityCollectorState, rule_key: str) -> Option<i64> {
+    for i in 0..prev.counters.len() {
+        if prev.counters[i].rule_key == rule_key {
+            return .Some(prev.counters[i].packets)
+        }
+    }
+    .None
+}
+
+/// Evaluate `nftables` + `ufw` counters against persisted previous counter state,
+/// separating expected scanner drops from unexpected drop deltas.
+pub fn evaluate_firewall_drop_deltas(
+    nft_counters: [FirewallCounterEntry],
+    ufw_raw_counters: [FirewallCounterEntry],
+    prev_state: SecurityCollectorState,
+    cfg: SecurityCollectConfig,
+    ufw_status: UfwStatusSummary,
+    ufw_log_summary: UfwLogDropSummary,
+) -> (FirewallDropsPayload, SecurityCollectorState) {
+    let has_nft = nft_counters.len > 0
+    let has_ufw = ufw_status.checked || ufw_raw_counters.len > 0 ||
+        ufw_log_summary.unexpected_drops > 0 || ufw_log_summary.scanner_noise_suppressed > 0
+    let backend = if has_nft && has_ufw {
+        "nftables+ufw"
+    } else if has_nft {
+        "nftables"
+    } else if has_ufw {
+        "ufw"
+    } else {
+        "none"
+    }
+
+    let max_rules = sec_clamp_u64(cfg.max_drop_rules, 1, MAX_DROP_RULES)
+    let max_samples = sec_clamp_u64(cfg.max_samples, 0, MAX_SECURITY_SAMPLES)
+    let max_sample_len = sec_clamp_u64(cfg.max_sample_len, 32, MAX_SECURITY_SAMPLE_LEN)
+
+    let next_counters = Vec.with_capacity<FirewallCounterEntry>(nft_counters.len + ufw_raw_counters.len)
+    let unexpected_drops = Vec.new<FirewallDropDelta>()
+    let samples = Vec.new<str>()
+
+    let nft_unexp_delta: i64 = 0
+    let nft_exp_delta: i64 = 0
+    let ufw_unexp_delta: i64 = ufw_log_summary.unexpected_drops
+    let ufw_exp_delta: i64 = 0
+
+    for i in 0..nft_counters.len {
+        let c = nft_counters[i]
+        next_counters.push(FirewallCounterEntry {
+            backend: c.backend.clone(),
+            rule_key: c.rule_key.clone(),
+            comment: c.comment.clone(),
+            packets: c.packets,
+            bytes: c.bytes,
+        })
+        let prev_opt: Option<i64> = if prev_state.initialized {
+            lookup_prev_counter(prev_state, c.rule_key)
+        } else {
+            .None
+        }
+        let delta = compute_counter_delta(prev_opt, c.packets)
+        if delta > 0 {
+            if is_expected_drop_rule(c.rule_key, c.comment, cfg.expected_drop_rules.view_of()) {
+                nft_exp_delta += delta
+            } else {
+                nft_unexp_delta += delta
+                if unexpected_drops.len() < max_rules {
+                    unexpected_drops.push(FirewallDropDelta {
+                        backend: "nftables",
+                        rule_key: c.rule_key.clone(),
+                        delta_packets: delta,
+                        total_packets: c.packets,
+                        detail: if c.comment.is_empty() { "nftables drop counter delta" } else { c.comment.clone() },
+                    })
+                }
+                push_bounded_sample(
+                    mut samples,
+                    "nftables unexpected drop +$delta pkts on ${c.rule_key} (total=${c.packets})",
+                    max_samples,
+                    max_sample_len,
+                )
+            }
+        }
+    }
+
+    for i in 0..ufw_raw_counters.len {
+        let c = ufw_raw_counters[i]
+        next_counters.push(FirewallCounterEntry {
+            backend: c.backend.clone(),
+            rule_key: c.rule_key.clone(),
+            comment: c.comment.clone(),
+            packets: c.packets,
+            bytes: c.bytes,
+        })
+        let prev_opt: Option<i64> = if prev_state.initialized {
+            lookup_prev_counter(prev_state, c.rule_key)
+        } else {
+            .None
+        }
+        let delta = compute_counter_delta(prev_opt, c.packets)
+        if delta > 0 {
+            if is_expected_drop_rule(c.rule_key, c.comment, cfg.expected_drop_rules.view_of()) {
+                ufw_exp_delta += delta
+            } else {
+                ufw_unexp_delta += delta
+                if unexpected_drops.len() < max_rules {
+                    unexpected_drops.push(FirewallDropDelta {
+                        backend: "ufw",
+                        rule_key: c.rule_key.clone(),
+                        delta_packets: delta,
+                        total_packets: c.packets,
+                        detail: if c.comment.is_empty() { "ufw raw drop counter delta" } else { c.comment.clone() },
+                    })
+                }
+                push_bounded_sample(
+                    mut samples,
+                    "ufw unexpected drop +$delta pkts on ${c.rule_key} (total=${c.packets})",
+                    max_samples,
+                    max_sample_len,
+                )
+            }
+        }
+    }
+
+    for i in 0..ufw_log_summary.deltas.len() {
+        if unexpected_drops.len() >= max_rules {
+            break
+        }
+        let d = ufw_log_summary.deltas[i]
+        unexpected_drops.push(FirewallDropDelta {
+            backend: d.backend.clone(),
+            rule_key: d.rule_key.clone(),
+            delta_packets: d.delta_packets,
+            total_packets: d.total_packets,
+            detail: d.detail.clone(),
+        })
+    }
+    for i in 0..ufw_log_summary.samples.len() {
+        push_bounded_sample(mut samples, ufw_log_summary.samples[i], max_samples, max_sample_len)
+    }
+
+    let next_state = SecurityCollectorState {
+        initialized: prev_state.initialized || next_counters.len() > 0,
+        counters: next_counters,
+    }
+    let payload = FirewallDropsPayload {
+        backend,
+        ufw_checked: ufw_status.checked,
+        ufw_active: ufw_status.active,
+        ufw_default_incoming: ufw_status.default_incoming.clone(),
+        nft_rules_tracked: nft_counters.len.to_i64(),
+        ufw_rules_tracked: ufw_raw_counters.len.to_i64(),
+        nft_unexpected_drop_delta: nft_unexp_delta,
+        nft_expected_drop_delta: nft_exp_delta,
+        ufw_unexpected_drop_delta: ufw_unexp_delta,
+        ufw_expected_drop_delta: ufw_exp_delta,
+        ufw_scanner_noise_suppressed: ufw_log_summary.scanner_noise_suppressed,
+        unexpected_drop_delta_total: nft_unexp_delta + ufw_unexp_delta,
+        baseline_initialized: prev_state.initialized,
+        unexpected_drops,
+        samples,
+    }
+    (payload, next_state)
+}
+
+/// Split a sectioned helper snapshot textfile (`---SECTION:<name>---`) into typed raw sections.
+pub fn parse_security_snapshot_bundle(raw: str) -> SecuritySnapshotInputs {
+    let out = SecuritySnapshotInputs {}
+    let section = ""
+    let sshd_lines = Vec.new<str>()
+    let vault_lines = Vec.new<str>()
+    let ci_lines = Vec.new<str>()
+    let hub_lines = Vec.new<str>()
+    let nft_lines = Vec.new<str>()
+    let ufw_status_lines = Vec.new<str>()
+    let ufw_raw_lines = Vec.new<str>()
+    let ufw_log_lines = Vec.new<str>()
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.starts_with("---SECTION:") && trimmed.ends_with("---") && trimmed.len() > 14 {
+            section = std.text.ascii_lower_str(trimmed[11..(trimmed.len() - 3)].trim())
+            continue
+        }
+        match section {
+            "sshd" => sshd_lines.push(line.clone()),
+            "vault" | "vault_auth" | "vault-agent" => vault_lines.push(line.clone()),
+            "ci_guard" | "ci-guard" | "runner_guard" => ci_lines.push(line.clone()),
+            "hub_auth" | "hub-auth" | "fleet_hub" => hub_lines.push(line.clone()),
+            "nftables" | "nft" => nft_lines.push(line.clone()),
+            "ufw_status" | "ufw-status" => ufw_status_lines.push(line.clone()),
+            "ufw_raw" | "ufw-raw" => ufw_raw_lines.push(line.clone()),
+            "ufw_log" | "ufw-log" | "ufw" => ufw_log_lines.push(line.clone()),
+            _ => (),
+        }
+    }
+    out.sshd_log = std.text.join(sshd_lines, "\n")
+    out.vault_log = std.text.join(vault_lines, "\n")
+    out.ci_guard_log = std.text.join(ci_lines, "\n")
+    out.hub_auth_log = std.text.join(hub_lines, "\n")
+    out.nftables_text = std.text.join(nft_lines, "\n")
+    out.ufw_status_text = std.text.join(ufw_status_lines, "\n")
+    out.ufw_raw_text = std.text.join(ufw_raw_lines, "\n")
+    out.ufw_log_text = std.text.join(ufw_log_lines, "\n")
+    out
+}
+
+/// Pure end-to-end fact builder transforming parsed snapshot sections + prior counter state into
+/// bounded `security_logs` and `firewall_drops` facts plus updated counter state.
+pub fn build_security_facts_from_inputs(
+    inputs: SecuritySnapshotInputs,
+    prev_state: SecurityCollectorState,
+    cfg: SecurityCollectConfig,
+) -> (Vec<FactInput>, SecurityCollectorState) {
+    let max_samples = sec_clamp_u64(cfg.max_samples, 0, MAX_SECURITY_SAMPLES)
+    let max_sample_len = sec_clamp_u64(cfg.max_sample_len, 32, MAX_SECURITY_SAMPLE_LEN)
+
+    let sshd = parse_sshd_logs(inputs.sshd_log, max_samples, max_sample_len)
+    let vault = parse_vault_auth_logs(inputs.vault_log, max_samples, max_sample_len)
+    let ci = parse_ci_guard_logs(inputs.ci_guard_log, max_samples, max_sample_len)
+    let hub = parse_hub_auth_logs(inputs.hub_auth_log, max_samples, max_sample_len)
+
+    let logs_payload = SecurityLogsPayload {
+        sshd_anomalies: sshd.anomalies,
+        sshd_root_attempts: sshd.root_attempts,
+        sshd_valid_user_failures: sshd.valid_user_failures,
+        sshd_password_accepts: sshd.password_accepts,
+        sshd_max_auth_exceeded: sshd.max_auth_exceeded,
+        sshd_breakin_warnings: sshd.breakin_warnings,
+        sshd_fatal_errors: sshd.fatal_errors,
+        sshd_scanner_noise_suppressed: sshd.scanner_noise_suppressed,
+        vault_auth_denials_401: vault.denied_401,
+        vault_auth_denials_403: vault.denied_403,
+        vault_auth_other_errors: vault.other_errors,
+        vault_auth_total: vault.total_denials,
+        ci_guard_refusals: ci.refusals,
+        hub_auth_errors_401: hub.errors_401,
+        hub_auth_errors_403: hub.errors_403,
+        hub_auth_other_errors: hub.other_errors,
+        hub_auth_total: hub.total_errors,
+        total_security_events: sshd.anomalies + vault.total_denials + ci.refusals + hub.total_errors,
+        suppressed_noise_total: sshd.scanner_noise_suppressed,
+        sshd_samples: sshd.samples,
+        vault_samples: vault.samples,
+        ci_guard_samples: ci.samples,
+        hub_auth_samples: hub.samples,
+    }
+
+    let nft_counters = parse_nftables_counters(inputs.nftables_text)
+    let ufw_status = parse_ufw_status_summary(inputs.ufw_status_text)
+    let ufw_raw_counters = parse_ufw_raw_counters(inputs.ufw_raw_text)
+    let ufw_logs = parse_ufw_drop_logs(inputs.ufw_log_text, cfg, max_samples, max_sample_len)
+    let (fw_payload, next_state) = evaluate_firewall_drop_deltas(
+        nft_counters.view_of(),
+        ufw_raw_counters.view_of(),
+        prev_state,
+        cfg,
+        ufw_status,
+        ufw_logs,
+    )
+
+    let facts = Vec.with_capacity<FactInput>(2)
+    facts.push(FactInput {
+        entity_key: "security/logs",
+        kind: "security_logs",
+        payload_json: std.json.encode(logs_payload),
+    })
+    facts.push(FactInput {
+        entity_key: "security/firewall",
+        kind: "firewall_drops",
+        payload_json: std.json.encode(fw_payload),
+    })
+    (facts, next_state)
+}
+
+priv fn append_text_section(existing: str, extra: str) -> str {
+    if extra.is_empty() {
+        return existing.clone()
+    }
+    if existing.is_empty() {
+        return extra.clone()
+    }
+    "$existing\n$extra"
+}
+
+priv fn read_optional_dir_file(dir: str, filename: str, max_bytes: u64, mut errors: Vec<str>) -> str needs { std.sys.Fs } {
+    let full = std.path.join(dir, filename)
+    let ex = std.sys.Fs.exists(full) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !ex {
+        return ""
+    }
+    read_security_file_isolated(full, max_bytes) catch {
+        e => {
+            errors.push(e.message)
+            ""
+        },
+    }
+}
+
+priv fn load_security_state(path: str) -> SecurityCollectorState needs { std.sys.Fs } {
+    if path.is_empty() || is_forbidden_secret_path(path) {
+        return SecurityCollectorState {}
+    }
+    let text = read_security_file_isolated(path, 524_288) catch {
+        CollectorError { .. } => return SecurityCollectorState {},
+    }
+    std.json.decode<SecurityCollectorState>(text) catch {
+        std.json.Bad { .. } => SecurityCollectorState {},
+    }
+}
+
+/// Persist firewall counter state to `path` after validating it is not a secret path or symlink.
+pub fn save_security_state(path: str, state: SecurityCollectorState) needs { std.sys.Fs } fails { CollectorError } {
+    if path.is_empty() {
+        return
+    }
+    validate_security_input_path(path)?
+    let link_res = try std.sys.Fs.read_link(path)
+    if link_res is .Ok(target) {
+        fail CollectorError { message: "refused symlink security state file '$path' -> '$target'" }
+    }
+    let encoded = std.json.encode(state)
+    std.sys.write_text(path, encoded) catch {
+        std.sys.IoError { .. } => fail CollectorError { message: "failed writing security state file '$path'" },
+    }
+}
+
+priv fn sec_opt_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v),
+            _ => fail ConfigError { message: "security collector config '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sec_opt_i64(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail ConfigError { message: "security collector config '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sec_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => fail ConfigError { message: "security collector config '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail ConfigError { message: "security collector config '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn sec_opt_i64_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<i64>> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<i64>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Int { v } => out.push(v),
+                        _ => fail ConfigError { message: "security collector config '${section}.$key' must be an array of integers" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail ConfigError { message: "security collector config '${section}.$key' must be an array of integers" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parse a TOML configuration for `fleet-hub collect security --config PATH`.
+pub fn parse_security_collector_toml(raw_toml: str) -> SecurityCollectConfig fails { ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail ConfigError { message: "security collector TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let cfg = default_security_config()
+
+    if doc.get("collector") is .Some(col_val) {
+        if !(col_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "security collector config 'collector' must be a table" }
+        }
+        if sec_opt_str(col_val, "collector", "host")? is .Some(v) {
+            if v.trim().is_empty() {
+                fail ConfigError { message: "security collector config 'collector.host' must not be empty" }
+            }
+            cfg.host = v
+        }
+        if sec_opt_str(col_val, "collector", "hub_url")? is .Some(v) {
+            cfg.hub_url = v
+        }
+        if sec_opt_i64(col_val, "collector", "interval_secs")? is .Some(v) {
+            if v < 10 || v > 86_400 {
+                fail ConfigError { message: "security collector config 'collector.interval_secs' must be between 10 and 86400 (got $v)" }
+            }
+            cfg.interval_secs = v
+        }
+        if sec_opt_str(col_val, "collector", "state_file")? is .Some(v) {
+            cfg.state_file = v
+        }
+    }
+
+    if doc.get("security") is .Some(sec_val) {
+        if !(sec_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "security collector config 'security' must be a table" }
+        }
+        if sec_opt_str(sec_val, "security", "snapshot_file")? is .Some(v) { cfg.snapshot_file = v }
+        if sec_opt_str(sec_val, "security", "snapshot_dir")? is .Some(v) { cfg.snapshot_dir = v }
+        if sec_opt_str(sec_val, "security", "sshd_log")? is .Some(v) { cfg.sshd_log = v }
+        if sec_opt_str(sec_val, "security", "vault_log")? is .Some(v) { cfg.vault_log = v }
+        if sec_opt_str(sec_val, "security", "ci_guard_log")? is .Some(v) { cfg.ci_guard_log = v }
+        if sec_opt_str(sec_val, "security", "hub_auth_log")? is .Some(v) { cfg.hub_auth_log = v }
+        if sec_opt_str(sec_val, "security", "nft_file")? is .Some(v) { cfg.nft_file = v }
+        if sec_opt_str(sec_val, "security", "ufw_status_file")? is .Some(v) { cfg.ufw_status_file = v }
+        if sec_opt_str(sec_val, "security", "ufw_raw_file")? is .Some(v) { cfg.ufw_raw_file = v }
+        if sec_opt_str(sec_val, "security", "ufw_log")? is .Some(v) { cfg.ufw_log = v }
+        if sec_opt_str_list(sec_val, "security", "expected_drop_rules")? is .Some(v) { cfg.expected_drop_rules = v }
+        if sec_opt_i64_list(sec_val, "security", "expected_drop_ports")? is .Some(v) { cfg.expected_drop_ports = v }
+        if sec_opt_i64_list(sec_val, "security", "protected_ports")? is .Some(v) { cfg.protected_ports = v }
+        if sec_opt_str_list(sec_val, "security", "protected_interfaces")? is .Some(v) { cfg.protected_interfaces = v }
+        if sec_opt_i64(sec_val, "security", "max_samples")? is .Some(v) {
+            if v < 0 || v > MAX_SECURITY_SAMPLES.to_i64() {
+                fail ConfigError { message: "security.max_samples must be between 0 and $MAX_SECURITY_SAMPLES (got $v)" }
+            }
+            cfg.max_samples = v.to_u64()
+        }
+        if sec_opt_i64(sec_val, "security", "max_sample_len")? is .Some(v) {
+            if v < 32 || v > MAX_SECURITY_SAMPLE_LEN.to_i64() {
+                fail ConfigError { message: "security.max_sample_len must be between 32 and $MAX_SECURITY_SAMPLE_LEN (got $v)" }
+            }
+            cfg.max_sample_len = v.to_u64()
+        }
+        if sec_opt_i64(sec_val, "security", "max_drop_rules")? is .Some(v) {
+            if v < 1 || v > MAX_DROP_RULES.to_i64() {
+                fail ConfigError { message: "security.max_drop_rules must be between 1 and $MAX_DROP_RULES (got $v)" }
+            }
+            cfg.max_drop_rules = v.to_u64()
+        }
+    }
+
+    cfg
+}
+
+/// Read and parse a security collector TOML file from disk.
+pub fn load_security_collector_config(path: str) -> SecurityCollectConfig needs { std.sys.Fs } fails { ConfigError } {
+    if is_forbidden_secret_path(path) {
+        fail ConfigError { message: "refused forbidden secret config path '$path'" }
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail ConfigError { message: "unable to read security collector config '$path'" },
+        std.Malformed { .. } => fail ConfigError { message: "security collector config '$path' is not valid UTF-8" },
+    }
+    parse_security_collector_toml(text)?
+}
+
+/// Collect bounded host security facts strictly from read-only helper textfiles/inputs
+/// without requiring `CAP_NET_ADMIN`, opening any secret paths, or mutating `state_file`.
+/// Callers persist the returned `SecurityCollectorState` via `save_security_state` only
+/// after ingest succeeds.
+pub fn collect_security_facts(
+    cfg: SecurityCollectConfig,
+) -> (Vec<FactInput>, SecurityCollectorState, bool) needs { std.sys.Fs } {
+    let inputs = SecuritySnapshotInputs {}
+    let errors = Vec.new<str>()
+    let cap = sec_clamp_u64(cfg.max_input_bytes, 1024, MAX_SECURITY_INPUT_BYTES)
+
+    if !cfg.snapshot_file.is_empty() {
+        let raw = read_security_file_isolated(cfg.snapshot_file, cap) catch {
+            e => {
+                errors.push(e.message)
+                ""
+            },
+        }
+        if !raw.is_empty() {
+            let bundle = parse_security_snapshot_bundle(raw)
+            inputs.sshd_log = append_text_section(inputs.sshd_log, bundle.sshd_log)
+            inputs.vault_log = append_text_section(inputs.vault_log, bundle.vault_log)
+            inputs.ci_guard_log = append_text_section(inputs.ci_guard_log, bundle.ci_guard_log)
+            inputs.hub_auth_log = append_text_section(inputs.hub_auth_log, bundle.hub_auth_log)
+            inputs.nftables_text = append_text_section(inputs.nftables_text, bundle.nftables_text)
+            inputs.ufw_status_text = append_text_section(inputs.ufw_status_text, bundle.ufw_status_text)
+            inputs.ufw_raw_text = append_text_section(inputs.ufw_raw_text, bundle.ufw_raw_text)
+            inputs.ufw_log_text = append_text_section(inputs.ufw_log_text, bundle.ufw_log_text)
+        }
+    }
+
+    if !cfg.snapshot_dir.is_empty() {
+        if is_forbidden_secret_path(cfg.snapshot_dir) {
+            errors.push("refused forbidden secret snapshot directory '${cfg.snapshot_dir}'")
+        } else {
+            // Only inspect the fixed allowlist of helper output filenames — never open arbitrary
+            // or secret files that happen to sit alongside them.
+            let bundled = read_optional_dir_file(cfg.snapshot_dir, "security.snapshot", cap, mut errors)
+            if !bundled.is_empty() {
+                let b = parse_security_snapshot_bundle(bundled)
+                inputs.sshd_log = append_text_section(inputs.sshd_log, b.sshd_log)
+                inputs.vault_log = append_text_section(inputs.vault_log, b.vault_log)
+                inputs.ci_guard_log = append_text_section(inputs.ci_guard_log, b.ci_guard_log)
+                inputs.hub_auth_log = append_text_section(inputs.hub_auth_log, b.hub_auth_log)
+                inputs.nftables_text = append_text_section(inputs.nftables_text, b.nftables_text)
+                inputs.ufw_status_text = append_text_section(inputs.ufw_status_text, b.ufw_status_text)
+                inputs.ufw_raw_text = append_text_section(inputs.ufw_raw_text, b.ufw_raw_text)
+                inputs.ufw_log_text = append_text_section(inputs.ufw_log_text, b.ufw_log_text)
+            }
+            inputs.sshd_log = append_text_section(inputs.sshd_log, read_optional_dir_file(cfg.snapshot_dir, "sshd.log", cap, mut errors))
+            inputs.vault_log = append_text_section(inputs.vault_log, read_optional_dir_file(cfg.snapshot_dir, "vault.log", cap, mut errors))
+            inputs.ci_guard_log = append_text_section(inputs.ci_guard_log, read_optional_dir_file(cfg.snapshot_dir, "ci_guard.log", cap, mut errors))
+            inputs.hub_auth_log = append_text_section(inputs.hub_auth_log, read_optional_dir_file(cfg.snapshot_dir, "hub_auth.log", cap, mut errors))
+            let nft_j = read_optional_dir_file(cfg.snapshot_dir, "nftables.json", cap, mut errors)
+            let nft_t = read_optional_dir_file(cfg.snapshot_dir, "nftables.txt", cap, mut errors)
+            if !nft_j.is_empty() {
+                inputs.nftables_text = nft_j
+            } else if !nft_t.is_empty() {
+                inputs.nftables_text = append_text_section(inputs.nftables_text, nft_t)
+            }
+            inputs.ufw_status_text = append_text_section(inputs.ufw_status_text, read_optional_dir_file(cfg.snapshot_dir, "ufw_status.txt", cap, mut errors))
+            inputs.ufw_raw_text = append_text_section(inputs.ufw_raw_text, read_optional_dir_file(cfg.snapshot_dir, "ufw_raw.txt", cap, mut errors))
+            inputs.ufw_log_text = append_text_section(inputs.ufw_log_text, read_optional_dir_file(cfg.snapshot_dir, "ufw.log", cap, mut errors))
+        }
+    }
+
+    if !cfg.sshd_log.is_empty() {
+        let s = read_security_file_isolated(cfg.sshd_log, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.sshd_log = append_text_section(inputs.sshd_log, s)
+    }
+    if !cfg.vault_log.is_empty() {
+        let s = read_security_file_isolated(cfg.vault_log, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.vault_log = append_text_section(inputs.vault_log, s)
+    }
+    if !cfg.ci_guard_log.is_empty() {
+        let s = read_security_file_isolated(cfg.ci_guard_log, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.ci_guard_log = append_text_section(inputs.ci_guard_log, s)
+    }
+    if !cfg.hub_auth_log.is_empty() {
+        let s = read_security_file_isolated(cfg.hub_auth_log, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.hub_auth_log = append_text_section(inputs.hub_auth_log, s)
+    }
+    if !cfg.nft_file.is_empty() {
+        let s = read_security_file_isolated(cfg.nft_file, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.nftables_text = append_text_section(inputs.nftables_text, s)
+    }
+    if !cfg.ufw_status_file.is_empty() {
+        let s = read_security_file_isolated(cfg.ufw_status_file, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.ufw_status_text = append_text_section(inputs.ufw_status_text, s)
+    }
+    if !cfg.ufw_raw_file.is_empty() {
+        let s = read_security_file_isolated(cfg.ufw_raw_file, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.ufw_raw_text = append_text_section(inputs.ufw_raw_text, s)
+    }
+    if !cfg.ufw_log.is_empty() {
+        let s = read_security_file_isolated(cfg.ufw_log, cap) catch { e => { errors.push(e.message); "" } }
+        inputs.ufw_log_text = append_text_section(inputs.ufw_log_text, s)
+    }
+
+    let prev_state = load_security_state(cfg.state_file)
+    let (facts, next_state) = build_security_facts_from_inputs(inputs, prev_state, cfg)
+
+    let any_failed = errors.len() > 0
+    if any_failed {
+        let detail = truncate_utf8_sample(std.text.join(errors, "; "), 300)
+        facts.push(build_probe_alert_fact("security-inputs", cfg.host, detail))
+    }
+    (facts, next_state, any_failed)
+}
+
+/// Testable implementation of `run_collect_security` that accepts a custom ingest poster
+/// and only persists `cfg.state_file` after ingest succeeds (never on `--dry-run` or failure).
+pub fn run_collect_security_with_poster(
+    cfg: SecurityCollectConfig,
+    token: str,
+    dry_run: bool,
+    post_fn: (str, str, str) -> Result<str, CollectorError>,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let (facts, next_state, any_probe_failed) = collect_security_facts(cfg)
+    let envelope = build_ingest_json(
+        "host-security@${cfg.host}",
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !any_probe_failed,
+        facts.view_of(),
+    )
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = match post_fn(cfg.hub_url, token, envelope) {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("collect security error: ${e.message}")
+            return 1
+        },
+    }
+    if !cfg.state_file.is_empty() {
+        save_security_state(cfg.state_file, next_state) catch {
+            e => std.sys.Stdio.eprintln("collect security warning: ${e.message}"),
+        }
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+/// CLI entry point for `fleet-hub collect security`.
+pub fn run_collect_security(
+    cfg: SecurityCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    run_collect_security_with_poster(cfg, token, dry_run) { hub_url, tok, env =>
+        try post_ingest_json(hub_url, tok, env)
+    }
+}
