@@ -1,0 +1,602 @@
+namespace fleet_hub
+
+priv fn sc_facts_to_entities(host: str, source_id: str, facts: [FactInput]) -> Vec<EntityRecord> {
+    let out = Vec.with_capacity<EntityRecord>(facts.len)
+    for i in 0..facts.len {
+        let f = facts[i]
+        out.push(EntityRecord {
+            host: if f.host.is_empty() { host.clone() } else { f.host.clone() },
+            entity_key: f.entity_key.clone(),
+            source_id: source_id.clone(),
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: hash_payload(f.payload_json),
+            first_seen_at: 1_767_117_600,
+            last_seen_at: 1_767_117_600,
+            updated_at: 1_767_117_600,
+        })
+    }
+    out
+}
+
+test "macOS launchctl list parser reports healthy, crashed, failed, stopped KeepAlive, unloaded, and scheduled labels" {
+    let healthy_out = """
+        PID	Status	Label
+        1234	0	com.example.watchdog
+        -	0	com.example.config-sync
+        -	0	com.example.nightly-backup
+        9999	0	com.apple.Finder
+    """
+    let cfg = ScheduleCollectConfig {
+        host: "mac-runner-a",
+        launchd_prefixes: ["com.example."].to_vec(),
+        launchd_labels: ["com.example.config-sync"].to_vec(),
+        launchd_keepalive_labels: ["com.example.watchdog"].to_vec(),
+        launchd_schedule_labels: ["com.example.nightly-backup"].to_vec(),
+        launchd_ignore_labels: ["com.example.debug"].to_vec(),
+    }
+
+    let ok_facts = parse_launchctl_facts(healthy_out, cfg)
+    // Expect: watchdog (service_state), config-sync (service_state), nightly-backup (service_state + schedule_run) = 4 facts.
+    assert ok_facts.len() == 4
+    let ok_entities = sc_facts_to_entities("mac-runner-a", "schedule-health@mac-runner-a", ok_facts.view_of())
+    let no_sources: Vec<SourceRecord> = []
+    let ok_anoms = evaluate_anomalies(no_sources.view_of(), ok_entities.view_of(), 1_767_117_600, default_thresholds())
+    assert ok_anoms.len() == 0
+
+    // Degraded fixture:
+    // - watchdog (KeepAlive) stopped with no PID (status 0) -> service_unhealthy (critical)
+    // - desktop-daemon (KeepAlive) crashed with SIGKILL (-9) -> service_unhealthy (critical)
+    // - config-sync exited 78 -> service_unhealthy (critical)
+    // - nightly-backup (scheduled) exited 2 -> schedule_failed (critical)
+    // - board-watcher (required label) missing/unloaded -> service_unhealthy (critical)
+    // - respawn-agent running (PID 4242) after prior non-zero exit 1 -> service_unhealthy (warn / degraded)
+    // - debug (ignored) crashed -> ignored!
+    let degraded_out = """
+        PID	Status	Label
+        -	0	com.example.watchdog
+        -	-9	com.example.desktop-daemon
+        -	78	com.example.config-sync
+        -	2	com.example.nightly-backup
+        4242	1	com.example.respawn-agent
+        -	137	com.example.debug
+    """
+    let deg_cfg = ScheduleCollectConfig {
+        host: "mac-runner-a",
+        launchd_prefixes: ["com.example."].to_vec(),
+        launchd_labels: ["com.example.config-sync", "com.example.board-watcher"].to_vec(),
+        launchd_keepalive_labels: ["com.example.watchdog", "com.example.desktop-daemon"].to_vec(),
+        launchd_schedule_labels: ["com.example.nightly-backup"].to_vec(),
+        launchd_ignore_labels: ["com.example.debug"].to_vec(),
+    }
+
+    let deg_facts = parse_launchctl_facts(degraded_out, deg_cfg)
+    let deg_entities = sc_facts_to_entities("mac-runner-a", "schedule-health@mac-runner-a", deg_facts.view_of())
+    let deg_anoms = evaluate_anomalies(no_sources.view_of(), deg_entities.view_of(), 1_767_117_600, default_thresholds())
+    assert deg_anoms.len() == 6
+
+    let saw_watchdog = false
+    let saw_desktop_sig = false
+    let saw_sync_78 = false
+    let saw_backup_sched = false
+    let saw_unloaded = false
+    let saw_respawn_warn = false
+    for i in 0..deg_anoms.len() {
+        let a = deg_anoms[i]
+        if a.dedup_key == "service_unhealthy:mac-runner-a:service/launchd:com.example.watchdog" && a.severity == "critical" {
+            saw_watchdog = true
+        }
+        if a.dedup_key == "service_unhealthy:mac-runner-a:service/launchd:com.example.desktop-daemon" &&
+            a.severity == "critical" && a.summary.contains("signal 9") {
+            saw_desktop_sig = true
+        }
+        if a.dedup_key == "service_unhealthy:mac-runner-a:service/launchd:com.example.config-sync" &&
+            a.severity == "critical" && a.summary.contains("exit_code=78") {
+            saw_sync_78 = true
+        }
+        if a.dedup_key == "schedule_failed:mac-runner-a:com.example.nightly-backup" &&
+            a.severity == "critical" && a.summary.contains("code 2") {
+            saw_backup_sched = true
+        }
+        if a.dedup_key == "service_unhealthy:mac-runner-a:service/launchd:com.example.board-watcher" &&
+            a.severity == "critical" && a.summary.contains("unloaded") {
+            saw_unloaded = true
+        }
+        if a.dedup_key == "service_unhealthy:mac-runner-a:service/launchd:com.example.respawn-agent" &&
+            a.severity == "warn" {
+            saw_respawn_warn = true
+        }
+    }
+    assert saw_watchdog
+    assert saw_desktop_sig
+    assert saw_sync_78
+    assert saw_backup_sched
+    assert saw_unloaded
+    assert saw_respawn_warn
+}
+
+test "macOS host-runner probes detect healthy AC/sleep/snapshots/VM and degraded unplugged/sleep/APFS/stopped VM" {
+    let cfg = ScheduleCollectConfig {
+        host: "mac-runner-b",
+        macos_runner_enabled: true,
+        require_ac_power: true,
+        battery_warn_pct: 50,
+        battery_critical_pct: 20,
+        expect_sleep_zero: true,
+        expect_disksleep_zero: true,
+        pmset_expect: ["womp=1"].to_vec(),
+        apfs_mount: "/",
+        apfs_snapshots_warn: 5,
+        apfs_snapshots_critical: 10,
+    }
+
+    // Healthy MacBook always-on runner: AC Power 100%, SleepDisabled=1 + disksleep 0 + womp 1, 2 APFS snapshots, Colima + Docker running.
+    let batt_ok = parse_pmset_batt("""
+        Now drawing from 'AC Power'
+         -InternalBattery-0 (id=11223344)	100%; charged; 0:00 remaining present: true
+    """)
+    assert batt_ok.ac_power == true
+    assert batt_ok.power_source == "ac"
+    assert batt_ok.has_battery == true
+    assert batt_ok.battery_pct == 100
+    assert batt_ok.battery_state == "charged"
+
+    let pmset_policy = PmsetPolicySpec {
+        expect_sleep_zero: cfg.expect_sleep_zero,
+        expect_disksleep_zero: cfg.expect_disksleep_zero,
+        custom_expects: cfg.pmset_expect.clone(),
+    }
+    let pmset_ok = parse_pmset_settings("""
+        System-wide power settings:
+         SleepDisabled		1
+        Currently in use:
+         standby              1
+         Sleep On Power Button 1
+         disksleep            0
+         sleep                1 (sleep prevented by caffeinate)
+         displaysleep         10
+         womp                 1
+    """, pmset_policy)
+    assert pmset_ok.drifted == false
+    assert pmset_ok.sleep_disabled == 1
+    assert pmset_ok.sleep_mins == 1
+    assert pmset_ok.disksleep_mins == 0
+    assert pmset_ok.womp == 1
+
+    let apfs_ok = parse_tmutil_local_snapshots("""
+        Snapshots for disk /:
+        com.apple.TimeMachine.2026-12-29-010000.local
+        com.apple.TimeMachine.2026-12-30-010000.local
+    """)
+    assert apfs_ok.total_count == 2
+    assert apfs_ok.timemachine_count == 2
+
+    let colima_ok = parse_colima_status("default", 0, "", "INFO[0000] colima is running using macOS Virtualization.Framework")
+    let docker_ok = parse_docker_daemon_status(0, "27.4.1\n", "")
+    let colima_list_ok = parse_colima_list("""
+        PROFILE    STATUS     ARCH       CPUS    MEMORY    DISK     RUNTIME    ADDRESS
+        default    Running    aarch64    4       8GiB      60GiB    docker     192.168.106.2
+    """, "default")
+    assert colima_list_ok.payload_json.contains("\"healthy\":true")
+
+    let healthy_facts = [
+        build_macos_runner_fact(.Some(batt_ok), .Some(pmset_ok), .Some(apfs_ok), cfg),
+        colima_ok,
+        docker_ok,
+    ]
+    let no_sources: Vec<SourceRecord> = []
+    let healthy_entities = sc_facts_to_entities("mac-runner-b", "schedule-health@mac-runner-b", healthy_facts)
+    assert evaluate_anomalies(no_sources.view_of(), healthy_entities.view_of(), 1_767_117_600, default_thresholds()).len() == 0
+
+    // Degraded runner: unplugged on Battery Power at 16% (critical), sleep=15 & disksleep=10 & womp=0, 12 APFS snapshots (critical), Colima stopped, Docker unreachable.
+    let batt_bad = parse_pmset_batt("""
+        Now drawing from 'Battery Power'
+         -InternalBattery-0 (id=11223344)	16%; discharging; 0:31 remaining present: true
+    """)
+    assert batt_bad.ac_power == false
+    assert batt_bad.power_source == "battery"
+    assert batt_bad.battery_pct == 16
+    assert batt_bad.battery_state == "discharging"
+
+    let pmset_bad = parse_pmset_settings("""
+        System-wide power settings:
+        Currently in use:
+         disksleep            10
+         sleep                15
+         womp                 0
+    """, PmsetPolicySpec {
+        expect_sleep_zero: cfg.expect_sleep_zero,
+        expect_disksleep_zero: cfg.expect_disksleep_zero,
+        custom_expects: cfg.pmset_expect.clone(),
+    })
+    assert pmset_bad.drifted == true
+    assert pmset_bad.issues.len() == 3
+
+    let apfs_bad = parse_tmutil_local_snapshots("""
+        Snapshots for disk /:
+        com.apple.TimeMachine.2026-12-20-010000.local
+        com.apple.TimeMachine.2026-12-21-010000.local
+        com.apple.TimeMachine.2026-12-22-010000.local
+        com.apple.TimeMachine.2026-12-23-010000.local
+        com.apple.TimeMachine.2026-12-24-010000.local
+        com.apple.TimeMachine.2026-12-25-010000.local
+        com.apple.TimeMachine.2026-12-26-010000.local
+        com.apple.TimeMachine.2026-12-27-010000.local
+        com.apple.TimeMachine.2026-12-28-010000.local
+        com.apple.TimeMachine.2026-12-29-010000.local
+        com.apple.TimeMachine.2026-12-30-010000.local
+        com.apple.os.update-ABCDEF012345
+    """)
+    assert apfs_bad.total_count == 12
+    assert apfs_bad.timemachine_count == 11
+
+    let colima_bad = parse_colima_status("default", 1, "", "FATA[0000] colima is not running")
+    let colima_json_bad = parse_colima_list("{\"name\":\"ci\",\"status\":\"Stopped\",\"runtime\":\"docker\"}\n", "ci")
+    assert colima_json_bad.payload_json.contains("\"healthy\":false")
+    let docker_bad = parse_docker_daemon_status(1, "", "Cannot connect to the Docker daemon")
+
+    let deg_facts = [
+        build_macos_runner_fact(.Some(batt_bad), .Some(pmset_bad), .Some(apfs_bad), cfg),
+        colima_bad,
+        docker_bad,
+    ]
+    let deg_entities = sc_facts_to_entities("mac-runner-b", "schedule-health@mac-runner-b", deg_facts)
+    let deg_anoms = evaluate_anomalies(no_sources.view_of(), deg_entities.view_of(), 1_767_117_600, default_thresholds())
+    // Expect: runner_power(critical), runner_sleep_policy(warn), apfs_snapshots(critical), colima(critical), docker(critical) = 5
+    assert deg_anoms.len() == 5
+
+    let has_power = false
+    let has_sleep = false
+    let has_apfs = false
+    let has_colima = false
+    let has_docker = false
+    for i in 0..deg_anoms.len() {
+        let a = deg_anoms[i]
+        if a.dedup_key == "runner_power:mac-runner-b" && a.severity == "critical" { has_power = true }
+        if a.dedup_key == "runner_sleep_policy:mac-runner-b" && a.severity == "warn" { has_sleep = true }
+        if a.dedup_key == "resource_pressure:mac-runner-b:apfs_snapshots" && a.severity == "critical" { has_apfs = true }
+        if a.dedup_key == "service_unhealthy:mac-runner-b:service/container-vm:colima" && a.severity == "critical" { has_colima = true }
+        if a.dedup_key == "service_unhealthy:mac-runner-b:service/container-vm:docker" && a.severity == "critical" { has_docker = true }
+    }
+    assert has_power
+    assert has_sleep
+    assert has_apfs
+    assert has_colima
+    assert has_docker
+}
+
+test "Linux systemd timers and units detect healthy, failed exit results, overdue triggers, and missing watched timers" {
+    assert parse_systemd_span_secs("16min left") == .Some(960)
+    assert parse_systemd_span_secs("1 day 15h ago") == .Some(140_400)
+    assert parse_systemd_span_secs("2 weeks 3 days ago") == .Some(1_468_800)
+    assert parse_systemd_span_secs("n/a") == .None
+
+    let now_secs = parse_systemd_timestamp_secs("Wed 2026-12-30 18:45:00 UTC")
+    assert now_secs > 1_700_000_000
+    assert parse_systemd_timestamp_secs("@1767117600") == 1_767_117_600
+
+    // Healthy Linux fixture: active hourly timer + active daemon + cleanly idle oneshot unit.
+    let ok_timers = parse_systemctl_list_timers("""
+        Wed 2026-12-30 19:00:00 UTC 15min left Wed 2026-12-30 18:00:00 UTC 45min ago backup.timer backup.service
+    """)
+    assert ok_timers.len() == 1
+    assert ok_timers[0].unit == "backup.timer"
+    assert ok_timers[0].activates == "backup.service"
+    assert ok_timers[0].left_is_past == false
+    assert ok_timers[0].passed_secs == 2700
+
+    let ok_show = parse_systemctl_show("""
+        Id=backup.timer
+        LoadState=loaded
+        ActiveState=active
+        SubState=waiting
+        Result=success
+        ExecMainStatus=0
+        Triggers=backup.service
+
+        Id=backup.service
+        LoadState=loaded
+        ActiveState=inactive
+        SubState=dead
+        Result=success
+        ExecMainStatus=0
+
+        Id=worker.service
+        LoadState=loaded
+        ActiveState=active
+        SubState=running
+        Result=success
+        ExecMainStatus=0
+    """)
+    assert ok_show.len() == 3
+
+    let no_failed: Vec<str> = []
+    let no_overrides: Vec<TimerMaxAgeRule> = []
+    let ok_facts = evaluate_systemd_state(
+        "systemd",
+        ok_timers.view_of(),
+        no_failed.view_of(),
+        ok_show.view_of(),
+        ["worker.service"],
+        ["backup.timer"],
+        ["backup.service"],
+        now_secs,
+        7200,
+        300,
+        no_overrides.view_of(),
+    )
+    let no_sources: Vec<SourceRecord> = []
+    let ok_entities = sc_facts_to_entities("node-linux-a", "schedule-health@node-linux-a", ok_facts.view_of())
+    assert evaluate_anomalies(no_sources.view_of(), ok_entities.view_of(), now_secs, default_thresholds()).len() == 0
+
+    // Degraded Linux fixture:
+    // 1. backup.timer: last ran 1 day 15h ago (> per-timer 86400s max_age) AND backup.service exited 2 (Result=exit-code)
+    // 2. sync.timer: NEXT trigger is 20min ago (past grace 300s) -> overdue
+    // 3. missing.timer: watched timer absent from list-timers -> failed + overdue
+    // 4. watchdog.service: failed daemon (Result=oom-kill, ExecMainStatus=137) -> service_unhealthy
+    let deg_timers = parse_systemctl_list_timers("""
+        Thu 2026-12-31 03:00:00 UTC 8h left    Tue 2026-12-29 03:00:00 UTC 1 day 15h ago backup.timer backup.service
+        Wed 2026-12-30 18:25:00 UTC 20min ago  Wed 2026-12-30 17:25:00 UTC 1h 20min ago  sync.timer   sync.service
+    """)
+    assert deg_timers.len() == 2
+    assert deg_timers[1].left_is_past == true
+    assert deg_timers[1].left_secs == 1200
+
+    let deg_failed = parse_systemctl_failed_unit_names("""
+        * backup.service loaded failed failed Nightly backup job
+        watchdog.service loaded failed failed Fleet watchdog daemon
+    """)
+    assert deg_failed.len() == 2
+
+    let deg_show = parse_systemctl_show("""
+        Id=backup.timer
+        LoadState=loaded
+        ActiveState=active
+        SubState=waiting
+        Result=success
+        ExecMainStatus=0
+        Triggers=backup.service
+
+        Id=backup.service
+        LoadState=loaded
+        ActiveState=failed
+        SubState=failed
+        Result=exit-code
+        ExecMainStatus=2
+
+        Id=sync.timer
+        LoadState=loaded
+        ActiveState=active
+        SubState=waiting
+        Result=success
+        ExecMainStatus=0
+        Triggers=sync.service
+
+        Id=sync.service
+        LoadState=loaded
+        ActiveState=inactive
+        SubState=dead
+        Result=success
+        ExecMainStatus=0
+
+        Id=watchdog.service
+        LoadState=loaded
+        ActiveState=failed
+        SubState=failed
+        Result=oom-kill
+        ExecMainStatus=137
+    """)
+
+    let overrides = [
+        TimerMaxAgeRule { timer: "backup.timer", max_age_secs: 86_400 },
+    ]
+    let no_oneshots: Vec<str> = []
+    let deg_facts = evaluate_systemd_state(
+        "systemd",
+        deg_timers.view_of(),
+        deg_failed.view_of(),
+        deg_show.view_of(),
+        ["watchdog.service"],
+        ["backup.timer", "missing.timer"],
+        no_oneshots.view_of(),
+        now_secs,
+        0,
+        300,
+        overrides,
+    )
+    let deg_entities = sc_facts_to_entities("node-linux-a", "schedule-health@node-linux-a", deg_facts.view_of())
+    let deg_anoms = evaluate_anomalies(no_sources.view_of(), deg_entities.view_of(), now_secs, default_thresholds())
+
+    let has_backup_fail = false
+    let has_backup_overdue = false
+    let has_sync_overdue = false
+    let has_missing_fail = false
+    let has_missing_overdue = false
+    let has_watchdog_oom = false
+    for i in 0..deg_anoms.len() {
+        let a = deg_anoms[i]
+        if a.dedup_key == "schedule_failed:node-linux-a:backup.timer" && a.severity == "critical" && a.summary.contains("code 2") {
+            has_backup_fail = true
+        }
+        if a.dedup_key == "schedule_overdue:node-linux-a:backup.timer" && a.severity == "warn" {
+            has_backup_overdue = true
+        }
+        if a.dedup_key == "schedule_overdue:node-linux-a:sync.timer" && a.severity == "warn" {
+            has_sync_overdue = true
+        }
+        if a.dedup_key == "schedule_failed:node-linux-a:missing.timer" && a.severity == "critical" {
+            has_missing_fail = true
+        }
+        if a.dedup_key == "schedule_overdue:node-linux-a:missing.timer" && a.severity == "warn" {
+            has_missing_overdue = true
+        }
+        if a.dedup_key == "service_unhealthy:node-linux-a:service/systemd:watchdog.service" &&
+            a.severity == "critical" && a.summary.contains("exit_code=137") {
+            has_watchdog_oom = true
+        }
+    }
+    assert has_backup_fail
+    assert has_backup_overdue
+    assert has_sync_overdue
+    assert has_missing_fail
+    assert has_missing_overdue
+    assert has_watchdog_oom
+}
+
+test "parse_schedule_collector_toml validates sections, per-timer overrides, and rejects invalid bounds" {
+    let raw = """
+        [collector]
+        host = "runner-a"
+        source_id = "sched@runner-a"
+        hub_url = "http://127.0.0.1:9490"
+        interval_secs = 120
+
+        [launchd]
+        enabled = true
+        prefixes = ["com.example."]
+        labels = ["com.example.sync"]
+        keepalive_labels = ["com.example.watchdog"]
+        schedule_labels = ["com.example.backup"]
+        ignore_labels = ["com.example.noise"]
+
+        [macos_runner]
+        enabled = true
+        require_ac_power = true
+        battery_warn_pct = 45
+        battery_critical_pct = 15
+        expect_sleep_zero = true
+        expect_disksleep_zero = true
+        pmset_expect = ["womp=1", "autorestart=1"]
+        container_vms = ["colima", "docker"]
+        apfs_mount = "/"
+        apfs_snapshots_warn = 8
+        apfs_snapshots_critical = 20
+
+        [systemd]
+        system = true
+        user = true
+        watch_units = ["worker.service"]
+        watch_timers = ["backup.timer"]
+        oneshot_units = ["sync.service"]
+        timer_max_age_secs = 7200
+        timer_grace_secs = 180
+        [systemd.timer_max_age]
+        "backup.timer" = 90000
+    """
+    let cfg = parse_schedule_collector_toml(raw)?
+    assert cfg.host == "runner-a"
+    assert cfg.source_id == "sched@runner-a"
+    assert cfg.interval_secs == 120
+    assert cfg.launchd_prefixes.len() == 1
+    assert cfg.launchd_keepalive_labels.len() == 1
+    assert cfg.launchd_schedule_labels.len() == 1
+    assert cfg.macos_runner_enabled == true
+    assert cfg.battery_warn_pct == 45
+    assert cfg.battery_critical_pct == 15
+    assert cfg.expect_disksleep_zero == true
+    assert cfg.pmset_expect.len() == 2
+    assert cfg.container_vms.len() == 2
+    assert cfg.apfs_snapshots_warn == 8
+    assert cfg.apfs_snapshots_critical == 20
+    assert cfg.systemd_user == true
+    assert cfg.timer_max_age_secs == 7200
+    assert cfg.timer_grace_secs == 180
+    assert cfg.timer_max_ages.len() == 1
+    assert cfg.timer_max_ages[0].timer == "backup.timer"
+    assert cfg.timer_max_ages[0].max_age_secs == 90_000
+
+    assert (try parse_schedule_collector_toml("[collector]\ninterval_secs = 5\n")).is_err()
+    assert (try parse_schedule_collector_toml("[macos_runner]\nbattery_warn_pct = 20\nbattery_critical_pct = 40\n")).is_err()
+    assert (try parse_schedule_collector_toml("[macos_runner]\napfs_snapshots_warn = 30\napfs_snapshots_critical = 10\n")).is_err()
+}
+
+test "live schedule collector probe runs cleanly on current host and produces valid ingest JSON" {
+    provide { std.sys.Host } {
+        let os_family = match run_cmd_exec("uname", ["-s"]) {
+            CmdExecResult.Ok { stdout, .. } => detect_os_family_from_uname(stdout),
+            CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
+        }
+        let cfg = ScheduleCollectConfig {
+            host: "node-live-test",
+            launchd_enabled: true,
+            launchd_prefixes: ["com.apple.Finder"].to_vec(),
+            launchd_labels: ["com.example.definitely-not-loaded-test"].to_vec(),
+            macos_runner_enabled: true,
+            require_ac_power: true,
+            systemd_system: true,
+            systemd_user: false,
+        }
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+        let (facts, _) = collect_schedule_facts(cfg, now_secs)
+        let envelope = build_ingest_json("schedule-health@node-live-test", "node-live-test", 300, now_secs, true, facts.view_of())
+        let raw = std.bytes.of_str(envelope)
+        let cur = std.json.Cursor.new(raw.view_of())
+        assert cur.str_or("host", "")? == "node-live-test"
+
+        if os_family == "macos" {
+            let saw_missing_launchd = false
+            let saw_runner_fact = false
+            for i in 0..facts.len() {
+                if facts[i].entity_key == "service/launchd:com.example.definitely-not-loaded-test" &&
+                    facts[i].kind == "service_state" &&
+                    facts[i].payload_json.contains("\"unloaded\"") {
+                    saw_missing_launchd = true
+                }
+                if facts[i].entity_key == "host/macos-runner" &&
+                    facts[i].kind == "host_resources" &&
+                    facts[i].payload_json.contains("\"power_checked\":true") &&
+                    facts[i].payload_json.contains("\"sleep_checked\":true") {
+                    saw_runner_fact = true
+                }
+            }
+            assert saw_missing_launchd
+            assert saw_runner_fact
+        }
+    }
+}
+
+test "schedule collector steady-state re-ingest produces zero transition churn in SQLite store" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sched-store-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("sched.db")?
+        let store = open_store(db_path)?
+        defer { close_store(move store) }
+
+        let policy = PmsetPolicySpec {
+            expect_sleep_zero: true,
+            expect_disksleep_zero: true,
+        }
+        let batt = parse_pmset_batt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:00 remaining present: true\n")
+        let sleep = parse_pmset_settings("System-wide power settings:\n SleepDisabled 1\nCurrently in use:\n sleep 1 (sleep prevented by caffeinate)\n disksleep 0\n", policy)
+        let apfs = parse_tmutil_local_snapshots("Snapshots for disk /:\n")
+        let cfg = ScheduleCollectConfig { host: "mac-a", macos_runner_enabled: true }
+
+        let f1 = build_macos_runner_fact(.Some(batt), .Some(sleep), .Some(apfs), cfg)
+        let f2 = build_macos_runner_fact(
+            .Some(parse_pmset_batt("Now drawing from 'AC Power'\n -InternalBattery-0 (id=1)\t100%; charged; 0:15 remaining present: true\n")),
+            .Some(parse_pmset_settings("System-wide power settings:\n SleepDisabled 1\nCurrently in use:\n sleep 1 (sleep prevented by backupd, caffeinate)\n disksleep 0\n", PmsetPolicySpec { expect_sleep_zero: true, expect_disksleep_zero: true })),
+            .Some(parse_tmutil_local_snapshots("Snapshots for disk /:\n")),
+            cfg,
+        )
+
+        let changed1 = upsert_entity(mut store, "mac-a", "schedule-health@mac-a", f1, 1000)?
+        assert changed1 == true
+
+        let changed2 = upsert_entity(mut store, "mac-a", "schedule-health@mac-a", f2, 1300)?
+        assert changed2 == false
+
+        let transitions = list_transitions(mut store, "mac-a", "host/macos-runner", 10)?
+        // Initial creation records 1 transition; steady-state re-ingest with changed volatile text records 0 additional transitions.
+        assert transitions.len() == 1
+
+        let all_entities = list_all_entities(mut store)?
+        let no_sources: Vec<SourceRecord> = []
+        let findings = evaluate_anomalies(no_sources.view_of(), all_entities.view_of(), 1300, default_thresholds())
+        assert findings.len() == 0
+    }
+}

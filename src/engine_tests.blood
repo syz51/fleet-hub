@@ -389,3 +389,28 @@ test "eval_profiler respects target_host attribution when present in payload" {
     assert res[0].dedup_key == "profiler:node-b:profiler/watch_log_warns/node-b"
     assert res[0].title == "Profiler [yellow]: watch_log_warns (node-b)"
 }
+
+test "service_state and macOS runner host_resources rules evaluate power, sleep drift, and APFS snapshots" {
+    let sources: Vec<SourceRecord> = []
+    let healthy = [
+        mk_entity("mac-a", "service/launchd:com.example.ok", "service_state", "{\"name\":\"com.example.ok\",\"manager\":\"launchd\",\"status\":\"running\",\"healthy\":true,\"exit_code\":0}"),
+        mk_entity("mac-a", "host/macos-runner", "host_resources", "{\"os_family\":\"macos\",\"power_checked\":true,\"require_ac_power\":true,\"power_source\":\"ac\",\"ac_power\":true,\"has_battery\":true,\"battery_pct\":100,\"sleep_policy_drifted\":false,\"apfs_mount\":\"/\",\"apfs_local_snapshots\":2,\"apfs_snapshots_warn\":10,\"apfs_snapshots_critical\":25}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), healthy, 2000, default_thresholds()).len() == 0
+
+    let degraded = [
+        mk_entity("mac-a", "service/launchd:com.example.crash", "service_state", "{\"name\":\"com.example.crash\",\"manager\":\"launchd\",\"status\":\"crashed\",\"healthy\":false,\"exit_code\":-9,\"detail\":\"terminated by signal 9\"}"),
+        mk_entity("mac-a", "host/macos-runner", "host_resources", "{\"os_family\":\"macos\",\"power_checked\":true,\"require_ac_power\":true,\"power_source\":\"battery\",\"ac_power\":false,\"has_battery\":true,\"battery_pct\":42,\"battery_warn_pct\":50,\"battery_critical_pct\":20,\"sleep_policy_drifted\":true,\"sleep_policy_summary\":\"sleep=10 (expected 0)\",\"apfs_mount\":\"/\",\"apfs_local_snapshots\":14,\"apfs_snapshots_warn\":10,\"apfs_snapshots_critical\":25}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), degraded, 2000, default_thresholds())
+    assert res.len() == 4
+    assert res[0].dedup_key == "service_unhealthy:mac-a:service/launchd:com.example.crash"
+    assert res[0].severity == "critical"
+    assert res[0].summary.contains("exit_code=-9")
+    assert res[1].dedup_key == "runner_power:mac-a"
+    assert res[1].severity == "warn"
+    assert res[2].dedup_key == "runner_sleep_policy:mac-a"
+    assert res[2].severity == "warn"
+    assert res[3].dedup_key == "resource_pressure:mac-a:apfs_snapshots"
+    assert res[3].severity == "warn"
+}

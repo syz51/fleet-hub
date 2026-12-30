@@ -27,7 +27,7 @@ priv fn json_bool(payload: str, key: str, fallback: bool) -> bool {
 priv fn is_unhealthy_status(status: str) -> bool {
     let low = std.text.ascii_lower_str(status)
     match low {
-        "failed" | "inactive" | "dead" | "restarting" | "exited" | "unhealthy" | "degraded" | "stopped" | "down" => true,
+        "failed" | "inactive" | "dead" | "restarting" | "exited" | "unhealthy" | "degraded" | "stopped" | "down" | "crashed" | "unloaded" | "missing" => true,
         _ => false,
     }
 }
@@ -148,6 +148,10 @@ priv fn eval_service(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anomal
     }
     if !healthy || is_unhealthy_status(status) {
         let sev = if low == "degraded" { "warn" } else { "critical" }
+        let exit_code = json_i64(e.payload_json, "exit_code", 0)
+        let detail = json_str(e.payload_json, "detail", "")
+        let exit_tag = if exit_code != 0 { ", exit_code=$exit_code" } else { "" }
+        let detail_tag = if detail.is_empty() { "" } else { " ($detail)" }
         out.push(AnomalyFinding {
             dedup_key: "service_unhealthy:${e.host}:${e.entity_key}",
             severity: sev,
@@ -155,7 +159,7 @@ priv fn eval_service(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anomal
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
             title: "Service unhealthy: $name ($manager) on ${e.host}",
-            summary: "$manager unit '$name' reported status='$status', healthy=$healthy",
+            summary: "$manager unit '$name' reported status='$status', healthy=$healthy$exit_tag$detail_tag",
             evidence_json: e.payload_json.clone(),
         })
     }
@@ -467,6 +471,88 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
             evidence_json: e.payload_json.clone(),
         })
     }
+
+    // macOS always-on runner AC power / battery health
+    let power_checked = json_bool(e.payload_json, "power_checked", false)
+    let require_ac = json_bool(e.payload_json, "require_ac_power", false)
+    let ac_power = json_bool(e.payload_json, "ac_power", true)
+    let has_battery = json_bool(e.payload_json, "has_battery", false)
+    let battery_pct = json_i64(e.payload_json, "battery_pct", -1)
+    let battery_warn_pct = json_i64(e.payload_json, "battery_warn_pct", 50)
+    let battery_crit_pct = json_i64(e.payload_json, "battery_critical_pct", 20)
+    let power_source = json_str(e.payload_json, "power_source", "unknown")
+
+    let unplugged = power_checked && require_ac && !ac_power
+    let low_batt = has_battery && battery_pct >= 0 && battery_warn_pct > 0 && battery_pct <= battery_warn_pct
+    let crit_batt = has_battery && battery_pct >= 0 && battery_crit_pct > 0 && battery_pct <= battery_crit_pct
+    if unplugged || low_batt || crit_batt {
+        let sev = if crit_batt { "critical" } else { "warn" }
+        let batt_note = if has_battery && battery_pct >= 0 { " (battery ${battery_pct}%)" } else { "" }
+        let title = if unplugged && crit_batt {
+            "Runner Mac unplugged with critical battery on ${e.host} (${battery_pct}%)"
+        } else if unplugged {
+            "Runner Mac unplugged on ${e.host}$batt_note"
+        } else {
+            "Low battery on ${e.host} (${battery_pct}%)"
+        }
+        let summary = if unplugged {
+            "Host ${e.host} is drawing from '$power_source' instead of AC power$batt_note (warn <= ${battery_warn_pct}%, critical <= ${battery_crit_pct}%)"
+        } else {
+            "Host ${e.host} battery is at ${battery_pct}% (power_source='$power_source', warn <= ${battery_warn_pct}%, critical <= ${battery_crit_pct}%)"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "runner_power:${e.host}",
+            severity: sev,
+            category: "hardware",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // macOS always-on runner sleep / power-management policy drift
+    let sleep_drifted = json_bool(e.payload_json, "sleep_policy_drifted", false)
+    if sleep_drifted {
+        let sleep_summary = json_str(e.payload_json, "sleep_policy_summary", "unexpected pmset power-management configuration")
+        out.push(AnomalyFinding {
+            dedup_key: "runner_sleep_policy:${e.host}",
+            severity: "warn",
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "macOS sleep policy drift on ${e.host}",
+            summary: "Power-management drift on ${e.host}: $sleep_summary",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // macOS APFS local snapshot bloat
+    let apfs_snaps = json_i64(e.payload_json, "apfs_local_snapshots", -1)
+    let apfs_warn = json_i64(e.payload_json, "apfs_snapshots_warn", 10)
+    let apfs_crit = json_i64(e.payload_json, "apfs_snapshots_critical", 25)
+    let apfs_mount = json_str(e.payload_json, "apfs_mount", mount)
+    if apfs_snaps >= 0 && apfs_warn > 0 && apfs_snaps >= apfs_warn {
+        let sev = if apfs_crit > 0 && apfs_snaps >= apfs_crit { "critical" } else { "warn" }
+        let apfs_is_root = apfs_mount.is_empty() || apfs_mount == "/"
+        let dkey = if apfs_is_root {
+            "resource_pressure:${e.host}:apfs_snapshots"
+        } else {
+            "resource_pressure:${e.host}:apfs_snapshots:$apfs_mount"
+        }
+        let vol_label = if apfs_is_root { "/" } else { apfs_mount }
+        out.push(AnomalyFinding {
+            dedup_key: dkey,
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Excessive APFS local snapshots on ${e.host} ($apfs_snaps)",
+            summary: "Volume $vol_label has $apfs_snaps APFS local snapshot(s) (warn >= $apfs_warn, critical >= $apfs_crit)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
 }
 
 priv fn eval_cgroup_pressure(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
@@ -689,8 +775,10 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     let overdue = json_bool(e.payload_json, "overdue", false)
     let warn_count = json_i64(e.payload_json, "warnings_count", 0)
     let warn_summary = json_str(e.payload_json, "warning_summary", "")
+    let last_result = json_str(e.payload_json, "last_result", "")
 
     if exit_code != 0 {
+        let res_tag = if !last_result.is_empty() && last_result != "success" { " (result=$last_result)" } else { "" }
         out.push(AnomalyFinding {
             dedup_key: "schedule_failed:${e.host}:$job",
             severity: "critical",
@@ -698,7 +786,7 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
             title: "Scheduled job failed: $job on ${e.host}",
-            summary: "Job '$job' exited with code $exit_code",
+            summary: "Job '$job' exited with code $exit_code$res_tag",
             evidence_json: e.payload_json.clone(),
         })
     } else if warn_count > 0 {
@@ -720,6 +808,11 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     }
 
     if overdue {
+        let ov_summary = if warn_summary.is_empty() {
+            "Job '$job' missed its scheduled run window on ${e.host}"
+        } else {
+            "Job '$job' missed its scheduled run window on ${e.host}: $warn_summary"
+        }
         out.push(AnomalyFinding {
             dedup_key: "schedule_overdue:${e.host}:$job",
             severity: "warn",
@@ -727,7 +820,7 @@ priv fn eval_schedule_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
             title: "Scheduled job overdue: $job on ${e.host}",
-            summary: "Job '$job' missed its scheduled run window on ${e.host}",
+            summary: ov_summary,
             evidence_json: e.payload_json.clone(),
         })
     }
@@ -1085,10 +1178,10 @@ priv fn infer_host_os_map(entities: [EntityRecord]) -> Map<str, str> {
                     _ => "",
                 }
             },
-            "service" => {
+            "service" | "service_state" => {
                 let mgr = std.text.ascii_lower_str(json_str(e.payload_json, "manager", ""))
                 match mgr {
-                    "launchd" => "macos",
+                    "launchd" | "colima" => "macos",
                     "systemd" | "systemd-user" => "linux",
                     _ => "",
                 }
@@ -1346,7 +1439,7 @@ pub fn evaluate_anomalies(
     for i in 0..entities.len {
         let e = entities[i]
         match e.kind {
-            "service" => eval_service(e, cfg, mut out),
+            "service" | "service_state" => eval_service(e, cfg, mut out),
             "host_resources" => eval_host_resources(e, cfg, mut out),
             "cgroup_pressure" => eval_cgroup_pressure(e, cfg, mut out),
             "block_scheduler" => eval_block_scheduler(e, mut out),

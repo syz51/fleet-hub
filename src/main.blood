@@ -20,6 +20,7 @@ priv fn usage_text() -> str {
       fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--dry-run]
       fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
+      fleet-hub collect schedule [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--macos-runner] [--container-vm NAME]... [--systemd-user] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--timer-max-age-secs N] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
       fleet-hub collect prometheus --host NAME [--alertmanager-url URL] [--prometheus-url URL] [--watchdog-name NAME] [--no-require-watchdog] [--ignore-job JOB]... [--hub URL] [--interval SECS] [--dry-run]
@@ -224,7 +225,7 @@ pub fn build_workstation_collect_config(
 
 priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     if args.len < 2 {
-        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|profiler|repo|prometheus> [options]")
+        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|prometheus> [options]")
         return 2
     }
     let sub = args[1]
@@ -241,6 +242,19 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             },
         }
         return run_collect_workstation(cfg, token, dry_run)
+    }
+    if sub == "schedule" {
+        let sc_args = Vec.new<str>()
+        for k in 2..args.len {
+            sc_args.push(args[k].clone())
+        }
+        let (cfg, dry_run) = build_schedule_collect_config(sc_args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 2
+            },
+        }
+        return run_collect_schedule(cfg, token, dry_run)
     }
     if sub == "prometheus" {
         let prom_args = Vec.new<str>()
@@ -385,7 +399,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run,
         }),
         _ => {
-            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, profiler, repo, or prometheus)")
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, or prometheus)")
             2
         },
     }
