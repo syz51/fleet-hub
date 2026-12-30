@@ -2,6 +2,10 @@ namespace fleet_hub
 
 /// Minimal, zero-dependency, anomaly-only web UI served at `GET /`.
 /// Default view shows only active anomalies (or a calm "All clear" summary).
+/// Triage filter chips (state, severity, category, host) sync with URL query params,
+/// multi-item non-critical source/category clusters collapse with count badges while
+/// critical anomalies stay pinned expanded at the top, and relative ages reveal exact
+/// timestamps on hover.
 /// Full granular entity facts, collector freshness, and change-diff history stay
 /// tucked behind the Inspector toggle / click-to-drill-down.
 pub fn render_ui_html() -> str {
@@ -17,6 +21,7 @@ pub fn render_ui_html() -> str {
     --panel: #131821;
     --panel-2: #1a212e;
     --border: #252f40;
+    --border-hi: #3a4963;
     --text: #e6edf7;
     --muted: #8b99b0;
     --ok: #22c55e;
@@ -46,6 +51,7 @@ pub fn render_ui_html() -> str {
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    flex-wrap: wrap;
     padding: 14px 20px;
     background: rgba(12, 15, 20, 0.92);
     backdrop-filter: blur(8px);
@@ -65,13 +71,14 @@ pub fn render_ui_html() -> str {
     border-radius: 999px;
     background: var(--ok);
     box-shadow: 0 0 0 4px var(--ok-soft);
+    flex-shrink: 0;
   }
   .dot.warn { background: var(--warn); box-shadow: 0 0 0 4px var(--warn-soft); }
   .dot.crit { background: var(--crit); box-shadow: 0 0 0 4px var(--crit-soft); }
   .header-meta {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     flex-wrap: wrap;
     font-size: 13px;
     color: var(--muted);
@@ -98,24 +105,152 @@ pub fn render_ui_html() -> str {
     font-size: 12.5px;
     font-weight: 500;
     cursor: pointer;
-    transition: background 0.12s, border-color 0.12s;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
   }
-  button:hover { background: var(--panel-2); border-color: #3a4963; }
+  button:hover { background: var(--panel-2); border-color: var(--border-hi); }
   button.active { background: #223047; border-color: #4c668f; }
+  button.ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+    padding: 4px 8px;
+  }
+  button.ghost:hover {
+    background: var(--panel-2);
+    border-color: var(--border);
+    color: var(--text);
+  }
   main {
-    max-width: 1040px;
+    max-width: 1080px;
     margin: 0 auto;
-    padding: 22px 20px 64px;
+    padding: 20px 20px 64px;
   }
   .toolbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
     flex-wrap: wrap;
-    margin-bottom: 16px;
+    margin-bottom: 12px;
   }
-  .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .tabs, .view-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.25;
+  }
+  .chip .count {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--muted);
+  }
+  .chip.active .count {
+    background: rgba(255, 255, 255, 0.14);
+    color: var(--text);
+  }
+  .chip.zero { opacity: 0.48; }
+  .chip.zero:hover { opacity: 0.85; }
+  .chip.sev-critical.active {
+    background: var(--crit-soft);
+    border-color: rgba(239, 68, 68, 0.55);
+    color: #fecaca;
+  }
+  .chip.sev-warn.active {
+    background: var(--warn-soft);
+    border-color: rgba(245, 158, 11, 0.55);
+    color: #fde68a;
+  }
+  .chip.sev-info.active {
+    background: var(--info-soft);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #bae6fd;
+  }
+  .sev-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .sev-dot.critical { background: var(--crit); }
+  .sev-dot.warn { background: var(--warn); }
+  .sev-dot.info { background: var(--info); }
+  .chip-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    margin-bottom: 12px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--panel);
+  }
+  .chip-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .chip-label {
+    min-width: 44px;
+    padding-top: 5px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .chip-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex: 1;
+  }
+  .triage-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+    font-size: 12.5px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .section-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 6px 0 2px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .section-label.crit { color: #fca5a5; }
+  .section-label::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+  .section-label.crit::after { background: rgba(239, 68, 68, 0.32); }
   .filters { display: flex; gap: 8px; flex-wrap: wrap; }
   input, select {
     background: var(--panel);
@@ -126,7 +261,7 @@ pub fn render_ui_html() -> str {
     font-size: 12.5px;
   }
   .all-clear {
-    margin-top: 36px;
+    margin-top: 32px;
     padding: 40px 28px;
     text-align: center;
     border-radius: 14px;
@@ -149,9 +284,14 @@ pub fn render_ui_html() -> str {
     border-left: 3px solid var(--warn);
     border-radius: 10px;
     background: var(--panel);
-    padding: 14px 16px;
+    padding: 13px 15px;
   }
-  .card.critical { border-left-color: var(--crit); }
+  .card.critical {
+    border-left-color: var(--crit);
+    border-color: rgba(239, 68, 68, 0.32);
+    border-left-width: 3px;
+    background: linear-gradient(90deg, rgba(239, 68, 68, 0.08), var(--panel) 34%);
+  }
   .card.info { border-left-color: var(--info); }
   .card-top {
     display: flex;
@@ -160,10 +300,11 @@ pub fn render_ui_html() -> str {
     gap: 12px;
     flex-wrap: wrap;
   }
+  .card-main { min-width: 0; flex: 1 1 260px; max-width: 100%; }
   .card-title-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     flex-wrap: wrap;
   }
   .badge {
@@ -185,22 +326,109 @@ pub fn render_ui_html() -> str {
     padding: 2px 7px;
     border-radius: 5px;
   }
-  .title { font-weight: 600; font-size: 14.5px; }
-  .summary { margin: 6px 0 0; color: #c7d2e3; font-size: 13.5px; }
+  .title { font-weight: 600; font-size: 14px; }
+  .summary { margin: 5px 0 0; color: #c7d2e3; font-size: 13px; }
   .meta-line {
-    margin-top: 8px;
+    margin-top: 7px;
     display: flex;
-    gap: 14px;
+    gap: 4px 11px;
     flex-wrap: wrap;
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--muted);
     font-family: var(--mono);
   }
-  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  time.rel-time {
+    border-bottom: 1px dotted rgba(139, 153, 176, 0.5);
+    cursor: help;
+    color: #b7c4d8;
+  }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; max-width: 100%; }
   .evidence {
-    margin-top: 12px;
-    padding-top: 12px;
+    margin-top: 11px;
+    padding-top: 11px;
     border-top: 1px solid var(--border);
+  }
+  .cluster {
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--warn);
+    border-radius: 10px;
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .cluster.info { border-left-color: var(--info); }
+  .cluster-toggle {
+    width: 100%;
+    text-align: left;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    padding: 12px 15px;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .cluster-toggle:hover {
+    background: rgba(255, 255, 255, 0.03);
+    border-color: transparent;
+  }
+  .cluster-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    min-width: 0;
+    flex: 1 1 240px;
+    max-width: 100%;
+  }
+  .cluster-chevron {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.5;
+    width: 14px;
+    text-align: center;
+    flex-shrink: 0;
+  }
+  .cluster-count {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--warn-soft);
+    color: #fcd34d;
+  }
+  .cluster.info .cluster-count {
+    background: var(--info-soft);
+    color: #7dd3fc;
+  }
+  .cluster-preview {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--muted);
+    font-weight: 400;
+  }
+  .cluster-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .cluster-body {
+    padding: 10px 12px 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border-top: 1px solid var(--border);
+    background: rgba(9, 12, 16, 0.36);
+  }
+  .cluster-body .card {
+    padding: 11px 13px;
+    background: var(--panel);
   }
   pre {
     margin: 6px 0 0;
@@ -261,6 +489,15 @@ pub fn render_ui_html() -> str {
     color: #fecaca;
     font-size: 13px;
   }
+  .empty-filter {
+    padding: 28px 18px;
+    text-align: center;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
 </style>
 </head>
 <body>
@@ -284,23 +521,12 @@ pub fn render_ui_html() -> str {
 
   <section id="anomalies-view">
     <div class="toolbar">
-      <div class="tabs">
-        <button class="tab active" data-state="active" type="button">Active</button>
-        <button class="tab" data-state="acked" type="button">Acked</button>
-        <button class="tab" data-state="snoozed" type="button">Snoozed</button>
-        <button class="tab" data-state="resolved" type="button">Resolved</button>
-      </div>
-      <div class="filters">
-        <select id="sev-filter">
-          <option value="">All severities</option>
-          <option value="critical">Critical</option>
-          <option value="warn">Warn</option>
-          <option value="info">Info</option>
-        </select>
-        <input id="host-filter" type="search" placeholder="Filter host...">
-      </div>
+      <div id="state-chips" class="tabs" role="group" aria-label="Anomaly state"></div>
+      <div id="view-controls" class="view-controls"></div>
     </div>
 
+    <div id="facet-bar" class="chip-bar" style="display:none;" aria-label="Triage filters"></div>
+    <div id="triage-meta" class="triage-meta" style="display:none;"></div>
     <div id="anomaly-list" class="list"></div>
   </section>
 
@@ -327,23 +553,126 @@ pub fn render_ui_html() -> str {
 </main>
 
 <script>
+const VALID_STATES = ["active", "acked", "snoozed", "resolved"];
+const STATE_LABELS = {
+  active: "Active",
+  acked: "Acked",
+  snoozed: "Snoozed",
+  resolved: "Resolved",
+};
+const VALID_SEVERITIES = ["critical", "warn", "info"];
+const SEV_LABELS = {
+  critical: "Critical",
+  warn: "Warn",
+  info: "Info",
+};
+const SEV_RANK = { critical: 3, warn: 2, info: 1 };
+
 const state = {
   tab: "active",
   severity: "",
+  category: "",
   host: "",
+  grouped: true,
   inspector: false,
   expanded: new Set(),
+  openClusters: new Set(),
+  allAnomalies: [],
+  entitySources: new Map(),
   sourcesCount: 0,
   entitiesCount: 0,
+  loaded: false,
+  refreshSeq: 0,
 };
+
+function readStateFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const st = (params.get("state") || "active").trim().toLowerCase();
+  state.tab = VALID_STATES.includes(st) ? st : "active";
+
+  const sev = (params.get("severity") || "").trim().toLowerCase();
+  state.severity = VALID_SEVERITIES.includes(sev) ? sev : "";
+
+  state.category = (params.get("category") || "").trim();
+  state.host = (params.get("host") || "").trim();
+
+  const grp = (params.get("group") || "").trim().toLowerCase();
+  state.grouped = !(grp === "flat" || grp === "0" || grp === "false");
+}
+
+function buildFilterUrl() {
+  const params = new URLSearchParams();
+  if (state.tab !== "active") params.set("state", state.tab);
+  if (state.severity) params.set("severity", state.severity);
+  if (state.category) params.set("category", state.category);
+  if (state.host) params.set("host", state.host);
+  if (!state.grouped) params.set("group", "flat");
+  const qs = params.toString();
+  return window.location.pathname + (qs ? "?" + qs : "");
+}
+
+function syncUrl(push) {
+  const next = buildFilterUrl();
+  const current = window.location.pathname + window.location.search;
+  if (next === current) return;
+  try {
+    if (push) window.history.pushState(null, "", next);
+    else window.history.replaceState(null, "", next);
+  } catch (_) {}
+}
+
+function fmtDuration(totalSecs) {
+  const s = Math.max(0, Math.floor(totalSecs));
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m";
+  if (s < 86400) {
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return m > 0 ? (h + "h " + m + "m") : (h + "h");
+  }
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  return (d < 14 && h > 0) ? (d + "d " + h + "h") : (d + "d");
+}
 
 function fmtAgo(unixSecs) {
   if (!unixSecs) return "-";
-  const delta = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
-  if (delta < 60) return delta + "s ago";
-  if (delta < 3600) return Math.floor(delta / 60) + "m ago";
-  if (delta < 86400) return Math.floor(delta / 3600) + "h ago";
-  return Math.floor(delta / 86400) + "d ago";
+  const delta = Math.floor(Date.now() / 1000) - unixSecs;
+  if (delta < 5) return "just now";
+  return fmtDuration(delta) + " ago";
+}
+
+function fmtUntil(unixSecs) {
+  if (!unixSecs) return "-";
+  const delta = unixSecs - Math.floor(Date.now() / 1000);
+  if (delta <= 0) return "expiring";
+  return "in " + fmtDuration(delta);
+}
+
+function fmtExact(unixSecs) {
+  if (!unixSecs) return "";
+  const d = new Date(unixSecs * 1000);
+  if (Number.isNaN(d.getTime())) return String(unixSecs);
+  const iso = d.toISOString().replace(".000Z", "Z");
+  const local = d.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+  return iso + " (local: " + local + ")";
+}
+
+function renderTime(unixSecs, mode) {
+  if (!unixSecs) return "<span>-</span>";
+  const d = new Date(unixSecs * 1000);
+  const iso = Number.isNaN(d.getTime()) ? "" : d.toISOString();
+  const rel = mode === "until" ? fmtUntil(unixSecs) : fmtAgo(unixSecs);
+  const exact = fmtExact(unixSecs);
+  return `<time class="rel-time" datetime="${esc(iso)}" title="${esc(exact)}">${esc(rel)}</time>`;
 }
 
 function prettyJson(raw) {
@@ -392,80 +721,464 @@ function showErr(msg) {
   el.style.display = "block";
 }
 
-async function refresh() {
-  try {
-    showErr("");
-    const [health, activeAll, filtered] = await Promise.all([
-      api("/v1/healthz"),
-      api("/v1/anomalies?state=active"),
-      api("/v1/anomalies?state=" + encodeURIComponent(state.tab)
-        + (state.severity ? "&severity=" + encodeURIComponent(state.severity) : "")
-        + (state.host ? "&host=" + encodeURIComponent(state.host) : "")),
-    ]);
-
-    state.sourcesCount = health.sources_count || 0;
-    state.entitiesCount = health.entities_count || 0;
-    document.getElementById("sources-pill").textContent = state.sourcesCount + " sources";
-    document.getElementById("entities-pill").textContent = state.entitiesCount + " entities";
-
-    const dot = document.getElementById("status-dot");
-    const label = document.getElementById("status-label");
-    const hasCrit = activeAll.some(a => a.severity === "critical");
-    const hasAny = activeAll.length > 0;
-    dot.className = "dot" + (hasCrit ? " crit" : hasAny ? " warn" : "");
-    label.textContent = hasAny ? (activeAll.length + " active anomal" + (activeAll.length === 1 ? "y" : "ies")) : "all clear";
-
-    renderAnomalies(filtered);
-    if (state.inspector) await loadInspector();
-  } catch (e) {
-    showErr("Failed to refresh fleet-hub: " + e.message);
+function anomalySourceId(a) {
+  const mapped = state.entitySources.get(a.host + "\0" + a.entity_key);
+  if (mapped) return mapped;
+  if (a.entity_key && a.entity_key.startsWith("source/")) {
+    return a.entity_key.slice(7);
   }
+  if (a.category === "stale" && a.evidence_json) {
+    try {
+      const ev = JSON.parse(a.evidence_json);
+      if (ev && typeof ev.source_id === "string" && ev.source_id) return ev.source_id;
+    } catch (_) {}
+  }
+  return "";
 }
 
-function renderAnomalies(items) {
+function anomalySourceFamily(a) {
+  const sid = anomalySourceId(a);
+  if (sid) {
+    const at = sid.indexOf("@");
+    const base = at > 0 ? sid.slice(0, at) : sid;
+    const colon = base.indexOf(":");
+    const clean = (colon > 0 ? base.slice(0, colon) : base).trim();
+    if (clean) return clean;
+  }
+  if (a.entity_key) {
+    if (a.entity_key.startsWith("source/")) return "collector";
+    const slash = a.entity_key.indexOf("/");
+    if (slash > 0) return a.entity_key.slice(0, slash);
+  }
+  if (a.dedup_key) {
+    const colon = a.dedup_key.indexOf(":");
+    if (colon > 0) return a.dedup_key.slice(0, colon);
+  }
+  return a.category || "other";
+}
+
+function clusterKeyFor(a) {
+  return anomalySourceFamily(a) + "::" + (a.category || "other");
+}
+
+function sortAnomalies(items) {
+  return items.slice().sort((a, b) => {
+    const rd = (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0);
+    if (rd !== 0) return rd;
+    const td = (a.first_seen_at || 0) - (b.first_seen_at || 0);
+    if (td !== 0) return td;
+    return (a.id || 0) - (b.id || 0);
+  });
+}
+
+function hasDimensionFilters() {
+  return Boolean(state.severity || state.category || state.host);
+}
+
+function hasAnyNonDefaultFilter() {
+  return state.tab !== "active" || hasDimensionFilters();
+}
+
+function computeViewModel() {
+  const all = state.allAnomalies;
+  const stateCounts = { active: 0, acked: 0, snoozed: 0, resolved: 0 };
+  for (const a of all) {
+    if (Object.prototype.hasOwnProperty.call(stateCounts, a.state)) {
+      stateCounts[a.state] += 1;
+    }
+  }
+
+  const inState = all.filter(a => a.state === state.tab);
+
+  const sevCounts = { critical: 0, warn: 0, info: 0 };
+  for (const a of inState) {
+    if (state.category && a.category !== state.category) continue;
+    if (state.host && a.host !== state.host) continue;
+    if (Object.prototype.hasOwnProperty.call(sevCounts, a.severity)) {
+      sevCounts[a.severity] += 1;
+    }
+  }
+
+  const catUniverse = new Set(inState.map(a => a.category).filter(Boolean));
+  if (state.category) catUniverse.add(state.category);
+  const catCounts = new Map();
+  for (const c of catUniverse) catCounts.set(c, 0);
+  for (const a of inState) {
+    if (state.severity && a.severity !== state.severity) continue;
+    if (state.host && a.host !== state.host) continue;
+    if (catCounts.has(a.category)) catCounts.set(a.category, catCounts.get(a.category) + 1);
+  }
+  const categories = Array.from(catCounts.entries())
+    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+
+  const hostUniverse = new Set(inState.map(a => a.host).filter(Boolean));
+  if (state.host) hostUniverse.add(state.host);
+  const hostCounts = new Map();
+  for (const h of hostUniverse) hostCounts.set(h, 0);
+  for (const a of inState) {
+    if (state.severity && a.severity !== state.severity) continue;
+    if (state.category && a.category !== state.category) continue;
+    if (hostCounts.has(a.host)) hostCounts.set(a.host, hostCounts.get(a.host) + 1);
+  }
+  const hosts = Array.from(hostCounts.entries())
+    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
+
+  const filtered = sortAnomalies(inState.filter(a => {
+    if (state.severity && a.severity !== state.severity) return false;
+    if (state.category && a.category !== state.category) return false;
+    if (state.host && a.host !== state.host) return false;
+    return true;
+  }));
+
+  const criticalItems = [];
+  const otherItems = [];
+  for (const a of filtered) {
+    if (a.severity === "critical") criticalItems.push(a);
+    else otherItems.push(a);
+  }
+
+  const groupMap = new Map();
+  for (const a of otherItems) {
+    const key = clusterKeyFor(a);
+    let grp = groupMap.get(key);
+    if (!grp) {
+      grp = {
+        key,
+        source: anomalySourceFamily(a),
+        category: a.category || "other",
+        items: [],
+      };
+      groupMap.set(key, grp);
+    }
+    grp.items.push(a);
+  }
+
+  const otherGroups = Array.from(groupMap.values()).map(g => {
+    let maxRank = 0;
+    let maxSev = "info";
+    let warnCount = 0;
+    let infoCount = 0;
+    let oldest = Infinity;
+    let newest = 0;
+    const hostSet = new Set();
+    for (const item of g.items) {
+      const r = SEV_RANK[item.severity] || 0;
+      if (r > maxRank) { maxRank = r; maxSev = item.severity; }
+      if (item.severity === "warn") warnCount += 1;
+      else infoCount += 1;
+      if (item.first_seen_at && item.first_seen_at < oldest) oldest = item.first_seen_at;
+      if (item.last_seen_at && item.last_seen_at > newest) newest = item.last_seen_at;
+      if (item.host) hostSet.add(item.host);
+    }
+    return {
+      key: g.key,
+      source: g.source,
+      category: g.category,
+      items: g.items,
+      maxRank,
+      maxSev,
+      warnCount,
+      infoCount,
+      oldest: oldest === Infinity ? 0 : oldest,
+      newest,
+      hosts: Array.from(hostSet).sort(),
+    };
+  }).sort((a, b) => {
+    if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
+    if (b.items.length !== a.items.length) return b.items.length - a.items.length;
+    return (a.oldest || 0) - (b.oldest || 0);
+  });
+
+  const multiClusters = otherGroups.filter(g => g.items.length >= 2);
+  return {
+    stateCounts,
+    inState,
+    sevCounts,
+    categories,
+    hosts,
+    filtered,
+    criticalItems,
+    otherItems,
+    otherGroups,
+    multiClusters,
+  };
+}
+
+function renderCard(a) {
+  const isOpen = state.expanded.has(a.id);
+  const srcId = anomalySourceId(a);
+  const extraTime = a.state === "acked" && a.acked_at
+    ? `<span>acked: ${renderTime(a.acked_at, "ago")}</span>`
+    : a.state === "snoozed" && a.snoozed_until
+      ? `<span>snoozed until: ${renderTime(a.snoozed_until, "until")}</span>`
+      : a.state === "resolved" && a.resolved_at
+        ? `<span>resolved: ${renderTime(a.resolved_at, "ago")}</span>`
+        : "";
+
+  return `<article class="card ${esc(a.severity)}" data-anomaly-id="${a.id}" data-severity="${esc(a.severity)}">
+    <div class="card-top">
+      <div class="card-main">
+        <div class="card-title-row">
+          <span class="badge ${esc(a.severity)}">${esc(a.severity)}</span>
+          <span class="tag">${esc(a.category)}</span>
+          <span class="tag">${esc(a.host)}</span>
+          <span class="title">${esc(a.title)}</span>
+        </div>
+        <p class="summary">${esc(a.summary)}</p>
+        <div class="meta-line">
+          <span>key: ${esc(a.entity_key)}</span>
+          ${srcId ? `<span>source: ${esc(srcId)}</span>` : ""}
+          <span>first: ${renderTime(a.first_seen_at, "ago")}</span>
+          <span>last: ${renderTime(a.last_seen_at, "ago")}</span>
+          ${extraTime}
+          <span>state: ${esc(a.state)}</span>
+        </div>
+      </div>
+      <div class="actions">
+        ${a.state === "active" ? `<button data-act="ack" data-id="${a.id}" type="button">Ack</button>` : ""}
+        ${a.state !== "resolved" ? `<button data-act="snooze" data-id="${a.id}" type="button">Snooze 1h</button>` : ""}
+        ${a.state !== "resolved" ? `<button data-act="resolve" data-id="${a.id}" type="button">Resolve</button>` : ""}
+        <button data-act="evidence" data-id="${a.id}" type="button">${isOpen ? "Hide evidence" : "Evidence"}</button>
+        <button data-act="inspect" data-host="${esc(a.host)}" data-key="${esc(a.entity_key)}" type="button">Inspect</button>
+      </div>
+    </div>
+    ${isOpen ? `<div class="evidence"><pre>${esc(prettyJson(a.evidence_json))}</pre></div>` : ""}
+  </article>`;
+}
+
+function renderCluster(group) {
+  const isOpen = state.openClusters.has(group.key);
+  const count = group.items.length;
+  const hostSummary = group.hosts.length <= 2
+    ? group.hosts.join(", ")
+    : (group.hosts.slice(0, 2).join(", ") + " +" + (group.hosts.length - 2));
+  const mixParts = [];
+  if (group.warnCount > 0) mixParts.push(group.warnCount + " warn");
+  if (group.infoCount > 0) mixParts.push(group.infoCount + " info");
+  const countLabel = count + " items" + (mixParts.length > 1 ? " (" + mixParts.join(" · ") + ")" : "");
+  const previewTitles = group.items.slice(0, 2).map(x => x.title).join(" · ");
+  const previewMore = count > 2 ? (" · +" + (count - 2) + " more") : "";
+
+  return `<section class="cluster ${esc(group.maxSev)}" data-cluster-key="${esc(group.key)}" data-expanded="${isOpen ? "true" : "false"}">
+    <button class="cluster-toggle" type="button" data-toggle-cluster="${esc(group.key)}" aria-expanded="${isOpen ? "true" : "false"}">
+      <div class="cluster-left">
+        <span class="cluster-chevron" aria-hidden="true">${isOpen ? "▾" : "▸"}</span>
+        <div class="card-main">
+          <div class="card-title-row">
+            <span class="badge ${esc(group.maxSev)}">${esc(group.maxSev)}</span>
+            <span class="cluster-count">${esc(countLabel)}</span>
+            <span class="tag">${esc(group.source)}</span>
+            <span class="tag">${esc(group.category)}</span>
+            ${hostSummary ? `<span class="tag">${esc(hostSummary)}</span>` : ""}
+          </div>
+          ${!isOpen ? `<div class="cluster-preview">${esc(previewTitles + previewMore)}</div>` : ""}
+        </div>
+      </div>
+      <div class="cluster-right">
+        <span>latest: ${renderTime(group.newest, "ago")}</span>
+        <span>${isOpen ? "Collapse" : "Expand"}</span>
+      </div>
+    </button>
+    ${isOpen ? `<div class="cluster-body">${group.items.map(renderCard).join("")}</div>` : ""}
+  </section>`;
+}
+
+function renderAll() {
+  const vm = computeViewModel();
+
+  const activeCount = vm.stateCounts.active;
+  const hasCrit = state.allAnomalies.some(a => a.state === "active" && a.severity === "critical");
+  const dot = document.getElementById("status-dot");
+  const label = document.getElementById("status-label");
+  dot.className = "dot" + (hasCrit ? " crit" : activeCount > 0 ? " warn" : "");
+  label.textContent = activeCount > 0
+    ? (activeCount + " active anomal" + (activeCount === 1 ? "y" : "ies"))
+    : "all clear";
+
+  // 1. State filter chips
+  const stateChipsEl = document.getElementById("state-chips");
+  stateChipsEl.innerHTML = VALID_STATES.map(st => {
+    const cnt = vm.stateCounts[st] || 0;
+    const active = state.tab === st;
+    const zeroClass = (!active && cnt === 0) ? " zero" : "";
+    return `<button class="chip${active ? " active" : ""}${zeroClass}" data-filter-kind="state" data-filter-value="${st}" aria-pressed="${active ? "true" : "false"}" type="button">
+      <span>${STATE_LABELS[st]}</span>
+      <span class="count">${cnt}</span>
+    </button>`;
+  }).join("");
+
+  // 2. View controls (Grouped/Flat + Expand/Collapse clusters + Clear filters)
+  const controlsEl = document.getElementById("view-controls");
+  const controls = [];
+  if (vm.filtered.length > 0 && vm.otherItems.length >= 2) {
+    controls.push(`<button id="group-toggle-btn" class="${state.grouped ? "active" : ""}" data-act-ui="toggle-group" type="button" aria-pressed="${state.grouped ? "true" : "false"}">${state.grouped ? "Grouped" : "Flat"}</button>`);
+  }
+  if (state.grouped && vm.multiClusters.length > 0) {
+    const allOpen = vm.multiClusters.every(g => state.openClusters.has(g.key));
+    controls.push(`<button data-act-ui="${allOpen ? "collapse-all" : "expand-all"}" type="button">${allOpen ? "Collapse clusters" : "Expand all (" + vm.multiClusters.length + ")"}</button>`);
+  }
+  if (hasAnyNonDefaultFilter()) {
+    controls.push(`<button class="ghost" data-act-ui="clear-filters" type="button">Clear filters</button>`);
+  }
+  controlsEl.innerHTML = controls.join("");
+
+  // 3. Compact facet chip bar (Severity, Category, Host)
+  // Keep default All-clear page strictly calm when 0 anomalies in active state & no active filters.
+  const facetBar = document.getElementById("facet-bar");
+  const showFacets = vm.inState.length > 0 || hasDimensionFilters();
+  if (!showFacets) {
+    facetBar.style.display = "none";
+    facetBar.innerHTML = "";
+  } else {
+    const rows = [];
+    const sevHtml = VALID_SEVERITIES.map(sev => {
+      const cnt = vm.sevCounts[sev] || 0;
+      const active = state.severity === sev;
+      const zeroClass = (!active && cnt === 0) ? " zero" : "";
+      return `<button class="chip sev-${sev}${active ? " active" : ""}${zeroClass}" data-filter-kind="severity" data-filter-value="${sev}" aria-pressed="${active ? "true" : "false"}" type="button">
+        <span class="sev-dot ${sev}"></span>
+        <span>${SEV_LABELS[sev]}</span>
+        <span class="count">${cnt}</span>
+      </button>`;
+    }).join("");
+    rows.push(`<div class="chip-row"><span class="chip-label">Sev</span><div class="chip-group" role="group" aria-label="Severity filter">${sevHtml}</div></div>`);
+
+    if (vm.categories.length > 0) {
+      const catHtml = vm.categories.map(([cat, cnt]) => {
+        const active = state.category === cat;
+        const zeroClass = (!active && cnt === 0) ? " zero" : "";
+        return `<button class="chip${active ? " active" : ""}${zeroClass}" data-filter-kind="category" data-filter-value="${esc(cat)}" aria-pressed="${active ? "true" : "false"}" type="button">
+          <span>${esc(cat)}</span>
+          <span class="count">${cnt}</span>
+        </button>`;
+      }).join("");
+      rows.push(`<div class="chip-row"><span class="chip-label">Cat</span><div class="chip-group" role="group" aria-label="Category filter">${catHtml}</div></div>`);
+    }
+
+    if (vm.hosts.length > 0) {
+      const hostHtml = vm.hosts.map(([host, cnt]) => {
+        const active = state.host === host;
+        const zeroClass = (!active && cnt === 0) ? " zero" : "";
+        return `<button class="chip${active ? " active" : ""}${zeroClass}" data-filter-kind="host" data-filter-value="${esc(host)}" aria-pressed="${active ? "true" : "false"}" type="button">
+          <span>${esc(host)}</span>
+          <span class="count">${cnt}</span>
+        </button>`;
+      }).join("");
+      rows.push(`<div class="chip-row"><span class="chip-label">Host</span><div class="chip-group" role="group" aria-label="Host filter">${hostHtml}</div></div>`);
+    }
+
+    facetBar.innerHTML = rows.join("");
+    facetBar.style.display = "flex";
+  }
+
+  // 4. Triage summary strip
+  const metaEl = document.getElementById("triage-meta");
+  if (vm.inState.length > 0 || hasDimensionFilters()) {
+    const parts = [];
+    if (hasDimensionFilters()) {
+      parts.push("Showing " + vm.filtered.length + " of " + vm.inState.length + " " + state.tab + " anomalies");
+    } else {
+      parts.push(vm.filtered.length + " " + state.tab + " anomal" + (vm.filtered.length === 1 ? "y" : "ies"));
+    }
+    if (state.grouped && vm.criticalItems.length > 0) {
+      parts.push(vm.criticalItems.length + " critical pinned");
+    }
+    if (state.grouped && vm.multiClusters.length > 0) {
+      parts.push(vm.multiClusters.length + " source cluster" + (vm.multiClusters.length === 1 ? "" : "s"));
+    }
+    metaEl.innerHTML = `<span>${esc(parts.join(" · "))}</span>`;
+    metaEl.style.display = "flex";
+  } else {
+    metaEl.style.display = "none";
+    metaEl.innerHTML = "";
+  }
+
+  // 5. Anomaly list
   const root = document.getElementById("anomaly-list");
-  if (items.length === 0) {
-    if (state.tab === "active" && !state.severity && !state.host) {
+  if (vm.filtered.length === 0) {
+    if (state.tab === "active" && !hasDimensionFilters()) {
       root.innerHTML = `<div class="all-clear">
         <h1>All clear</h1>
         <p>0 active anomalies across ${state.sourcesCount} collector source(s) and ${state.entitiesCount} tracked entit${state.entitiesCount === 1 ? "y" : "ies"}.</p>
       </div>`;
     } else {
-      root.innerHTML = `<div class="box" style="text-align:center;color:var(--muted);">No ${esc(state.tab)} anomalies match the current filter.</div>`;
+      root.innerHTML = `<div class="box empty-filter">
+        <div>No ${esc(state.tab)} anomalies match the current filter.</div>
+        <button data-act-ui="clear-filters" type="button">Reset filters</button>
+      </div>`;
     }
     return;
   }
 
-  root.innerHTML = items.map(a => {
-    const isOpen = state.expanded.has(a.id);
-    return `<article class="card ${esc(a.severity)}">
-      <div class="card-top">
-        <div>
-          <div class="card-title-row">
-            <span class="badge ${esc(a.severity)}">${esc(a.severity)}</span>
-            <span class="tag">${esc(a.category)}</span>
-            <span class="tag">${esc(a.host)}</span>
-            <span class="title">${esc(a.title)}</span>
-          </div>
-          <p class="summary">${esc(a.summary)}</p>
-          <div class="meta-line">
-            <span>key: ${esc(a.entity_key)}</span>
-            <span>first: ${fmtAgo(a.first_seen_at)}</span>
-            <span>last: ${fmtAgo(a.last_seen_at)}</span>
-            <span>state: ${esc(a.state)}</span>
-          </div>
-        </div>
-        <div class="actions">
-          ${a.state === "active" ? `<button data-act="ack" data-id="${a.id}">Ack</button>` : ""}
-          ${a.state !== "resolved" ? `<button data-act="snooze" data-id="${a.id}">Snooze 1h</button>` : ""}
-          ${a.state !== "resolved" ? `<button data-act="resolve" data-id="${a.id}">Resolve</button>` : ""}
-          <button data-act="evidence" data-id="${a.id}">${isOpen ? "Hide evidence" : "Evidence"}</button>
-          <button data-act="inspect" data-host="${esc(a.host)}" data-key="${esc(a.entity_key)}">Inspect</button>
-        </div>
-      </div>
-      ${isOpen ? `<div class="evidence"><pre>${esc(prettyJson(a.evidence_json))}</pre></div>` : ""}
-    </article>`;
-  }).join("");
+  if (!state.grouped) {
+    root.innerHTML = vm.filtered.map(renderCard).join("");
+    return;
+  }
+
+  const chunks = [];
+  if (vm.criticalItems.length > 0) {
+    if (vm.otherItems.length > 0) {
+      chunks.push(`<div class="section-label crit">Critical · ${vm.criticalItems.length} pinned expanded</div>`);
+    }
+    for (const item of vm.criticalItems) {
+      chunks.push(renderCard(item));
+    }
+  }
+
+  if (vm.otherGroups.length > 0) {
+    if (vm.criticalItems.length > 0) {
+      chunks.push(`<div class="section-label">Grouped &amp; Non-Critical · ${vm.otherItems.length}</div>`);
+    }
+    for (const group of vm.otherGroups) {
+      if (group.items.length >= 2) {
+        chunks.push(renderCluster(group));
+      } else {
+        chunks.push(renderCard(group.items[0]));
+      }
+    }
+  }
+
+  root.innerHTML = chunks.join("");
+}
+
+async function refresh() {
+  const seq = ++state.refreshSeq;
+  try {
+    showErr("");
+    const [health, allAnomalies] = await Promise.all([
+      api("/v1/healthz"),
+      api("/v1/anomalies?state=all"),
+    ]);
+    if (seq !== state.refreshSeq) return;
+
+    const entitySources = new Map();
+    if (allAnomalies.length > 0) {
+      try {
+        const entities = await api("/v1/entities");
+        if (seq !== state.refreshSeq) return;
+        for (const e of entities) {
+          if (e && e.host && e.entity_key && e.source_id) {
+            entitySources.set(e.host + "\0" + e.entity_key, e.source_id);
+          }
+        }
+      } catch (_) {}
+    }
+
+    state.sourcesCount = health.sources_count || 0;
+    state.entitiesCount = health.entities_count || 0;
+    state.allAnomalies = Array.isArray(allAnomalies) ? allAnomalies : [];
+    state.entitySources = entitySources;
+    state.loaded = true;
+
+    document.getElementById("sources-pill").textContent = state.sourcesCount + " sources";
+    document.getElementById("entities-pill").textContent = state.entitiesCount + " entities";
+
+    renderAll();
+    if (state.inspector) await loadInspector();
+  } catch (e) {
+    if (seq !== state.refreshSeq) return;
+    showErr("Failed to refresh fleet-hub: " + e.message);
+  }
 }
 
 async function loadInspector() {
@@ -477,7 +1190,7 @@ async function loadInspector() {
   const sEl = document.getElementById("sources-list");
   sEl.innerHTML = sources.length === 0
     ? `<div style="color:var(--muted);font-size:13px;">No sources registered yet.</div>`
-    : sources.map(s => `<div class="row-item"><span>${esc(s.source_id)} (${esc(s.host)})</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${fmtAgo(s.last_seen_at)}</span></div>`).join("");
+    : sources.map(s => `<div class="row-item"><span>${esc(s.source_id)} (${esc(s.host)})</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${renderTime(s.last_seen_at, "ago")}</span></div>`).join("");
 
   const eEl = document.getElementById("entities-list");
   eEl.innerHTML = entities.length === 0
@@ -496,11 +1209,11 @@ async function inspectEntity(host, key) {
   try {
     const data = await api("/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key));
     const trs = (data.transitions || []).map(t => `<div style="margin-top:8px;">
-      <div style="font-size:12px;color:var(--muted);font-family:var(--mono);">${fmtAgo(t.changed_at)} · ${esc(t.prev_hash || "(initial)")} → ${esc(t.next_hash)}</div>
+      <div style="font-size:12px;color:var(--muted);font-family:var(--mono);">${renderTime(t.changed_at, "ago")} · ${esc(t.prev_hash || "(initial)")} → ${esc(t.next_hash)}</div>
       <pre>${esc(prettyJson(t.next_payload_json))}</pre>
     </div>`).join("");
     box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)} (${esc(data.entity.kind)})</h2>
-      <div class="meta-line"><span>source: ${esc(data.entity.source_id)}</span><span>hash: ${esc(data.entity.payload_hash)}</span><span>updated: ${fmtAgo(data.entity.updated_at)}</span></div>
+      <div class="meta-line"><span>source: ${esc(data.entity.source_id)}</span><span>hash: ${esc(data.entity.payload_hash)}</span><span>updated: ${renderTime(data.entity.updated_at, "ago")}</span></div>
       <pre>${esc(prettyJson(data.entity.payload_json))}</pre>
       <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
       ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
@@ -510,21 +1223,72 @@ async function inspectEntity(host, key) {
 }
 
 document.addEventListener("click", async (ev) => {
-  const btn = ev.target.closest("button");
-  if (btn && btn.classList.contains("tab")) {
-    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
-    btn.classList.add("active");
-    state.tab = btn.dataset.state;
-    await refresh();
+  const clusterBtn = ev.target.closest("[data-toggle-cluster]");
+  if (clusterBtn) {
+    const key = clusterBtn.dataset.toggleCluster;
+    if (state.openClusters.has(key)) state.openClusters.delete(key);
+    else state.openClusters.add(key);
+    renderAll();
     return;
   }
-  if (btn && btn.dataset.act) {
+
+  const filterBtn = ev.target.closest("[data-filter-kind]");
+  if (filterBtn) {
+    const kind = filterBtn.dataset.filterKind;
+    const val = filterBtn.dataset.filterValue;
+    if (kind === "state") {
+      state.tab = VALID_STATES.includes(val) ? val : "active";
+    } else if (kind === "severity") {
+      state.severity = (state.severity === val) ? "" : val;
+    } else if (kind === "category") {
+      state.category = (state.category === val) ? "" : val;
+    } else if (kind === "host") {
+      state.host = (state.host === val) ? "" : val;
+    }
+    syncUrl(true);
+    renderAll();
+    return;
+  }
+
+  const uiActBtn = ev.target.closest("[data-act-ui]");
+  if (uiActBtn) {
+    const act = uiActBtn.dataset.actUi;
+    if (act === "toggle-group") {
+      state.grouped = !state.grouped;
+      syncUrl(true);
+      renderAll();
+      return;
+    }
+    if (act === "expand-all") {
+      const vm = computeViewModel();
+      for (const g of vm.multiClusters) state.openClusters.add(g.key);
+      renderAll();
+      return;
+    }
+    if (act === "collapse-all") {
+      state.openClusters.clear();
+      renderAll();
+      return;
+    }
+    if (act === "clear-filters") {
+      state.tab = "active";
+      state.severity = "";
+      state.category = "";
+      state.host = "";
+      syncUrl(true);
+      renderAll();
+      return;
+    }
+  }
+
+  const btn = ev.target.closest("button[data-act]");
+  if (btn) {
     const act = btn.dataset.act;
     const id = Number(btn.dataset.id);
     if (act === "evidence") {
       if (state.expanded.has(id)) state.expanded.delete(id);
       else state.expanded.add(id);
-      await refresh();
+      renderAll();
       return;
     }
     if (act === "inspect") {
@@ -563,14 +1327,18 @@ document.addEventListener("click", async (ev) => {
     }
     return;
   }
+
   const row = ev.target.closest("[data-inspect-host]");
   if (row) {
     await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey);
   }
 });
 
-document.getElementById("sev-filter").addEventListener("change", (e) => { state.severity = e.target.value; refresh(); });
-document.getElementById("host-filter").addEventListener("input", (e) => { state.host = e.target.value.trim(); refresh(); });
+window.addEventListener("popstate", () => {
+  readStateFromUrl();
+  renderAll();
+});
+
 document.getElementById("entity-search").addEventListener("input", () => { loadInspector(); });
 document.getElementById("refresh-btn").addEventListener("click", () => refresh());
 document.getElementById("token-btn").addEventListener("click", () => {
@@ -593,6 +1361,8 @@ document.getElementById("close-inspector").addEventListener("click", () => {
   document.getElementById("toggle-inspector").classList.remove("active");
 });
 
+readStateFromUrl();
+syncUrl(false);
 refresh();
 setInterval(() => { if (!state.inspector) refresh(); }, 15000);
 </script>
