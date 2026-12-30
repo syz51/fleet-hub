@@ -336,7 +336,7 @@ test "DELETE /v1/sources enforces bearer auth, validates params, and atomically 
 
             // Backdate repo:example/app@node-a so it is genuinely stale at current wall clock while host@node-a stays fresh.
             {
-                let rw = open_rw_store(db_path.clone())?
+                let rw = open_rw_store(db_path)?
                 defer { close_store(move rw) }
                 upsert_source(mut rw, "repo:example/app@node-a", "node-a", 60, 1000, "ok", "{}")?
             }

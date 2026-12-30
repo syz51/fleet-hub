@@ -546,13 +546,11 @@ priv fn delete_source_once(url: str, stdin_cfg: str) -> DeleteAttempt needs { st
 
 /// Send an authenticated `DELETE /v1/sources?host=H&source_id=S` request via `curl -K -` over stdin.
 pub fn delete_source_http(
-    hub_url: str,
+    cfg: SourceRetireConfig,
     token: str,
-    host: str,
-    source_id: str,
 ) -> str needs { std.sys.Clock, std.sys.Process } fails { CollectorError } {
     let stdin_cfg = format_curl_config(token)?
-    let url = build_retire_source_url(hub_url, host, source_id)
+    let url = build_retire_source_url(cfg.hub_url, cfg.host, cfg.source_id)
     let last_err = "DELETE $url failed"
     let max_attempts: u64 = 3
 
@@ -580,7 +578,7 @@ pub fn run_source_retire(cfg: SourceRetireConfig) -> u8 needs { std.sys.Host } {
         } else {
             std.sys.Env.var(cfg.token_env) ?? ""
         }
-        let body = delete_source_http(cfg.hub_url, token, cfg.host, cfg.source_id) catch {
+        let body = delete_source_http(cfg, token) catch {
             e => {
                 std.sys.Stdio.eprintln("error: ${e.message}")
                 return 1

@@ -311,7 +311,7 @@ test "build_source_retire_config, build_retire_source_url, and local run_source_
         }
         let db_path = tmp.join("cli-retire.db")?
         {
-            let store = init_store(db_path.clone())?
+            let store = init_store(db_path)?
             defer { close_store(move store) }
             upsert_source(mut store, "host@node-old", "node-old", 60, 1000, "ok", "{}")?
             let _ = upsert_entity(mut store, "node-old", "host@node-old", FactInput {
@@ -335,7 +335,7 @@ test "build_source_retire_config, build_retire_source_url, and local run_source_
 
         // Verify post-retirement DB state directly.
         {
-            let check_store = open_readonly_store(db_path.clone())?
+            let check_store = open_readonly_store(db_path)?
             defer { close_store(move check_store) }
             assert list_sources(mut check_store)?.len() == 0
             assert list_entities(mut check_store, EntityFilter { host: "node-old" })?.len() == 0

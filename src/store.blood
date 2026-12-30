@@ -839,7 +839,10 @@ pub fn compact_store(
         }
         vacuumed = true
         if store_journal_mode(mut store)? == "wal" {
-            let _ = try store.db.query("PRAGMA wal_checkpoint(TRUNCATE)")
+            let trunc_post = try store.db.query("PRAGMA wal_checkpoint(TRUNCATE)")
+            if trunc_post is .Err(e) {
+                std.sys.Stdio.eprintln("warn: post-vacuum wal_checkpoint(TRUNCATE) failed: $e")
+            }
         }
     }
 
