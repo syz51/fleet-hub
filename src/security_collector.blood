@@ -949,8 +949,26 @@ priv fn nft_cursor_str(cur: std.json.Cursor, key: str, fallback: str) -> str {
     }
 }
 
+priv fn unique_rule_key(mut seen: Map<str, u64>, base_key: str) -> str {
+    if seen.remove(base_key) is .Some(prev) {
+        let n = prev + 1
+        let candidate = "$base_key#$n"
+        while seen.contains(candidate) {
+            n += 1
+            candidate = "$base_key#$n"
+        }
+        seen.insert(base_key.clone(), n)
+        seen.insert(candidate.clone(), 1)
+        candidate
+    } else {
+        seen.insert(base_key.clone(), 1)
+        base_key
+    }
+}
+
 priv fn parse_nftables_json(raw: str) -> Vec<FirewallCounterEntry> {
     let out = Vec.new<FirewallCounterEntry>()
+    let seen_keys = Map.new<str, u64>()
     let bytes = std.bytes.of_str(raw)
     let root = std.json.Cursor.new(bytes.view_of())
     let arr_opt = root.opt_field("nftables") catch {
@@ -967,9 +985,10 @@ priv fn parse_nftables_json(raw: str) -> Vec<FirewallCounterEntry> {
             let packets = cobj.i64_or("packets", 0) catch { std.json.Bad { .. } => 0 }
             let byte_cnt = cobj.i64_or("bytes", 0) catch { std.json.Bad { .. } => 0 }
             if !name.is_empty() {
+                let rule_key = unique_rule_key(mut seen_keys, "nft:counter/$family/$table/$name")
                 out.push(FirewallCounterEntry {
                     backend: "nftables",
-                    rule_key: "nft:counter/$family/$table/$name",
+                    rule_key,
                     comment: name,
                     packets,
                     bytes: byte_cnt,
@@ -1012,9 +1031,10 @@ priv fn parse_nftables_json(raw: str) -> Vec<FirewallCounterEntry> {
                 } else {
                     "rule-${out.len()}"
                 }
+                let rule_key = unique_rule_key(mut seen_keys, "nft:$family/$table/$chain/$label")
                 out.push(FirewallCounterEntry {
                     backend: "nftables",
-                    rule_key: "nft:$family/$table/$chain/$label",
+                    rule_key,
                     comment,
                     packets,
                     bytes: byte_cnt,
@@ -1027,6 +1047,7 @@ priv fn parse_nftables_json(raw: str) -> Vec<FirewallCounterEntry> {
 
 priv fn parse_nftables_text(raw: str) -> Vec<FirewallCounterEntry> {
     let out = Vec.new<FirewallCounterEntry>()
+    let seen_keys = Map.new<str, u64>()
     let cur_family = "inet"
     let cur_table = "filter"
     let cur_chain = ""
@@ -1058,9 +1079,10 @@ priv fn parse_nftables_text(raw: str) -> Vec<FirewallCounterEntry> {
             let cname = toks[1].replace("{", "")
             if extract_i64_after_token(toks.view_of(), "packets") is .Some(pkts) {
                 let byte_cnt = extract_i64_after_token(toks.view_of(), "bytes") ?? 0
+                let rule_key = unique_rule_key(mut seen_keys, "nft:counter/$cur_family/$cur_table/$cname")
                 out.push(FirewallCounterEntry {
                     backend: "nftables",
-                    rule_key: "nft:counter/$cur_family/$cur_table/$cname",
+                    rule_key,
                     comment: cname,
                     packets: pkts,
                     bytes: byte_cnt,
@@ -1073,9 +1095,10 @@ priv fn parse_nftables_text(raw: str) -> Vec<FirewallCounterEntry> {
         if !in_named_counter.is_empty() {
             if extract_i64_after_token(toks.view_of(), "packets") is .Some(pkts) {
                 let byte_cnt = extract_i64_after_token(toks.view_of(), "bytes") ?? 0
+                let rule_key = unique_rule_key(mut seen_keys, "nft:counter/$cur_family/$cur_table/$in_named_counter")
                 out.push(FirewallCounterEntry {
                     backend: "nftables",
-                    rule_key: "nft:counter/$cur_family/$cur_table/$in_named_counter",
+                    rule_key,
                     comment: in_named_counter.clone(),
                     packets: pkts,
                     bytes: byte_cnt,
@@ -1106,9 +1129,10 @@ priv fn parse_nftables_text(raw: str) -> Vec<FirewallCounterEntry> {
                     normalize_nft_rule_label(line)
                 }
                 let chain_name = if cur_chain.is_empty() { "unknown" } else { cur_chain.clone() }
+                let rule_key = unique_rule_key(mut seen_keys, "nft:$cur_family/$cur_table/$chain_name/$label")
                 out.push(FirewallCounterEntry {
                     backend: "nftables",
-                    rule_key: "nft:$cur_family/$cur_table/$chain_name/$label",
+                    rule_key,
                     comment,
                     packets: pkts,
                     bytes: byte_cnt,
@@ -1191,16 +1215,65 @@ priv fn parse_iptables_count_token(raw: str) -> Option<i64> {
     .Some(base * mult)
 }
 
-/// Parse `ufw show raw` (`iptables -L -n -v` output) into drop/reject packet counter entries.
+priv fn extract_iptables_count_after_token(toks: [str], keyword: str) -> Option<i64> {
+    for i in 0..toks.len {
+        if toks[i] == keyword && i + 1 < toks.len {
+            let cleaned = toks[i + 1].replace(",", "").replace(";", "").replace("}", "").replace(")", "")
+            return parse_iptables_count_token(cleaned)
+        }
+    }
+    .None
+}
+
+priv fn parse_ufw_section_header(line: str) -> Option<(str, str)> {
+    let low = std.text.ascii_lower_str(line.trim())
+    let fam = if low.starts_with("ipv6") {
+        "ipv6"
+    } else if low.starts_with("ipv4") {
+        "ipv4"
+    } else {
+        return .None
+    }
+    let rest = low[4..low.len()].trim()
+    if rest.is_empty() || rest == ":" {
+        return .Some((fam, "filter"))
+    }
+    if rest.starts_with("(") {
+        let close_idx = rest.find(")") catch {
+            NotFound => return .None,
+        }
+        let tbl = rest[1..close_idx].trim()
+        let trailing = rest[(close_idx + 1)..rest.len()].trim()
+        if !tbl.is_empty() && (trailing.is_empty() || trailing == ":") {
+            return .Some((fam, tbl))
+        }
+    }
+    .None
+}
+
+/// Parse `ufw show raw` (`iptables -L -n -v` / `ip6tables -L -n -v` output) into
+/// drop/reject packet counter entries, scoped by IPv4/IPv6 family and table header.
 pub fn parse_ufw_raw_counters(raw: str) -> Vec<FirewallCounterEntry> {
     let out = Vec.new<FirewallCounterEntry>()
+    let seen_keys = Map.new<str, u64>()
+    let cur_family = ""
+    let cur_table = ""
     let cur_chain = ""
     let rule_idx: u64 = 0
+    let in_col_idx: u64 = 5
     let lines = raw.lines()
 
     for i in 0..lines.len() {
         let line = lines[i].trim()
         if line.is_empty() {
+            continue
+        }
+        if parse_ufw_section_header(line) is .Some((fam, tbl)) {
+            cur_family = fam
+            cur_table = tbl
+            cur_chain = ""
+            rule_idx = 0
+            in_col_idx = 5
             continue
         }
         let toks = sec_split_ws(line)
@@ -1210,23 +1283,37 @@ pub fn parse_ufw_raw_counters(raw: str) -> Vec<FirewallCounterEntry> {
         if toks[0] == "Chain" {
             cur_chain = toks[1].clone()
             rule_idx = 0
+            in_col_idx = 5
             // Capture chain default DROP policy counter if present:
             // e.g. `Chain INPUT (policy DROP 42 packets, 2520 bytes)`
             let low = std.text.ascii_lower_str(line)
             if low.contains("(policy drop") {
-                if extract_i64_after_token(toks.view_of(), "DROP") is .Some(pkts) {
+                if extract_iptables_count_after_token(toks.view_of(), "DROP") is .Some(pkts) {
+                    let byte_cnt = extract_iptables_count_after_token(toks.view_of(), "packets,") ?? 0
+                    let scope = if cur_family.is_empty() {
+                        cur_chain.clone()
+                    } else {
+                        "$cur_family/$cur_table/$cur_chain"
+                    }
+                    let rule_key = unique_rule_key(mut seen_keys, "ufw:$scope/policy-drop")
                     out.push(FirewallCounterEntry {
                         backend: "ufw",
-                        rule_key: "ufw:$cur_chain/policy-drop",
+                        rule_key,
                         comment: "policy-drop",
                         packets: pkts,
-                        bytes: 0,
+                        bytes: byte_cnt,
                     })
                 }
             }
             continue
         }
         if toks[0] == "pkts" || toks[0] == "num" {
+            for c in 3..toks.len() {
+                if toks[c] == "in" {
+                    in_col_idx = c
+                    break
+                }
+            }
             continue
         }
         let pkts_opt = parse_iptables_count_token(toks[0])
@@ -1254,16 +1341,22 @@ pub fn parse_ufw_raw_counters(raw: str) -> Vec<FirewallCounterEntry> {
             }
         }
         let proto = if toks.len() > 3 { toks[3].clone() } else { "all" }
-        let in_if = if toks.len() > 5 { toks[5].clone() } else { "*" }
+        let in_if = if toks.len() > in_col_idx { toks[in_col_idx].clone() } else { "*" }
         let label = if !comment.is_empty() {
             comment.clone()
         } else {
             "$target:$proto:$in_if:#$rule_idx"
         }
         let chain_name = if cur_chain.is_empty() { "ufw" } else { cur_chain.clone() }
+        let scope = if cur_family.is_empty() {
+            chain_name
+        } else {
+            "$cur_family/$cur_table/$chain_name"
+        }
+        let rule_key = unique_rule_key(mut seen_keys, "ufw:$scope/$label")
         out.push(FirewallCounterEntry {
             backend: "ufw",
-            rule_key: "ufw:$chain_name/$label",
+            rule_key,
             comment,
             packets: pkts,
             bytes: byte_cnt,
@@ -1759,11 +1852,16 @@ priv fn load_security_state(path: str) -> SecurityCollectorState needs { std.sys
     }
 }
 
-priv fn save_security_state(path: str, state: SecurityCollectorState) needs { std.sys.Fs } fails { CollectorError } {
+/// Persist firewall counter state to `path` after validating it is not a secret path or symlink.
+pub fn save_security_state(path: str, state: SecurityCollectorState) needs { std.sys.Fs } fails { CollectorError } {
     if path.is_empty() {
         return
     }
     validate_security_input_path(path)?
+    let link_res = try std.sys.Fs.read_link(path)
+    if link_res is .Ok(target) {
+        fail CollectorError { message: "refused symlink security state file '$path' -> '$target'" }
+    }
     let encoded = std.json.encode(state)
     std.sys.write_text(path, encoded) catch {
         std.sys.IoError { .. } => fail CollectorError { message: "failed writing security state file '$path'" },
@@ -1917,10 +2015,12 @@ pub fn load_security_collector_config(path: str) -> SecurityCollectConfig needs 
 }
 
 /// Collect bounded host security facts strictly from read-only helper textfiles/inputs
-/// without requiring `CAP_NET_ADMIN` or opening any secret paths.
+/// without requiring `CAP_NET_ADMIN`, opening any secret paths, or mutating `state_file`.
+/// Callers persist the returned `SecurityCollectorState` via `save_security_state` only
+/// after ingest succeeds.
 pub fn collect_security_facts(
     cfg: SecurityCollectConfig,
-) -> (Vec<FactInput>, bool) needs { std.sys.Fs } {
+) -> (Vec<FactInput>, SecurityCollectorState, bool) needs { std.sys.Fs } {
     let inputs = SecuritySnapshotInputs {}
     let errors = Vec.new<str>()
     let cap = sec_clamp_u64(cfg.max_input_bytes, 1024, MAX_SECURITY_INPUT_BYTES)
@@ -2016,28 +2116,24 @@ pub fn collect_security_facts(
     let prev_state = load_security_state(cfg.state_file)
     let (facts, next_state) = build_security_facts_from_inputs(inputs, prev_state, cfg)
 
-    if !cfg.state_file.is_empty() {
-        save_security_state(cfg.state_file, next_state) catch {
-            e => errors.push(e.message),
-        }
-    }
-
     let any_failed = errors.len() > 0
     if any_failed {
         let detail = truncate_utf8_sample(std.text.join(errors, "; "), 300)
         facts.push(build_probe_alert_fact("security-inputs", cfg.host, detail))
     }
-    (facts, any_failed)
+    (facts, next_state, any_failed)
 }
 
-/// CLI entry point for `fleet-hub collect security`.
-pub fn run_collect_security(
+/// Testable implementation of `run_collect_security` that accepts a custom ingest poster
+/// and only persists `cfg.state_file` after ingest succeeds (never on `--dry-run` or failure).
+pub fn run_collect_security_with_poster(
     cfg: SecurityCollectConfig,
     token: str,
     dry_run: bool,
+    post_fn: (str, str, str) -> Result<str, CollectorError>,
 ) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-    let (facts, any_probe_failed) = collect_security_facts(cfg)
+    let (facts, next_state, any_probe_failed) = collect_security_facts(cfg)
     let envelope = build_ingest_json(
         "host-security@${cfg.host}",
         cfg.host,
@@ -2052,14 +2148,31 @@ pub fn run_collect_security(
         }
         return 0
     }
-    let reply = post_ingest_json(cfg.hub_url, token, envelope) catch {
-        e => {
+    let reply = match post_fn(cfg.hub_url, token, envelope) {
+        .Ok(r) => r,
+        .Err(e) => {
             std.sys.Stdio.eprintln("collect security error: ${e.message}")
             return 1
         },
+    }
+    if !cfg.state_file.is_empty() {
+        save_security_state(cfg.state_file, next_state) catch {
+            e => std.sys.Stdio.eprintln("collect security warning: ${e.message}"),
+        }
     }
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,
     }
     0
+}
+
+/// CLI entry point for `fleet-hub collect security`.
+pub fn run_collect_security(
+    cfg: SecurityCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    run_collect_security_with_poster(cfg, token, dry_run) { hub_url, tok, env =>
+        try post_ingest_json(hub_url, tok, env)
+    }
 }

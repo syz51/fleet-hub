@@ -382,7 +382,7 @@ test "zero-byte-open isolation rejects secret paths, traversal, symlinks, and ig
         let cfg = default_security_config()
         cfg.host = "node-iso"
         cfg.snapshot_dir = std.path.parent(safe_sshd)?
-        let (facts, failed) = collect_security_facts(cfg)
+        let (facts, _, failed) = collect_security_facts(cfg)
         assert !failed
         assert facts.len() == 2
         assert facts[0].payload_json.contains("\"sshd_root_attempts\":1")
@@ -393,7 +393,7 @@ test "zero-byte-open isolation rejects secret paths, traversal, symlinks, and ig
         let bad_cfg = default_security_config()
         bad_cfg.host = "node-iso"
         bad_cfg.vault_log = secret_key_path
-        let (bad_facts, bad_failed) = collect_security_facts(bad_cfg)
+        let (bad_facts, _, bad_failed) = collect_security_facts(bad_cfg)
         assert bad_failed
         for i in 0..bad_facts.len() {
             assert !bad_facts[i].payload_json.contains(canary)
@@ -442,9 +442,12 @@ test "end-to-end helper snapshot bundle collects across two ticks with persisted
         cfg.snapshot_file = snap_path.clone()
         cfg.state_file = state_path.clone()
 
-        // First tick establishes firewall counter baseline (delta=0).
-        let (f1, err1) = collect_security_facts(cfg)
+        // First tick establishes firewall counter baseline (delta=0) without mutating state_file until saved.
+        let (f1, s1, err1) = collect_security_facts(cfg)
         assert !err1
+        assert !std.sys.Fs.exists(state_path)?
+        save_security_state(state_path, s1)?
+        assert std.sys.Fs.exists(state_path)?
         assert f1.len() == 2
         assert f1[0].kind == "security_logs"
         assert f1[0].payload_json.contains("\"sshd_anomalies\":1")
@@ -474,12 +477,205 @@ test "end-to-end helper snapshot bundle collects across two ticks with persisted
         """
         std.sys.write_text(snap_path, snap2)?
 
-        let (f2, err2) = collect_security_facts(cfg)
+        let (f2, s2, err2) = collect_security_facts(cfg)
         assert !err2
         assert f2[1].payload_json.contains("\"baseline_initialized\":true")
         assert f2[1].payload_json.contains("\"nft_expected_drop_delta\":90")
         assert f2[1].payload_json.contains("\"nft_unexpected_drop_delta\":14")
         assert f2[1].payload_json.contains("\"unexpected_drop_delta_total\":14")
+        save_security_state(state_path, s2)?
+    }
+}
+
+test "dual-stack ufw show raw scopes IPv4/IPv6 + table headers and disambiguates duplicate rule keys" {
+    let dual_stack_t1 = """
+        IPV4 (filter):
+        Chain INPUT (policy DROP 120 packets, 7200 bytes)
+         pkts bytes target     prot opt in     out     source               destination
+           80  4800 ufw-before-input  all  --  *      *       0.0.0.0/0            0.0.0.0/0
+
+        Chain ufw-user-input (1 references)
+         pkts bytes target     prot opt in     out     source               destination
+           50  3000 DROP       tcp  --  eth0   *       0.0.0.0/0            0.0.0.0/0            /* expected-scanner */
+           10   600 REJECT     tcp  --  wg0    *       0.0.0.0/0            0.0.0.0/0            /* internal-reject */
+            4   240 REJECT     udp  --  wg0    *       0.0.0.0/0            0.0.0.0/0            /* internal-reject */
+
+        IPV4 (raw):
+        Chain PREROUTING (policy ACCEPT 0 packets, 0 bytes)
+         pkts bytes target     prot opt in     out     source               destination
+           25  1500 DROP       all  --  eth0   *       0.0.0.0/0            0.0.0.0/0            /* bogon-raw */
+
+        IPV6 (filter):
+        Chain INPUT (policy DROP 15 packets, 900 bytes)
+         pkts bytes target     prot in     out     source               destination
+            4   240 ufw6-before-input  all  *      *       ::/0                 ::/0
+
+        Chain ufw-user-input (1 references)
+         pkts bytes target     prot in     out     source               destination
+           12   720 DROP       tcp  eth0   *       ::/0                 ::/0                 /* expected-scanner */
+            3   180 REJECT     tcp  wg0    *       ::/0                 ::/0                 /* internal-reject */
+            2   120 DROP       udp  wg0    *       ::/0                 ::/0
+
+        IPV6 (raw):
+        Chain PREROUTING (policy ACCEPT 0 packets, 0 bytes)
+         pkts bytes target     prot in     out     source               destination
+            6   360 DROP       all  eth0   *       ::/0                 ::/0                 /* bogon-raw */
+    """
+
+    let dual_stack_t2_inc = """
+        IPV4 (filter):
+        Chain INPUT (policy DROP 120 packets, 7200 bytes)
+         pkts bytes target     prot opt in     out     source               destination
+
+        Chain ufw-user-input (1 references)
+         pkts bytes target     prot opt in     out     source               destination
+           50  3000 DROP       tcp  --  eth0   *       0.0.0.0/0            0.0.0.0/0            /* expected-scanner */
+           10   600 REJECT     tcp  --  wg0    *       0.0.0.0/0            0.0.0.0/0            /* internal-reject */
+            4   240 REJECT     udp  --  wg0    *       0.0.0.0/0            0.0.0.0/0            /* internal-reject */
+
+        IPV4 (raw):
+        Chain PREROUTING (policy ACCEPT 0 packets, 0 bytes)
+         pkts bytes target     prot opt in     out     source               destination
+           25  1500 DROP       all  --  eth0   *       0.0.0.0/0            0.0.0.0/0            /* bogon-raw */
+
+        IPV6 (filter):
+        Chain INPUT (policy DROP 19 packets, 1140 bytes)
+         pkts bytes target     prot in     out     source               destination
+
+        Chain ufw-user-input (1 references)
+         pkts bytes target     prot in     out     source               destination
+           22  1320 DROP       tcp  eth0   *       ::/0                 ::/0                 /* expected-scanner */
+            3   180 REJECT     tcp  wg0    *       ::/0                 ::/0                 /* internal-reject */
+            5   300 DROP       udp  wg0    *       ::/0                 ::/0
+
+        IPV6 (raw):
+        Chain PREROUTING (policy ACCEPT 0 packets, 0 bytes)
+         pkts bytes target     prot in     out     source               destination
+            6   360 DROP       all  eth0   *       ::/0                 ::/0                 /* bogon-raw */
+    """
+
+    let c1 = parse_ufw_raw_counters(dual_stack_t1)
+    assert c1.len() == 10
+    assert c1[0].rule_key == "ufw:ipv4/filter/INPUT/policy-drop"
+    assert c1[0].packets == 120
+    assert c1[0].bytes == 7200
+    assert c1[1].rule_key == "ufw:ipv4/filter/ufw-user-input/expected-scanner"
+    assert c1[2].rule_key == "ufw:ipv4/filter/ufw-user-input/internal-reject"
+    assert c1[3].rule_key == "ufw:ipv4/filter/ufw-user-input/internal-reject#2"
+    assert c1[4].rule_key == "ufw:ipv4/raw/PREROUTING/bogon-raw"
+    assert c1[5].rule_key == "ufw:ipv6/filter/INPUT/policy-drop"
+    assert c1[5].packets == 15
+    assert c1[5].bytes == 900
+    assert c1[6].rule_key == "ufw:ipv6/filter/ufw-user-input/expected-scanner"
+    assert c1[7].rule_key == "ufw:ipv6/filter/ufw-user-input/internal-reject"
+    assert c1[8].rule_key == "ufw:ipv6/filter/ufw-user-input/DROP:udp:wg0:#3"
+    assert c1[9].rule_key == "ufw:ipv6/raw/PREROUTING/bogon-raw"
+
+    let cfg = default_security_config()
+    let st = UfwStatusSummary { checked: true, active: true, default_incoming: "deny" }
+
+    // Tick 1: baseline establishment -> 0 deltas.
+    let (p1, s1) = evaluate_firewall_drop_deltas([], c1.view_of(), SecurityCollectorState {}, cfg, st, UfwLogDropSummary {})
+    assert !p1.baseline_initialized
+    assert p1.ufw_unexpected_drop_delta == 0
+    assert p1.ufw_expected_drop_delta == 0
+
+    // Tick 2: identical dual-stack snapshot (0 < ipv6_pkts < ipv4_pkts) -> strictly 0 false-positive deltas.
+    let c1_repeat = parse_ufw_raw_counters(dual_stack_t1)
+    let (p2, s2) = evaluate_firewall_drop_deltas([], c1_repeat.view_of(), s1, cfg, st, UfwLogDropSummary {})
+    assert p2.baseline_initialized
+    assert p2.ufw_unexpected_drop_delta == 0
+    assert p2.ufw_expected_drop_delta == 0
+    assert p2.unexpected_drops.len() == 0
+
+    // Tick 3: IPv6 INPUT policy-drop +4, IPv6 unnamed rule +3 (unexpected = +7); IPv6 scanner +10 (expected).
+    let c3 = parse_ufw_raw_counters(dual_stack_t2_inc)
+    let (p3, _) = evaluate_firewall_drop_deltas([], c3.view_of(), s2, cfg, st, UfwLogDropSummary {})
+    assert p3.ufw_expected_drop_delta == 10
+    assert p3.ufw_unexpected_drop_delta == 7
+    assert p3.unexpected_drops.len() == 2
+    assert p3.unexpected_drops[0].rule_key == "ufw:ipv6/filter/INPUT/policy-drop"
+    assert p3.unexpected_drops[0].delta_packets == 4
+    assert p3.unexpected_drops[1].rule_key == "ufw:ipv6/filter/ufw-user-input/DROP:udp:wg0:#3"
+    assert p3.unexpected_drops[1].delta_packets == 3
+}
+
+test "run_collect_security --dry-run and failed ingest leave state_file untouched until ingest succeeds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sec-dryrun-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let snap_path = tmp.join("security.snapshot")?
+        let state_path = tmp.join("security.state.json")?
+
+        let snap1 = """
+            ---SECTION:nftables---
+            table inet filter {
+                chain input {
+                    tcp dport 9490 counter packets 10 bytes 600 drop comment "hub-unexpected-drop"
+                }
+            }
+        """
+        let snap2 = """
+            ---SECTION:nftables---
+            table inet filter {
+                chain input {
+                    tcp dport 9490 counter packets 25 bytes 1500 drop comment "hub-unexpected-drop"
+                }
+            }
+        """
+        std.sys.write_text(snap_path, snap1)?
+
+        let cfg = default_security_config()
+        cfg.host = "node-dry"
+        cfg.hub_url = "http://127.0.0.1:9490"
+        cfg.snapshot_file = snap_path.clone()
+        cfg.state_file = state_path.clone()
+
+        // 1. --dry-run with missing state_file does not create state_file.
+        let rc_dry1 = run_collect_security(cfg, "tok", true)
+        assert rc_dry1 == 0
+        assert !std.sys.Fs.exists(state_path)?
+
+        // 2. Successful ingest persists tick 1 baseline state_file.
+        let rc_ok1 = run_collect_security_with_poster(cfg, "tok", false) { _, _, _ =>
+            .Ok("{\"ok\":true}")
+        }
+        assert rc_ok1 == 0
+        assert std.sys.Fs.exists(state_path)?
+        let saved_t1 = std.sys.Fs.read_text(state_path)?
+        assert saved_t1.contains("\"packets\":10")
+
+        // Advance snapshot counters from 10 -> 25 (+15).
+        std.sys.write_text(snap_path, snap2)?
+
+        // 3. --dry-run against existing state_file leaves state_file byte-for-byte untouched.
+        let rc_dry2 = run_collect_security(cfg, "tok", true)
+        assert rc_dry2 == 0
+        assert std.sys.Fs.read_text(state_path)? == saved_t1
+
+        // 4. Failed post_ingest_json leaves state_file untouched so deltas are not dropped.
+        let rc_fail = run_collect_security_with_poster(cfg, "tok", false) { _, _, _ =>
+            .Err(CollectorError { message: "transient 503" })
+        }
+        assert rc_fail == 1
+        assert std.sys.Fs.read_text(state_path)? == saved_t1
+
+        // 5. Subsequent successful ingest still sees full +15 delta and advances state_file to 25.
+        let saw_delta_15 = false
+        let rc_ok2 = run_collect_security_with_poster(cfg, "tok", false) { _, _, body =>
+            if body.contains("\"nft_unexpected_drop_delta\":15") {
+                saw_delta_15 = true
+            }
+            .Ok("{\"ok\":true}")
+        }
+        assert rc_ok2 == 0
+        assert saw_delta_15
+        let saved_t2 = std.sys.Fs.read_text(state_path)?
+        assert saved_t2.contains("\"packets\":25")
     }
 }
 
