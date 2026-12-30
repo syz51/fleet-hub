@@ -409,3 +409,47 @@ test "parse_config_toml loads skew granularity, group_by_os, pins, and per-tool 
     assert (try parse_config_toml("[skew.tools.docker]\nseverity = \"urgent\"\n")).is_err()
     assert (try parse_config_toml("[skew.pins]\nblood = \"   \"\n")).is_err()
 }
+
+test "parse_config_toml loads [auth] and dual server.ingest_token_envs" {
+    let raw = """
+        [server]
+        ingest_token_envs = ["FLEET_HUB_TOKEN_CUR", "FLEET_HUB_TOKEN_NEXT"]
+
+        [auth]
+        require_read_auth = true
+        protect_healthz = true
+        protect_metrics = false
+        tokens_file = "./tokens.toml"
+
+        [[auth.tokens]]
+        id = "node-a-ingest"
+        role = "ingest"
+        hosts = ["node-a", "edge-*"]
+        host_prefixes = ["rack-a-"]
+        source_prefixes = ["host@node-a"]
+        tokens = ["tok-v1", "tok-v2"]
+
+        [[auth.tokens]]
+        id = "reader"
+        role = "read"
+        token = "read-tok"
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.ingest_token_envs.len() == 2
+    assert cfg.ingest_token_envs[0] == "FLEET_HUB_TOKEN_CUR"
+    assert cfg.ingest_token_envs[1] == "FLEET_HUB_TOKEN_NEXT"
+    assert cfg.auth_require_read == true
+    assert cfg.auth_protect_healthz == true
+    assert cfg.auth_protect_metrics == false
+    assert cfg.auth_tokens_file == "./tokens.toml"
+    assert cfg.auth_token_specs.len() == 2
+    assert cfg.auth_token_specs[0].role == "ingest"
+    assert cfg.auth_token_specs[0].hosts.len() == 2
+    assert cfg.auth_token_specs[0].host_prefixes.len() == 1
+    assert cfg.auth_token_specs[0].source_prefixes.len() == 1
+    assert cfg.auth_token_specs[0].tokens.len() == 2
+    assert cfg.auth_token_specs[1].role == "read"
+
+    assert (try parse_config_toml("[server]\ningest_token_envs = [\"   \"]\n")).is_err()
+    assert (try parse_config_toml("[auth]\ntokens_file = \"   \"\n")).is_err()
+}

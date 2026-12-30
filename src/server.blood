@@ -7,6 +7,7 @@ pub struct ServerConfig {
     pub ingest_token: str = "",
     pub tick_interval_secs: i64 = 15,
     pub thresholds: ThresholdsConfig = ThresholdsConfig {},
+    pub auth: AuthConfig = AuthConfig {},
 }
 
 /// Parse an IPv4 bind address (`127.0.0.1`, `0.0.0.0`, or dotted quad) into host-order `u32`.
@@ -109,34 +110,6 @@ priv fn pct_decode(s: str) -> str {
     out
 }
 
-/// Constant-time string comparison for bearer tokens.
-priv fn secure_token_eq(a: str, b: str) -> bool {
-    let ab = std.bytes.of_str(a)
-    let bb = std.bytes.of_str(b)
-    if ab.len() != bb.len() {
-        return false
-    }
-    let diff: u8 = 0
-    for i in 0..ab.len() {
-        diff = diff | (ab[i] ^ bb[i])
-    }
-    diff == 0
-}
-
-priv fn check_auth(cfg: ServerConfig, auth_header: Option<str>) -> bool {
-    if cfg.ingest_token.is_empty() {
-        return true
-    }
-    if auth_header is .Some(hdr) {
-        let prefix = "Bearer "
-        if hdr.starts_with(prefix) {
-            let provided = hdr[prefix.len()..hdr.len()]
-            return secure_token_eq(provided, cfg.ingest_token)
-        }
-    }
-    false
-}
-
 priv const MIN_INTERVAL_SECS: i64 = 10
 priv const MAX_INTERVAL_SECS: i64 = 604_800
 priv const MAX_CLOCK_SKEW_SECS: i64 = 300
@@ -145,6 +118,7 @@ priv const MAX_SNOOZE_SECS: i64 = 2_592_000
 
 priv fn parse_and_ingest(
     mut store: HubStore,
+    grant: IngestAuthGrant,
     body: str,
     now_secs: i64,
     thresholds: ThresholdsConfig,
@@ -184,6 +158,7 @@ priv fn parse_and_ingest(
 
     // Validate the entire fact batch before touching SQLite so malformed input never partially commits.
     let parsed_facts = Vec.new<FactInput>()
+    let fact_hosts = Vec.new<str>()
     let seen_host_keys = Set.new<str>()
     let facts_opt = root.opt_field("facts") catch {
         std.json.Bad { .. } => return http.Response.error_json(400, "bad_facts", "invalid facts field"),
@@ -222,6 +197,7 @@ priv fn parse_and_ingest(
                     "{}"
                 }
                 let _ = seen_host_keys.insert("$fact_host\n$entity_key")
+                fact_hosts.push(fact_host.clone())
                 parsed_facts.push(FactInput {
                     entity_key,
                     kind,
@@ -234,8 +210,58 @@ priv fn parse_and_ingest(
         }
     }
 
+    // Enforce host and source_id token scope before beginning any write transaction.
+    let pre_scope = authorize_ingest_targets(grant, host, source_id, fact_hosts.view_of(), .None, [])
+    if !(pre_scope is AuthOutcome.Allowed) {
+        return auth_denial_response(pre_scope)
+    }
+
     begin_tx(mut store) catch {
         e => return http.Response.error_json(500, "store_error", e.message),
+    }
+
+    // For scoped tokens, verify existing source ownership and prune targets atomically inside the transaction
+    // so a host-A token cannot hijack a host-B source_id or prune host-B entities via replace_source=true.
+    if !grant.unrestricted {
+        let existing_sources = list_sources(mut store) catch {
+            e => {
+                rollback_tx(mut store)
+                return http.Response.error_json(500, "store_error", e.message)
+            },
+        }
+        let existing_owner: Option<str> = .None
+        for i in 0..existing_sources.len() {
+            if existing_sources[i].source_id == source_id {
+                existing_owner = .Some(existing_sources[i].host.clone())
+                break
+            }
+        }
+        let existing_ent_hosts = Vec.new<str>()
+        if replace_source {
+            let existing_ents = list_all_entities(mut store) catch {
+                e => {
+                    rollback_tx(mut store)
+                    return http.Response.error_json(500, "store_error", e.message)
+                },
+            }
+            for i in 0..existing_ents.len() {
+                if existing_ents[i].source_id == source_id {
+                    existing_ent_hosts.push(existing_ents[i].host.clone())
+                }
+            }
+        }
+        let tx_scope = authorize_ingest_targets(
+            grant,
+            host,
+            source_id,
+            fact_hosts.view_of(),
+            existing_owner,
+            existing_ent_hosts.view_of(),
+        )
+        if !(tx_scope is AuthOutcome.Allowed) {
+            rollback_tx(mut store)
+            return auth_denial_response(tx_scope)
+        }
     }
 
     // Source heartbeat timestamp always uses server clock so future client clocks cannot suppress staleness.
@@ -363,7 +389,7 @@ priv fn handle_entity_detail(
 
 /// Core HTTP request dispatcher (testable directly without sockets).
 /// All GET/HEAD endpoints are strictly read-only (zero SQLite writes).
-pub fn dispatch_request(
+priv fn dispatch_request(
     mut store: HubStore,
     cfg: ServerConfig,
     method: http.Method,
@@ -373,13 +399,42 @@ pub fn dispatch_request(
     body: str,
     now_secs: i64,
 ) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
-    // 1. Minimal anomaly-only web UI
+    dispatch_request_with_auth(
+        mut store,
+        cfg,
+        effective_auth_policy(cfg),
+        method,
+        path,
+        query,
+        auth_header,
+        body,
+        now_secs,
+    )
+}
+
+/// Core HTTP request dispatcher evaluated against an explicit `AuthPolicy` snapshot.
+pub fn dispatch_request_with_auth(
+    mut store: HubStore,
+    cfg: ServerConfig,
+    policy: AuthPolicy,
+    method: http.Method,
+    path: str,
+    query: str,
+    auth_header: Option<str>,
+    body: str,
+    now_secs: i64,
+) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    // 1. Minimal anomaly-only web UI (static shell; contains no fleet telemetry)
     if (method == http.Method.Get || method == http.Method.Head) && path == "/" {
         return http.Response.text(200, render_ui_html()).with_content_type("text/html; charset=utf-8")
     }
 
     // 2. Health & Prometheus metrics (strictly read-only, O(1) memory)
     if (method == http.Method.Get || method == http.Method.Head) && path == "/v1/healthz" {
+        let hz_auth = authorize_read(policy, auth_header, policy.protect_healthz)
+        if !(hz_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(hz_auth)
+        }
         let stats = get_store_stats(mut store) catch {
             e => return http.Response.error_json(500, "store_error", e.message),
         }
@@ -394,19 +449,28 @@ pub fn dispatch_request(
     }
 
     if (method == http.Method.Get || method == http.Method.Head) && path == "/metrics" {
+        let met_auth = authorize_read(policy, auth_header, policy.protect_metrics)
+        if !(met_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(met_auth)
+        }
         return render_metrics(mut store)
     }
 
-    // 3. Fact/event ingest
+    // 3. Fact/event ingest (admin or scoped ingest token)
     if method == http.Method.Post && path == "/v1/ingest" {
-        if !check_auth(cfg, auth_header) {
-            return http.Response.error_json(401, "unauthorized", "invalid or missing bearer token")
+        let grant = authorize_ingest_header(policy, auth_header)
+        if !(grant.outcome is AuthOutcome.Allowed) {
+            return auth_denial_response(grant.outcome)
         }
-        return parse_and_ingest(mut store, body, now_secs, cfg.thresholds)
+        return parse_and_ingest(mut store, grant, body, now_secs, cfg.thresholds)
     }
 
-    // 4. Anomalies list (strictly read-only, SQL-filtered & bounded) & mutations
+    // 4. Anomalies list (strictly read-only, SQL-filtered & bounded) & admin mutations
     if method == http.Method.Get && path == "/v1/anomalies" {
+        let r_auth = authorize_read(policy, auth_header, policy.require_read_auth)
+        if !(r_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(r_auth)
+        }
         let st = query_param(query, "state")
         let filter = AnomalyFilter {
             state: if st.is_empty() { "active" } else { st },
@@ -423,8 +487,9 @@ pub fn dispatch_request(
     }
 
     if method == http.Method.Post && path.starts_with("/v1/anomalies/") {
-        if !check_auth(cfg, auth_header) {
-            return http.Response.error_json(401, "unauthorized", "invalid or missing bearer token")
+        let adm_auth = authorize_admin(policy, auth_header)
+        if !(adm_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(adm_auth)
         }
         let rest = path[14..path.len()].clone()
         let parts = rest.split("/")
@@ -481,6 +546,10 @@ pub fn dispatch_request(
 
     // 5. Sources & Entities inspector (strictly read-only, SQL-filtered & bounded)
     if method == http.Method.Get && path == "/v1/sources" {
+        let r_auth = authorize_read(policy, auth_header, policy.require_read_auth)
+        if !(r_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(r_auth)
+        }
         let rows = list_sources(mut store) catch {
             e => return http.Response.error_json(500, "store_error", e.message),
         }
@@ -488,8 +557,9 @@ pub fn dispatch_request(
     }
 
     if method == http.Method.Delete && path == "/v1/sources" {
-        if !check_auth(cfg, auth_header) {
-            return http.Response.error_json(401, "unauthorized", "invalid or missing bearer token")
+        let adm_auth = authorize_admin(policy, auth_header)
+        if !(adm_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(adm_auth)
         }
         let host = query_param(query, "host")
         let source_id = query_param(query, "source_id")
@@ -514,6 +584,10 @@ pub fn dispatch_request(
     }
 
     if method == http.Method.Get && path == "/v1/entities" {
+        let r_auth = authorize_read(policy, auth_header, policy.require_read_auth)
+        if !(r_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(r_auth)
+        }
         let filter = EntityFilter {
             host: query_param(query, "host"),
             kind: query_param(query, "kind"),
@@ -529,6 +603,10 @@ pub fn dispatch_request(
     }
 
     if method == http.Method.Get && path == "/v1/entity" {
+        let r_auth = authorize_read(policy, auth_header, policy.require_read_auth)
+        if !(r_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(r_auth)
+        }
         let host = query_param(query, "host")
         let key = query_param(query, "key")
         if host.is_empty() || key.is_empty() {
@@ -540,6 +618,10 @@ pub fn dispatch_request(
     }
 
     if method == http.Method.Get && path.starts_with("/v1/entities/") {
+        let r_auth = authorize_read(policy, auth_header, policy.require_read_auth)
+        if !(r_auth is AuthOutcome.Allowed) {
+            return auth_denial_response(r_auth)
+        }
         let rest = path[13..path.len()].clone()
         let slash = rest.find("/") catch {
             NotFound => return http.Response.error_json(400, "bad_path", "expected /v1/entities/{host}/{key}"),
@@ -558,52 +640,79 @@ priv fn bytes_to_str(bytes: [u8]) -> str fails { std.Malformed } {
     std.text.from_utf8_slice(bytes)?
 }
 
+priv fn register_hub_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/", 1)?
+    b.add(http.Method.Head, "/", 2)?
+    b.add(http.Method.Get, "/v1/healthz", 3)?
+    b.add(http.Method.Head, "/v1/healthz", 4)?
+    b.add(http.Method.Get, "/metrics", 5)?
+    b.add(http.Method.Post, "/v1/ingest", 6)?
+    b.add(http.Method.Get, "/v1/anomalies", 7)?
+    b.add(http.Method.Post, "/v1/anomalies/:id/:action", 8)?
+    b.add(http.Method.Get, "/v1/sources", 9)?
+    b.add(http.Method.Get, "/v1/entities", 10)?
+    b.add(http.Method.Get, "/v1/entity", 11)?
+    b.add(http.Method.Get, "/v1/entities/:host/:key", 12)?
+    b.add(http.Method.Delete, "/v1/sources", 13)?
+}
+
+priv fn handle_http_request(
+    cfg: ServerConfig,
+    policy: AuthPolicy,
+    mut req: http.Request,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let method = req.method()
+    let path = bytes_to_str(req.path()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request path is not valid UTF-8"),
+    }
+    // Serve static HTML UI without opening SQLite.
+    if (method == http.Method.Get || method == http.Method.Head) && path == "/" {
+        return http.Response.text(200, render_ui_html()).with_content_type("text/html; charset=utf-8")
+    }
+    let query = bytes_to_str(req.query()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request query is not valid UTF-8"),
+    }
+    let auth = req.header("authorization")
+    let body = bytes_to_str(req.body_bytes()) catch {
+        std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request body is not valid UTF-8"),
+    }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let is_read = method == http.Method.Get || method == http.Method.Head
+    let store = if is_read {
+        open_readonly_store(cfg.db_path) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+    } else {
+        open_rw_store(cfg.db_path) catch {
+            e => return http.Response.error_json(500, "store_error", e.message),
+        }
+    }
+    defer { close_store(move store) }
+    dispatch_request_with_auth(mut store, cfg, policy, method, path, query, auth, body, now_secs)
+}
+
 priv layer HubApp(cfg: ServerConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/", 1)?
-        b.add(http.Method.Head, "/", 2)?
-        b.add(http.Method.Get, "/v1/healthz", 3)?
-        b.add(http.Method.Head, "/v1/healthz", 4)?
-        b.add(http.Method.Get, "/metrics", 5)?
-        b.add(http.Method.Post, "/v1/ingest", 6)?
-        b.add(http.Method.Get, "/v1/anomalies", 7)?
-        b.add(http.Method.Post, "/v1/anomalies/:id/:action", 8)?
-        b.add(http.Method.Get, "/v1/sources", 9)?
-        b.add(http.Method.Get, "/v1/entities", 10)?
-        b.add(http.Method.Get, "/v1/entity", 11)?
-        b.add(http.Method.Get, "/v1/entities/:host/:key", 12)?
-        b.add(http.Method.Delete, "/v1/sources", 13)?
+        register_hub_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let method = req.method()
-        let path = bytes_to_str(req.path()) catch {
-            std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request path is not valid UTF-8"),
-        }
-        // Serve static HTML UI without opening SQLite.
-        if (method == http.Method.Get || method == http.Method.Head) && path == "/" {
-            return http.Response.text(200, render_ui_html()).with_content_type("text/html; charset=utf-8")
-        }
-        let query = bytes_to_str(req.query()) catch {
-            std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request query is not valid UTF-8"),
-        }
-        let auth = req.header("authorization")
-        let body = bytes_to_str(req.body_bytes()) catch {
-            std.Malformed { .. } => return http.Response.error_json(400, "bad_utf8", "request body is not valid UTF-8"),
-        }
-        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-        let is_read = method == http.Method.Get || method == http.Method.Head
-        let store = if is_read {
-            open_readonly_store(cfg.db_path) catch {
-                e => return http.Response.error_json(500, "store_error", e.message),
-            }
-        } else {
-            open_rw_store(cfg.db_path) catch {
-                e => return http.Response.error_json(500, "store_error", e.message),
-            }
-        }
-        defer { close_store(move store) }
-        dispatch_request(mut store, cfg, method, path, query, auth, body, now_secs)
+        handle_http_request(cfg, effective_auth_policy(cfg), mut req)
+    }
+}
+
+priv layer HubAppLive(
+    cfg: ServerConfig,
+    auth_rt: view std.sync.Shared<std.sync.Mutex<AuthRuntime>>,
+    hup_watcher: std.sys.SignalWatcher,
+): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_hub_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let policy = poll_and_get_auth_policy(auth_rt, hup_watcher)
+        handle_http_request(cfg, policy, mut req)
     }
 }
 
@@ -717,19 +826,54 @@ pub fn run_server(cfg: ServerConfig) -> u8 needs { std.sys.Host } {
         }
     }
 
+    let hup_sigs = [std.sys.Signal.Hup].to_vec()
+    let hup_watcher = std.sys.Signals.open(hup_sigs) catch {
+        e => {
+            std.sys.Stdio.eprintln("fleet-hub: failed to install SIGHUP watcher: $e")
+            return 1
+        },
+    }
+    defer {
+        std.sys.SignalWatcher.close(move hup_watcher) catch {
+            e => std.sys.Stdio.eprintln("fleet-hub: SIGHUP watcher close failed: $e"),
+        }
+    }
+
+    let auth_rt = std.sync.Shared.new_mutex(init_auth_runtime(cfg))
+    defer {
+        std.sync.Shared.release_mutex(move auth_rt)
+    }
+
+    let init_policy = effective_auth_policy(cfg)
+    let auth_label = if init_policy.auth_enforced {
+        "enforced(${init_policy.tokens.len()} rules, read_auth=${init_policy.require_read_auth}, healthz_auth=${init_policy.protect_healthz})"
+    } else {
+        "open"
+    }
     let bind_label = if bind_addr == 0 { "0.0.0.0" } else { "127.0.0.1" }
-    std.sys.Stdio.eprintln("fleet-hub ${version()} listening on http://$bind_label:$port (tick=${cfg.tick_interval_secs}s)")
+    std.sys.Stdio.eprintln("fleet-hub ${version()} listening on http://$bind_label:$port (tick=${cfg.tick_interval_secs}s, auth=$auth_label)")
+
+    // Poll every <=1s so SIGHUP and tokens_file updates apply promptly even under zero traffic,
+    // while keeping SQLite maintenance ticks on the configured `tick_interval_secs` cadence.
+    let loop_tick_ms: u64 = if tick_ms < 1000 { tick_ms } else { 1000 }
+    let maint_interval_secs: i64 = if cfg.tick_interval_secs < 1 { 1 } else { cfg.tick_interval_secs }
+    let last_maint_secs: i64 = std.sys.Clock.wall().ns / 1_000_000_000
+
     let options = http.ServeOptions {
         addr: bind_addr,
         config: http.Config { max_body: 1_048_576 },
         max_conns: 128,
-        tick_ms: .Some(tick_ms),
+        tick_ms: .Some(loop_tick_ms),
         drain_ms: 2000,
     }
-    provide { HubApp(cfg) } {
+    provide { HubAppLive(cfg, auth_rt, hup_watcher) } {
         http.serve_on_signals(listener, watcher, options, { _ =>
+            let _ = poll_and_get_auth_policy(auth_rt, hup_watcher)
             let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-            let _ = run_background_tick_for_config(cfg, now_secs)
+            if now_secs - last_maint_secs >= maint_interval_secs {
+                let _ = run_background_tick_for_config(cfg, now_secs)
+                last_maint_secs = now_secs
+            }
             http.TickAction.Continue
         }) catch {
             std.sys.IoError { .. } => {
