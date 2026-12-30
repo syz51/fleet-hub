@@ -18,7 +18,7 @@ priv fn usage_text() -> str {
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--dry-run]
       fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
-      fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
+      fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
       fleet-hub --version | -V
       fleet-hub --help | -h
 
@@ -240,6 +240,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     let hub_url = ""
     let input_path = ""
     let repo = ""
+    let branch = ""
     let checkout_path = ""
     let service = ""
     let deployed_sha = ""
@@ -269,6 +270,9 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             i += 2
         } else if a == "--repo" && i + 1 < args.len {
             repo = args[i + 1].clone()
+            i += 2
+        } else if a == "--branch" && i + 1 < args.len {
+            branch = args[i + 1].clone()
             i += 2
         } else if a == "--path" && i + 1 < args.len {
             checkout_path = args[i + 1].clone()
@@ -350,6 +354,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
         "repo" => run_collect_repo(RepoCollectOptions {
             host,
             repo,
+            branch,
             checkout_path,
             service,
             deployed_sha,

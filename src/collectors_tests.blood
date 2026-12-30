@@ -310,7 +310,8 @@ test "repo CI, PR stall, dirty checkout, and deploy drift helpers round-trip thr
         assert parse_git_status_dirty(" M README.md\n") == true
 
         let runs_json = "[{\"status\":\"completed\",\"conclusion\":\"success\"},{\"status\":\"completed\",\"conclusion\":\"failure\"}]"
-        assert count_failing_ci_json(runs_json) == 1
+        let (wf_fail, _) = count_failing_workflow_runs_json(runs_json, "")
+        assert wf_fail == 1
 
         let prs_json = "[{\"number\":10,\"updatedAt\":\"2026-12-30T04:00:00Z\"},{\"number\":11,\"updatedAt\":\"2026-12-28T00:00:00Z\"}]"
         let now_2026_12_30 = 1798610400 // 2026-12-30T06:00:00Z
@@ -319,7 +320,15 @@ test "repo CI, PR stall, dirty checkout, and deploy drift helpers round-trip thr
         assert stalled_prs == 1
 
         let facts = [
-            build_repo_state_fact("example/service", "abc1234", open_prs, stalled_prs, 1, true, 0),
+            build_repo_state_fact(move RepoStateSpec {
+                repo: "example/service",
+                default_sha: "abc1234",
+                open_prs,
+                stalled_prs,
+                failing_ci: 1,
+                dirty_main: true,
+                stranded_worktrees: 0,
+            }),
             build_deploy_target_fact(DeployTargetSpec {
                 service: "service",
                 repo: "example/service",
@@ -423,4 +432,306 @@ test "run_collect_host emits real host telemetry, handles version fallback, and 
         }
         assert rc == 0
     }
+}
+
+test "profiler markdown emits stable semantic keys, real host attribution, and collision disambiguation" {
+    let digest_full = """
+        # Fleet Profiler Digest — RED (1 RED, 5 YELLOW)
+        generated_at: 2026-12-30T09:15:44Z
+
+        ## Anomalies
+        - **[RED]** `heavy_worker_tokens` (`task-613` → `control-plane`): task-613 burned 34.9M input tokens (76.0m)
+        - **[YELLOW]** `branch_sprawl` (`node-a:repo-x` → `dotfiles`): 61 local branches
+        - **[YELLOW]** `heavy_worker_tokens` (`task-1161` → `control-plane`): task-1161 burned 21.2M input tokens (54.8m)
+        - **[YELLOW]** `heavy_worker_tokens` (`task-1161` → `control-plane`): task-1161 burned 20.1M input tokens (26.5m)
+        - **[YELLOW]** `merge_poll_high` (`board.db` → `control-plane`): coalesced merge run hit poll_count=13
+        - **[YELLOW]** `watch_log_warns` (`node-b` → `control-plane`): 197 WARN/ERROR lines in 24h
+
+        ## Hosts
+        | Host | Status | Free GiB |
+        | --- | --- | ---: |
+        | node-a | ok | 70.7 |
+        | node-b | ok | 214.4 |
+    """
+    let facts = parse_profiler_markdown("node-a", digest_full)
+    assert facts.len() == 6
+    assert facts[0].entity_key == "profiler/heavy_worker_tokens/task-613"
+    assert facts[0].host == "fleet"
+    assert facts[0].payload_json.contains("\"code\":\"heavy_worker_tokens\"")
+    assert facts[0].payload_json.contains("\"subject\":\"task-613\"")
+    assert facts[0].payload_json.contains("\"target_host\":\"fleet\"")
+
+    assert facts[1].entity_key == "profiler/branch_sprawl/node-a:repo-x"
+    assert facts[1].host == "node-a"
+
+    // Duplicate (code, subject) collisions get distinct deterministic fingerprint keys.
+    assert facts[2].entity_key.starts_with("profiler/heavy_worker_tokens/task-1161~")
+    assert facts[3].entity_key.starts_with("profiler/heavy_worker_tokens/task-1161~")
+    assert facts[2].entity_key != facts[3].entity_key
+    assert facts[2].host == "fleet"
+    assert facts[3].host == "fleet"
+
+    assert facts[4].entity_key == "profiler/merge_poll_high/board.db"
+    assert facts[4].host == "fleet"
+
+    assert facts[5].entity_key == "profiler/watch_log_warns/node-b"
+    assert facts[5].host == "node-b"
+
+    // Removing the first finding must NEVER shift sibling keys or disambiguated hashes.
+    let digest_after = """
+        # Fleet Profiler Digest — YELLOW (0 RED, 5 YELLOW)
+
+        ## Anomalies
+        - **[YELLOW]** `branch_sprawl` (`node-a:repo-x` → `dotfiles`): 61 local branches
+        - **[YELLOW]** `heavy_worker_tokens` (`task-1161` → `control-plane`): task-1161 burned 21.2M input tokens (54.8m)
+        - **[YELLOW]** `heavy_worker_tokens` (`task-1161` → `control-plane`): task-1161 burned 20.1M input tokens (26.5m)
+        - **[YELLOW]** `merge_poll_high` (`board.db` → `control-plane`): coalesced merge run hit poll_count=13
+        - **[YELLOW]** `watch_log_warns` (`node-b` → `control-plane`): 205 WARN/ERROR lines in 24h
+
+        ## Hosts
+        | Host | Status |
+        | --- | --- |
+        | node-a | ok |
+        | node-b | ok |
+    """
+    let facts_after = parse_profiler_markdown("node-a", digest_after)
+    assert facts_after.len() == 5
+    assert facts_after[0].entity_key == facts[1].entity_key
+    assert facts_after[1].entity_key == facts[2].entity_key
+    assert facts_after[2].entity_key == facts[3].entity_key
+    assert facts_after[3].entity_key == facts[4].entity_key
+    assert facts_after[4].entity_key == facts[5].entity_key
+    assert facts_after[4].host == "node-b"
+}
+
+test "profiler structured JSON and agentprof JSONL preserve semantic keys and explicit disambiguators" {
+    let latest_json = """
+        {
+          "overall_status": "RED",
+          "hosts": { "node-a": {}, "node-b": {} },
+          "anomalies": [
+            {"severity": "RED", "code": "heavy_worker_tokens", "target": "task-101", "owner_board": "control-plane", "summary": "burned 35M tokens"},
+            {"severity": "YELLOW", "code": "watch_log_warns", "target": "node-b", "owner_board": "control-plane", "summary": "180 WARN lines"},
+            {"severity": "YELLOW", "code": "heavy_worker_tokens", "target": "task-202", "owner_board": "control-plane", "summary": "run A 21M"},
+            {"severity": "YELLOW", "code": "heavy_worker_tokens", "target": "task-202", "owner_board": "control-plane", "summary": "run B 20M"}
+          ]
+        }
+    """
+    let jfacts = parse_profiler_input("node-a", latest_json)
+    assert jfacts.len() == 4
+    assert jfacts[0].entity_key == "profiler/heavy_worker_tokens/task-101"
+    assert jfacts[0].host == "fleet"
+    assert jfacts[1].entity_key == "profiler/watch_log_warns/node-b"
+    assert jfacts[1].host == "node-b"
+    assert jfacts[2].entity_key.starts_with("profiler/heavy_worker_tokens/task-202~")
+    assert jfacts[3].entity_key.starts_with("profiler/heavy_worker_tokens/task-202~")
+    assert jfacts[2].entity_key != jfacts[3].entity_key
+
+    let clean_json = "{\"overall_status\":\"GREEN\",\"anomalies\":[]}"
+    let cfacts = parse_profiler_input("node-a", clean_json)
+    assert cfacts.len() == 1
+    assert cfacts[0].entity_key == "profiler/summary"
+    assert cfacts[0].payload_json.contains("\"level\":\"GREEN\"")
+
+    let agentprof_jsonl = "{\"schema\":\"rf.finding/1\",\"id\":\"run-1\",\"rule\":\"file-reread\",\"severity\":\"high\",\"host\":\"node-b\",\"session_id\":\"sess-42\",\"summary\":\"read src/app.rs 9 times\"}\n{\"schema\":\"rf.finding/1\",\"id\":\"run-2\",\"rule\":\"file-reread\",\"severity\":\"medium\",\"host\":\"node-b\",\"session_id\":\"sess-42\",\"summary\":\"read src/lib.rs 6 times\"}\n"
+    let lfacts = parse_profiler_input("node-a", agentprof_jsonl)
+    assert lfacts.len() == 2
+    assert lfacts[0].entity_key == "profiler/file-reread/sess-42~run-1"
+    assert lfacts[0].host == "node-b"
+    assert lfacts[0].payload_json.contains("\"level\":\"RED\"")
+    assert lfacts[1].entity_key == "profiler/file-reread/sess-42~run-2"
+    assert lfacts[1].host == "node-b"
+    assert lfacts[1].payload_json.contains("\"level\":\"YELLOW\"")
+}
+
+test "profiler multi-host ingest keeps ack state across sibling removal and prunes on GREEN" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+        let md1 = """
+            ## Anomalies
+            - **[RED]** `heavy_worker_tokens` (`task-1` → `control-plane`): burned 30M
+            - **[YELLOW]** `watch_log_warns` (`node-b` → `control-plane`): 120 WARN lines
+
+            ## Hosts
+            | Host | Status |
+            | --- | --- |
+            | node-a | ok |
+            | node-b | ok |
+        """
+        let env1 = build_ingest_json("profiler@node-a", "node-a", 300, 1000, true, parse_profiler_input("node-a", md1).view_of())
+        let r1 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env1, 1000))?
+        assert r1.starts_with("HTTP/1.1 200 ")
+        assert r1.contains("\"active_anomalies\":2")
+
+        // Real target host `node-b` is searchable via /v1/anomalies and inspectable via /v1/entity.
+        let anoms_b = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "host=node-b&state=active", .None, "", 1005))?
+        assert anoms_b.contains("Profiler [yellow]: watch_log_warns (node-b)")
+        let ent_b = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=profiler%2Fwatch_log_warns%2Fnode-b", .None, "", 1005))?
+        assert ent_b.starts_with("HTTP/1.1 200 ")
+
+        // Ack the node-b anomaly, then remove the earlier finding; ack must stay intact.
+        let list_b = list_anomalies(mut store, AnomalyFilter { host: "node-b", state: "active" })?
+        assert list_b.len() == 1
+        assert ack_anomaly(mut store, list_b[0].id, 1010)? == true
+
+        let md2 = """
+            ## Anomalies
+            - **[YELLOW]** `watch_log_warns` (`node-b` → `control-plane`): 135 WARN lines
+
+            ## Hosts
+            | Host | Status |
+            | --- | --- |
+            | node-a | ok |
+            | node-b | ok |
+        """
+        let env2 = build_ingest_json("profiler@node-a", "node-a", 300, 1020, true, parse_profiler_input("node-a", md2).view_of())
+        let r2 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env2, 1020))?
+        assert r2.contains("\"active_anomalies\":0")
+        let acked_b = list_anomalies(mut store, AnomalyFilter { host: "node-b", state: "acked" })?
+        assert acked_b.len() == 1
+
+        // Flipping to GREEN prunes multi-host entities owned by profiler@node-a and resolves acked finding.
+        let env3 = build_ingest_json("profiler@node-a", "node-a", 300, 1030, true, parse_profiler_input("node-a", "overall_status: GREEN\n").view_of())
+        let _ = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env3, 1030))?
+        assert list_anomalies(mut store, AnomalyFilter { host: "node-b", state: "acked" })?.len() == 0
+        let ent_b_gone = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=profiler%2Fwatch_log_warns%2Fnode-b", .None, "", 1035))?
+        assert ent_b_gone.starts_with("HTTP/1.1 404 ")
+    }
+}
+
+test "repo CI evaluator handles default-branch latest workflow runs, check-run dedup, and fallback commit statuses" {
+    assert parse_default_branch_json("{\"defaultBranchRef\":{\"name\":\"main\"}}") == "main"
+    assert parse_default_branch_json("{\"default_branch\":\"master\"}") == "master"
+
+    // 1. Superseded failure on same workflow + failure on non-default PR branch -> 0 failures on main.
+    let wf_superseded = """
+        [
+          {"workflowName":"CI","headBranch":"main","event":"push","status":"completed","conclusion":"failure","createdAt":"2026-12-30T01:00:00Z"},
+          {"workflowName":"CI","headBranch":"main","event":"push","status":"completed","conclusion":"success","createdAt":"2026-12-30T02:00:00Z"},
+          {"workflowName":"CI","headBranch":"feat/wip","event":"push","status":"completed","conclusion":"failure","createdAt":"2026-12-30T03:00:00Z"},
+          {"workflowName":"Lint","headBranch":"main","event":"pull_request","status":"completed","conclusion":"failure","createdAt":"2026-12-30T03:30:00Z"}
+        ]
+    """
+    let (n_sup, names_sup) = count_failing_workflow_runs_json(wf_superseded, "main")
+    assert n_sup == 0
+    assert names_sup.len() == 0
+
+    // 2. Active workflow failing on default branch -> 1 failure naming that workflow.
+    let wf_one_bad = """
+        [
+          {"workflowName":"CI","headBranch":"main","event":"push","status":"completed","conclusion":"success","createdAt":"2026-12-30T02:00:00Z"},
+          {"workflowName":"Release","headBranch":"main","event":"push","status":"completed","conclusion":"failure","createdAt":"2026-12-30T02:10:00Z"}
+        ]
+    """
+    let (n_bad, names_bad) = count_failing_workflow_runs_json(wf_one_bad, "main")
+    assert n_bad == 1
+    assert names_bad.len() == 1
+    assert names_bad[0] == "Release"
+
+    // 3. Re-run check on HEAD: failed earlier attempt, succeeded later attempt -> 0 failures.
+    let cr_rerun = """
+        {
+          "check_runs": [
+            {"id":1,"name":"test","head_sha":"abc123def456","status":"completed","conclusion":"failure","started_at":"2026-12-30T01:00:00Z","completed_at":"2026-12-30T01:01:00Z","app":{"slug":"github-actions"}},
+            {"id":2,"name":"test","head_sha":"abc123def456","status":"completed","conclusion":"success","started_at":"2026-12-30T01:05:00Z","completed_at":"2026-12-30T01:06:00Z","app":{"slug":"github-actions"}}
+          ]
+        }
+    """
+    let eval_rerun = evaluate_commit_ci_json(CommitCiInputs {
+        check_runs_json: cr_rerun,
+        commit_status_json: "{\"statuses\":[]}",
+        workflow_runs_json: wf_one_bad.clone(),
+        default_branch: "main",
+    })
+    assert eval_rerun.failing_ci == 0
+    assert eval_rerun.head_sha == "abc123def456"
+
+    // 4. Billing/startup GHA failure covered by passing legacy Commit Statuses (ci/circleci:*) -> 0 failures!
+    let cr_billing = """
+        {
+          "check_runs": [
+            {"id":10,"name":"ci","status":"completed","conclusion":"startup_failure","started_at":"2026-12-30T02:00:00Z","completed_at":"2026-12-30T02:00:00Z","app":{"slug":"github-actions"},"output":{"title":"Billing","summary":"account payments have failed"}}
+          ]
+        }
+    """
+    let status_circleci_ok = """
+        {
+          "sha": "deadbeef1234",
+          "state": "success",
+          "statuses": [
+            {"id":100,"context":"ci/circleci: build","state":"success","updated_at":"2026-12-30T02:03:00Z"},
+            {"id":101,"context":"ci/circleci: test","state":"success","updated_at":"2026-12-30T02:04:00Z"}
+          ]
+        }
+    """
+    let eval_fallback = evaluate_commit_ci_json(CommitCiInputs {
+        check_runs_json: cr_billing,
+        commit_status_json: status_circleci_ok.clone(),
+        workflow_runs_json: wf_one_bad.clone(),
+        default_branch: "main",
+    })
+    assert eval_fallback.failing_ci == 0
+    assert eval_fallback.fallback_covered == true
+
+    // 5. Empty GHA check_runs (job never started due to billing) + passing CircleCI statuses -> 0 failures.
+    let eval_status_only = evaluate_commit_ci_json(CommitCiInputs {
+        check_runs_json: "{\"check_runs\":[]}",
+        commit_status_json: status_circleci_ok.clone(),
+        workflow_runs_json: wf_one_bad,
+        default_branch: "main",
+    })
+    assert eval_status_only.failing_ci == 0
+    assert eval_status_only.head_sha == "deadbeef1234"
+
+    // 6. Legacy Commit Status failure -> 1 failure naming the failing status context.
+    let status_circleci_fail = """
+        {
+          "statuses": [
+            {"id":100,"context":"ci/circleci: build","state":"success","updated_at":"2026-12-30T02:03:00Z"},
+            {"id":101,"context":"ci/circleci: test","state":"failure","updated_at":"2026-12-30T02:04:00Z"}
+          ]
+        }
+    """
+    let eval_status_fail = evaluate_commit_ci_json(CommitCiInputs {
+        check_runs_json: "{\"check_runs\":[]}",
+        commit_status_json: status_circleci_fail,
+        workflow_runs_json: "",
+        default_branch: "main",
+    })
+    assert eval_status_fail.failing_ci == 1
+    assert eval_status_fail.failing_checks[0] == "ci/circleci: test"
+
+    // 7. Real GHA test failure (ran 45s) is NOT suppressed even when CircleCI lint passed.
+    let cr_real_fail = """
+        {
+          "check_runs": [
+            {"id":20,"name":"unit-tests","status":"completed","conclusion":"failure","started_at":"2026-12-30T02:00:00Z","completed_at":"2026-12-30T02:00:45Z","app":{"slug":"github-actions"}}
+          ]
+        }
+    """
+    let eval_real_fail = evaluate_commit_ci_json(CommitCiInputs {
+        check_runs_json: cr_real_fail,
+        commit_status_json: status_circleci_ok,
+        workflow_runs_json: "",
+        default_branch: "main",
+    })
+    assert eval_real_fail.failing_ci == 1
+    assert eval_real_fail.failing_checks[0] == "unit-tests"
+}
+
+test "detect_os_family_from_uname and build_tool_version_fact_with_os normalize OS families" {
+    assert detect_os_family_from_uname("Darwin\n") == "macos"
+    assert detect_os_family_from_uname("Linux") == "linux"
+    assert detect_os_family_from_uname("FreeBSD") == "freebsd"
+    let tv = build_tool_version_fact_with_os("docker", "Docker version 28.1.1, build 4eba377", "macos")
+    assert tv.entity_key == "tool/docker"
+    assert tv.payload_json.contains("\"version\":\"28.1.1 (4eba377)\"")
+    assert tv.payload_json.contains("\"os_family\":\"macos\"")
 }

@@ -44,6 +44,9 @@ priv struct StaleEvidence {
 priv struct SkewEvidence {
     tool: str,
     versions: str,
+    compare: str = "exact",
+    os_family: str = "",
+    pin: str = "",
 }
 
 priv const MAX_EXPECTED_INTERVAL_SECS: i64 = 604_800
@@ -590,14 +593,23 @@ priv fn eval_profiler(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     let sev = if level == "red" { "critical" } else { "warn" }
     let code = json_str(e.payload_json, "code", e.entity_key)
     let subject = json_str(e.payload_json, "subject", e.host)
+    let target_host = json_str(e.payload_json, "target_host", "")
+    let host_override = if !target_host.is_empty() { target_host } else { json_str(e.payload_json, "host", "") }
+    let effective_host = if !host_override.is_empty() { host_override } else { e.host.clone() }
     let message = json_str(e.payload_json, "message", "Profiler flagged $code on $subject")
+    let custom_title = json_str(e.payload_json, "title", "")
+    let title = if !custom_title.is_empty() {
+        custom_title
+    } else {
+        "Profiler [$level]: $code ($subject)"
+    }
     out.push(AnomalyFinding {
-        dedup_key: "profiler:${e.host}:${e.entity_key}",
+        dedup_key: "profiler:$effective_host:${e.entity_key}",
         severity: sev,
         category: "agent",
-        host: e.host.clone(),
+        host: effective_host,
         entity_key: e.entity_key.clone(),
-        title: "Profiler [$level]: $code ($subject)",
+        title,
         summary: message,
         evidence_json: e.payload_json.clone(),
     })
@@ -605,8 +617,10 @@ priv fn eval_profiler(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
 
 priv fn eval_repo_state(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     let repo = json_str(e.payload_json, "repo", e.entity_key)
+    let default_branch = json_str(e.payload_json, "default_branch", "")
     let failing_ci = json_i64(e.payload_json, "failing_ci", 0)
     if failing_ci > 0 {
+        let branch_suffix = if default_branch.is_empty() { "" } else { " on $default_branch" }
         out.push(AnomalyFinding {
             dedup_key: "ci_failing:$repo",
             severity: "warn",
@@ -614,7 +628,7 @@ priv fn eval_repo_state(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
             title: "CI failing on $repo ($failing_ci)",
-            summary: "$repo has $failing_ci failing CI check(s) or workflow run(s)",
+            summary: "$repo has $failing_ci failing CI check(s) or workflow run(s)$branch_suffix",
             evidence_json: e.payload_json.clone(),
         })
     }
@@ -928,13 +942,201 @@ priv fn eval_external_alert(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
 priv struct ToolHostVersion {
     host: str,
     version: str,
+    os_family: str,
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Normalize a version string according to skew comparison granularity (`exact`, `major.minor`, `major`).
+pub fn normalize_version_for_compare(raw_ver: str, granularity: str) -> str {
+    let trimmed = raw_ver.trim()
+    let mode = std.text.ascii_lower_str(granularity.trim())
+    if mode.is_empty() || mode == "exact" {
+        return trimmed
+    }
+    let body = if (trimmed.starts_with("v") || trimmed.starts_with("V")) && trimmed.len() > 1 {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    // Extract leading numeric dot-separated core before any `-`, `+`, or whitespace.
+    let core_end: u64 = 0
+    while core_end < body.len() {
+        let b = body.byte(core_end)
+        if (b >= '0' && b <= '9') || b == '.' {
+            core_end += 1
+        } else {
+            break
+        }
+    }
+    if core_end == 0 {
+        return trimmed
+    }
+    let core = body[0..core_end].clone()
+    let segs = core.split(".")
+    if mode == "major" {
+        if segs.len() >= 1 && is_ascii_digits(segs[0]) {
+            return segs[0].clone()
+        }
+        return trimmed
+    }
+    if mode == "major.minor" {
+        if segs.len() >= 2 && is_ascii_digits(segs[0]) && is_ascii_digits(segs[1]) {
+            return "${segs[0]}.${segs[1]}"
+        }
+        return trimmed
+    }
+    trimmed
+}
+
+priv fn normalize_os_family(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() || low == "unknown" {
+        return ""
+    }
+    if low == "darwin" || low == "macos" || low == "osx" {
+        "macos"
+    } else if low == "linux" {
+        "linux"
+    } else if low == "freebsd" || low == "openbsd" || low == "netbsd" {
+        low
+    } else if low.starts_with("win") || low.starts_with("mingw") || low.starts_with("cygwin") {
+        "windows"
+    } else {
+        low
+    }
+}
+
+priv fn infer_os_from_kernel(kernel: str) -> str {
+    let low = std.text.ascii_lower_str(kernel.trim())
+    if low.is_empty() || low == "unknown" {
+        return ""
+    }
+    if low.contains("darwin") || low.contains("macos") {
+        return "macos"
+    }
+    if low.contains("linux") || low.contains("arch") || low.contains("ubuntu") ||
+        low.contains("debian") || low.contains("generic") || low.contains("amd64") ||
+        low.contains("arm64") || low.contains("cloud") || low.contains("wsl") ||
+        low.contains("zen") || low.contains("lts") || low.contains("cachyos") ||
+        low.contains(".fc") || low.contains(".el") {
+        return "linux"
+    }
+    if low.contains("freebsd") {
+        return "freebsd"
+    }
+    // Pure Darwin kernel release numbers are `20.x.y`..`35.x.y` without distro suffixes,
+    // while Linux kernels are `3.x`..`10.x` (often with `-` suffix).
+    let segs = low.split(".")
+    if segs.len() >= 2 && is_ascii_digits(segs[0]) {
+        let major = std.num.parse_i64(segs[0]) catch {
+            std.Malformed { .. } | std.Overflow => 0,
+        }
+        if major >= 18 && !low.contains("-") {
+            return "macos"
+        }
+        if major >= 3 && major <= 12 && low.contains("-") {
+            return "linux"
+        }
+    }
+    ""
+}
+
+priv fn infer_host_os_map(entities: [EntityRecord]) -> Map<str, str> {
+    let os_map = Map.new<str, str>()
+    // Pass 1: explicit `os_family` / `os` on `host_resources` or `tool_version`.
+    for i in 0..entities.len {
+        let e = entities[i]
+        if e.kind == "host_resources" || e.kind == "tool_version" {
+            let explicit = normalize_os_family(json_str(e.payload_json, "os_family", ""))
+            let os_val = if !explicit.is_empty() {
+                explicit
+            } else {
+                normalize_os_family(json_str(e.payload_json, "os", ""))
+            }
+            if !os_val.is_empty() && !os_map.contains(e.host) {
+                os_map.insert(e.host.clone(), os_val)
+            }
+        }
+    }
+    // Pass 2: infer from package/service managers and kernel strings when explicit OS is absent.
+    for i in 0..entities.len {
+        let e = entities[i]
+        if os_map.contains(e.host) {
+            continue
+        }
+        let inferred = match e.kind {
+            "os_updates" => {
+                let mgr = std.text.ascii_lower_str(json_str(e.payload_json, "manager", ""))
+                match mgr {
+                    "softwareupdate" | "brew" | "homebrew" => "macos",
+                    "apt" | "pacman" | "dnf" | "yum" | "apk" | "zypper" => "linux",
+                    _ => "",
+                }
+            },
+            "service" => {
+                let mgr = std.text.ascii_lower_str(json_str(e.payload_json, "manager", ""))
+                match mgr {
+                    "launchd" => "macos",
+                    "systemd" | "systemd-user" => "linux",
+                    _ => "",
+                }
+            },
+            "host_resources" => infer_os_from_kernel(json_str(e.payload_json, "kernel", "")),
+            _ => "",
+        }
+        if !inferred.is_empty() {
+            os_map.insert(e.host.clone(), inferred)
+        }
+    }
+    os_map
+}
+
+priv fn find_tool_skew_policy(cfg: ThresholdsConfig, tool: str) -> Option<ToolSkewPolicy> {
+    for i in 0..cfg.skew_tool_policies.len() {
+        let p = cfg.skew_tool_policies[i]
+        if p.tool == tool {
+            return .Some(ToolSkewPolicy {
+                tool: p.tool.clone(),
+                ignore: p.ignore,
+                compare: p.compare.clone(),
+                has_group_by_os: p.has_group_by_os,
+                group_by_os: p.group_by_os,
+                pin: p.pin.clone(),
+                severity: p.severity.clone(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn format_tool_entries(entries: [ToolHostVersion]) -> str {
+    let parts = Vec.with_capacity<str>(entries.len)
+    for i in 0..entries.len {
+        parts.push("${entries[i].host}=${entries[i].version}")
+    }
+    std.text.join(parts, ", ")
 }
 
 priv fn eval_version_skew(entities: [EntityRecord], cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
     if !cfg.skew_enabled {
         return
     }
-    let sev = if cfg.skew_severity.is_empty() { "warn" } else { cfg.skew_severity.clone() }
+    let default_sev = if cfg.skew_severity.is_empty() { "warn" } else { cfg.skew_severity.clone() }
+    let default_cmp = if cfg.skew_compare.is_empty() { "exact" } else { cfg.skew_compare.clone() }
+    let host_os_map = infer_host_os_map(entities)
+
     let tool_names = Vec.new<str>()
     let by_tool = Map.new<str, Vec<ToolHostVersion>>()
 
@@ -948,49 +1150,116 @@ priv fn eval_version_skew(entities: [EntityRecord], cfg: ThresholdsConfig, mut o
         if tool.is_empty() || ver.is_empty() {
             continue
         }
-        if str_list_contains(cfg.skew_ignore_tools.view_of(), tool) {
+        let policy_opt = find_tool_skew_policy(cfg, tool)
+        let tool_ignored = str_list_contains(cfg.skew_ignore_tools.view_of(), tool) ||
+            (if policy_opt is .Some(p) { p.ignore } else { false })
+        if tool_ignored {
             continue
         }
         if !cfg.skew_require_tools.is_empty() && !str_list_contains(cfg.skew_require_tools.view_of(), tool) {
             continue
         }
+        let explicit_os = normalize_os_family(json_str(e.payload_json, "os_family", ""))
+        let os_from_payload = if !explicit_os.is_empty() {
+            explicit_os
+        } else {
+            normalize_os_family(json_str(e.payload_json, "os", ""))
+        }
+        let os_family = if !os_from_payload.is_empty() {
+            os_from_payload
+        } else {
+            host_os_map.lookup(e.host) ?? "unknown"
+        }
         if by_tool.remove(tool) is .Some(existing) {
-            existing.push(ToolHostVersion { host: e.host.clone(), version: ver })
+            existing.push(ToolHostVersion { host: e.host.clone(), version: ver, os_family })
             by_tool.insert(tool, move existing)
         } else {
             tool_names.push(tool.clone())
             let list = Vec.new<ToolHostVersion>()
-            list.push(ToolHostVersion { host: e.host.clone(), version: ver })
+            list.push(ToolHostVersion { host: e.host.clone(), version: ver, os_family })
             by_tool.insert(tool, move list)
         }
     }
 
     for ti in 0..tool_names.len() {
         let tool = tool_names[ti]
-        if by_tool.lookup(tool) is .Some(entries) {
-            if entries.len() < 2 {
-                continue
-            }
-            let first_ver = entries[0].version
-            let skewed = false
-            for ei in 1..entries.len() {
-                if entries[ei].version != first_ver {
-                    skewed = true
+        let .Some(entries) = by_tool.lookup(tool) else {
+            continue
+        }
+        let policy_opt = find_tool_skew_policy(cfg, tool)
+        let eff_compare = if policy_opt is .Some(p) && !p.compare.is_empty() {
+            p.compare.clone()
+        } else {
+            default_cmp
+        }
+        let eff_group_by_os = if policy_opt is .Some(p) && p.has_group_by_os {
+            p.group_by_os
+        } else {
+            cfg.skew_group_by_os
+        }
+        let eff_pin = if policy_opt is .Some(p) { p.pin.clone() } else { "" }
+        let eff_sev = if policy_opt is .Some(p) && !p.severity.is_empty() {
+            p.severity.clone()
+        } else {
+            default_sev
+        }
+
+        if !eff_pin.is_empty() {
+            let expected_norm = normalize_version_for_compare(eff_pin, eff_compare)
+            let drifted = for ei in 0..entries.len() {
+                if normalize_version_for_compare(entries[ei].version, eff_compare) != expected_norm {
+                    break true
                 }
+            } else {
+                false
             }
-            if skewed {
-                let parts = Vec.new<str>()
-                for ei in 0..entries.len() {
-                    parts.push("${entries[ei].host}=${entries[ei].version}")
-                }
-                let joined = std.text.join(parts, ", ")
+            if drifted {
+                let joined = format_tool_entries(entries.view_of())
                 let ev = std.json.encode(SkewEvidence {
                     tool: tool.clone(),
                     versions: joined.clone(),
+                    compare: eff_compare.clone(),
+                    os_family: "",
+                    pin: eff_pin.clone(),
                 })
                 out.push(AnomalyFinding {
                     dedup_key: "version_skew:$tool",
-                    severity: sev.clone(),
+                    severity: eff_sev.clone(),
+                    category: "drift",
+                    host: "fleet",
+                    entity_key: "tool/$tool",
+                    title: "Version pin drift: $tool (expected $eff_pin)",
+                    summary: "Hosts disagree with pinned $tool=$eff_pin ($eff_compare): $joined",
+                    evidence_json: ev,
+                })
+            }
+            continue
+        }
+
+        if !eff_group_by_os {
+            if entries.len() < 2 {
+                continue
+            }
+            let first_norm = normalize_version_for_compare(entries[0].version, eff_compare)
+            let skewed = for ei in 1..entries.len() {
+                if normalize_version_for_compare(entries[ei].version, eff_compare) != first_norm {
+                    break true
+                }
+            } else {
+                false
+            }
+            if skewed {
+                let joined = format_tool_entries(entries.view_of())
+                let ev = std.json.encode(SkewEvidence {
+                    tool: tool.clone(),
+                    versions: joined.clone(),
+                    compare: eff_compare.clone(),
+                    os_family: "",
+                    pin: "",
+                })
+                out.push(AnomalyFinding {
+                    dedup_key: "version_skew:$tool",
+                    severity: eff_sev.clone(),
                     category: "drift",
                     host: "fleet",
                     entity_key: "tool/$tool",
@@ -998,6 +1267,67 @@ priv fn eval_version_skew(entities: [EntityRecord], cfg: ThresholdsConfig, mut o
                     summary: "Hosts disagree on $tool version: $joined",
                     evidence_json: ev,
                 })
+            }
+        } else {
+            let os_order = Vec.new<str>()
+            let by_os = Map.new<str, Vec<ToolHostVersion>>()
+            for ei in 0..entries.len() {
+                let item = entries[ei]
+                let fam = if item.os_family.is_empty() { "unknown" } else { item.os_family.clone() }
+                if by_os.remove(fam) is .Some(bucket) {
+                    bucket.push(ToolHostVersion {
+                        host: item.host.clone(),
+                        version: item.version.clone(),
+                        os_family: fam.clone(),
+                    })
+                    by_os.insert(fam, move bucket)
+                } else {
+                    os_order.push(fam.clone())
+                    let bucket = Vec.new<ToolHostVersion>()
+                    bucket.push(ToolHostVersion {
+                        host: item.host.clone(),
+                        version: item.version.clone(),
+                        os_family: fam.clone(),
+                    })
+                    by_os.insert(fam, move bucket)
+                }
+            }
+            for oi in 0..os_order.len() {
+                let fam = os_order[oi]
+                let .Some(bucket) = by_os.lookup(fam) else {
+                    continue
+                }
+                if bucket.len() < 2 {
+                    continue
+                }
+                let first_norm = normalize_version_for_compare(bucket[0].version, eff_compare)
+                let skewed = for bi in 1..bucket.len() {
+                    if normalize_version_for_compare(bucket[bi].version, eff_compare) != first_norm {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if skewed {
+                    let joined = format_tool_entries(bucket.view_of())
+                    let ev = std.json.encode(SkewEvidence {
+                        tool: tool.clone(),
+                        versions: joined.clone(),
+                        compare: eff_compare.clone(),
+                        os_family: fam.clone(),
+                        pin: "",
+                    })
+                    out.push(AnomalyFinding {
+                        dedup_key: "version_skew:$tool:$fam",
+                        severity: eff_sev.clone(),
+                        category: "drift",
+                        host: "fleet",
+                        entity_key: "tool/$tool",
+                        title: "Version skew across $fam hosts: $tool",
+                        summary: "$fam hosts disagree on $tool version: $joined",
+                        evidence_json: ev,
+                    })
+                }
             }
         }
     }

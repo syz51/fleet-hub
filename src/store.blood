@@ -699,29 +699,31 @@ pub fn prune_resolved_anomalies(mut store: HubStore, before_ts: i64) -> i64 need
     }
 }
 
-/// Remove entities belonging exclusively to `(host, source_id)` absent from its latest full snapshot.
+/// Remove entities belonging exclusively to `source_id` absent from its latest full snapshot.
+/// Accepts either bare `entity_key` entries (matched against `host`) or `"$host\n$entity_key"`
+/// composite entries for multi-host sources (such as a fleet profiler).
 pub fn prune_missing_source_entities(
     mut store: HubStore,
     host: str,
     source_id: str,
     seen_keys: Set<str>,
 ) -> i64 needs { std.sys.Fs } fails { StoreError } {
-    let q_params = [
-        bsqlite.OwnedVal.text(host),
-        bsqlite.OwnedVal.text(source_id),
-    ]
+    let q_params = [bsqlite.OwnedVal.text(source_id)]
     let rs = store.db.query_params(
-        "SELECT entity_key FROM entities WHERE host = ?1 AND source_id = ?2",
+        "SELECT host, entity_key FROM entities WHERE source_id = ?1",
         q_params,
     ) catch {
         e => fail db_err("list source entities for prune", e),
     }
     let removed: i64 = 0
     for i in 0..rs.len() {
-        let key = cell_str(rs, i, 0)
-        if !seen_keys.contains(key) {
+        let ent_host = cell_str(rs, i, 0)
+        let key = cell_str(rs, i, 1)
+        let composite = "$ent_host\n$key"
+        let kept = seen_keys.contains(composite) || (ent_host == host && seen_keys.contains(key))
+        if !kept {
             let del_params = [
-                bsqlite.OwnedVal.text(host),
+                bsqlite.OwnedVal.text(ent_host),
                 bsqlite.OwnedVal.text(source_id),
                 bsqlite.OwnedVal.text(key),
             ]
