@@ -487,20 +487,33 @@ test "Unreachable Alertmanager and Prometheus surface critical anomalies without
             PollResult.NotConfigured,
         )
         assert b2.any_probe_failed == true
-        // Should emit alert/alertmanager:unreachable (and no bogus duplicate watchdog missing alert).
+        // Should emit alert/alertmanager:health (active=true, state=unreachable) and no bogus duplicate watchdog missing alert.
         let f2 = eval_batch_facts("monitor-a", src_id, b2.facts.view_of(), 1060)
         assert f2.len() == 1
-        assert f2[0].entity_key == "alert/alertmanager:unreachable"
+        assert f2[0].entity_key == "alert/alertmanager:health"
         assert f2[0].severity == "critical"
+        assert f2[0].title.contains("Alertmanager unreachable")
         assert !f2[0].title.contains("user:secret")
         assert !f2[0].summary.contains("user:secret")
 
-        // Ingesting Poll 2 with replace_source = !any_probe_failed preserves DbDown AND adds unreachable anomaly.
+        // Ingesting Poll 2 with replace_source = !any_probe_failed preserves DbDown, updates alert/alertmanager:health
+        // in place (no contradictory ok+unreachable entities), and adds the unreachable anomaly.
         assert ingest_bridge_batch(mut store, src_id, "monitor-a", 60, 1060, !b2.any_probe_failed, b2.facts.view_of())
         let active2 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
         assert active2.len() == 2
+        let mon_ents2 = list_entities(mut store, EntityFilter { host: "monitor-a", kind: "alert" })?
+        let am_health_count: u64 = 0
+        for i in 0..mon_ents2.len() {
+            assert mon_ents2[i].entity_key != "alert/alertmanager:unreachable"
+            if mon_ents2[i].entity_key == "alert/alertmanager:health" {
+                am_health_count += 1
+                assert mon_ents2[i].payload_json.contains("\"state\":\"unreachable\"")
+                assert mon_ents2[i].payload_json.contains("\"active\":true")
+            }
+        }
+        assert am_health_count == 1
 
-        // Malformed JSON from Alertmanager also triggers alert/alertmanager:unreachable.
+        // Malformed JSON from Alertmanager also triggers alert/alertmanager:health (unreachable).
         let b_bad = collect_prometheus_bridge_batch(
             cfg,
             PollResult.Ok("{not-an-array"),
@@ -510,7 +523,8 @@ test "Unreachable Alertmanager and Prometheus surface critical anomalies without
         assert b_bad.any_probe_failed == true
         let f_bad = eval_batch_facts("monitor-a", src_id, b_bad.facts.view_of(), 1100)
         assert f_bad.len() == 1
-        assert f_bad[0].entity_key == "alert/alertmanager:unreachable"
+        assert f_bad[0].entity_key == "alert/alertmanager:health"
+        assert f_bad[0].severity == "critical"
 
         // Poll 3: Alertmanager recovers with only Watchdog -> both DbDown and unreachable auto-resolve!
         let poll3 = "[{\"fingerprint\":\"wd1\",\"status\":{\"state\":\"active\"},\"labels\":{\"alertname\":\"Watchdog\"}}]"
@@ -630,7 +644,7 @@ test "Prometheus targets down/up, ignore_jobs, and Prometheus-only alerts + Watc
         assert hash_payload(batch.facts[i].payload_json) == hash_payload(batch2.facts[i].payload_json)
     }
 
-    // Prometheus API error status surfaces alert/prometheus:unreachable.
+    // Prometheus API error status surfaces alert/prometheus:health (unreachable).
     let bad_prom = collect_prometheus_bridge_batch(
         cfg,
         PollResult.NotConfigured,
@@ -641,13 +655,139 @@ test "Prometheus targets down/up, ignore_jobs, and Prometheus-only alerts + Watc
     let bad_findings = eval_batch_facts("monitor-a", "prometheus-bridge@monitor-a", bad_prom.facts.view_of(), 2000)
     let saw_prom_unreach = false
     for i in 0..bad_findings.len() {
-        if bad_findings[i].entity_key == "alert/prometheus:unreachable" {
+        if bad_findings[i].entity_key == "alert/prometheus:health" {
             saw_prom_unreach = true
             assert bad_findings[i].severity == "critical"
             assert bad_findings[i].summary.contains("tsdb unavailable")
         }
     }
     assert saw_prom_unreach
+}
+
+test "Endpoint health transitions stay non-contradictory and recover independently while sibling endpoint is down" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let cfg = PrometheusCollectConfig {
+            host: "monitor-a",
+            alertmanager_url: "http://127.0.0.1:9093",
+            prometheus_url: "http://127.0.0.1:9090",
+        }
+        let src_id = "prometheus-bridge@monitor-a"
+        let am_ok_json = "[{\"fingerprint\":\"wd1\",\"status\":{\"state\":\"active\"},\"labels\":{\"alertname\":\"Watchdog\"}}]"
+        let prom_targets_ok = "{\"status\":\"success\",\"data\":{\"activeTargets\":[]}}"
+        let prom_alerts_ok = """
+        {
+          "status": "success",
+          "data": {
+            "alerts": [
+              {
+                "labels": { "alertname": "Watchdog", "severity": "none" },
+                "state": "firing",
+                "activeAt": "2026-12-30T00:00:00Z"
+              }
+            ]
+          }
+        }
+        """
+
+        // Poll 1: Both endpoints healthy -> single ok entity per endpoint, 0 active anomalies.
+        let b1 = collect_prometheus_bridge_batch(
+            cfg,
+            PollResult.Ok(am_ok_json.clone()),
+            PollResult.Ok(prom_targets_ok.clone()),
+            PollResult.Ok(prom_alerts_ok.clone()),
+        )
+        assert !b1.any_probe_failed
+        assert ingest_bridge_batch(mut store, src_id, "monitor-a", 60, 1000, !b1.any_probe_failed, b1.facts.view_of())
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+
+        // Poll 2: Alertmanager goes unreachable while Prometheus stays healthy (replace_source = false).
+        // Verify alert/alertmanager:health is overwritten in place (no contradictory ok + unreachable rows).
+        let b2 = collect_prometheus_bridge_batch(
+            cfg,
+            PollResult.Unreachable("curl exit 7: connection refused"),
+            PollResult.Ok(prom_targets_ok.clone()),
+            PollResult.Ok(prom_alerts_ok.clone()),
+        )
+        assert b2.any_probe_failed
+        assert ingest_bridge_batch(mut store, src_id, "monitor-a", 60, 1060, !b2.any_probe_failed, b2.facts.view_of())
+
+        let active2 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active2.len() == 1
+        assert active2[0].entity_key == "alert/alertmanager:health"
+        assert active2[0].severity == "critical"
+
+        let ents2 = list_entities(mut store, EntityFilter { host: "monitor-a", kind: "alert" })?
+        let am_count2: u64 = 0
+        let prom_count2: u64 = 0
+        for i in 0..ents2.len() {
+            assert !ents2[i].entity_key.ends_with(":unreachable")
+            if ents2[i].entity_key == "alert/alertmanager:health" {
+                am_count2 += 1
+                assert ents2[i].payload_json.contains("\"state\":\"unreachable\"")
+                assert ents2[i].payload_json.contains("\"active\":true")
+            } else if ents2[i].entity_key == "alert/prometheus:health" {
+                prom_count2 += 1
+                assert ents2[i].payload_json.contains("\"state\":\"ok\"")
+                assert ents2[i].payload_json.contains("\"active\":false")
+            }
+        }
+        assert am_count2 == 1
+        assert prom_count2 == 1
+
+        // Poll 3: Alertmanager recovers while Prometheus fails -> replace_source stays false.
+        // Alertmanager's health entity must overwrite to ok and resolve its anomaly immediately,
+        // while Prometheus surfaces its unreachable anomaly.
+        let b3 = collect_prometheus_bridge_batch(
+            cfg,
+            PollResult.Ok(am_ok_json.clone()),
+            PollResult.Unreachable("curl exit 28: operation timed out"),
+            PollResult.Unreachable("curl exit 28: operation timed out"),
+        )
+        assert b3.any_probe_failed
+        assert ingest_bridge_batch(mut store, src_id, "monitor-a", 60, 1120, !b3.any_probe_failed, b3.facts.view_of())
+
+        let active3 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active3.len() == 1
+        assert active3[0].entity_key == "alert/prometheus:health"
+        assert active3[0].severity == "critical"
+
+        let resolved3 = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert resolved3.len() == 1
+        assert resolved3[0].entity_key == "alert/alertmanager:health"
+
+        let ents3 = list_entities(mut store, EntityFilter { host: "monitor-a", kind: "alert" })?
+        let am_count3: u64 = 0
+        let prom_count3: u64 = 0
+        for i in 0..ents3.len() {
+            assert !ents3[i].entity_key.ends_with(":unreachable")
+            if ents3[i].entity_key == "alert/alertmanager:health" {
+                am_count3 += 1
+                assert ents3[i].payload_json.contains("\"state\":\"ok\"")
+                assert ents3[i].payload_json.contains("\"active\":false")
+            } else if ents3[i].entity_key == "alert/prometheus:health" {
+                prom_count3 += 1
+                assert ents3[i].payload_json.contains("\"state\":\"unreachable\"")
+                assert ents3[i].payload_json.contains("\"active\":true")
+            }
+        }
+        assert am_count3 == 1
+        assert prom_count3 == 1
+
+        // Poll 4: Both endpoints healthy -> Prometheus anomaly resolves too.
+        let b4 = collect_prometheus_bridge_batch(
+            cfg,
+            PollResult.Ok(am_ok_json),
+            PollResult.Ok(prom_targets_ok),
+            PollResult.Ok(prom_alerts_ok),
+        )
+        assert !b4.any_probe_failed
+        assert ingest_bridge_batch(mut store, src_id, "monitor-a", 60, 1180, !b4.any_probe_failed, b4.facts.view_of())
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "resolved" })?.len() == 2
+    }
 }
 
 test "Alertmanager mutedBy time-intervals, fingerprint-free dedup, and curl token newline rejection" {

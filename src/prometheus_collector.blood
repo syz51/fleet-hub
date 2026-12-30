@@ -128,8 +128,8 @@ priv struct WatchdogObservation {
     silenced_by: Vec<str> = [],
 }
 
-/// Strip a single trailing `/` from a base URL.
-pub fn trim_trailing_slash(url: str) -> str {
+/// Strip any trailing `/` characters from a base URL.
+pub fn trim_trailing_slashes(url: str) -> str {
     let trimmed = url.trim()
     let end = trimmed.len()
     while end > 0 && trimmed.byte(end - 1) == '/' {
@@ -163,19 +163,19 @@ pub fn sanitize_url_for_display(url: str) -> str {
 
 /// Build the Alertmanager v2 alerts endpoint URL requesting active, silenced, and inhibited alerts.
 pub fn build_alertmanager_alerts_url(base_url: str) -> str {
-    let base = trim_trailing_slash(base_url)
+    let base = trim_trailing_slashes(base_url)
     "$base/api/v2/alerts?active=true&silenced=true&inhibited=true&unprocessed=false"
 }
 
 /// Build the Prometheus v1 active scrape targets URL.
 pub fn build_prometheus_targets_url(base_url: str) -> str {
-    let base = trim_trailing_slash(base_url)
+    let base = trim_trailing_slashes(base_url)
     "$base/api/v1/targets?state=active"
 }
 
 /// Build the Prometheus v1 alerts URL.
 pub fn build_prometheus_alerts_url(base_url: str) -> str {
-    let base = trim_trailing_slash(base_url)
+    let base = trim_trailing_slashes(base_url)
     "$base/api/v1/alerts"
 }
 
@@ -1195,7 +1195,7 @@ priv fn build_endpoint_unreachable_fact(notice: EndpointNotice) -> FactInput {
         detail: notice.detail.clone(),
     })
     FactInput {
-        entity_key: "alert/${notice.source}:unreachable",
+        entity_key: "alert/${notice.source}:health",
         kind: "alert",
         payload_json: payload,
         host: notice.host.clone(),
