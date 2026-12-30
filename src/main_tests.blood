@@ -15,8 +15,18 @@ test "load_config_file parses config.example.toml cleanly" {
         assert cfg.tick_interval_secs == 15
         assert cfg.thresholds.disk_warn_pct == 85
         assert cfg.thresholds.disk_critical_pct == 92
+        assert cfg.thresholds.disk_free_warn_gib == 10
+        assert cfg.thresholds.disk_free_critical_gib == 5
+        assert cfg.thresholds.inode_warn_pct == 85
+        assert cfg.thresholds.inode_critical_pct == 95
+        assert cfg.thresholds.btrfs_metadata_warn_pct == 85
+        assert cfg.thresholds.btrfs_unallocated_warn_gib == 5
         assert cfg.thresholds.memory_warn_pct == 90
         assert cfg.thresholds.memory_critical_pct == 96
+        assert cfg.thresholds.swap_warn_pct == 80
+        assert cfg.thresholds.load_warn_per_cpu_pct == 200
+        assert cfg.thresholds.psi_io_warn_pct == 20
+        assert cfg.thresholds.psi_mem_warn_pct == 15
         assert cfg.thresholds.stale_grace_secs == 30
         assert cfg.thresholds.pr_stalled_hours == 24
         assert cfg.thresholds.transition_retention_days == 30
@@ -40,8 +50,24 @@ test "parse_config_toml loads custom thresholds, skew, mounts, retention, and re
         [thresholds]
         disk_warn_pct = 75
         disk_critical_pct = 88
+        disk_free_warn_gib = 25
+        disk_free_critical_gib = 10
+        inode_warn_pct = 80
+        inode_critical_pct = 90
+        btrfs_metadata_warn_pct = 80
+        btrfs_metadata_critical_pct = 92
+        btrfs_unallocated_warn_gib = 8
+        btrfs_unallocated_critical_gib = 3
         memory_warn_pct = 80
         memory_critical_pct = 91
+        swap_warn_pct = 70
+        swap_critical_pct = 90
+        load_warn_per_cpu_pct = 150
+        load_critical_per_cpu_pct = 300
+        psi_io_warn_pct = 15
+        psi_io_critical_pct = 40
+        psi_mem_warn_pct = 10
+        psi_mem_critical_pct = 30
         stale_grace_secs = 60
         pr_stalled_hours = 48
         transition_retention_days = 14
@@ -62,6 +88,10 @@ test "parse_config_toml loads custom thresholds, skew, mounts, retention, and re
         [mounts.overrides."/var/lib/data"]
         disk_warn_pct = 65
         disk_critical_pct = 80
+        disk_free_warn_gib = 40
+        disk_free_critical_gib = 15
+        inode_warn_pct = 75
+        inode_critical_pct = 88
     """
     let cfg = parse_config_toml(custom)?
     assert cfg.bind == "0.0.0.0"
@@ -71,8 +101,18 @@ test "parse_config_toml loads custom thresholds, skew, mounts, retention, and re
     assert cfg.tick_interval_secs == 45
     assert cfg.thresholds.disk_warn_pct == 75
     assert cfg.thresholds.disk_critical_pct == 88
+    assert cfg.thresholds.disk_free_warn_gib == 25
+    assert cfg.thresholds.disk_free_critical_gib == 10
+    assert cfg.thresholds.inode_warn_pct == 80
+    assert cfg.thresholds.inode_critical_pct == 90
+    assert cfg.thresholds.btrfs_metadata_warn_pct == 80
+    assert cfg.thresholds.btrfs_unallocated_warn_gib == 8
     assert cfg.thresholds.memory_warn_pct == 80
     assert cfg.thresholds.memory_critical_pct == 91
+    assert cfg.thresholds.swap_warn_pct == 70
+    assert cfg.thresholds.load_warn_per_cpu_pct == 150
+    assert cfg.thresholds.psi_io_warn_pct == 15
+    assert cfg.thresholds.psi_mem_warn_pct == 10
     assert cfg.thresholds.stale_grace_secs == 60
     assert cfg.thresholds.pr_stalled_hours == 48
     assert cfg.thresholds.transition_retention_days == 21
@@ -85,11 +125,17 @@ test "parse_config_toml loads custom thresholds, skew, mounts, retention, and re
     assert cfg.thresholds.mount_overrides[0].mount == "/var/lib/data"
     assert cfg.thresholds.mount_overrides[0].disk_warn_pct == 65
     assert cfg.thresholds.mount_overrides[0].disk_critical_pct == 80
+    assert cfg.thresholds.mount_overrides[0].disk_free_warn_gib == 40
+    assert cfg.thresholds.mount_overrides[0].disk_free_critical_gib == 15
+    assert cfg.thresholds.mount_overrides[0].inode_warn_pct == 75
+    assert cfg.thresholds.mount_overrides[0].inode_critical_pct == 88
 
     // Invalid configs fail fast with ConfigError.
     assert (try parse_config_toml("[server]\nport = 0\n")).is_err()
     assert (try parse_config_toml("[server]\nbind = \"not-an-ip\"\n")).is_err()
     assert (try parse_config_toml("[thresholds]\ndisk_warn_pct = 95\ndisk_critical_pct = 85\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ndisk_free_warn_gib = 10\ndisk_free_critical_gib = 20\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ninode_warn_pct = 95\ninode_critical_pct = 80\n")).is_err()
     assert (try parse_config_toml("[skew]\nseverity = \"urgent\"\n")).is_err()
     assert (try parse_config_toml("[thresholds]\ndisk_warn_pct = \"bad\"\n")).is_err()
     assert (try parse_config_toml("this is = [not valid toml")).is_err()

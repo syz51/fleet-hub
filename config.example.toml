@@ -14,8 +14,24 @@ tick_interval_secs = 15
 [thresholds]
 disk_warn_pct = 85
 disk_critical_pct = 92
+disk_free_warn_gib = 10
+disk_free_critical_gib = 5
+inode_warn_pct = 85
+inode_critical_pct = 95
+btrfs_metadata_warn_pct = 85
+btrfs_metadata_critical_pct = 95
+btrfs_unallocated_warn_gib = 5
+btrfs_unallocated_critical_gib = 2
 memory_warn_pct = 90
 memory_critical_pct = 96
+swap_warn_pct = 80
+swap_critical_pct = 95
+load_warn_per_cpu_pct = 200
+load_critical_per_cpu_pct = 400
+psi_io_warn_pct = 20
+psi_io_critical_pct = 50
+psi_mem_warn_pct = 15
+psi_mem_critical_pct = 40
 stale_grace_secs = 30
 pr_stalled_hours = 24
 transition_retention_days = 30
@@ -33,10 +49,14 @@ require_tools = []
 # Mount points excluded from disk pressure alerts (e.g. read-only or tiny boot partitions).
 ignore = ["/boot/efi"]
 
-# Optional per-mount disk threshold overrides:
+# Optional per-mount disk/inode/free-GiB threshold overrides:
 # [mounts.overrides."/var/lib/data"]
 # disk_warn_pct = 80
 # disk_critical_pct = 90
+# disk_free_warn_gib = 25
+# disk_free_critical_gib = 10
+# inode_warn_pct = 85
+# inode_critical_pct = 95
 
 [services]
 # Container/service names intentionally stopped when idle (e.g. on-demand VM containers).

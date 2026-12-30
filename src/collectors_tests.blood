@@ -1,37 +1,262 @@
 namespace fleet_hub
 
-test "parse_df_root_pct handles Linux and macOS df -P output" {
+test "select_primary_mount prefers /System/Volumes/Data on macOS" {
+    assert select_primary_mount("Darwin", true) == "/System/Volumes/Data"
+    assert select_primary_mount("Darwin", false) == "/"
+    assert select_primary_mount("Linux", true) == "/"
+    assert select_primary_mount("Linux", false) == "/"
+}
+
+test "parse_df_usage and parse_df_root_pct handle Linux 1024-blocks and macOS 512/1024-blocks" {
     let linux_df = """
         Filesystem     1024-blocks     Used Available Capacity Mounted on
         /dev/vda3         60917248 28114944  32802304      47% /
     """
     assert parse_df_root_pct(linux_df) == 47
+    let lu = parse_df_usage(linux_df)
+    assert lu is .Some(_)
+    if lu is .Some(u) {
+        assert u.used_pct == 47
+        assert u.free_gib == 31
+        assert u.total_gib == 58
+        assert u.mount == "/"
+    }
 
-    let mac_df = """
+    let mac_512_df = """
         Filesystem     512-blocks      Used Available Capacity  Mounted on
-        /dev/disk3s1s1  965595304 422112344 510000000    89%    /
+        /dev/disk3s5    478724992 274940224 152542304    65%    /System/Volumes/Data
     """
-    assert parse_df_root_pct(mac_df) == 89
+    assert parse_df_root_pct(mac_512_df) == 65
+    if parse_df_usage(mac_512_df) is .Some(u) {
+        assert u.used_pct == 65
+        assert u.free_gib == 72
+        assert u.total_gib == 228
+        assert u.mount == "/System/Volumes/Data"
+    }
+
+    let mac_1024_df = """
+        Filesystem   1024-blocks      Used Available Capacity  Mounted on
+        /dev/disk3s5   239362496 137471548  32505856    85%    /System/Volumes/Data
+    """
+    if parse_df_usage(mac_1024_df) is .Some(u) {
+        assert u.used_pct == 85
+        assert u.free_gib == 31
+        assert u.total_gib == 228
+        assert u.mount == "/System/Volumes/Data"
+    }
 }
 
-test "parse_docker_ps_facts and parse_systemd_failed_facts produce typed service facts" {
-    let docker_out = "api\trunning\tUp 2 hours (healthy)\texample/api:1\nworker\trunning\tUp 5 minutes (unhealthy)\texample/worker:1\ncrash\trestarting\tRestarting (1) 3 seconds ago\texample/crash:1\n"
-    let dfacts = parse_docker_ps_facts(docker_out)
-    assert dfacts.len() == 3
-    assert dfacts[0].entity_key == "service/docker:api"
-    assert dfacts[0].payload_json.contains("\"healthy\":true")
-    assert dfacts[1].payload_json.contains("\"healthy\":false")
-    assert dfacts[1].payload_json.contains("\"status\":\"unhealthy\"")
-    assert dfacts[2].payload_json.contains("\"status\":\"restarting\"")
+test "parse_df_inode_pct handles Linux df -Pi, macOS df -i, and unlimited Btrfs inodes" {
+    let linux_inodes = """
+        Filesystem      Inodes   IUsed   IFree IUse% Mounted on
+        /dev/vda3      3840000 3302400  537600   86% /
+    """
+    assert parse_df_inode_pct(linux_inodes) == 86
 
-    let sysd_out = "backup.service loaded failed failed Nightly backup\n"
-    let sfacts = parse_systemd_failed_facts(sysd_out)
-    assert sfacts.len() == 1
-    assert sfacts[0].entity_key == "service/systemd:backup.service"
-    assert sfacts[0].payload_json.contains("\"healthy\":false")
+    let mac_inodes = """
+        Filesystem   512-blocks      Used Available Capacity iused     ifree %iused  Mounted on
+        /dev/disk3s5  478724992 274943096 152539432    65% 2053301 762697160    4%   /System/Volumes/Data
+    """
+    assert parse_df_inode_pct(mac_inodes) == 4
+
+    let btrfs_inodes = """
+        Filesystem     Inodes IUsed IFree IUse% Mounted on
+        /dev/nvme0n1p2      0     0     0     - /var/lib/data
+    """
+    assert parse_df_inode_pct(btrfs_inodes) == -1
 }
 
-test "parse_apt_security_updates and extract_version_token" {
+test "detect_mount_fstype and parse_btrfs_usage parse /proc/mounts and btrfs fi usage -b" {
+    let proc_mounts = """
+        /dev/vda2 / ext4 rw,relatime 0 0
+        /dev/vdb1 /var/lib/data btrfs rw,relatime,ssd 0 0
+        tmpfs /run tmpfs rw,nosuid 0 0
+    """
+    assert detect_mount_fstype(proc_mounts, "/") == "ext4"
+    assert detect_mount_fstype(proc_mounts, "/var/lib/data") == "btrfs"
+    assert detect_mount_fstype(proc_mounts, "/missing") == ""
+
+    let btrfs_out = """
+        Overall:
+            Device size:                  214748364800
+            Device allocated:             211527139328
+            Device unallocated:             3221225472
+            Device missing:                          0
+        Data,single: Size:204010946560, Used:170000000000 (83.33%)
+           /dev/vdb1      204010946560
+        Metadata,DUP: Size:4294967296, Used:3865470566 (90.00%)
+           /dev/vdb1        8589934592
+    """
+    let parsed = parse_btrfs_usage(btrfs_out)
+    assert parsed is .Some(_)
+    if parsed is .Some(bu) {
+        assert bu.metadata_used_pct == 90
+        assert bu.unallocated_gib == 3
+    }
+}
+
+test "cross-platform memory, swap, OOM delta, loadavg, CPU count, and runaway-CPU parsers" {
+    let meminfo = """
+        MemTotal:       16384000 kB
+        MemFree:         1000000 kB
+        MemAvailable:    2457600 kB
+        Buffers:          500000 kB
+        Cached:          2000000 kB
+        SwapTotal:       4194304 kB
+        SwapFree:         838860 kB
+    """
+    let lm = parse_proc_meminfo(meminfo)
+    assert lm.mem_used_pct == 85
+    assert lm.swap_used_pct == 80
+
+    let vm_stat = """
+        Mach Virtual Memory Statistics: (page size of 16384 bytes)
+        Pages free:                                   190622.
+        Pages active:                                 275486.
+        Pages wired down:                             115502.
+        Pages purgeable:                                2414.
+        Anonymous pages:                              321671.
+        Pages occupied by compressor:                 155408.
+    """
+    let mm = parse_macos_mem(vm_stat, "17179869184\n", "total = 1024.00M  used = 380.88M  free = 643.12M  (encrypted)\n")
+    assert mm.mem_used_pct == 56
+    assert mm.swap_used_pct == 37
+
+    let vmstat = "nr_free_pages 12345\noom_kill 7\npgfault 99999\n"
+    assert parse_proc_vmstat_oom(vmstat) == 7
+    assert compute_counter_delta(.None, 7) == 0
+    assert compute_counter_delta(.Some(7), 7) == 0
+    assert compute_counter_delta(.Some(7), 10) == 3
+    assert compute_counter_delta(.Some(7), 2) == 2
+
+    if parse_loadavg("1.25 4.50 3.05 2/412 12345") is .Some(la) {
+        assert la.load_1m_x100 == 125
+        assert la.load_5m_x100 == 450
+        assert la.load_15m_x100 == 305
+    } else {
+        assert false
+    }
+    if parse_loadavg("{ 4.63 3.15 4.56 }\n") is .Some(la) {
+        assert la.load_1m_x100 == 463
+        assert la.load_5m_x100 == 315
+        assert la.load_15m_x100 == 456
+    } else {
+        assert false
+    }
+
+    assert parse_cpu_count("8\n") == 8
+    assert parse_cpu_count("processor\t: 0\nmodel name\t: x\nprocessor\t: 1\n") == 2
+
+    assert parse_ps_etime_secs("04:30") == 270
+    assert parse_ps_etime_secs("01:02:03") == 3723
+    assert parse_ps_etime_secs("02-01:00:05") == 176405
+
+    let ps_out = """
+        101  99.5 00:45 /usr/bin/short-burst
+        202 185.4 00:15:30 /opt/app/bin/worker-loop
+        303  92.0 01-02:00:00 /usr/local/bin/indexer
+        404   4.1 05-00:00:00 /sbin/init
+    """
+    let runaways = parse_runaway_cpu_procs(ps_out, 90, 300)
+    assert runaways.len() == 2
+    assert runaways[0].pid == 202
+    assert runaways[0].comm == "worker-loop"
+    assert runaways[0].cpu_pct == 185
+    assert runaways[1].pid == 303
+    assert runaways[1].comm == "indexer"
+    let summary = format_runaway_summary(runaways.view_of())
+    assert summary.contains("worker-loop(pid=202,185%,15m)")
+    assert summary.contains("indexer(pid=303,92%,1560m)")
+}
+
+test "cgroup v2 memory.events, Linux PSI, and block I/O scheduler parsers" {
+    let cg_txt = """
+        low 0
+        high 14
+        max 3
+        oom 1
+        oom_kill 2
+    """
+    let ev = parse_cgroup_memory_events(cg_txt)
+    assert ev.high == 14
+    assert ev.max == 3
+    assert ev.oom == 1
+    assert ev.oom_kill == 2
+
+    let psi_txt = """
+        some avg10=1.00 avg60=24.60 avg300=10.00 total=12345
+        full avg10=0.50 avg60=18.40 avg300=5.00 total=6789
+    """
+    if parse_psi_pressure(psi_txt) is .Some(p) {
+        assert p.some_avg60_pct == 25
+        assert p.full_avg60_pct == 18
+    } else {
+        assert false
+    }
+
+    assert parse_active_io_scheduler("none [mq-deadline] kyber bfq\n") == "mq-deadline"
+    assert parse_active_io_scheduler("[none] mq-deadline\n") == "none"
+    assert parse_active_io_scheduler("none\n") == "none"
+    assert is_physical_block_device("vda") == true
+    assert is_physical_block_device("nvme0n1") == true
+    assert is_physical_block_device("loop0") == false
+    assert is_physical_block_device("dm-0") == false
+}
+
+test "parse_docker_ps_facts strips volatile uptime strings and produces zero churn transitions" {
+    provide { std.sys.Host } {
+        let tick1 = "api\trunning\tUp 2 hours (healthy)\texample/api:1\nworker\trunning\tUp 5 minutes (unhealthy)\texample/worker:1\ncrash\trestarting\tRestarting (1) 3 seconds ago\texample/crash:1\n"
+        let dfacts1 = parse_docker_ps_facts(tick1)
+        assert dfacts1.len() == 3
+        assert dfacts1[0].entity_key == "service/docker:api"
+        assert dfacts1[0].payload_json.contains("\"healthy\":true")
+        assert dfacts1[0].payload_json.contains("\"detail\":\"running (healthy)\"")
+        assert !dfacts1[0].payload_json.contains("2 hours")
+        assert dfacts1[1].payload_json.contains("\"healthy\":false")
+        assert dfacts1[1].payload_json.contains("\"status\":\"unhealthy\"")
+        assert dfacts1[2].payload_json.contains("\"status\":\"restarting\"")
+        assert dfacts1[2].payload_json.contains("\"detail\":\"restarting (1)\"")
+        assert !dfacts1[2].payload_json.contains("3 seconds")
+
+        // Tick 2 has different uptime durations but identical semantic container state.
+        let tick2 = "api\trunning\tUp 25 hours (healthy)\texample/api:1\nworker\trunning\tUp 4 hours (unhealthy)\texample/worker:1\ncrash\trestarting\tRestarting (1) 42 seconds ago\texample/crash:1\n"
+        let dfacts2 = parse_docker_ps_facts(tick2)
+        assert dfacts1[0].payload_json == dfacts2[0].payload_json
+        assert dfacts1[1].payload_json == dfacts2[1].payload_json
+        assert dfacts1[2].payload_json == dfacts2[2].payload_json
+
+        // Round-trip through HubStore: Tick 2 must record 0 new transitions; image change records 1.
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+        let env1 = build_ingest_json("host-snapshot@node-a", "node-a", 60, 1000, true, dfacts1.view_of())
+        let r1 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env1, 1000))?
+        assert r1.contains("\"transitions_recorded\":3")
+
+        let env2 = build_ingest_json("host-snapshot@node-a", "node-a", 60, 1060, true, dfacts2.view_of())
+        let r2 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env2, 1060))?
+        assert r2.contains("\"transitions_recorded\":0")
+
+        let tick3 = "api\trunning\tUp 10 seconds (healthy)\texample/api:2\nworker\trunning\tUp 4 hours (unhealthy)\texample/worker:1\ncrash\trestarting\tRestarting (1) 45 seconds ago\texample/crash:1\n"
+        let dfacts3 = parse_docker_ps_facts(tick3)
+        let env3 = build_ingest_json("host-snapshot@node-a", "node-a", 60, 1120, true, dfacts3.view_of())
+        let r3 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env3, 1120))?
+        assert r3.contains("\"transitions_recorded\":1")
+
+        let sysd_out = "backup.service loaded failed failed Nightly backup\n"
+        let sfacts = parse_systemd_failed_facts(sysd_out)
+        assert sfacts.len() == 1
+        assert sfacts[0].entity_key == "service/systemd:backup.service"
+        assert sfacts[0].payload_json.contains("\"healthy\":false")
+    }
+}
+
+test "parse_apt_security_updates and extract_version_token preserve commit SHAs and restic versions" {
     let apt_out = """
         Listing...
         openssl/trixie-security 3.5.1-1 amd64 [upgradable from: 3.5.0-1]
@@ -45,11 +270,17 @@ test "parse_apt_security_updates and extract_version_token" {
     assert fact.payload_json.contains("sudo")
     assert !fact.payload_json.contains("curl")
 
-    assert extract_version_token("blood 0.0.27 (#fcb6d629, store vintage #b6a0044a)") == "0.0.27"
-    assert extract_version_token("Docker version 28.1.1, build 4eba377") == "28.1.1"
+    assert extract_version_token("blood 0.0.27 (#fcb6d629, store vintage #b6a0044a)") == "0.0.27 (fcb6d629)"
+    assert extract_version_token("Docker version 28.1.1, build 4eba377") == "28.1.1 (4eba377)"
+    assert extract_version_token("fleet-hub 0.1.0 (abc1234)") == "0.1.0 (abc1234)"
+    assert extract_version_token("rustc 1.85.0 (4d91de4e4 2025-02-17)") == "1.85.0 (4d91de4e4)"
+    assert extract_version_token("restic 0.20.0 compiled with go1.27.4 on darwin/arm64") == "0.20.0"
+    assert extract_version_token("gh version 2.68.1 (2025-03-04)") == "2.68.1"
+    assert extract_version_token("tailscale 1.82.0\n  tailscale commit: 3f2a1b4c5d6e\n") == "1.82.0 (3f2a1b4c5d6e)"
+
     let tv = build_tool_version_fact("blood", "blood 0.0.27 (#fcb6d629)")
     assert tv.entity_key == "tool/blood"
-    assert tv.payload_json.contains("\"version\":\"0.0.27\"")
+    assert tv.payload_json.contains("\"version\":\"0.0.27 (fcb6d629)\"")
 }
 
 test "parse_profiler_markdown extracts RED and YELLOW findings and emits GREEN when clean" {
@@ -125,9 +356,71 @@ test "repo CI, PR stall, dirty checkout, and deploy drift helpers round-trip thr
     }
 }
 
-test "format_curl_config escapes quotes and backslashes and rejects newlines" {
+test "curl stdin config formatting, HTTP status parsing, and retry classification" {
     let safe = format_curl_config("tok\"en\\val")?
     assert safe.contains("Authorization: Bearer tok\\\"en\\\\val")
     assert (try format_curl_config("bad\nurl = https://evil")).is_err()
     assert (try format_curl_config("bad\rheader")).is_err()
+
+    let stdin_cfg = format_curl_stdin_config("secret", "{\"msg\":\"a\\\"b\\nc\"}")?
+    assert stdin_cfg.contains("Authorization: Bearer secret")
+    assert stdin_cfg.contains("data-raw = \"{\\\"msg\\\":\\\"a\\\\\\\"b\\\\nc\\\"}\"")
+
+    let (code200, body200) = parse_curl_http_response("{\"ok\":true}\n200")
+    assert code200 == 200
+    assert body200 == "{\"ok\":true}"
+
+    let (code503, body503) = parse_curl_http_response("upstream down\n503")
+    assert code503 == 503
+    assert body503 == "upstream down"
+
+    assert is_retryable_http_status(429) == true
+    assert is_retryable_http_status(502) == true
+    assert is_retryable_http_status(503) == true
+    assert is_retryable_http_status(400) == false
+    assert is_retryable_http_status(401) == false
+
+    assert is_retryable_curl_exit(7) == true
+    assert is_retryable_curl_exit(28) == true
+    assert is_retryable_curl_exit(3) == false
+    assert retry_backoff_ms(0) == 500
+    assert retry_backoff_ms(1) == 1500
+    assert retry_backoff_ms(2) == 3000
+}
+
+test "run_collect_host emits real host telemetry, handles version fallback, and alerts on failed tool probe" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-tool-probe-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        // Build a synthetic tool script that fails `--version` and succeeds on `version` (like restic).
+        let fake_restic = tmp.join("fake-restic.sh")?
+        std.sys.write_text(fake_restic, "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"restic 0.20.0 compiled with go1.27.4 on darwin/arm64\"; exit 0; fi\necho \"unknown flag: $1\" >&2\nexit 1\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_restic)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let state_file = tmp.join("state.json")?
+        let rc = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_host(HostCollectOptions {
+                host: "node-test",
+                tools: [fake_restic.clone(), "nonexistent-tool-xyz-999"].to_vec(),
+                state_file: state_file.clone(),
+                dry_run: true,
+            })
+            let captured = std.sys.Stdio.Capture.stdout_text()?
+            assert code == 0
+            assert captured.contains("\"entity_key\":\"host/resources\"")
+            assert captured.contains("\"replace_source\":false")
+            assert captured.contains("\"version\":\"0.20.0\"")
+            assert captured.contains("\"entity_key\":\"probe/tool:nonexistent-tool-xyz-999\"")
+            assert !captured.contains("\"cpu_count\":0")
+            code
+        }
+        assert rc == 0
+    }
 }

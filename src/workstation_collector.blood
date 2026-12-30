@@ -475,6 +475,7 @@ pub fn parse_docker_ps_facts_with_allowlist(docker_out: str, expected_stopped: [
         let name = cols[0].trim()
         let state = std.text.ascii_lower_str(cols[1].trim())
         let status_text = cols[2].trim()
+        let image = if cols.len() >= 4 { cols[3].trim() } else { "" }
         let status_low = std.text.ascii_lower_str(status_text)
         let unhealthy_tag = status_low.contains("(unhealthy)")
         let allow_stopped = is_container_expected_stopped(expected_stopped, name)
@@ -489,13 +490,15 @@ pub fn parse_docker_ps_facts_with_allowlist(docker_out: str, expected_stopped: [
             false
         }
         let eff_status = if unhealthy_tag { "unhealthy" } else { state.clone() }
+        let stable_detail = normalize_docker_detail(state, status_text)
         let payload = std.json.encode(ServicePayload {
             name: name.clone(),
             manager: "docker",
             status: eff_status,
             healthy,
-            detail: status_text,
+            detail: stable_detail,
             expected_stopped: allow_stopped,
+            image,
         })
         out.push(FactInput {
             entity_key: "service/docker:$name",

@@ -15,7 +15,7 @@ priv fn usage_text() -> str {
     Usage:
       fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS]
       fleet-hub init-db <PATH>
-      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--dry-run]
+      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--dry-run]
       fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
@@ -248,6 +248,12 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     let dry_run = false
     let tools = Vec.new<str>()
     let expected_stopped = Vec.new<str>()
+    let mounts = Vec.new<str>()
+    let cgroup_slices = Vec.new<str>()
+    let expected_io_schedulers = Vec.new<str>()
+    let state_file = ""
+    let runaway_cpu_pct: i64 = 90
+    let runaway_min_secs: i64 = 300
 
     let i: u64 = 2
     while i < args.len {
@@ -285,6 +291,24 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
         } else if a == "--expected-stopped" && i + 1 < args.len {
             expected_stopped.push(args[i + 1].clone())
             i += 2
+        } else if a == "--mount" && i + 1 < args.len {
+            mounts.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--cgroup-slice" && i + 1 < args.len {
+            cgroup_slices.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--expect-io-scheduler" && i + 1 < args.len {
+            expected_io_schedulers.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--state-file" && i + 1 < args.len {
+            state_file = args[i + 1].clone()
+            i += 2
+        } else if a == "--runaway-cpu-pct" && i + 1 < args.len {
+            runaway_cpu_pct = parse_i64_or(args[i + 1], 90)
+            i += 2
+        } else if a == "--runaway-min-secs" && i + 1 < args.len {
+            runaway_min_secs = parse_i64_or(args[i + 1], 300)
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -294,7 +318,21 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     }
 
     match sub {
-        "host" => run_collect_host(host, hub_url, token, interval_secs, tools.view_of(), expected_stopped.view_of(), dry_run),
+        "host" => run_collect_host(HostCollectOptions {
+            host,
+            hub_url,
+            token,
+            interval_secs,
+            tools,
+            expected_stopped,
+            mounts,
+            cgroup_slices,
+            expected_io_schedulers,
+            state_file,
+            runaway_cpu_pct,
+            runaway_min_secs,
+            dry_run,
+        }),
         "profiler" => {
             if input_path.is_empty() {
                 std.sys.Stdio.eprintln("collect profiler requires --input <path>")
