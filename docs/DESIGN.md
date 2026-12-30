@@ -60,9 +60,12 @@ Stored in a single SQLite 3 database managed by Blood's native `bsqlite` package
 | `kind` | Granular details tracked | Anomaly rules triggered |
 | --- | --- | --- |
 | `host_resources` | CPU/load, RAM used/avail %, root disk used %, OOM kill count, kernel/OS | `resource_pressure` (disk >= 85% warn / >= 92% crit; RAM >= 90% warn; OOM delta > 0 crit) |
-| `service` | Unit/container name, manager (`systemd`/`launchd`/`docker`), status, healthy flag, image digest/SHA | `service_unhealthy` (inactive/failed/unhealthy/restarting) |
+| `service` | Unit/container name, manager (`systemd`/`systemd-user`/`launchd`/`docker`), status, healthy flag, optional `expected_stopped` flag | `service_unhealthy` (inactive/failed/unhealthy/restarting; skips allowlisted expected-stopped containers when cleanly stopped) |
 | `tool_version` | Tool name, version string, host | `version_skew` (same tool differs across active hosts) |
-| `os_updates` | Pending security update count + package list | `security_updates_pending` (count > 0) |
+| `os_updates` | Package manager (`apt`/`pacman`/`softwareupdate`), pending security/critical/total counts, restart flag, package list | `security_updates` (security or critical count > 0) |
+| `vm_state` | On-demand VM name, runtime (`docker`/`libvirt`/`qemu`), running state & duration, storage NoCoW (`+C`) check, optional eval-license days left | `vm_leak`, `vm_nocow`, `vm_license` |
+| `thermal_health` | CPU temperature (°C), Linux thermal throttle counts, RAPL powercap throttle state, macOS `pmset` speed/scheduler limits | `thermal_throttle` (overheating, thermal/RAPL throttle, or speed limit degradation) |
+| `health_hook` | Hook name, category (`desktop`/`security`/`hardware`/`network`), healthy flag, severity, status, exit code, summary/detail | `health_hook` (UFW inactive, TCC permission denied, VNC/proxy/desktop daemon failures) |
 | `profiler_finding` | Profiler code, severity (`RED`/`YELLOW`), subject, details | `profiler_anomaly` (`RED` -> critical, `YELLOW` -> warn) |
 | `repo_state` | Repo slug, default branch SHA, open PR count, stalled PRs (>24h), failing CI count, dirty worktrees | `ci_failing`, `pr_stalled`, `worktree_hygiene` |
 | `deploy_target` | Service name, repo slug, expected `main` SHA, live deployed SHA/digest | `deploy_drift` (`expected_sha != deployed_sha`) |

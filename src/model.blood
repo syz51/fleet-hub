@@ -25,6 +25,12 @@ pub struct ThresholdsConfig {
     pub skew_require_tools: Vec<str> = [],
     pub ignore_mounts: Vec<str> = [],
     pub mount_overrides: Vec<MountThresholdOverride> = [],
+    pub expected_stopped_services: Vec<str> = [],
+    pub vm_max_running_secs: i64 = 14_400,
+    pub vm_eval_license_warn_days: i64 = 14,
+    pub thermal_warn_c: i64 = 85,
+    pub thermal_critical_c: i64 = 95,
+    pub cpu_speed_limit_warn_pct: i64 = 95,
 }
 
 pub fn default_thresholds() -> ThresholdsConfig {

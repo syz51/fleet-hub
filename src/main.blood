@@ -15,7 +15,8 @@ priv fn usage_text() -> str {
     Usage:
       fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS]
       fleet-hub init-db <PATH>
-      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--dry-run]
+      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--dry-run]
+      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
       fleet-hub --version | -V
@@ -102,13 +103,139 @@ priv fn parse_i64_or(raw: str, fallback: i64) -> i64 needs { std.sys.Stdio } {
     }
 }
 
+/// Parse `fleet-hub collect workstation` arguments (slice after `"workstation"`), loading optional `--config` TOML.
+pub fn build_workstation_collect_config(
+    ws_args: [str],
+) -> (WorkstationCollectConfig, bool) needs { std.sys.Fs } fails { ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_tools = Vec.new<str>()
+    let cli_expected_stopped = Vec.new<str>()
+    let cli_watch_units = Vec.new<str>()
+    let cli_check_ufw: Option<bool> = .None
+    let cli_check_thermal: Option<bool> = .None
+    let cli_systemd_user: Option<bool> = .None
+    let cli_sw_full: Option<bool> = .None
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < ws_args.len {
+        let a = ws_args[i]
+        if a == "--config" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--config requires a file path" }
+            }
+            config_path = ws_args[i + 1].clone()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--host requires a hostname" }
+            }
+            cli_host = .Some(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--hub requires a URL" }
+            }
+            cli_hub = .Some(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--interval requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --interval '${ws_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 {
+                fail ConfigError { message: "--interval must be between 10 and 86400 (got $n)" }
+            }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--tool" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--tool requires a tool name" }
+            }
+            cli_tools.push(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--expected-stopped" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--expected-stopped requires a container name" }
+            }
+            cli_expected_stopped.push(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--watch-user-unit" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--watch-user-unit requires a systemd unit name" }
+            }
+            cli_watch_units.push(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--check-ufw" {
+            cli_check_ufw = .Some(true)
+            i += 1
+        } else if a == "--no-thermal" {
+            cli_check_thermal = .Some(false)
+            i += 1
+        } else if a == "--no-systemd-user" {
+            cli_systemd_user = .Some(false)
+            i += 1
+        } else if a == "--softwareupdate-full-scan" {
+            cli_sw_full = .Some(true)
+            i += 1
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail ConfigError { message: "unknown collect workstation option: '$a'" }
+        }
+    }
+
+    let cfg = if !config_path.is_empty() {
+        load_workstation_collector_config(config_path)?
+    } else {
+        default_workstation_config()
+    }
+    if cli_host is .Some(h) { cfg.host = h }
+    if cli_hub is .Some(u) { cfg.hub_url = u }
+    if cli_interval is .Some(iv) { cfg.interval_secs = iv }
+    if cli_check_ufw is .Some(b) { cfg.check_ufw = b }
+    if cli_check_thermal is .Some(b) { cfg.check_thermal = b }
+    if cli_systemd_user is .Some(b) { cfg.systemd_user = b }
+    if cli_sw_full is .Some(b) { cfg.softwareupdate_full_scan = b }
+    for j in 0..cli_tools.len() {
+        cfg.tools.push(cli_tools[j].clone())
+    }
+    for j in 0..cli_expected_stopped.len() {
+        cfg.expected_stopped_containers.push(cli_expected_stopped[j].clone())
+    }
+    for j in 0..cli_watch_units.len() {
+        cfg.watch_user_units.push(cli_watch_units[j].clone())
+    }
+    (cfg, dry_run)
+}
+
 priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     if args.len < 2 {
-        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|profiler|repo> [options]")
+        std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|profiler|repo> [options]")
         return 2
     }
     let sub = args[1]
     let token = std.sys.Env.var("FLEET_HUB_INGEST_TOKEN") ?? ""
+    if sub == "workstation" {
+        let ws_args = Vec.new<str>()
+        for k in 2..args.len {
+            ws_args.push(args[k].clone())
+        }
+        let (cfg, dry_run) = build_workstation_collect_config(ws_args.view_of()) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 2
+            },
+        }
+        return run_collect_workstation(cfg, token, dry_run)
+    }
+
     let host = "localhost"
     let hub_url = ""
     let input_path = ""
@@ -120,6 +247,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     let interval_secs: i64 = 300
     let dry_run = false
     let tools = Vec.new<str>()
+    let expected_stopped = Vec.new<str>()
 
     let i: u64 = 2
     while i < args.len {
@@ -154,6 +282,9 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
         } else if a == "--tool" && i + 1 < args.len {
             tools.push(args[i + 1].clone())
             i += 2
+        } else if a == "--expected-stopped" && i + 1 < args.len {
+            expected_stopped.push(args[i + 1].clone())
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -163,7 +294,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     }
 
     match sub {
-        "host" => run_collect_host(host, hub_url, token, interval_secs, tools.view_of(), dry_run),
+        "host" => run_collect_host(host, hub_url, token, interval_secs, tools.view_of(), expected_stopped.view_of(), dry_run),
         "profiler" => {
             if input_path.is_empty() {
                 std.sys.Stdio.eprintln("collect profiler requires --input <path>")
@@ -191,7 +322,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run,
         }),
         _ => {
-            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, profiler, or repo)")
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, profiler, or repo)")
             2
         },
     }
