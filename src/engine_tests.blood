@@ -576,6 +576,39 @@ test "eval_agent_board_device skips token_only offline/mismatch and static sched
     assert !findings[0].summary.contains("role=control")
 }
 
+test "mesh, backup, and storage pool rules respect ThresholdsConfig defaults and per-entity overrides" {
+    let now: i64 = 1_798_632_000
+    let sources: Vec<SourceRecord> = []
+    let cfg = ThresholdsConfig {
+        mesh_key_expiry_warn_days: 20,
+        mesh_key_expiry_critical_days: 5,
+        backup_max_age_secs: 43_200,
+        backup_critical_age_secs: 86_400,
+        storage_pool_warn_pct: 75,
+        storage_pool_critical_pct: 90,
+        storage_pool_max_age_secs: 3600,
+    }
+    let exp_18d = now + 18 * 86_400
+    let exp_4d = now + 4 * 86_400
+    let bkp_15h_ago = now - 15 * 3600
+    let sync_2h_ago = now - 7200
+    let entities = [
+        mk_entity("node-a", "mesh/peer:node-w", "tailscale_peer", "{\"name\":\"node-w\",\"present\":true,\"online\":true,\"key_expiry_ts\":$exp_18d,\"key_expiry_warn_days\":0,\"key_expiry_critical_days\":0}"),
+        mk_entity("node-a", "mesh/peer:node-c", "tailscale_peer", "{\"name\":\"node-c\",\"present\":true,\"online\":true,\"key_expiry_ts\":$exp_4d,\"key_expiry_warn_days\":0,\"key_expiry_critical_days\":0}"),
+        mk_entity("node-a", "backup/db", "backup_status", "{\"name\":\"db\",\"backend\":\"restic\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":$bkp_15h_ago}"),
+        mk_entity("node-a", "storage/pool:fast", "storage_pool", "{\"name\":\"fast\",\"backend\":\"zfs\",\"status\":\"online\",\"healthy\":true,\"used_pct\":78,\"freshness_tracked\":true,\"last_sync_ts\":$sync_2h_ago}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, cfg)
+    // Expect 5: node-w key warn, node-c key critical, db backup stale warn, fast pool quota warn (78 >= 75), fast pool stale critical (7200 >= 2*3600)
+    assert findings.len() == 5
+    assert findings[0].dedup_key == "tailscale_key_expiry:node-a:node-w" && findings[0].severity == "warn"
+    assert findings[1].dedup_key == "tailscale_key_expiry:node-a:node-c" && findings[1].severity == "critical"
+    assert findings[2].dedup_key == "backup_stale:node-a:db" && findings[2].severity == "warn"
+    assert findings[3].dedup_key == "storage_pool_quota:node-a:fast" && findings[3].severity == "warn"
+    assert findings[4].dedup_key == "storage_pool_stale:node-a:fast" && findings[4].severity == "critical"
+}
+
 test "eval_token_burn detects baseline vs spike ratios, absolute daily thresholds, and min floors" {
     let now: i64 = 1_760_000_000
     let fresh = now - 600
@@ -701,4 +734,35 @@ test "budget evaluator raises missing and stale telemetry anomalies without fals
     assert findings[2].dedup_key == "budget_telemetry_stale:node-a:budget/cloud:gdrive:daily:upload_daily"
     assert findings[2].severity == "critical"
     assert findings[2].summary.contains("max age 1h")
+}
+
+test "drift evaluators flag WAL bloat, state dir bloat, runner parity drift, config-sync alignment, and deploy drift" {
+    let now: i64 = 1_760_200_000
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        mk_entity("node-a", "state/sqlite:cockpit", "sqlite_state", "{\"name\":\"cockpit\",\"path\":\"/var/lib/cockpit.db\",\"exists\":true,\"db_size_mb\":120,\"wal_size_mb\":96}"),
+        mk_entity("node-a", "state/dir:shells", "state_dir", "{\"name\":\"shells\",\"path\":\"/tmp/shells\",\"exists\":true,\"entry_count\":2500}"),
+        mk_entity("node-a", "parity/tools", "runner_parity_tools", "{\"role\":\"runner\",\"healthy\":false,\"missing_count\":2,\"missing_tools\":[\"blood\",\"uv\"]}"),
+        mk_entity("node-a", "parity/skills", "runner_parity_skills", "{\"role\":\"runner\",\"healthy\":false,\"missing_skills\":[\"work-stages\"],\"broken_symlinks\":[\"old->/missing\"]}"),
+        mk_entity("node-a", "parity/config_sync:dotfiles", "config_sync", "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"aaaa1111bbbb\",\"align_across_hosts\":true,\"freshness_tracked\":true,\"last_sync_ts\":${now - 600}}"),
+        mk_entity("node-b", "parity/config_sync:dotfiles", "config_sync", "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"cccc2222dddd\",\"align_across_hosts\":true,\"freshness_tracked\":true,\"last_sync_ts\":${now - 200_000}}"),
+        mk_entity("node-a", "parity/projects", "runner_parity_projects", "{\"role\":\"runner\",\"healthy\":false,\"missing_boards\":[\"app\"],\"stale_projects\":[\"retired-app\"]}"),
+        mk_entity("node-a", "deploy_drift/api", "deploy_drift", "{\"name\":\"api\",\"target_kind\":\"container\",\"running_version\":\"sha256:11111111\",\"expected_version\":\"sha256:22222222\",\"drifted\":true}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, default_thresholds())
+    assert findings.len() == 8
+
+    assert findings[0].dedup_key == "state_bloat:node-a:sqlite:cockpit"
+    assert findings[0].severity == "warn"
+    assert findings[1].dedup_key == "state_bloat:node-a:dir:shells"
+    assert findings[1].severity == "critical"
+    assert findings[2].dedup_key == "runner_parity_drift:node-a:tools"
+    assert findings[3].dedup_key == "runner_parity_drift:node-a:skills"
+    assert findings[4].dedup_key == "runner_parity_drift:node-b:config_sync:dotfiles"
+    assert findings[4].severity == "critical"
+    assert findings[5].dedup_key == "runner_parity_drift:node-a:projects"
+    assert findings[6].dedup_key == "deploy_drift:node-a:api"
+    assert findings[7].dedup_key == "runner_parity_drift:fleet:config_sync:dotfiles"
+    assert findings[7].host == "fleet"
 }

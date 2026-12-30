@@ -1538,6 +1538,382 @@ priv fn eval_agent_board_deploy_train(e: EntityRecord, mut out: Vec<AnomalyFindi
     })
 }
 
+priv fn format_days_or_hours(secs: i64) -> str {
+    if secs <= 0 {
+        return "0s"
+    }
+    let days = secs / 86_400
+    let rem_hours = (secs % 86_400) / 3600
+    if days > 0 {
+        if rem_hours > 0 { "${days}d ${rem_hours}h" } else { "${days}d" }
+    } else {
+        format_duration_compact(secs)
+    }
+}
+
+priv fn eval_tailscale_status(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let backend_state = json_str(e.payload_json, "backend_state", "unknown")
+    let low_state = std.text.ascii_lower_str(backend_state.trim())
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let err = json_str(e.payload_json, "error", "")
+    let warn_count = json_i64(e.payload_json, "health_warnings_count", 0)
+    let warn_summary = json_str(e.payload_json, "health_warnings_summary", "")
+
+    if !healthy || low_state != "running" {
+        let detail = if !err.is_empty() {
+            err
+        } else {
+            "Tailscale backend state is '$backend_state' on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_backend:${e.host}",
+            severity: "critical",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Tailscale backend unhealthy on ${e.host} ($backend_state)",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if warn_count > 0 {
+        let detail = if !warn_summary.is_empty() {
+            warn_summary
+        } else {
+            "Tailscale reported $warn_count health warning(s) on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_health:${e.host}",
+            severity: "warn",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Tailscale health warning on ${e.host} ($warn_count)",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_tailscale_peer(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let present = json_bool(e.payload_json, "present", true)
+    let online = json_bool(e.payload_json, "online", true)
+    let always_on = json_bool(e.payload_json, "always_on", false)
+    let conn_mode = std.text.ascii_lower_str(json_str(e.payload_json, "connection_mode", "").trim())
+    let relay = json_str(e.payload_json, "active_derp_relay", "")
+    let allow_derp = json_bool(e.payload_json, "allow_derp", false)
+    let unexpected_derp = json_bool(e.payload_json, "unexpected_derp", false) ||
+        (conn_mode == "derp" && !allow_derp)
+
+    if always_on && (!present || !online) {
+        let title = if !present {
+            "Tailscale always-on peer missing: $name"
+        } else {
+            "Tailscale always-on peer offline: $name"
+        }
+        let summary = if !present {
+            "Always-on peer '$name' is absent from Tailscale mesh as observed by ${e.host}"
+        } else {
+            "Always-on peer '$name' is offline in Tailscale mesh as observed by ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_peer_offline:${e.host}:$name",
+            severity: "critical",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if unexpected_derp && present && online {
+        let relay_label = if relay.is_empty() { "DERP" } else { "DERP($relay)" }
+        out.push(AnomalyFinding {
+            dedup_key: "tailscale_derp_relay:${e.host}:$name",
+            severity: "warn",
+            category: "network",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Unexpected DERP relay for peer $name ($relay_label)",
+            summary: "Active Tailscale connection from ${e.host} to peer '$name' is relayed via $relay_label instead of direct",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let key_disabled = json_bool(e.payload_json, "key_expiry_disabled", false)
+    let key_expired = json_bool(e.payload_json, "key_expired", false)
+    let key_expiry_ts = json_i64(e.payload_json, "key_expiry_ts", 0)
+    let key_expiry_at = json_str(e.payload_json, "key_expiry_at", "")
+    let warn_days_ov = json_i64(e.payload_json, "key_expiry_warn_days", 0)
+    let crit_days_ov = json_i64(e.payload_json, "key_expiry_critical_days", 0)
+    let warn_days = if warn_days_ov > 0 { warn_days_ov } else { cfg.mesh_key_expiry_warn_days }
+    let crit_days = if crit_days_ov > 0 { crit_days_ov } else { cfg.mesh_key_expiry_critical_days }
+
+    if !key_disabled && present {
+        if key_expired || (key_expiry_ts > 0 && now_secs > 0 && now_secs >= key_expiry_ts) {
+            let exp_tag = if key_expiry_at.is_empty() { "" } else { " (expiry='$key_expiry_at')" }
+            out.push(AnomalyFinding {
+                dedup_key: "tailscale_key_expiry:${e.host}:$name",
+                severity: "critical",
+                category: "network",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Tailscale node key expired: $name",
+                summary: "Tailscale node key for '$name' has expired$exp_tag",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if key_expiry_ts > 0 && now_secs > 0 {
+            let rem_secs = key_expiry_ts - now_secs
+            let sev = if crit_days > 0 && rem_secs <= crit_days * 86_400 {
+                "critical"
+            } else if warn_days > 0 && rem_secs <= warn_days * 86_400 {
+                "warn"
+            } else {
+                ""
+            }
+            if !sev.is_empty() {
+                let rem_str = format_days_or_hours(rem_secs)
+                let exp_tag = if key_expiry_at.is_empty() { "" } else { "$key_expiry_at; " }
+                out.push(AnomalyFinding {
+                    dedup_key: "tailscale_key_expiry:${e.host}:$name",
+                    severity: sev,
+                    category: "network",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Tailscale node key expiring soon: $name ($rem_str)",
+                    summary: "Tailscale node key for '$name' expires in $rem_str (${exp_tag}warn <= ${warn_days}d, critical <= ${crit_days}d)",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn eval_backup_status(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let backend = json_str(e.payload_json, "backend", "backup")
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "ok").trim())
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let last_success_ts = json_i64(e.payload_json, "last_success_ts", 0)
+    let last_success_at = json_str(e.payload_json, "last_success_at", "")
+    let max_age_ov = json_i64(e.payload_json, "max_age_secs", 0)
+    let crit_age_ov = json_i64(e.payload_json, "critical_age_secs", 0)
+    let err = json_str(e.payload_json, "error", "")
+    let detail = json_str(e.payload_json, "detail", "")
+
+    if !healthy || status == "failed" || status == "error" {
+        let msg = if !err.is_empty() {
+            err
+        } else if !detail.is_empty() {
+            detail
+        } else {
+            "Backup '$name' ($backend) reported status='$status' on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "backup_failed:${e.host}:$name",
+            severity: "critical",
+            category: "backup",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Backup failed: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if status == "degraded" || status == "warning" {
+        let msg = if !err.is_empty() {
+            err
+        } else if !detail.is_empty() {
+            detail
+        } else {
+            "Backup '$name' ($backend) reported status='$status' on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "backup_failed:${e.host}:$name",
+            severity: "warn",
+            category: "backup",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Backup degraded: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let eff_max_age = if max_age_ov > 0 { max_age_ov } else { cfg.backup_max_age_secs }
+    let eff_crit_age = if crit_age_ov > 0 {
+        crit_age_ov
+    } else if max_age_ov > 0 {
+        max_age_ov * 2
+    } else if cfg.backup_critical_age_secs > 0 {
+        cfg.backup_critical_age_secs
+    } else {
+        eff_max_age * 2
+    }
+
+    if status == "missing" || last_success_ts <= 0 {
+        let msg = if !detail.is_empty() {
+            detail
+        } else {
+            "No successful backup snapshot recorded for '$name' ($backend) on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "backup_stale:${e.host}:$name",
+            severity: "critical",
+            category: "backup",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Backup missing: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if eff_max_age > 0 && now_secs > last_success_ts {
+        let age = now_secs - last_success_ts
+        if age > eff_max_age {
+            let sev = if eff_crit_age > 0 && age >= eff_crit_age { "critical" } else { "warn" }
+            let age_str = format_duration_compact(age)
+            let max_str = format_duration_compact(eff_max_age)
+            let last_tag = if last_success_at.is_empty() { "" } else { " (last='$last_success_at')" }
+            out.push(AnomalyFinding {
+                dedup_key: "backup_stale:${e.host}:$name",
+                severity: sev,
+                category: "backup",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Backup stale: $name on ${e.host} ($age_str)",
+                summary: "Backup '$name' ($backend) last succeeded $age_str ago, exceeding max age $max_str$last_tag",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+}
+
+priv fn eval_storage_pool(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let backend = json_str(e.payload_json, "backend", "pool")
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "ok").trim())
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let used_pct = json_i64(e.payload_json, "used_pct", -1)
+    let free_bytes = json_i64(e.payload_json, "free_bytes", -1)
+    let warn_pct_ov = json_i64(e.payload_json, "warn_pct", 0)
+    let crit_pct_ov = json_i64(e.payload_json, "critical_pct", 0)
+    let free_warn_gib = json_i64(e.payload_json, "free_warn_gib", -1)
+    let free_crit_gib = json_i64(e.payload_json, "free_critical_gib", -1)
+    let freshness_tracked = json_bool(e.payload_json, "freshness_tracked", false)
+    let last_sync_ts = json_i64(e.payload_json, "last_sync_ts", 0)
+    let last_sync_at = json_str(e.payload_json, "last_sync_at", "")
+    let max_age_ov = json_i64(e.payload_json, "max_age_secs", 0)
+    let crit_age_ov = json_i64(e.payload_json, "critical_age_secs", 0)
+    let detail = json_str(e.payload_json, "detail", "")
+
+    let is_bad_status = match status {
+        "degraded" | "faulted" | "offline" | "unavail" | "suspended" | "removed" | "failed" | "error" => true,
+        _ => false,
+    }
+    if !healthy || is_bad_status {
+        let sev = if status == "degraded" { "warn" } else { "critical" }
+        let summary = if !detail.is_empty() {
+            "Storage pool '$name' ($backend) status='$status': $detail"
+        } else {
+            "Storage pool '$name' ($backend) reported status='$status', healthy=$healthy"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "storage_pool_unhealthy:${e.host}:$name",
+            severity: sev,
+            category: "storage",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Storage pool unhealthy: $name ($status) on ${e.host}",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let eff_warn = if warn_pct_ov > 0 { warn_pct_ov } else { cfg.storage_pool_warn_pct }
+    let eff_crit = if crit_pct_ov > 0 { crit_pct_ov } else { cfg.storage_pool_critical_pct }
+    let pct_sev = if used_pct >= 0 && eff_crit > 0 && used_pct >= eff_crit {
+        "critical"
+    } else if used_pct >= 0 && eff_warn > 0 && used_pct >= eff_warn {
+        "warn"
+    } else {
+        ""
+    }
+    let free_gib = if free_bytes >= 0 { free_bytes / 1_073_741_824 } else { -1 }
+    let free_sev = if free_gib >= 0 && free_crit_gib >= 0 && free_gib <= free_crit_gib {
+        "critical"
+    } else if free_gib >= 0 && free_warn_gib >= 0 && free_gib <= free_warn_gib {
+        "warn"
+    } else {
+        ""
+    }
+    let quota_sev = max_severity(pct_sev, free_sev)
+    if !quota_sev.is_empty() {
+        let pct_tag = if used_pct >= 0 { "${used_pct}%" } else { "low free space" }
+        let free_tag = if free_gib >= 0 { ", ${free_gib} GiB free" } else { "" }
+        out.push(AnomalyFinding {
+            dedup_key: "storage_pool_quota:${e.host}:$name",
+            severity: quota_sev,
+            category: "storage",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Storage pool near quota: $name on ${e.host} ($pct_tag$free_tag)",
+            summary: "Storage pool '$name' ($backend) utilization is $pct_tag$free_tag (warn >= ${eff_warn}%, critical >= ${eff_crit}%)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if freshness_tracked || max_age_ov > 0 || last_sync_ts > 0 {
+        let eff_max_age = if max_age_ov > 0 { max_age_ov } else { cfg.storage_pool_max_age_secs }
+        let eff_crit_age = if crit_age_ov > 0 { crit_age_ov } else { eff_max_age * 2 }
+        if freshness_tracked && last_sync_ts <= 0 {
+            out.push(AnomalyFinding {
+                dedup_key: "storage_pool_stale:${e.host}:$name",
+                severity: "critical",
+                category: "storage",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Storage pool sync missing: $name on ${e.host}",
+                summary: "Storage pool '$name' ($backend) has no recorded sync timestamp on ${e.host}",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if eff_max_age > 0 && last_sync_ts > 0 && now_secs > last_sync_ts {
+            let age = now_secs - last_sync_ts
+            if age > eff_max_age {
+                let sev = if eff_crit_age > 0 && age >= eff_crit_age { "critical" } else { "warn" }
+                let age_str = format_duration_compact(age)
+                let max_str = format_duration_compact(eff_max_age)
+                let last_tag = if last_sync_at.is_empty() { "" } else { " (last='$last_sync_at')" }
+                out.push(AnomalyFinding {
+                    dedup_key: "storage_pool_stale:${e.host}:$name",
+                    severity: sev,
+                    category: "storage",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Storage pool stale: $name on ${e.host} ($age_str)",
+                    summary: "Storage pool '$name' ($backend) last synced $age_str ago, exceeding max age $max_str$last_tag",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+}
+
 priv fn resolve_budget_threshold(override_val: i64, global_default: i64) -> i64 {
     if override_val < 0 { global_default } else { override_val }
 }
@@ -2360,6 +2736,497 @@ priv fn eval_version_skew(entities: [EntityRecord], cfg: ThresholdsConfig, mut o
     }
 }
 
+priv fn json_str_list(payload: str, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let raw = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let f_opt = cur.opt_field(key) catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(fc) = f_opt else {
+        return out
+    }
+    let kind = fc.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != std.json.Kind.Array {
+        return out
+    }
+    let arr = fc
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = elem_opt else { break }
+        let s = (try elem.as_str()).ok() ?? ""
+        if !s.trim().is_empty() {
+            out.push(s.trim())
+        }
+    }
+    out
+}
+
+priv fn short_sha_display(sha: str) -> str {
+    let clean = sha.trim()
+    if clean.len() > 12 { clean[0..12].clone() } else { clean }
+}
+
+priv fn eval_sqlite_state(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let exists = json_bool(e.payload_json, "exists", true)
+    let optional = json_bool(e.payload_json, "optional", false)
+    let err = json_str(e.payload_json, "error", "")
+    let db_bytes_raw = json_i64(e.payload_json, "db_size_bytes", 0)
+    let db_mb_raw = json_i64(e.payload_json, "db_size_mb", 0)
+    let wal_bytes_raw = json_i64(e.payload_json, "wal_size_bytes", 0)
+    let wal_mb_raw = json_i64(e.payload_json, "wal_size_mb", 0)
+
+    let db_bytes = if db_bytes_raw > 0 { db_bytes_raw } else { db_mb_raw * 1_048_576 }
+    let db_mb = if db_mb_raw > 0 { db_mb_raw } else { db_bytes / 1_048_576 }
+    let wal_bytes = if wal_bytes_raw > 0 { wal_bytes_raw } else { wal_mb_raw * 1_048_576 }
+    let wal_mb = if wal_mb_raw > 0 { wal_mb_raw } else { wal_bytes / 1_048_576 }
+
+    let p_db_w = json_i64(e.payload_json, "db_warn_mb", 0)
+    let p_db_c = json_i64(e.payload_json, "db_critical_mb", 0)
+    let p_wal_w = json_i64(e.payload_json, "wal_warn_mb", 0)
+    let p_wal_c = json_i64(e.payload_json, "wal_critical_mb", 0)
+    let db_warn = if p_db_w > 0 { p_db_w } else { cfg.sqlite_db_warn_mb }
+    let db_crit = if p_db_c > 0 { p_db_c } else { cfg.sqlite_db_critical_mb }
+    let wal_warn = if p_wal_w > 0 { p_wal_w } else { cfg.sqlite_wal_warn_mb }
+    let wal_crit = if p_wal_c > 0 { p_wal_c } else { cfg.sqlite_wal_critical_mb }
+
+    if !err.is_empty() || (!exists && !optional) {
+        let msg = if !err.is_empty() { err } else { "SQLite database '$name' not found on ${e.host}" }
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:sqlite:$name",
+            severity: "warn",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "SQLite state check failed: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if wal_crit > 0 && wal_bytes >= wal_crit * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("WAL=${wal_mb} MiB >= critical ${wal_crit} MiB")
+    } else if wal_warn > 0 && wal_bytes >= wal_warn * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("WAL=${wal_mb} MiB >= warn ${wal_warn} MiB")
+    }
+
+    if db_crit > 0 && db_bytes >= db_crit * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("DB=${db_mb} MiB >= critical ${db_crit} MiB")
+    } else if db_warn > 0 && db_bytes >= db_warn * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("DB=${db_mb} MiB >= warn ${db_warn} MiB")
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:sqlite:$name",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "SQLite/WAL bloat: $name on ${e.host}",
+            summary: "SQLite database '$name' exceeded thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_state_dir(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let exists = json_bool(e.payload_json, "exists", true)
+    let optional = json_bool(e.payload_json, "optional", false)
+    let err = json_str(e.payload_json, "error", "")
+    let entry_count = json_i64(e.payload_json, "entry_count", 0)
+    let stale_count = json_i64(e.payload_json, "stale_entry_count", 0)
+    let total_bytes_raw = json_i64(e.payload_json, "total_bytes", 0)
+    let total_mb_raw = json_i64(e.payload_json, "total_mb", 0)
+    let total_bytes = if total_bytes_raw > 0 { total_bytes_raw } else { total_mb_raw * 1_048_576 }
+    let total_mb = if total_mb_raw > 0 { total_mb_raw } else { total_bytes / 1_048_576 }
+
+    let p_ew = json_i64(e.payload_json, "entries_warn", 0)
+    let p_ec = json_i64(e.payload_json, "entries_critical", 0)
+    let entries_warn = if p_ew > 0 { p_ew } else { cfg.state_dir_entries_warn }
+    let entries_crit = if p_ec > 0 { p_ec } else { cfg.state_dir_entries_critical }
+    let size_warn_mb = json_i64(e.payload_json, "size_warn_mb", 0)
+    let size_crit_mb = json_i64(e.payload_json, "size_critical_mb", 0)
+    let stale_warn = json_i64(e.payload_json, "stale_entries_warn", 0)
+    let stale_crit = json_i64(e.payload_json, "stale_entries_critical", 0)
+
+    if !err.is_empty() || (!exists && !optional) {
+        let msg = if !err.is_empty() { err } else { "State directory '$name' not found on ${e.host}" }
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:dir:$name",
+            severity: "warn",
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "State directory check failed: $name on ${e.host}",
+            summary: msg,
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if entries_crit > 0 && entry_count >= entries_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("entries=$entry_count >= critical $entries_crit")
+    } else if entries_warn > 0 && entry_count >= entries_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("entries=$entry_count >= warn $entries_warn")
+    }
+
+    if size_crit_mb > 0 && total_bytes >= size_crit_mb * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("size=${total_mb} MiB >= critical ${size_crit_mb} MiB")
+    } else if size_warn_mb > 0 && total_bytes >= size_warn_mb * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("size=${total_mb} MiB >= warn ${size_warn_mb} MiB")
+    }
+
+    if stale_crit > 0 && stale_count >= stale_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("stale_entries=$stale_count >= critical $stale_crit")
+    } else if stale_warn > 0 && stale_count >= stale_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("stale_entries=$stale_count >= warn $stale_warn")
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "state_bloat:${e.host}:dir:$name",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "State directory bloat: $name on ${e.host}",
+            summary: "Directory '$name' exceeded thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_runner_parity_tools(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let err = json_str(e.payload_json, "error", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let role = json_str(e.payload_json, "role", "")
+    let missing = json_str_list(e.payload_json, "missing_tools")
+    let missing_count = json_i64(e.payload_json, "missing_count", missing.len().to_i64())
+
+    if !err.is_empty() || !healthy || !missing.is_empty() || missing_count > 0 {
+        let role_tag = if role.is_empty() { "" } else { " [role=$role]" }
+        let detail = if !err.is_empty() {
+            err
+        } else if !missing.is_empty() {
+            "Missing ${missing.len()} required CLI/toolchain(s) on non-interactive PATH: ${std.text.join(missing, ", ")}"
+        } else {
+            "Missing $missing_count required CLI/toolchain(s) on non-interactive PATH"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:tools",
+            severity: "warn",
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner PATH tool parity drift on ${e.host}$role_tag",
+            summary: detail,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_runner_parity_skills(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let err = json_str(e.payload_json, "error", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let role = json_str(e.payload_json, "role", "")
+    let missing_dirs = json_str_list(e.payload_json, "missing_dirs")
+    let missing_skills = json_str_list(e.payload_json, "missing_skills")
+    let broken_symlinks = json_str_list(e.payload_json, "broken_symlinks")
+
+    let reasons = Vec.new<str>()
+    if !err.is_empty() { reasons.push(err) }
+    if !missing_dirs.is_empty() { reasons.push("missing skill dir(s): ${std.text.join(missing_dirs, ", ")}") }
+    if !missing_skills.is_empty() { reasons.push("missing skill(s): ${std.text.join(missing_skills, ", ")}") }
+    if !broken_symlinks.is_empty() { reasons.push("broken symlink(s): ${std.text.join(broken_symlinks, ", ")}") }
+
+    if !reasons.is_empty() || !healthy {
+        let role_tag = if role.is_empty() { "" } else { " [role=$role]" }
+        let summary = if reasons.is_empty() {
+            "Agent skill symlink parity drift detected on ${e.host}"
+        } else {
+            std.text.join(reasons, "; ")
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:skills",
+            severity: "warn",
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner skill symlink parity drift on ${e.host}$role_tag",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_config_sync(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", "dotfiles")
+    let broken_symlink = json_bool(e.payload_json, "broken_symlink", false)
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let status = json_str(e.payload_json, "status", "ok")
+    let err = json_str(e.payload_json, "error", "")
+    let commit_sha = json_str(e.payload_json, "commit_sha", "")
+    let expected_sha = json_str(e.payload_json, "expected_sha", "")
+    let upstream_sha = json_str(e.payload_json, "upstream_sha", "")
+    let dirty = json_bool(e.payload_json, "dirty", false)
+    let check_dirty = json_bool(e.payload_json, "check_dirty", true)
+    let freshness_tracked = json_bool(e.payload_json, "freshness_tracked", false)
+    let last_sync_ts = json_i64(e.payload_json, "last_sync_ts", 0)
+    let p_max = json_i64(e.payload_json, "max_age_secs", 0)
+    let p_crit = json_i64(e.payload_json, "critical_age_secs", 0)
+    let eff_max = if p_max > 0 { p_max } else { cfg.config_sync_max_age_secs }
+    let eff_crit = if p_crit > 0 {
+        p_crit
+    } else if p_max > 0 {
+        p_max * 2
+    } else {
+        cfg.config_sync_critical_age_secs
+    }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if broken_symlink {
+        sev = max_severity(sev, "critical")
+        reasons.push(if err.is_empty() { "broken checkout symlink" } else { err.clone() })
+    } else if !err.is_empty() || !healthy {
+        let low_st = std.text.ascii_lower_str(status)
+        let st_sev = if low_st == "failed" || low_st == "missing" { "critical" } else { "warn" }
+        sev = max_severity(sev, st_sev)
+        reasons.push(if err.is_empty() { "status=$status" } else { err.clone() })
+    }
+
+    if freshness_tracked && eff_max > 0 {
+        if last_sync_ts <= 0 {
+            if err.is_empty() {
+                sev = max_severity(sev, "warn")
+                reasons.push("missing last_sync_ts")
+            }
+        } else if now_secs > last_sync_ts {
+            let age = now_secs - last_sync_ts
+            if eff_crit > 0 && age >= eff_crit {
+                sev = max_severity(sev, "critical")
+                reasons.push("stale sync (${format_duration_compact(age)} >= critical ${format_duration_compact(eff_crit)})")
+            } else if age > eff_max {
+                sev = max_severity(sev, "warn")
+                reasons.push("stale sync (${format_duration_compact(age)} > max ${format_duration_compact(eff_max)})")
+            }
+        }
+    }
+
+    let target_sha = if !expected_sha.is_empty() { expected_sha } else { upstream_sha }
+    if !commit_sha.is_empty() && !target_sha.is_empty() && !deploy_versions_match(commit_sha, target_sha, "prefix") {
+        sev = max_severity(sev, "warn")
+        reasons.push("HEAD ${short_sha_display(commit_sha)} lags expected ${short_sha_display(target_sha)}")
+    }
+
+    if check_dirty && dirty {
+        sev = max_severity(sev, "warn")
+        reasons.push("dirty working tree")
+    }
+
+    if !reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:config_sync:$name",
+            severity: sev,
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Config-sync drift: $name on ${e.host}",
+            summary: "Managed repo '$name' drifted on ${e.host}: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv struct ConfigSyncHostSha {
+    host: str,
+    sha: str,
+}
+
+@derive(std.Json)
+priv struct ConfigSyncAlignmentEvidence {
+    name: str,
+    commits: str,
+}
+
+priv fn eval_config_sync_alignment(entities: [EntityRecord], mut out: Vec<AnomalyFinding>) {
+    let names = Vec.new<str>()
+    let by_name = Map.new<str, Vec<ConfigSyncHostSha>>()
+
+    for i in 0..entities.len {
+        let e = entities[i]
+        if e.kind != "config_sync" {
+            continue
+        }
+        if !json_bool(e.payload_json, "align_across_hosts", true) {
+            continue
+        }
+        let name = json_str(e.payload_json, "name", "dotfiles")
+        let sha = json_str(e.payload_json, "commit_sha", "").trim()
+        if name.is_empty() || sha.is_empty() {
+            continue
+        }
+        if by_name.remove(name) is .Some(existing) {
+            existing.push(ConfigSyncHostSha { host: e.host.clone(), sha })
+            by_name.insert(name, move existing)
+        } else {
+            names.push(name.clone())
+            let list = Vec.new<ConfigSyncHostSha>()
+            list.push(ConfigSyncHostSha { host: e.host.clone(), sha })
+            by_name.insert(name, move list)
+        }
+    }
+
+    for ni in 0..names.len() {
+        let name = names[ni]
+        let .Some(entries) = by_name.lookup(name) else {
+            continue
+        }
+        if entries.len() < 2 {
+            continue
+        }
+        let first_sha = entries[0].sha
+        let misaligned = for ei in 1..entries.len() {
+            if !deploy_versions_match(entries[ei].sha, first_sha, "prefix") {
+                break true
+            }
+        } else {
+            false
+        }
+        if misaligned {
+            let parts = Vec.with_capacity<str>(entries.len())
+            for ei in 0..entries.len() {
+                parts.push("${entries[ei].host}=${short_sha_display(entries[ei].sha)}")
+            }
+            let joined = std.text.join(parts, ", ")
+            let ev = std.json.encode(ConfigSyncAlignmentEvidence {
+                name: name.clone(),
+                commits: joined.clone(),
+            })
+            out.push(AnomalyFinding {
+                dedup_key: "runner_parity_drift:fleet:config_sync:$name",
+                severity: "warn",
+                category: "parity",
+                host: "fleet",
+                entity_key: "parity/config_sync:$name",
+                title: "Config-sync SHA mismatch across fleet: $name",
+                summary: "Hosts disagree on managed '$name' commit SHA: $joined",
+                evidence_json: ev,
+            })
+        }
+    }
+}
+
+priv fn eval_runner_parity_projects(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let err = json_str(e.payload_json, "error", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let role = json_str(e.payload_json, "role", "")
+    let missing_boards = json_str_list(e.payload_json, "missing_boards")
+    let missing_checkouts = json_str_list(e.payload_json, "missing_checkouts")
+    let non_git_checkouts = json_str_list(e.payload_json, "non_git_checkouts")
+    let stale_projects = json_str_list(e.payload_json, "stale_projects")
+
+    let reasons = Vec.new<str>()
+    if !err.is_empty() { reasons.push(err) }
+    if !missing_boards.is_empty() { reasons.push("missing [projects] for active board(s): ${std.text.join(missing_boards, ", ")}") }
+    if !missing_checkouts.is_empty() { reasons.push("missing on-disk checkout(s): ${std.text.join(missing_checkouts, ", ")}") }
+    if !non_git_checkouts.is_empty() { reasons.push("non-git checkout(s): ${std.text.join(non_git_checkouts, ", ")}") }
+    if !stale_projects.is_empty() { reasons.push("stale/retired [projects] entry(s): ${std.text.join(stale_projects, ", ")}") }
+
+    if !reasons.is_empty() || !healthy {
+        let role_tag = if role.is_empty() { "" } else { " [role=$role]" }
+        let summary = if reasons.is_empty() {
+            "Runner [projects] coverage drift detected on ${e.host}"
+        } else {
+            std.text.join(reasons, "; ")
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "runner_parity_drift:${e.host}:projects",
+            severity: "warn",
+            category: "parity",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Runner [projects] parity drift on ${e.host}$role_tag",
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_deploy_drift(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let target_kind = json_str(e.payload_json, "target_kind", "service")
+    let repo = json_str(e.payload_json, "repo", "")
+    let expected_ref = json_str(e.payload_json, "expected_ref", "origin/main")
+    let expected_ver = json_str(e.payload_json, "expected_version", "")
+    let running_ver = json_str(e.payload_json, "running_version", "")
+    let compare_mode = json_str(e.payload_json, "compare_mode", "auto")
+    let severity = normalize_severity(json_str(e.payload_json, "severity", "warn"))
+    let err = json_str(e.payload_json, "error", "")
+    let drifted_flag = json_bool(e.payload_json, "drifted", false)
+
+    if !err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "deploy_drift:${e.host}:$name",
+            severity: "warn",
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Deploy drift probe failed: $name ($target_kind) on ${e.host}",
+            summary: err,
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let is_drifted = drifted_flag ||
+        (!expected_ver.is_empty() && !running_ver.is_empty() && !deploy_versions_match(running_ver, expected_ver, compare_mode))
+    if is_drifted {
+        let label = if repo.is_empty() { "$name ($target_kind)" } else { "$name ($target_kind, $repo)" }
+        let ref_tag = if expected_ref.is_empty() { "" } else { " ($expected_ref)" }
+        out.push(AnomalyFinding {
+            dedup_key: "deploy_drift:${e.host}:$name",
+            severity,
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Deploy drift: $label on ${e.host}",
+            summary: "Running $target_kind '$name' version '$running_ver' lags expected '$expected_ver'$ref_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 /// Pure, deterministic fleet anomaly evaluator.
 /// Takes all sources, entities, an explicit Unix timestamp, and thresholds; performs zero I/O.
 pub fn evaluate_anomalies(
@@ -2382,6 +3249,7 @@ pub fn evaluate_anomalies(
             "profiler_finding" => eval_profiler(e, mut out),
             "repo_state" => eval_repo_state(e, mut out),
             "deploy_target" => eval_deploy_target(e, mut out),
+            "deploy_drift" => eval_deploy_drift(e, mut out),
             "schedule_run" => eval_schedule_run(e, mut out),
             "vm_state" => eval_vm_state(e, cfg, mut out),
             "thermal_health" => eval_thermal_health(e, cfg, mut out),
@@ -2401,9 +3269,20 @@ pub fn evaluate_anomalies(
             "ai_quota" => eval_ai_quota(e, now_secs, cfg, mut out),
             "ci_quota" => eval_ci_quota(e, now_secs, cfg, mut out),
             "cloud_budget" => eval_cloud_budget(e, now_secs, cfg, mut out),
+            "tailscale_status" => eval_tailscale_status(e, mut out),
+            "tailscale_peer" => eval_tailscale_peer(e, now_secs, cfg, mut out),
+            "backup_status" => eval_backup_status(e, now_secs, cfg, mut out),
+            "storage_pool" => eval_storage_pool(e, now_secs, cfg, mut out),
+            "sqlite_state" => eval_sqlite_state(e, cfg, mut out),
+            "state_dir" => eval_state_dir(e, cfg, mut out),
+            "runner_parity_tools" => eval_runner_parity_tools(e, mut out),
+            "runner_parity_skills" => eval_runner_parity_skills(e, mut out),
+            "config_sync" => eval_config_sync(e, now_secs, cfg, mut out),
+            "runner_parity_projects" => eval_runner_parity_projects(e, mut out),
             _ => (),
         }
     }
     eval_version_skew(entities, cfg, mut out)
+    eval_config_sync_alignment(entities, mut out)
     out
 }

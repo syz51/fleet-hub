@@ -1,0 +1,661 @@
+namespace fleet_hub
+
+priv fn dt_mk_entity(host: str, fact: FactInput) -> EntityRecord {
+    EntityRecord {
+        host: host.clone(),
+        entity_key: fact.entity_key.clone(),
+        source_id: "drift@$host",
+        kind: fact.kind.clone(),
+        payload_json: fact.payload_json.clone(),
+        payload_hash: hash_payload(fact.payload_json),
+        first_seen_at: 1_760_000_000,
+        last_seen_at: 1_760_000_000,
+        updated_at: 1_760_000_000,
+    }
+}
+
+priv fn dt_create_sized_file(path: str, size_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    let res = try std.sys.Fs.truncate(fd, size_bytes)
+    std.sys.Fs.close_quiet(move fd)
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+priv fn dt_run_ok(program: str, args: [str]) needs { std.sys.Process } {
+    let res = run_cmd_exec(program, args)
+    assert res is CmdExecResult.Ok { .. }
+}
+
+priv fn dt_init_git_repo(dir: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    dt_run_ok("git", ["-C", dir.clone(), "init", "-q"])
+    dt_run_ok("git", ["-C", dir.clone(), "config", "user.email", "test@example.com"])
+    dt_run_ok("git", ["-C", dir.clone(), "config", "user.name", "Test Bot"])
+    std.sys.write_text(std.path.join(dir, "README.md"), "hello\n")?
+    dt_run_ok("git", ["-C", dir.clone(), "add", "README.md"])
+    dt_run_ok("git", ["-C", dir.clone(), "commit", "-q", "-m", "init"])
+    let sha = match run_cmd_exec("git", ["-C", dir.clone(), "rev-parse", "HEAD"]) {
+        CmdExecResult.Ok { stdout, .. } => stdout.trim(),
+        _ => "",
+    }
+    assert sha.len() == 40
+    sha
+}
+
+// ============================================================================
+// 1. SQLite/WAL & State Directory Bloat Tests (stat/lstat metadata only)
+// ============================================================================
+
+test "probe_sqlite_target measures DB and WAL sizes via stat/lstat only without opening files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-sqlite-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let now: i64 = 1_760_000_000
+        let sources: Vec<SourceRecord> = []
+
+        // Healthy small DB + small WAL (even with chmod 000 so open() would fail!).
+        let ok_db = tmp.join("healthy.db")?
+        let ok_wal = "${ok_db}-wal"
+        dt_create_sized_file(ok_db, 4 * 1_048_576)?
+        dt_create_sized_file(ok_wal, 2 * 1_048_576)?
+        dt_run_ok("chmod", ["000", ok_db.clone()])
+        defer {
+            let _ = run_cmd_exec("chmod", ["600", ok_db.clone()])
+        }
+
+        let healthy_fact = probe_sqlite_target(
+            SqliteTargetSpec { name: "cockpit-ok", path: ok_db.clone() },
+            512,
+            2048,
+            64,
+            256,
+        )
+        assert healthy_fact.kind == "sqlite_state"
+        assert healthy_fact.entity_key == "state/sqlite:cockpit-ok"
+        assert healthy_fact.payload_json.contains("\"exists\":true")
+        assert healthy_fact.payload_json.contains("\"db_size_mb\":4")
+        assert healthy_fact.payload_json.contains("\"wal_size_mb\":2")
+        assert healthy_fact.payload_json.contains("\"error\":\"\"")
+
+        let ok_findings = evaluate_anomalies(
+            sources.view_of(),
+            [dt_mk_entity("node-a", healthy_fact)],
+            now,
+            default_thresholds(),
+        )
+        assert ok_findings.len() == 0
+
+        // WAL warn bloat (80 MiB >= 64 MiB warn, < 256 MiB critical) via symlinked DB path.
+        let real_warn_db = tmp.join("real-warn.db")?
+        let link_warn_db = tmp.join("link-warn.db")?
+        dt_create_sized_file(real_warn_db, 16 * 1_048_576)?
+        dt_run_ok("ln", ["-s", real_warn_db.clone(), link_warn_db.clone()])
+        dt_create_sized_file("${link_warn_db}-wal", 80 * 1_048_576)?
+
+        let warn_fact = probe_sqlite_target(
+            SqliteTargetSpec { name: "state-warn", path: link_warn_db.clone() },
+            512,
+            2048,
+            64,
+            256,
+        )
+        assert warn_fact.payload_json.contains("\"is_symlink\":true")
+        assert warn_fact.payload_json.contains("\"wal_size_mb\":80")
+        let warn_findings = evaluate_anomalies(
+            sources.view_of(),
+            [dt_mk_entity("node-a", warn_fact)],
+            now,
+            default_thresholds(),
+        )
+        assert warn_findings.len() == 1
+        assert warn_findings[0].dedup_key == "state_bloat:node-a:sqlite:state-warn"
+        assert warn_findings[0].severity == "warn"
+        assert warn_findings[0].summary.contains("WAL=80 MiB")
+
+        // Critical WAL bloat (300 MiB >= 256 MiB critical).
+        let crit_db = tmp.join("crit.db")?
+        dt_create_sized_file(crit_db, 32 * 1_048_576)?
+        dt_create_sized_file("${crit_db}-wal", 300 * 1_048_576)?
+        let crit_fact = probe_sqlite_target(
+            SqliteTargetSpec { name: "state-crit", path: crit_db },
+            512,
+            2048,
+            64,
+            256,
+        )
+        let crit_findings = evaluate_anomalies(
+            sources.view_of(),
+            [dt_mk_entity("node-a", crit_fact)],
+            now,
+            default_thresholds(),
+        )
+        assert crit_findings.len() == 1
+        assert crit_findings[0].severity == "critical"
+        assert crit_findings[0].summary.contains("WAL=300 MiB >= critical 256 MiB")
+    }
+}
+
+test "probe_state_dir_target tracks healthy dirs and entry/stale bloat past thresholds" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-dir-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let sources: Vec<SourceRecord> = []
+
+        let dir = tmp.join("shells")?
+        std.sys.Fs.make_dir_all(dir)?
+        for i in 0..6 {
+            std.sys.write_text(std.path.join(dir, "entry-$i.tmp"), "x")?
+        }
+
+        // Healthy when below warn threshold (6 < 10).
+        let ok_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "stale-shells",
+                path: dir.clone(),
+                entries_warn: 10,
+                entries_critical: 20,
+            },
+            500,
+            2000,
+            now,
+        )
+        assert ok_fact.kind == "state_dir"
+        assert ok_fact.payload_json.contains("\"entry_count\":6")
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", ok_fact)], now, default_thresholds()).len() == 0
+
+        // Warn bloat when entry count >= warn threshold (6 >= 5).
+        let warn_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "stale-shells",
+                path: dir.clone(),
+                entries_warn: 5,
+                entries_critical: 10,
+            },
+            500,
+            2000,
+            now,
+        )
+        let wf = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", warn_fact)], now, default_thresholds())
+        assert wf.len() == 1
+        assert wf[0].dedup_key == "state_bloat:node-a:dir:stale-shells"
+        assert wf[0].severity == "warn"
+        assert wf[0].summary.contains("entries=6 >= warn 5")
+
+        // Critical bloat when entry count >= critical threshold (6 >= 6).
+        let crit_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "stale-shells",
+                path: dir,
+                entries_warn: 3,
+                entries_critical: 6,
+            },
+            500,
+            2000,
+            now,
+        )
+        let cf = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", crit_fact)], now, default_thresholds())
+        assert cf.len() == 1
+        assert cf[0].severity == "critical"
+    }
+}
+
+// ============================================================================
+// 2. Declarative Runner Parity Matrix Tests (PATH, Skills, Role Exceptions)
+// ============================================================================
+
+test "Runner Parity Matrix checks non-interactive PATH tools with per-role exceptions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-path-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let bin_dir = tmp.join("bin")?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let present = ["git", "bun", "uv", "blood"]
+        for i in 0..present.len() {
+            let p = std.path.join(bin_dir, present[i])
+            std.sys.write_text(p, "#!/bin/sh\nexit 0\n")?
+            dt_run_ok("chmod", ["755", p])
+        }
+        // Create a non-executable `docker` file to ensure non-executable files are NOT counted as present.
+        let non_exec = std.path.join(bin_dir, "docker")
+        std.sys.write_text(non_exec, "not executable")?
+        dt_run_ok("chmod", ["644", non_exec])
+
+        let (sh_path, sh_src) = resolve_non_interactive_path("", "sh")
+        assert sh_src == "non-interactive:sh"
+        assert !sh_path.is_empty()
+
+        let exceptions = [
+            RoleParityException {
+                role: "vps",
+                exempt_tools: ["agy", "docker"],
+                extra_tools: ["uv"],
+                exempt_skills: ["desktop-only"],
+                extra_skills: ["blood"],
+                exempt_boards: ["desktop-board"],
+                extra_boards: ["vps-ops"],
+            },
+        ]
+
+        // Role `vps` exempts `agy` and `docker`, so all remaining tools are present -> healthy!
+        let vps_res = resolve_role_parity("vps", ["git", "bun", "blood", "agy", "docker"], ["desktop-only", "diff-review"], exceptions)
+        assert vps_res.required_tools.len() == 4
+        assert vps_res.required_skills.len() == 2
+        assert vps_res.exempt_skills.len() == 1
+        assert vps_res.exempt_boards.len() == 1
+        assert vps_res.extra_boards.len() == 1
+        let vps_fact = probe_parity_tools("vps", vps_res.required_tools.view_of(), vps_res.exempt_tools.view_of(), bin_dir, "override")
+        assert vps_fact.payload_json.contains("\"healthy\":true")
+        let sources: Vec<SourceRecord> = []
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("vps-1", vps_fact)], 1_760_000_000, default_thresholds()).len() == 0
+
+        // Role `runner` has no exemption -> missing `agy` and non-executable `docker` -> runner_parity_drift!
+        let runner_res = resolve_role_parity("runner", ["git", "bun", "blood", "agy", "docker"], [], exceptions)
+        let runner_fact = probe_parity_tools("runner", runner_res.required_tools.view_of(), runner_res.exempt_tools.view_of(), bin_dir, "override")
+        assert runner_fact.payload_json.contains("\"healthy\":false")
+        let findings = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", runner_fact)], 1_760_000_000, default_thresholds())
+        assert findings.len() == 1
+        assert findings[0].dedup_key == "runner_parity_drift:node-a:tools"
+        assert findings[0].category == "parity"
+        assert findings[0].summary.contains("agy")
+        assert findings[0].summary.contains("docker")
+    }
+}
+
+test "probe_parity_skills detects healthy symlinks, missing skills, broken symlinks, and role exceptions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-skills-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let target_root = tmp.join("dotfiles-skills")?
+        let skill_dir = tmp.join("skills")?
+        std.sys.Fs.make_dir_all(std.path.join(target_root, "blood"))?
+        std.sys.Fs.make_dir_all(std.path.join(target_root, "diff-review"))?
+        std.sys.Fs.make_dir_all(skill_dir)?
+
+        dt_run_ok("ln", ["-s", std.path.join(target_root, "blood"), std.path.join(skill_dir, "blood")])
+        dt_run_ok("ln", ["-s", std.path.join(target_root, "diff-review"), std.path.join(skill_dir, "diff-review")])
+
+        let sources: Vec<SourceRecord> = []
+        let ok_fact = probe_parity_skills("runner", [skill_dir.clone()], ["blood", "diff-review"], [], [], true)
+        assert ok_fact.payload_json.contains("\"healthy\":true")
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", ok_fact)], 1_760_000_000, default_thresholds()).len() == 0
+
+        // Add a broken/dangling symlink + require a missing skill.
+        dt_run_ok("ln", ["-s", std.path.join(target_root, "deleted-skill"), std.path.join(skill_dir, "broken-link")])
+        let drift_fact = probe_parity_skills("runner", [skill_dir], ["blood", "diff-review", "work-stages"], [], [], true)
+        assert drift_fact.payload_json.contains("\"healthy\":false")
+        let findings = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", drift_fact)], 1_760_000_000, default_thresholds())
+        assert findings.len() == 1
+        assert findings[0].dedup_key == "runner_parity_drift:node-a:skills"
+        assert findings[0].summary.contains("missing skill(s): work-stages")
+        assert findings[0].summary.contains("broken symlink(s): broken-link->")
+    }
+}
+
+// ============================================================================
+// 3. Managed Dotfiles / config-sync (Direct + Symlinked + Cross-Host SHA Parity)
+// ============================================================================
+
+test "probe_config_sync_target supports direct and symlinked checkouts, stale status, and cross-host SHA drift" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-cs-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let now: i64 = 1_760_000_000
+        let repo_a = tmp.join("dotfiles-a")?
+        let sha_a = dt_init_git_repo(repo_a)?
+        let link_a = tmp.join("dotfiles-link")?
+        dt_run_ok("ln", ["-s", repo_a.clone(), link_a.clone()])
+
+        let fresh_status = tmp.join("status-fresh.json")?
+        std.sys.write_text(fresh_status, "{\"status\":\"ok\",\"healthy\":true,\"last_sync_ts\":${now - 600}}")?
+
+        // Symlinked checkout with fresh status -> healthy!
+        let (ok_fact, ok_failed) = probe_config_sync_target(
+            ConfigSyncTargetSpec {
+                name: "dotfiles",
+                checkout_path: link_a,
+                status_file: fresh_status,
+                expected_sha: sha_a.clone(),
+                max_age_secs: 86_400,
+                critical_age_secs: 172_800,
+            },
+            "runner",
+            86_400,
+            172_800,
+        )
+        assert !ok_failed
+        assert ok_fact.payload_json.contains("\"is_symlink\":true")
+        assert ok_fact.payload_json.contains("\"commit_sha\":\"$sha_a\"")
+
+        let sources: Vec<SourceRecord> = []
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", ok_fact)], now, default_thresholds()).len() == 0
+
+        // Stale config-sync status (> 24h) + second commit SHA -> stale anomaly AND cross-host SHA mismatch!
+        let repo_b = tmp.join("dotfiles-b")?
+        let _sha_b1 = dt_init_git_repo(repo_b)?
+        std.sys.write_text(std.path.join(repo_b, "extra.txt"), "new\n")?
+        dt_run_ok("git", ["-C", repo_b.clone(), "add", "extra.txt"])
+        dt_run_ok("git", ["-C", repo_b.clone(), "commit", "-q", "-m", "second"])
+
+        let stale_status = tmp.join("status-stale.json")?
+        std.sys.write_text(stale_status, "{\"status\":\"ok\",\"healthy\":true,\"last_sync_ts\":${now - 100_000}}")?
+
+        let (stale_fact, _) = probe_config_sync_target(
+            ConfigSyncTargetSpec {
+                name: "dotfiles",
+                checkout_path: repo_b,
+                status_file: stale_status,
+                max_age_secs: 86_400,
+                critical_age_secs: 172_800,
+            },
+            "runner",
+            86_400,
+            172_800,
+        )
+
+        let findings = evaluate_anomalies(
+            sources.view_of(),
+            [dt_mk_entity("node-a", ok_fact), dt_mk_entity("node-b", stale_fact)],
+            now,
+            default_thresholds(),
+        )
+        // Expect 2 anomalies: per-host stale config-sync on node-b + fleet-wide SHA alignment mismatch.
+        assert findings.len() == 2
+        assert findings[0].dedup_key == "runner_parity_drift:node-b:config_sync:dotfiles"
+        assert findings[0].severity == "warn"
+        assert findings[0].summary.contains("stale sync")
+        assert findings[1].dedup_key == "runner_parity_drift:fleet:config_sync:dotfiles"
+        assert findings[1].host == "fleet"
+        assert findings[1].summary.contains("node-a=")
+        assert findings[1].summary.contains("node-b=")
+
+        // Broken dotfiles checkout symlink -> critical runner_parity_drift.
+        let broken_link = tmp.join("dotfiles-broken-link")?
+        dt_run_ok("ln", ["-s", tmp.join("nonexistent-dotfiles")?, broken_link.clone()])
+        let (broken_fact, _) = probe_config_sync_target(
+            ConfigSyncTargetSpec {
+                name: "dotfiles",
+                checkout_path: broken_link,
+                align_across_hosts: false,
+            },
+            "runner",
+            86_400,
+            172_800,
+        )
+        assert broken_fact.payload_json.contains("\"broken_symlink\":true")
+        let bf = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-c", broken_fact)], now, default_thresholds())
+        assert bf.len() == 1
+        assert bf[0].severity == "critical"
+        assert bf[0].summary.contains("broken dotfiles/config-sync symlink")
+    }
+}
+
+// ============================================================================
+// 4. Runner `[projects]` & On-Disk Git Checkout vs Active Boards Coverage
+// ============================================================================
+
+test "probe_runner_projects catches missing boards, missing/non-git checkouts, and stale retired entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-proj-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let repo_app = tmp.join("app")?
+        let _ = dt_init_git_repo(repo_app)?
+        let repo_infra = tmp.join("infra")?
+        let _ = dt_init_git_repo(repo_infra)?
+        let not_git = tmp.join("plain-dir")?
+        std.sys.Fs.make_dir_all(not_git)?
+
+        let boards_json = tmp.join("boards.json")?
+        std.sys.write_text(boards_json, """
+            {
+              "boards": [
+                {"slug": "app", "status": "active", "runners": ["node-a", "node-b"]},
+                {"slug": "infra", "status": "active", "runners": ["node-a"]},
+                {"slug": "other-only", "status": "active", "runners": ["node-z"]},
+                {"slug": "legacy", "status": "retired"}
+              ]
+            }
+        """)?
+
+        // Healthy runner config: all active boards assigned to node-a have valid git checkouts.
+        let ok_runner = tmp.join("runner-ok.toml")?
+        std.sys.write_text(ok_runner, """
+            [projects]
+            app = "$repo_app"
+            infra = "$repo_infra"
+        """)?
+        let (ok_fact, ok_err) = probe_runner_projects(
+            RunnerProjectsSpec {
+                enabled: true,
+                runner_config_path: ok_runner,
+                active_boards_file: boards_json.clone(),
+            },
+            "node-a",
+            "runner",
+            [],
+            [],
+        )
+        assert !ok_err
+        assert ok_fact.payload_json.contains("\"healthy\":true")
+        let sources: Vec<SourceRecord> = []
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", ok_fact)], 1_760_000_000, default_thresholds()).len() == 0
+
+        // Drifted runner config: missing `infra`, non-git `app`, missing checkout `docs`, retired `legacy`.
+        let bad_runner = tmp.join("runner-bad.toml")?
+        let missing_dir = tmp.join("does-not-exist")?
+        std.sys.write_text(bad_runner, """
+            [projects]
+            app = "$not_git"
+            legacy = "$repo_app"
+
+            [projects.docs]
+            path = "$missing_dir"
+        """)?
+        let (bad_fact, bad_err) = probe_runner_projects(
+            RunnerProjectsSpec {
+                enabled: true,
+                runner_config_path: bad_runner,
+                active_boards_file: boards_json,
+                active_boards: ["docs"],
+            },
+            "node-a",
+            "runner",
+            [],
+            [],
+        )
+        assert !bad_err
+        assert bad_fact.payload_json.contains("\"healthy\":false")
+        let findings = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", bad_fact)], 1_760_000_000, default_thresholds())
+        assert findings.len() == 1
+        assert findings[0].dedup_key == "runner_parity_drift:node-a:projects"
+        assert findings[0].summary.contains("missing [projects] for active board(s): infra")
+        assert findings[0].summary.contains("missing on-disk checkout(s): docs:")
+        assert findings[0].summary.contains("non-git checkout(s): app:")
+        assert findings[0].summary.contains("stale/retired [projects] entry(s): legacy")
+    }
+}
+
+// ============================================================================
+// 5. Deploy & Upstream Release Drift Tests (Container, Service, Binary)
+// ============================================================================
+
+test "probe_deploy_drift_target compares container digests, service commits, and binary releases" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-dep-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let repo_dir = tmp.join("service-repo")?
+        let head_sha = dt_init_git_repo(repo_dir)?
+        let short_sha = head_sha[0..10].clone()
+        let old_sha = "1111111111222222222233333333334444444444"
+
+        let release_json = tmp.join("latest-release.json")?
+        std.sys.write_text(release_json, "{\"tag_name\": \"v0.0.27\"}")?
+
+        let running_bin_ok = tmp.join("bin-ok.txt")?
+        std.sys.write_text(running_bin_ok, "blood 0.0.27 (#fcb6d629, store vintage #b6a0044a)\n")?
+        let running_bin_old = tmp.join("bin-old.txt")?
+        std.sys.write_text(running_bin_old, "blood 0.0.26 (#aaaaaaaa)\n")?
+
+        let digest_ok = "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        let digest_old = "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+
+        // 1. Healthy container digest, service short-SHA vs HEAD, and binary matching v0.0.27.
+        let (f_c_ok, e1) = probe_deploy_drift_target(DeployDriftTargetSpec {
+            name: "proxy",
+            target_kind: "container",
+            running_version: digest_ok.clone(),
+            expected_version: "ghcr.io/example/proxy@$digest_ok",
+            expected_ref: "latest",
+        })
+        let (f_s_ok, e2) = probe_deploy_drift_target(DeployDriftTargetSpec {
+            name: "api",
+            target_kind: "service",
+            repo: "example/api",
+            running_version: "0.2.0 ($short_sha)",
+            repo_path: repo_dir.clone(),
+            expected_ref: "HEAD",
+        })
+        let (f_b_ok, e3) = probe_deploy_drift_target(DeployDriftTargetSpec {
+            name: "blood",
+            target_kind: "binary",
+            running_file: running_bin_ok,
+            upstream_json_file: release_json.clone(),
+            expected_ref: "latest-release",
+        })
+        assert !e1 && !e2 && !e3
+        let sources: Vec<SourceRecord> = []
+        let ok_entities = [
+            dt_mk_entity("node-a", f_c_ok),
+            dt_mk_entity("node-a", f_s_ok),
+            dt_mk_entity("node-a", f_b_ok),
+        ]
+        assert evaluate_anomalies(sources.view_of(), ok_entities, 1_760_000_000, default_thresholds()).len() == 0
+
+        // 2. Drifted container digest, lagging service commit, and outdated binary vs upstream release.
+        let (f_c_drift, _) = probe_deploy_drift_target(DeployDriftTargetSpec {
+            name: "proxy",
+            target_kind: "container",
+            running_version: digest_old,
+            expected_version: digest_ok,
+            expected_ref: "origin/main",
+        })
+        let (f_s_drift, _) = probe_deploy_drift_target(DeployDriftTargetSpec {
+            name: "api",
+            target_kind: "service",
+            repo: "example/api",
+            running_version: old_sha,
+            repo_path: repo_dir,
+            expected_ref: "HEAD",
+        })
+        let (f_b_drift, _) = probe_deploy_drift_target(DeployDriftTargetSpec {
+            name: "blood",
+            target_kind: "binary",
+            running_file: running_bin_old,
+            upstream_json_file: release_json,
+            expected_ref: "latest-release",
+        })
+        assert f_c_drift.kind == "deploy_drift"
+        assert f_s_drift.kind == "deploy_drift"
+        assert f_b_drift.kind == "deploy_drift"
+
+        let drift_entities = [
+            dt_mk_entity("node-a", f_c_drift),
+            dt_mk_entity("node-a", f_s_drift),
+            dt_mk_entity("node-a", f_b_drift),
+        ]
+        let findings = evaluate_anomalies(sources.view_of(), drift_entities, 1_760_000_000, default_thresholds())
+        assert findings.len() == 3
+        assert findings[0].dedup_key == "deploy_drift:node-a:proxy"
+        assert findings[0].category == "drift"
+        assert findings[0].summary.contains("container 'proxy'")
+        assert findings[1].dedup_key == "deploy_drift:node-a:api"
+        assert findings[1].summary.contains("service 'api'")
+        assert findings[2].dedup_key == "deploy_drift:node-a:blood"
+        assert findings[2].summary.contains("binary 'blood'")
+        assert findings[2].summary.contains("v0.0.27")
+    }
+}
+
+test "collect_drift_facts runs end-to-end healthy fixture with zero anomalies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-e2e-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let now: i64 = 1_760_000_000
+        let db = tmp.join("app.db")?
+        dt_create_sized_file(db, 1_048_576)?
+        let st_dir = tmp.join("tmpstate")?
+        std.sys.Fs.make_dir_all(st_dir)?
+        let bin_dir = tmp.join("bin")?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.write_text(std.path.join(bin_dir, "git"), "#!/bin/sh\n")?
+        dt_run_ok("chmod", ["755", std.path.join(bin_dir, "git")])
+
+        let skill_src = tmp.join("skill-src")?
+        let skill_dir = tmp.join("skills")?
+        std.sys.Fs.make_dir_all(skill_src)?
+        std.sys.Fs.make_dir_all(skill_dir)?
+        dt_run_ok("ln", ["-s", skill_src, std.path.join(skill_dir, "blood")])
+
+        let cfg = DriftCollectConfig {
+            host: "node-a",
+            role: "runner",
+            path_override: bin_dir,
+            required_tools: ["git"],
+            skill_dirs: [skill_dir],
+            required_skills: ["blood"],
+            sqlite_targets: [SqliteTargetSpec { name: "app", path: db }],
+            state_dir_targets: [StateDirTargetSpec { name: "tmpstate", path: st_dir, entries_warn: 10, entries_critical: 20 }],
+            deploy_targets: [
+                DeployDriftTargetSpec {
+                    name: "svc",
+                    target_kind: "service",
+                    running_version: "abcdef12",
+                    expected_version: "abcdef1234567890abcdef1234567890abcdef12",
+                },
+            ],
+        }
+        let (facts, any_failed) = collect_drift_facts(cfg, now)
+        assert !any_failed
+        assert facts.len() == 5
+        let entities = Vec.with_capacity<EntityRecord>(facts.len())
+        for i in 0..facts.len() {
+            entities.push(dt_mk_entity("node-a", facts[i]))
+        }
+        let sources: Vec<SourceRecord> = []
+        assert evaluate_anomalies(sources.view_of(), entities.view_of(), now, default_thresholds()).len() == 0
+    }
+}
