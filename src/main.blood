@@ -15,6 +15,28 @@ pub fn main() -> u8 {
             std.sys.Stdio.write_out(format_banner()) catch {
                 std.sys.IoError { .. } => return 1,
             }
+            return 0
+        }
+        if args.len() >= 2 && args[0] == "init-db" {
+            let store = open_store(args[1]) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            let sources = list_sources(mut store) catch {
+                e => {
+                    close_store(move store)
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            close_store(move store)
+            let msg = "ok: initialized ${args[1]} (${sources.len()} sources)\n"
+            std.sys.Stdio.write_out(msg) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
         }
     }
     0
