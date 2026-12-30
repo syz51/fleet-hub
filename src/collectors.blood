@@ -136,6 +136,8 @@ priv struct CgroupCounterState {
 priv struct HostCollectorState {
     has_oom: bool = false,
     oom_total: i64 = 0,
+    has_jetsam_reports: bool = false,
+    jetsam_reports: Vec<str> = [],
     cgroup_counters: Vec<CgroupCounterState> = [],
 }
 
@@ -704,6 +706,67 @@ pub fn compute_counter_delta(prev_opt: Option<i64>, current: i64) -> i64 {
     } else {
         0
     }
+}
+
+priv fn normalize_jetsam_report_name(name: str) -> Option<str> {
+    let clean = name.trim()
+    if !clean.starts_with("JetsamEvent") {
+        return .None
+    }
+    if clean.ends_with(".ca.synced") {
+        return .Some(clean[0..(clean.len() - 10)].clone())
+    }
+    if clean.ends_with(".synced") {
+        return .Some(clean[0..(clean.len() - 7)].clone())
+    }
+    .Some(clean)
+}
+
+/// Compute newly added macOS `JetsamEvent*` reports between collector runs.
+///
+/// Unlike Linux `/proc/vmstat` monotonic counters, macOS rotates and deletes older files in
+/// `/Library/Logs/DiagnosticReports`, so a drop in total file count is normal rotation rather
+/// than a reboot reset. When `has_prev_reports` is `true`, counts unique normalized report
+/// names in `current_reports` absent from `prev_reports` (so deleting older reports yields `0`
+/// and simultaneous rotation + new reports still reports the exact positive delta). When
+/// `has_prev_reports` is `false` (first run or upgrade from a legacy count-only state file),
+/// clamps decreases against `legacy_prev_count` to `0` and returns `0` on initial baseline.
+pub fn compute_macos_jetsam_delta(
+    has_prev_reports: bool,
+    prev_reports: [str],
+    legacy_prev_count: Option<i64>,
+    current_reports: [str],
+) -> i64 {
+    let curr_seen = Set.new<str>()
+    for i in 0..current_reports.len {
+        if normalize_jetsam_report_name(current_reports[i]) is .Some(norm) {
+            let _ = curr_seen.insert(move norm)
+        }
+    }
+    if has_prev_reports {
+        let prev_seen = Set.new<str>()
+        for i in 0..prev_reports.len {
+            if normalize_jetsam_report_name(prev_reports[i]) is .Some(norm) {
+                let _ = prev_seen.insert(move norm)
+            }
+        }
+        let delta: i64 = 0
+        let curr_items = curr_seen.items_view()
+        for i in 0..curr_items.len {
+            if !prev_seen.contains(curr_items[i]) {
+                delta += 1
+            }
+        }
+        return delta
+    }
+    if legacy_prev_count is .Some(prev_cnt) {
+        let curr_cnt = curr_seen.len().to_i64()
+        if prev_cnt >= 0 && curr_cnt > prev_cnt {
+            return curr_cnt - prev_cnt
+        }
+        return 0
+    }
+    0
 }
 
 /// Parsed 1m, 5m, and 15m load averages scaled by 100 (e.g. `150` == `1.50`).
@@ -3018,18 +3081,32 @@ priv fn probe_mount_disk(
     }
 }
 
-priv fn count_macos_jetsam_reports() -> i64 needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list("/Library/Logs/DiagnosticReports") catch {
-        std.sys.IoError { .. } => return 0,
+/// List unique, sorted, normalized `JetsamEvent*` report filenames in `dir`.
+/// Returns `.None` when the directory cannot be read so callers can preserve prior state.
+pub fn list_macos_jetsam_reports_in(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None,
     }
-    let count: i64 = 0
+    let seen = Set.new<str>()
     for i in 0..entries.len() {
-        let name = entries[i].name
-        if name.starts_with("JetsamEvent") {
-            count += 1
+        if entries[i].kind is .Dir {
+            continue
+        }
+        if normalize_jetsam_report_name(entries[i].name) is .Some(norm) {
+            let _ = seen.insert(move norm)
         }
     }
-    count
+    let out = Vec.new<str>()
+    let items = seen.items_view()
+    for i in 0..items.len {
+        out.push(items[i].clone())
+    }
+    out.sort()
+    .Some(out)
+}
+
+priv fn list_macos_jetsam_reports() -> Option<Vec<str>> needs { std.sys.Fs } {
+    list_macos_jetsam_reports_in("/Library/Logs/DiagnosticReports")
 }
 
 priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
@@ -3166,19 +3243,41 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     }
 
     // OOM kill counter delta
-    let oom_total = if is_linux {
-        if read_optional_proc_file("/proc/vmstat") is .Some(vmstat) {
+    let next_has_oom = prev_state.has_oom
+    let oom_total = prev_state.oom_total
+    let next_has_jetsam_reports = prev_state.has_jetsam_reports
+    let next_jetsam_reports = Vec.new<str>()
+    let oom_delta: i64 = 0
+
+    if is_linux {
+        let linux_oom = if read_optional_proc_file("/proc/vmstat") is .Some(vmstat) {
             parse_proc_vmstat_oom(vmstat)
         } else {
             0
         }
+        let prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
+        oom_delta = compute_counter_delta(prev_oom, linux_oom)
+        next_has_oom = true
+        oom_total = linux_oom
     } else if is_darwin {
-        count_macos_jetsam_reports()
-    } else {
-        0
+        if list_macos_jetsam_reports() is .Some(reports) {
+            let legacy_prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
+            oom_delta = compute_macos_jetsam_delta(
+                prev_state.has_jetsam_reports,
+                prev_state.jetsam_reports.view_of(),
+                legacy_prev_oom,
+                reports.view_of(),
+            )
+            next_has_oom = true
+            oom_total = reports.len().to_i64()
+            next_has_jetsam_reports = true
+            next_jetsam_reports = reports
+        } else {
+            for i in 0..prev_state.jetsam_reports.len() {
+                next_jetsam_reports.push(prev_state.jetsam_reports[i].clone())
+            }
+        }
     }
-    let prev_oom: Option<i64> = if prev_state.has_oom { .Some(prev_state.oom_total) } else { .None }
-    let oom_delta = compute_counter_delta(prev_oom, oom_total)
 
     // CPU count & load average
     let cpu_count: i64 = if is_linux {
@@ -3495,8 +3594,10 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         },
     }
     save_host_state(state_path, HostCollectorState {
-        has_oom: true,
+        has_oom: next_has_oom,
         oom_total,
+        has_jetsam_reports: next_has_jetsam_reports,
+        jetsam_reports: next_jetsam_reports,
         cgroup_counters: next_cgroups,
     })
     std.sys.Stdio.write_out("$reply\n") catch {
