@@ -853,23 +853,23 @@ pub fn prune_resolved_anomalies_bounded(
     }
 }
 
-priv fn get_meta_i64(mut store: HubStore, key: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+priv const META_ACTIVE_MAINTENANCE_WINDOWS: str = "active_maintenance_windows"
+
+priv fn get_meta_str(mut store: HubStore, key: str) -> str needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.text(key)]
     let rs = store.db.query_params("SELECT value FROM hub_meta WHERE key = ?1", params) catch {
         e => fail db_err("read hub_meta '$key'", e),
     }
     if rs.is_empty() {
-        return 0
+        return ""
     }
-    std.num.parse_i64(cell_str(rs, 0, 0)) catch {
-        std.Malformed { .. } | std.Overflow => 0,
-    }
+    cell_str(rs, 0, 0)
 }
 
-priv fn set_meta_i64(mut store: HubStore, key: str, value: i64) needs { std.sys.Fs } fails { StoreError } {
+priv fn set_meta_str(mut store: HubStore, key: str, value: str) needs { std.sys.Fs } fails { StoreError } {
     let params = [
         bsqlite.OwnedVal.text(key),
-        bsqlite.OwnedVal.text("$value"),
+        bsqlite.OwnedVal.text(value),
     ]
     let _ = store.db.exec_params(
         "INSERT INTO hub_meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -877,6 +877,20 @@ priv fn set_meta_i64(mut store: HubStore, key: str, value: i64) needs { std.sys.
     ) catch {
         e => fail db_err("write hub_meta '$key'", e),
     }
+}
+
+priv fn get_meta_i64(mut store: HubStore, key: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let raw = get_meta_str(mut store, key)?
+    if raw.is_empty() {
+        return 0
+    }
+    std.num.parse_i64(raw) catch {
+        std.Malformed { .. } | std.Overflow => 0,
+    }
+}
+
+priv fn set_meta_i64(mut store: HubStore, key: str, value: i64) needs { std.sys.Fs } fails { StoreError } {
+    set_meta_str(mut store, key, "$value")?
 }
 
 priv fn query_pragma_i64(mut store: HubStore, pragma_sql: str, ctx: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
@@ -1513,6 +1527,17 @@ priv fn reconcile_core(
         }
     }
 
+    if !stale_only {
+        let active_maint_sig = active_maintenance_windows_signature(
+            thresholds.maintenance_windows.view_of(),
+            now,
+        )
+        let prev_maint_sig = get_meta_str(mut store, META_ACTIVE_MAINTENANCE_WINDOWS)?
+        if active_maint_sig != prev_maint_sig {
+            set_meta_str(mut store, META_ACTIVE_MAINTENANCE_WINDOWS, active_maint_sig)?
+        }
+    }
+
     ReconcileResult {
         active_findings: active_count,
         suppressed_findings: suppressed_count,
@@ -1569,6 +1594,7 @@ pub fn expire_snoozed_anomalies(mut store: HubStore, now: i64) -> i64 needs { st
     }
 }
 
+priv const META_LAST_TIME_EVAL_AT: str = "last_time_eval_at"
 priv const TIME_EVAL_INTERVAL_SECS: i64 = 60
 
 priv fn has_time_dependent_entities(mut store: HubStore) -> bool needs { std.sys.Fs } fails { StoreError } {
@@ -1615,45 +1641,64 @@ pub fn run_maintenance_tick(
     }
     let stale_findings = evaluate_source_staleness(sources.view_of(), now_secs, thresholds)
 
-    // When anomalies are suppressed by a maintenance window or held open by flapping/resolve-grace,
-    // or when time-dependent entities are due for periodic wall-clock re-evaluation, run a full
-    // reconcile (which already includes source staleness) inside this maintenance transaction.
-    let pending_check_rs = store.db.query(
-        """
-        SELECT COUNT(*) FROM anomalies a
-        LEFT JOIN anomaly_flap_state f ON f.dedup_key = a.dedup_key
-        WHERE a.state = 'suppressed'
-           OR (a.state != 'resolved' AND (a.flapping = 1 OR COALESCE(f.absent_since, 0) > 0))
-        """,
-    ) catch {
+    // Trigger a full anomaly reconcile (which already includes source staleness) on background
+    // ticks whenever:
+    // 1. The active maintenance-window set changed (window start, end, or overlap change),
+    // 2. Any maintenance window is currently active alongside open anomalies,
+    // 3. Existing anomalies are suppressed or held open by flapping/resolve-grace, or
+    // 4. Time-dependent entities exist and are due for periodic wall-clock re-evaluation.
+    let current_maint_sig = active_maintenance_windows_signature(
+        thresholds.maintenance_windows.view_of(),
+        now_secs,
+    )
+    let prev_maint_sig = get_meta_str(mut store, META_ACTIVE_MAINTENANCE_WINDOWS) catch {
         e => {
             rollback_tx(mut store)
-            fail db_err("check suppressed or flapping anomalies", e)
+            fail e
         },
     }
-    let pending_recheck = if pending_check_rs.is_empty() { 0i64 } else { cell_i64(pending_check_rs, 0, 0) }
+    let need_full_reconcile = current_maint_sig != prev_maint_sig
+    if !need_full_reconcile {
+        let pending_sql = if !current_maint_sig.is_empty() {
+            "SELECT COUNT(*) FROM anomalies WHERE state != 'resolved'"
+        } else {
+            """
+            SELECT COUNT(*) FROM anomalies a
+            LEFT JOIN anomaly_flap_state f ON f.dedup_key = a.dedup_key
+            WHERE a.state = 'suppressed'
+               OR (a.state != 'resolved' AND (a.flapping = 1 OR COALESCE(f.absent_since, 0) > 0))
+            """
+        }
+        let pending_check_rs = store.db.query(pending_sql) catch {
+            e => {
+                rollback_tx(mut store)
+                fail db_err("check suppressed, open-in-maintenance, or flapping anomalies", e)
+            },
+        }
+        let pending_recheck = if pending_check_rs.is_empty() { 0i64 } else { cell_i64(pending_check_rs, 0, 0) }
+        need_full_reconcile = pending_recheck > 0
+    }
     let has_time_entities = has_time_dependent_entities(mut store) catch {
         e => {
             rollback_tx(mut store)
             fail e
         },
     }
-    let time_eval_due = false
-    if has_time_entities {
-        let last_time_eval = get_meta_i64(mut store, "last_time_eval_at") catch {
+    if !need_full_reconcile && has_time_entities {
+        let last_time_eval = get_meta_i64(mut store, META_LAST_TIME_EVAL_AT) catch {
             e => {
                 rollback_tx(mut store)
                 fail e
             },
         }
         if last_time_eval <= 0 || now_secs < last_time_eval || (now_secs - last_time_eval) >= TIME_EVAL_INTERVAL_SECS {
-            time_eval_due = true
+            need_full_reconcile = true
         }
     }
 
     let suppressed_findings: u64 = 0
     let flapping_held: u64 = 0
-    if pending_recheck > 0 || time_eval_due {
+    if need_full_reconcile {
         let all_entities = list_all_entities(mut store) catch {
             e => {
                 rollback_tx(mut store)
@@ -1670,7 +1715,7 @@ pub fn run_maintenance_tick(
         suppressed_findings = full_rec.suppressed_findings
         flapping_held = full_rec.flapping_held
         if has_time_entities {
-            set_meta_i64(mut store, "last_time_eval_at", now_secs) catch {
+            set_meta_i64(mut store, META_LAST_TIME_EVAL_AT, now_secs) catch {
                 e => {
                     rollback_tx(mut store)
                     fail e

@@ -920,3 +920,237 @@ test "run_maintenance_tick resolves flapping anomaly once cooldown expires witho
         assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
     }
 }
+
+test "run_maintenance_tick suppresses pre-existing active anomalies on window start and blocks digests" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let start_ts: i64 = 10_000
+        let end_ts: i64 = 13_600
+        let thresholds = default_thresholds()
+        thresholds.maintenance_windows = [
+            MaintenanceWindowConfig {
+                name: "planned-reboot",
+                enabled: true,
+                start_ts,
+                end_ts,
+                hosts: ["node-a"],
+                categories: ["outage"],
+            },
+        ]
+        let notif = NotificationsConfig {
+            digest_interval_secs: 0,
+            max_items: 20,
+            min_severity: "critical",
+            webhook: WebhookDigestConfig {
+                enabled: true,
+                url: "https://hooks.example.com/digest",
+            },
+            email: EmailDigestConfig {
+                enabled: true,
+                to: ["ops@example.com"],
+                from: "fleet-hub@example.com",
+                subject_prefix: "[fleet-hub]",
+            },
+        }
+
+        // Seed failing critical service BEFORE maintenance window starts.
+        upsert_source(mut store, "host@node-a", "node-a", 7200, 9500, "ok", "{}")?
+        let _ = upsert_entity(mut store, "node-a", "host@node-a", FactInput {
+            entity_key: "service/docker:web",
+            kind: "service",
+            payload_json: "{\"name\":\"web\",\"manager\":\"docker\",\"status\":\"failed\",\"healthy\":false}",
+        }, 9500)?
+        let f_before = evaluate_anomalies(
+            list_sources(mut store)?.view_of(),
+            list_all_entities(mut store)?.view_of(),
+            9500,
+            thresholds,
+        )
+        let _ = reconcile_anomalies_with_config(mut store, f_before.view_of(), 9500, thresholds)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 1
+
+        // Maintenance window starts (11_000) with ZERO new ingests: run_maintenance_tick must suppress it.
+        let tick_start = run_maintenance_tick(mut store, 11_000, thresholds)?
+        assert tick_start.suppressed_findings == 1
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "open" })?.len() == 0
+        let sup = list_anomalies(mut store, AnomalyFilter { state: "suppressed" })?
+        assert sup.len() == 1
+        assert sup[0].suppressed_by == "planned-reboot"
+
+        // Immediate digest dispatch on the same tick must NOT alert during the active maintenance window.
+        let d_during = dispatch_critical_digests_with_senders(
+            mut store,
+            notif,
+            11_000,
+            { _ => "" },
+            { _ => "" },
+        )?
+        assert d_during.webhook_sent == 0
+        assert d_during.email_sent == 0
+
+        // Maintenance window ends (14_000) with ZERO new ingests: run_maintenance_tick wakes it and digest alerts.
+        let tick_end = run_maintenance_tick(mut store, 14_000, thresholds)?
+        assert tick_end.suppressed_findings == 0
+        let active_after = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_after.len() == 1
+        assert active_after[0].suppressed_by == ""
+
+        let d_after = dispatch_critical_digests_with_senders(
+            mut store,
+            notif,
+            14_000,
+            { _ => "" },
+            { _ => "" },
+        )?
+        assert d_after.webhook_sent == 1
+        assert d_after.email_sent == 1
+    }
+}
+
+test "failing entity first ingested during maintenance window activates on first tick after window ends" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let start_ts: i64 = 10_000
+        let end_ts: i64 = 13_600
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "maint-token",
+            thresholds: default_thresholds(),
+        }
+        cfg.thresholds.maintenance_windows = [
+            MaintenanceWindowConfig {
+                name: "planned-upgrade",
+                enabled: true,
+                start_ts,
+                end_ts,
+                hosts: ["node-a"],
+                categories: ["outage"],
+            },
+        ]
+
+        // First ingest arrives DURING active maintenance window (11_000): suppressed without inserting an anomaly row.
+        let body = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 7200,
+                "observed_at": 11000,
+                "facts": [
+                    {
+                        "entity_key": "service/systemd:api",
+                        "kind": "service",
+                        "payload": {"name": "api", "manager": "systemd", "status": "failed", "healthy": false}
+                    }
+                ]
+            }
+        """
+        let resp = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer maint-token"), body, 11_000)
+        assert resp.status == 200
+        assert list_anomalies(mut store, AnomalyFilter { state: "all" })?.len() == 0
+
+        // Even with zero maintenance ticks during the window and zero new ingests after it ends,
+        // the first run_maintenance_tick after end_ts opens the unresolved anomaly as active.
+        let tick_end = run_maintenance_tick(mut store, 14_000, cfg.thresholds)?
+        assert tick_end.suppressed_findings == 0
+        let active = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active.len() == 1
+        assert active[0].dedup_key == "service_unhealthy:node-a:service/systemd:api"
+        assert active[0].suppressed_by == ""
+
+        // Also verify when a maintenance tick runs mid-window before the window ends.
+        let store2 = open_memory_store()?
+        defer { close_store(move store2) }
+        let resp2 = dispatch_request(mut store2, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer maint-token"), body, 11_000)
+        assert resp2.status == 200
+        assert list_anomalies(mut store2, AnomalyFilter { state: "all" })?.len() == 0
+        let _ = run_maintenance_tick(mut store2, 11_500, cfg.thresholds)?
+        assert list_anomalies(mut store2, AnomalyFilter { state: "active" })?.len() == 0
+        let _ = run_maintenance_tick(mut store2, 14_000, cfg.thresholds)?
+        let active2 = list_anomalies(mut store2, AnomalyFilter { state: "active" })?
+        assert active2.len() == 1
+        assert active2[0].dedup_key == "service_unhealthy:node-a:service/systemd:api"
+    }
+}
+
+test "run_maintenance_tick handles overlapping maintenance windows without new ingests" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let thresholds = default_thresholds()
+        thresholds.maintenance_windows = [
+            MaintenanceWindowConfig {
+                name: "win-a",
+                enabled: true,
+                start_ts: 10_000,
+                end_ts: 12_000,
+                hosts: ["node-a"],
+            },
+            MaintenanceWindowConfig {
+                name: "win-b",
+                enabled: true,
+                start_ts: 11_000,
+                end_ts: 13_000,
+                hosts: ["node-b"],
+            },
+        ]
+
+        assert active_maintenance_windows_signature(thresholds.maintenance_windows.view_of(), 9500) == ""
+        let sig_a = active_maintenance_windows_signature(thresholds.maintenance_windows.view_of(), 10_500)
+        let sig_ab = active_maintenance_windows_signature(thresholds.maintenance_windows.view_of(), 11_500)
+        let sig_b = active_maintenance_windows_signature(thresholds.maintenance_windows.view_of(), 12_500)
+        assert !sig_a.is_empty()
+        assert sig_a != sig_ab
+        assert sig_ab != sig_b
+        assert active_maintenance_windows_signature(thresholds.maintenance_windows.view_of(), 13_500) == ""
+
+        // Seed failing services on both hosts before either window starts.
+        upsert_source(mut store, "host@node-a", "node-a", 7200, 9500, "ok", "{}")?
+        upsert_source(mut store, "host@node-b", "node-b", 7200, 9500, "ok", "{}")?
+        let _ = upsert_entity(mut store, "node-a", "host@node-a", FactInput {
+            entity_key: "service/systemd:api",
+            kind: "service",
+            payload_json: "{\"name\":\"api\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false}",
+        }, 9500)?
+        let _ = upsert_entity(mut store, "node-b", "host@node-b", FactInput {
+            entity_key: "service/systemd:db",
+            kind: "service",
+            payload_json: "{\"name\":\"db\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false}",
+        }, 9500)?
+        let f0 = evaluate_anomalies(
+            list_sources(mut store)?.view_of(),
+            list_all_entities(mut store)?.view_of(),
+            9500,
+            thresholds,
+        )
+        let _ = reconcile_anomalies_with_config(mut store, f0.view_of(), 9500, thresholds)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 2
+
+        // At 10_500: only win-a is active -> node-a suppressed, node-b stays active.
+        let _ = run_maintenance_tick(mut store, 10_500, thresholds)?
+        let a1 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert a1.len() == 1
+        assert a1[0].host == "node-b"
+
+        // At 11_500: win-a and win-b both active -> both suppressed.
+        let _ = run_maintenance_tick(mut store, 11_500, thresholds)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "suppressed" })?.len() == 2
+
+        // At 12_500: win-a ended, win-b still active -> node-a wakes, node-b stays suppressed.
+        let _ = run_maintenance_tick(mut store, 12_500, thresholds)?
+        let a3 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert a3.len() == 1
+        assert a3[0].host == "node-a"
+
+        // At 13_500: both windows ended -> both active.
+        let _ = run_maintenance_tick(mut store, 13_500, thresholds)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 2
+    }
+}
