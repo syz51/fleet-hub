@@ -366,6 +366,32 @@ priv fn dr_cur_opt_bool(obj: std.json.Cursor, key: str) -> Option<bool> {
     }
 }
 
+priv fn dr_cur_has_nonempty_timestamp(obj: std.json.Cursor, key: str) -> bool {
+    let f_opt = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(fc) = f_opt else {
+        return false
+    }
+    let k = fc.kind() catch {
+        std.json.Bad { .. } => return false,
+    }
+    match k {
+        std.json.Kind.Str => {
+            let s = (try fc.as_str()).ok() ?? ""
+            !s.trim().is_empty()
+        },
+        std.json.Kind.Number => {
+            if (try fc.as_i64()) is .Ok(n) {
+                n > 0
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
 priv fn dr_cur_first_timestamp(obj: std.json.Cursor, keys: [str]) -> (i64, str) {
     for i in 0..keys.len {
         let f_opt = obj.opt_field(keys[i]) catch {
@@ -1277,7 +1303,7 @@ pub fn parse_runner_projects_toml(raw_toml: str) -> Vec<RunnerProjectEntry> fail
                         if sub[j].value is toml.Value.Str { v } {
                             p = v.trim()
                         }
-                    } else if k == "retired" || k == "archived" {
+                    } else if k == "retired" || k == "archived" || k == "closed" {
                         if sub[j].value is toml.Value.Bool { v } {
                             retired = retired || v
                         }
@@ -1399,7 +1425,9 @@ pub fn parse_active_boards_json(
             let st = std.text.ascii_lower_str(dr_cur_first_str(elem, ["status", "state"]))
             let is_archived = (dr_cur_opt_bool(elem, "archived") ?? false) ||
                 (dr_cur_opt_bool(elem, "retired") ?? false) ||
-                st == "archived" || st == "retired" || st == "inactive" || st == "deleted"
+                (dr_cur_opt_bool(elem, "closed") ?? false) ||
+                dr_cur_has_nonempty_timestamp(elem, "closed_at") ||
+                st == "archived" || st == "retired" || st == "closed" || st == "inactive" || st == "deleted"
             if is_archived {
                 dr_push_unique(mut retired, slug)
             } else if board_obj_matches_runner(elem, runner_name, host) {
