@@ -1937,7 +1937,7 @@ pub fn assemble_agent_board_snapshot_facts(
         board_statuses.insert(b.slug.clone(), b.status.clone())
         if b.status == "paused" {
             boards_paused += 1
-        } else {
+        } else if !ab_is_closed_or_retired_board_status(b.status) {
             boards_active += 1
         }
         let slug_key = ab_sanitize_key_part(b.slug)
