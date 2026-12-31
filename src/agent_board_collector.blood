@@ -401,6 +401,10 @@ priv fn ab_parse_one_board(obj: std.json.Cursor) -> Option<AgentBoardBoardPayloa
     let raw_status = std.text.ascii_lower_str(ab_cur_str(obj, "status", "").trim())
     let status = if !raw_status.is_empty() {
         raw_status
+    } else if ab_cur_bool(obj, "retired", false) {
+        "retired"
+    } else if ab_cur_bool(obj, "archived", false) {
+        "archived"
     } else if !paused_at.trim().is_empty() {
         "paused"
     } else {
@@ -605,7 +609,7 @@ pub fn parse_agent_board_runs_json(
             continue
         }
         let state = std.text.ascii_lower_str(ab_cur_str(obj, "state", "unknown").trim())
-        let board = ab_cur_str(obj, "board", "")
+        let board = ab_cur_str(obj, "board", "").trim()
         let task_id = ab_cur_first_str(obj, ["task_id", "task"])
         let rkind = ab_cur_str(obj, "kind", "")
         let origin = ab_cur_str(obj, "origin", "")
@@ -760,7 +764,7 @@ pub fn parse_agent_board_asks_json(
         if ask_id.is_empty() {
             continue
         }
-        let board = ab_cur_str(obj, "board", "")
+        let board = ab_cur_str(obj, "board", "").trim()
         let board_status = if !board.is_empty() {
             board_statuses.lookup(board) ?? "active"
         } else {
@@ -1176,7 +1180,7 @@ priv fn ab_parse_task_nodes_json(json_text: str) -> Vec<RawTaskNode> fails { Col
         if id.is_empty() {
             continue
         }
-        let board = ab_cur_str(obj, "board", "")
+        let board = ab_cur_str(obj, "board", "").trim()
         let title = ab_truncate(ab_cur_str(obj, "title", ""), 160)
         let status = std.text.ascii_lower_str(ab_cur_str(obj, "status", "open").trim())
 
@@ -1212,12 +1216,22 @@ priv fn ab_parse_task_nodes_json(json_text: str) -> Vec<RawTaskNode> fails { Col
     nodes
 }
 
+priv fn ab_is_closed_or_retired_board_status(status: str) -> bool {
+    match std.text.ascii_lower_str(status.trim()) {
+        "closed" | "retired" | "archived" | "inactive" | "deleted" => true,
+        _ => false,
+    }
+}
+
 /// Parse non-closed tasks JSON plus optional dropped-tasks JSON to build a `task_id -> status` map
 /// and detect broken blockers (self-blockers, dropped blockers, circular blockers, and dangling
-/// blockers when `complete_set` is true).
+/// blockers when `complete_set` is true). Tasks belonging to closed/retired boards in
+/// `board_statuses` are still indexed in the returned status map (for lease and cross-board checks)
+/// but are skipped when reporting broken blockers.
 pub fn parse_agent_board_tasks_broken_blockers(
     open_tasks_json: str,
     dropped_tasks_json: str,
+    board_statuses: Map<str, str>,
     complete_set: bool,
 ) -> (Map<str, str>, Vec<AgentBoardBrokenBlockerPayload>) fails { CollectorError } {
     let statuses = Map.new<str, str>()
@@ -1250,6 +1264,13 @@ pub fn parse_agent_board_tasks_broken_blockers(
         let t = nodes[i]
         if t.status == "done" || t.status == "dropped" {
             continue
+        }
+        if !t.board.is_empty() {
+            if board_statuses.lookup(t.board) is .Some(bst) {
+                if ab_is_closed_or_retired_board_status(bst) {
+                    continue
+                }
+            }
         }
         for bi in 0..t.blockers.len() {
             let bid = t.blockers[bi]
@@ -1931,6 +1952,7 @@ pub fn assemble_agent_board_snapshot_facts(
         parse_agent_board_tasks_broken_blockers(
             inp.tasks_json,
             inp.dropped_tasks_json,
+            board_statuses,
             inp.tasks_complete,
         )?
     } else {
