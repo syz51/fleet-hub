@@ -971,3 +971,135 @@ test "list_anomalies prioritizes open states ahead of >200 older resolved critic
         assert resolved_rows[199].resolved_at == hist_t + 100 + 20
     }
 }
+
+test "run_maintenance_tick opens and escalates cert_expiry and backup_status anomalies without new ingests" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t0: i64 = 20_000_000
+        let cfg = ThresholdsConfig {
+            backup_max_age_secs: 86_400,
+            backup_critical_age_secs: 172_800,
+            probe_cert_warn_days: 4,
+            probe_cert_critical_days: 1,
+            compaction_interval_secs: 0,
+        }
+
+        // Low-frequency collector (7-day interval) stays fresh across the whole test window.
+        upsert_source(mut store, "probe@node-a", "node-a", 604_800, t0, "ok", "{}")?
+
+        let cert_not_after = t0 + (4 * 86_400) + 3600
+        let _ = upsert_entity(mut store, "node-a", "probe@node-a", FactInput {
+            entity_key: "cert/api-mtls",
+            kind: "cert_expiry",
+            payload_json: "{\"name\":\"api-mtls\",\"cert_kind\":\"mtls\",\"exists\":true,\"valid\":true,\"not_after_ts\":$cert_not_after}",
+        }, t0)?
+        let _ = upsert_entity(mut store, "node-a", "probe@node-a", FactInput {
+            entity_key: "backup/nightly",
+            kind: "backup_status",
+            payload_json: "{\"name\":\"nightly\",\"backend\":\"restic\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":$t0}",
+        }, t0)?
+
+        // At t0 both entities are healthy: 0 anomalies.
+        let t_init = run_maintenance_tick(mut store, t0, cfg)?
+        assert t_init.stale_findings == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+
+        // At t0 + 2h: cert has 3d 23h left (<= 4d warn threshold), backup age is 2h (healthy).
+        let t_cert_warn = run_maintenance_tick(mut store, t0 + 7200, cfg)?
+        assert t_cert_warn.stale_findings == 0
+        let active_1 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_1.len() == 1
+        assert active_1[0].dedup_key == "cert_expiry:node-a:api-mtls"
+        assert active_1[0].severity == "warn"
+
+        // At t0 + 24h + 5m: backup crosses 24h warn threshold while cert stays warn (~3d remaining).
+        let t_backup_warn = run_maintenance_tick(mut store, t0 + 86_400 + 300, cfg)?
+        assert t_backup_warn.stale_findings == 0
+        let active_2 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_2.len() == 2
+        let seen_cert_warn = false
+        let seen_backup_warn = false
+        for i in 0..active_2.len() {
+            if active_2[i].dedup_key == "cert_expiry:node-a:api-mtls" {
+                assert active_2[i].severity == "warn"
+                seen_cert_warn = true
+            }
+            if active_2[i].dedup_key == "backup_stale:node-a:nightly" {
+                assert active_2[i].severity == "warn"
+                seen_backup_warn = true
+            }
+        }
+        assert seen_cert_warn
+        assert seen_backup_warn
+
+        // At t0 + 48h + 5m: backup escalates to critical (>= 48h) while cert remains warn (~2d remaining).
+        let t_backup_crit = run_maintenance_tick(mut store, t0 + 172_800 + 300, cfg)?
+        assert t_backup_crit.stale_findings == 0
+        let active_3 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_3.len() == 2
+        let seen_backup_crit = false
+        for i in 0..active_3.len() {
+            if active_3[i].dedup_key == "backup_stale:node-a:nightly" {
+                assert active_3[i].severity == "critical"
+                seen_backup_crit = true
+            }
+            if active_3[i].dedup_key == "cert_expiry:node-a:api-mtls" {
+                assert active_3[i].severity == "warn"
+            }
+        }
+        assert seen_backup_crit
+
+        // At t0 + 3d + 2h: cert has 23h left (<= 1d critical threshold), both are now critical with zero new ingests.
+        let t_cert_crit = run_maintenance_tick(mut store, t0 + (3 * 86_400) + 7200, cfg)?
+        assert t_cert_crit.stale_findings == 0
+        let active_4 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_4.len() == 2
+        for i in 0..active_4.len() {
+            assert active_4[i].severity == "critical"
+        }
+    }
+}
+
+test "run_maintenance_tick bounds time-dependent entity re-evaluation to 60s cadence and handles backwards clock jump" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t0: i64 = 25_000_000
+        let cfg = ThresholdsConfig {
+            probe_cert_warn_days: 4,
+            probe_cert_critical_days: 1,
+            compaction_interval_secs: 0,
+        }
+
+        upsert_source(mut store, "probe@node-a", "node-a", 604_800, t0, "ok", "{}")?
+        // Healthy at t0 (4d + 30s left), crosses warn threshold at t0 + 30 (4d left).
+        let cert_not_after = t0 + (4 * 86_400) + 30
+        let _ = upsert_entity(mut store, "node-a", "probe@node-a", FactInput {
+            entity_key: "cert/edge-tls",
+            kind: "cert_expiry",
+            payload_json: "{\"name\":\"edge-tls\",\"cert_kind\":\"tls\",\"exists\":true,\"valid\":true,\"not_after_ts\":$cert_not_after}",
+        }, t0)?
+
+        // First tick evaluates immediately (last_time_eval_at unset -> 0): healthy.
+        let _ = run_maintenance_tick(mut store, t0, cfg)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+
+        // Tick 30s later is throttled by the 60s cadence despite crossing the deadline.
+        let _ = run_maintenance_tick(mut store, t0 + 30, cfg)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+
+        // Tick at +60s crosses cadence boundary and opens the warn anomaly.
+        let _ = run_maintenance_tick(mut store, t0 + 60, cfg)?
+        let active = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active.len() == 1
+        assert active[0].dedup_key == "cert_expiry:node-a:edge-tls"
+        assert active[0].severity == "warn"
+
+        // Backwards clock jump triggers immediate re-evaluation and resolves the anomaly.
+        let _ = run_maintenance_tick(mut store, t0, cfg)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+    }
+}
