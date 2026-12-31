@@ -1171,3 +1171,30 @@ test "parse_config_toml parses and validates [meta_process] settings" {
     """
     assert (try parse_config_toml(bad)).is_err()
 }
+
+test "eval_service ignores transient systemd-run units and ephemeral probe/acceptance containers" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Transient systemd-run units (system & user, service & service_state) -> ignored
+        mk_entity("node-a", "service/systemd:run-p399472-i399772.service", "service", "{\"name\":\"run-p399472-i399772.service\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false,\"detail\":\"run-p399472-i399772.service loaded failed failed /bin/sh -c exit 1\"}"),
+        mk_entity("node-a", "service/systemd:run-u16061.service", "service_state", "{\"name\":\"run-u16061.service\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false,\"exit_code\":1}"),
+        mk_entity("node-a", "service/systemd-user:run-p662214-i662514.service", "service", "{\"name\":\"run-p662214-i662514.service\",\"manager\":\"systemd-user\",\"status\":\"failed\",\"healthy\":false}"),
+        mk_entity("node-a", "service/systemd:run-probe.service", "service", "{\"name\":\"run-probe.service\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false,\"detail\":\"run-probe.service loaded failed failed Transient probe\"}"),
+        // Ephemeral acceptance & compose-run containers -> ignored
+        mk_entity("node-a", "service/docker:audit-acceptance-debian13-1735650000", "service", "{\"name\":\"audit-acceptance-debian13-1735650000\",\"manager\":\"docker\",\"status\":\"exited\",\"healthy\":false,\"detail\":\"exited (1)\"}"),
+        mk_entity("node-a", "service/docker:app-web-run-a1b2c3d4e5f6", "service", "{\"name\":\"app-web-run-a1b2c3d4e5f6\",\"manager\":\"docker\",\"status\":\"exited\",\"healthy\":false,\"detail\":\"exited (2)\"}"),
+        // Persistent failed services & containers -> STILL emit critical service_unhealthy!
+        mk_entity("node-a", "service/systemd:backup.service", "service", "{\"name\":\"backup.service\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false,\"detail\":\"backup.service loaded failed failed Nightly backup\"}"),
+        mk_entity("node-a", "service/systemd:run-backup.service", "service", "{\"name\":\"run-backup.service\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false,\"detail\":\"run-backup.service loaded failed failed Nightly database backup\"}"),
+        mk_entity("node-a", "service/docker:monitoring-probe-1", "service", "{\"name\":\"monitoring-probe-1\",\"manager\":\"docker\",\"status\":\"exited\",\"healthy\":false,\"detail\":\"exited (137)\"}"),
+    ]
+
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert res.len() == 3
+    assert res[0].dedup_key == "service_unhealthy:node-a:service/systemd:backup.service"
+    assert res[0].severity == "critical"
+    assert res[1].dedup_key == "service_unhealthy:node-a:service/systemd:run-backup.service"
+    assert res[1].severity == "critical"
+    assert res[2].dedup_key == "service_unhealthy:node-a:service/docker:monitoring-probe-1"
+    assert res[2].severity == "critical"
+}

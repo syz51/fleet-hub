@@ -193,6 +193,7 @@ pub struct SystemdShowUnit {
     pub last_trigger_ts: i64 = 0,
     pub next_elapse_raw: str = "",
     pub next_elapse_ts: i64 = 0,
+    pub transient: bool = false,
 }
 
 priv fn sc_tokens(line: str) -> Vec<str> {
@@ -1239,6 +1240,7 @@ pub fn parse_systemctl_show(show_out: str) -> Vec<SystemdShowUnit> {
     let cur_last_ts: i64 = 0
     let cur_next_raw = ""
     let cur_next_ts: i64 = 0
+    let cur_transient = false
 
     let lines = show_out.lines()
     for i in 0..lines.len() {
@@ -1258,6 +1260,7 @@ pub fn parse_systemctl_show(show_out: str) -> Vec<SystemdShowUnit> {
                     last_trigger_ts: cur_last_ts,
                     next_elapse_raw: cur_next_raw,
                     next_elapse_ts: cur_next_ts,
+                    transient: cur_transient,
                 })
                 cur_id = ""
                 cur_load = ""
@@ -1271,6 +1274,7 @@ pub fn parse_systemctl_show(show_out: str) -> Vec<SystemdShowUnit> {
                 cur_last_ts = 0
                 cur_next_raw = ""
                 cur_next_ts = 0
+                cur_transient = false
             }
             continue
         }
@@ -1304,6 +1308,10 @@ pub fn parse_systemctl_show(show_out: str) -> Vec<SystemdShowUnit> {
                     cur_next_ts = parse_systemd_timestamp_secs(v)
                 }
             },
+            "Transient" => {
+                let low_v = std.text.ascii_lower_str(v)
+                cur_transient = low_v == "yes" || low_v == "true" || low_v == "1"
+            },
             _ => (),
         }
     }
@@ -1321,12 +1329,14 @@ pub fn parse_systemctl_show(show_out: str) -> Vec<SystemdShowUnit> {
             last_trigger_ts: cur_last_ts,
             next_elapse_raw: cur_next_raw,
             next_elapse_ts: cur_next_ts,
+            transient: cur_transient,
         })
     }
     out
 }
 
-/// Extract unit names from `systemctl [--user] --failed --no-legend --plain`.
+/// Extract unit names from `systemctl [--user] --failed --no-legend --plain`,
+/// skipping transient one-shot `systemd-run` units.
 pub fn parse_systemctl_failed_unit_names(failed_out: str) -> Vec<str> {
     let out = Vec.new<str>()
     let lines = failed_out.lines()
@@ -1341,7 +1351,7 @@ pub fn parse_systemctl_failed_unit_names(failed_out: str) -> Vec<str> {
             if t == "*" || t == "-" || t == "●" {
                 continue
             }
-            if t.contains(".") {
+            if t.contains(".") && !is_transient_systemd_unit(t, line) {
                 sc_push_unique(mut out, t)
             }
             break
@@ -1581,12 +1591,28 @@ pub fn evaluate_systemd_state(
     }
 
     // 2. Emit `service_state` for failed units and explicitly watched daemon/oneshot units.
+    // Skip transient `systemd-run` units (by name pattern or `Transient=yes` from `systemctl show`)
+    // unless explicitly tracked via watch_units, oneshot_units, or a parent timer.
     let target_units = Vec.new<str>()
     for i in 0..failed_units.len {
         let u = failed_units[i]
-        if !u.ends_with(".timer") {
-            sc_push_unique(mut target_units, u)
+        if u.ends_with(".timer") {
+            continue
         }
+        let explicitly_tracked = sc_contains(watch_units, u) ||
+            sc_contains(oneshot_units, u) ||
+            sc_contains(timer_activated_services.view_of(), u)
+        if !explicitly_tracked {
+            if is_transient_systemd_unit(u, "") {
+                continue
+            }
+            if show_map.lookup(u) is .Some(sidx) {
+                if show_units[sidx].transient {
+                    continue
+                }
+            }
+        }
+        sc_push_unique(mut target_units, u)
     }
     for i in 0..watch_units.len {
         let u = watch_units[i].trim()
@@ -2464,7 +2490,7 @@ priv fn probe_systemd_scope(
         if is_user { show_args.push("--user") }
         show_args.push("show")
         show_args.push("--no-pager")
-        show_args.push("--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainCode,Triggers,LastTriggerUSec,NextElapseUSecRealtime")
+        show_args.push("--property=Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainCode,Triggers,LastTriggerUSec,NextElapseUSecRealtime,Transient")
         for i in 0..show_targets.len() {
             show_args.push(show_targets[i].clone())
         }

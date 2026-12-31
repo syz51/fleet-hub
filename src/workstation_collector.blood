@@ -154,7 +154,8 @@ pub fn is_systemd_user_bus_unavailable(err_text: str) -> bool {
         low.contains("xdg_runtime_dir")
 }
 
-/// Parse `systemctl --user --failed --no-legend --plain` into unhealthy `systemd-user` service facts.
+/// Parse `systemctl --user --failed --no-legend --plain` into unhealthy `systemd-user` service facts,
+/// skipping transient one-shot `systemd-run` units.
 pub fn parse_systemd_user_failed_facts(systemctl_out: str) -> Vec<FactInput> {
     let out = Vec.new<FactInput>()
     let lines = systemctl_out.lines()
@@ -165,6 +166,9 @@ pub fn parse_systemd_user_failed_facts(systemctl_out: str) -> Vec<FactInput> {
         }
         let toks = ws_tokens(line)
         let .Some((_, unit)) = trim_unit_token(toks.view_of()) else {
+            continue
+        }
+        if is_transient_systemd_unit(unit, line) {
             continue
         }
         let payload = std.json.encode(ServicePayload {
@@ -460,8 +464,9 @@ priv fn is_container_expected_stopped(allowlist: [str], name: str) -> bool {
     vec_contains_str(allowlist, qualified)
 }
 
-/// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}'` with an
-/// expected-stopped container allowlist so intentionally idle on-demand VM containers do not
+/// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}\t{{.Labels}}'`
+/// (also accepting legacy 4-column rows without labels) with an expected-stopped container allowlist
+/// so intentionally idle on-demand VM containers and ephemeral probe/acceptance containers do not
 /// false-positive `service_unhealthy`.
 pub fn parse_docker_ps_facts_with_allowlist(docker_out: str, expected_stopped: [str]) -> Vec<FactInput> {
     let out = Vec.new<FactInput>()
@@ -479,6 +484,20 @@ pub fn parse_docker_ps_facts_with_allowlist(docker_out: str, expected_stopped: [
         let state = std.text.ascii_lower_str(cols[1].trim())
         let status_text = cols[2].trim()
         let image = if cols.len() >= 4 { cols[3].trim() } else { "" }
+        let labels = if cols.len() == 5 {
+            cols[4].trim()
+        } else if cols.len() > 5 {
+            let label_parts = Vec.new<str>()
+            for ci in 4..cols.len() {
+                label_parts.push(cols[ci].trim())
+            }
+            std.text.join(label_parts, " ")
+        } else {
+            ""
+        }
+        if is_ephemeral_probe_container(name, labels) {
+            continue
+        }
         let status_low = std.text.ascii_lower_str(status_text)
         let unhealthy_tag = status_low.contains("(unhealthy)")
         let allow_stopped = is_container_expected_stopped(expected_stopped, name)
@@ -1691,7 +1710,7 @@ pub fn collect_workstation_facts(
         }
     }
 
-    match run_cmd_exec("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) {
+    match run_cmd_exec("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}\t{{.Labels}}"]) {
         CmdExecResult.Ok { stdout, .. } => {
             let dfacts = parse_docker_ps_facts_with_allowlist(stdout, effective_expected_stopped.view_of())
             for i in 0..dfacts.len() {

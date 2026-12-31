@@ -1086,14 +1086,241 @@ pub fn normalize_docker_detail(state: str, status_text: str) -> str {
     low_status
 }
 
-/// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}'` into service facts.
-/// Strips volatile uptime strings so stable container state emits zero transitions across ticks.
+/// Parse `docker ps -a --format '{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}\t{{.Labels}}'`
+/// (or legacy 4-column output without labels) into service facts.
+/// Strips volatile uptime strings so stable container state emits zero transitions across ticks,
+/// and excludes ephemeral probe/acceptance containers.
 pub fn parse_docker_ps_facts(docker_out: str) -> Vec<FactInput> {
     let empty = Vec.new<str>()
     parse_docker_ps_facts_with_allowlist(docker_out, empty.view_of())
 }
 
-/// Parse `systemctl --failed --no-legend --plain` into unhealthy systemd service facts.
+priv fn is_ascii_digits_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_hex_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_generated_systemd_run_base(base: str) -> bool {
+    if !base.starts_with("run-") || base.len() <= 5 {
+        return false
+    }
+    let rest = base[4..base.len()]
+    if rest.starts_with("u") {
+        return is_ascii_digits_str(rest[1..rest.len()])
+    }
+    if rest.starts_with("p") {
+        let dash_i = rest.find("-i") catch {
+            NotFound => return false,
+        }
+        if dash_i <= 1 || dash_i + 2 >= rest.len() {
+            return false
+        }
+        return is_ascii_digits_str(rest[1..dash_i]) && is_ascii_digits_str(rest[(dash_i + 2)..rest.len()])
+    }
+    if rest.starts_with("r") {
+        let hex_part = rest[1..rest.len()]
+        return hex_part.len() >= 8 && is_ascii_hex_str(hex_part)
+    }
+    false
+}
+
+priv fn extract_systemd_detail_description(unit: str, detail: str) -> str {
+    let trimmed = detail.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let toks = split_ws(trimmed)
+    let unit_idx: Option<u64> = .None
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t == "*" || t == "-" || t == "●" {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(t, unit.trim()) {
+            unit_idx = .Some(i)
+        }
+        break
+    }
+    if unit_idx is .Some(idx) {
+        if idx + 4 < toks.len() {
+            let parts = Vec.new<str>()
+            for j in (idx + 4)..toks.len() {
+                parts.push(toks[j].clone())
+            }
+            return std.text.join(parts, " ")
+        }
+        return ""
+    }
+    trimmed
+}
+
+/// Detect transient one-shot `systemd-run` units (`run-u<N>.service`, `run-p<pid>-i<inv>.service`,
+/// `run-r<hex>.service`, and `run-*.service`/`.scope`/`.timer` with transient or raw-command descriptions)
+/// so ad-hoc probes never emit persistent service-outage anomalies.
+pub fn is_transient_systemd_unit(unit: str, detail: str) -> bool {
+    let clean = std.text.ascii_lower_str(unit.trim())
+    let base = if clean.ends_with(".service") {
+        clean[0..(clean.len() - 8)]
+    } else if clean.ends_with(".scope") {
+        clean[0..(clean.len() - 6)]
+    } else if clean.ends_with(".timer") {
+        clean[0..(clean.len() - 6)]
+    } else {
+        return false
+    }
+    if !base.starts_with("run-") {
+        return false
+    }
+    if is_generated_systemd_run_base(base) {
+        return true
+    }
+    let desc = extract_systemd_detail_description(unit, detail)
+    if desc.is_empty() {
+        return false
+    }
+    if desc.starts_with("/") {
+        return true
+    }
+    let desc_low = std.text.ascii_lower_str(desc)
+    desc_low.contains("transient") ||
+        desc_low.contains("systemd-run") ||
+        desc_low.contains("ad-hoc") ||
+        desc_low.contains("adhoc")
+}
+
+priv fn label_key_has_leaf(key: str, leaf: str) -> bool {
+    key == leaf || key.ends_with(".$leaf") || key.ends_with("/$leaf")
+}
+
+priv fn is_truthy_label_val(val: str) -> bool {
+    val == "true" || val == "1" || val == "yes"
+}
+
+priv fn has_ephemeral_probe_label(labels: str) -> bool {
+    if labels.trim().is_empty() {
+        return false
+    }
+    let entries = labels.split(",")
+    for i in 0..entries.len() {
+        let entry = entries[i].trim()
+        let eq = entry.find("=") catch {
+            NotFound => continue,
+        }
+        let key = std.text.ascii_lower_str(entry[0..eq].trim())
+        let val = std.text.ascii_lower_str(entry[(eq + 1)..entry.len()].trim())
+        if key.is_empty() || val.is_empty() {
+            continue
+        }
+        if is_truthy_label_val(val) {
+            if label_key_has_leaf(key, "ephemeral") ||
+                label_key_has_leaf(key, "probe") ||
+                label_key_has_leaf(key, "transient") ||
+                label_key_has_leaf(key, "acceptance") ||
+                label_key_has_leaf(key, "oneoff") ||
+                label_key_has_leaf(key, "one-off") ||
+                label_key_has_leaf(key, "oneshot") ||
+                label_key_has_leaf(key, "one-shot") ||
+                key == "fleet-hub.ignore" ||
+                key == "fleet_hub.ignore" ||
+                key == "fleet.ignore" {
+                return true
+            }
+        }
+        if label_key_has_leaf(key, "role") ||
+            label_key_has_leaf(key, "kind") ||
+            label_key_has_leaf(key, "lifecycle") ||
+            label_key_has_leaf(key, "purpose") ||
+            label_key_has_leaf(key, "workload") ||
+            label_key_has_leaf(key, "type") {
+            match val {
+                "probe" | "ephemeral" | "transient" | "acceptance" | "oneoff" | "one-off" |
+                "oneshot" | "one-shot" | "smoke" | "smoke-test" | "acceptance-test" | "probe-test" => return true,
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn split_container_name_tokens(name: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(name.trim())
+    let out = Vec.new<str>()
+    let n = low.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (low.byte(i) == '-' || low.byte(i) == '_' || low.byte(i) == '.' || low.byte(i) == '/') {
+            i += 1
+        }
+        let start = i
+        while i < n && low.byte(i) != '-' && low.byte(i) != '_' && low.byte(i) != '.' && low.byte(i) != '/' {
+            i += 1
+        }
+        if i > start {
+            out.push(low[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Detect ephemeral probe, acceptance-test, and one-off containers by Docker labels
+/// (`fleet-hub.probe=true`, `ephemeral=true`, `com.docker.compose.oneoff=True`, `role=probe`, etc.)
+/// or container naming conventions (`*-acceptance-*`, `*-ephemeral-*`, `*-smoke-test-*`,
+/// `*-probe-test-*`, `<project>-<svc>-run-<hex>`).
+pub fn is_ephemeral_probe_container(name: str, labels: str) -> bool {
+    if has_ephemeral_probe_label(labels) {
+        return true
+    }
+    let toks = split_container_name_tokens(name)
+    let n = toks.len()
+    for i in 0..n {
+        let tok = toks[i]
+        match tok {
+            "acceptance" | "ephemeral" | "transient" | "oneoff" | "oneshot" | "smoketest" => return true,
+            _ => (),
+        }
+        if i + 1 < n {
+            let next = toks[i + 1]
+            if (tok == "smoke" && next == "test") ||
+                (tok == "one" && (next == "off" || next == "shot")) ||
+                (tok == "probe" && (next == "test" || next == "run" || next == "check")) ||
+                ((tok == "test" || tok == "run") && next == "probe") {
+                return true
+            }
+        }
+    }
+    if n >= 3 && toks[n - 2] == "run" {
+        let suffix = toks[n - 1]
+        if suffix.len() >= 8 && is_ascii_hex_str(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Parse `systemctl --failed --no-legend --plain` into unhealthy systemd service facts,
+/// skipping transient one-shot `systemd-run` units.
 pub fn parse_systemd_failed_facts(systemctl_out: str) -> Vec<FactInput> {
     let out = Vec.new<FactInput>()
     let lines = systemctl_out.lines()
@@ -1103,11 +1330,19 @@ pub fn parse_systemd_failed_facts(systemctl_out: str) -> Vec<FactInput> {
             continue
         }
         let parts = split_ws(line)
-        if parts.is_empty() {
+        let unit = ""
+        for j in 0..parts.len() {
+            let t = parts[j].trim()
+            if t == "*" || t == "-" || t == "●" {
+                continue
+            }
+            unit = t
+            break
+        }
+        if unit.is_empty() || !unit.contains(".") {
             continue
         }
-        let unit = parts[0].trim()
-        if unit.is_empty() || !unit.contains(".") {
+        if is_transient_systemd_unit(unit, line) {
             continue
         }
         let payload = std.json.encode(ServicePayload {
@@ -3679,7 +3914,7 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         }
     }
 
-    match run_cmd_probe("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}"]) {
+    match run_cmd_probe("docker", ["ps", "-a", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}\t{{.Image}}\t{{.Labels}}"]) {
         CmdProbe.Ok(d_out) => {
             let dfacts = if opts.expected_stopped.is_empty() {
                 parse_docker_ps_facts(d_out)

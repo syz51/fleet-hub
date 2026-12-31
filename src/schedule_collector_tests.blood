@@ -924,3 +924,81 @@ test "probe_macos_runner_facts runs container VM checks even when macos_runner_e
         assert facts[0].kind == "service_state"
     }
 }
+
+test "schedule collector skips transient systemd-run units and Transient=yes show units unless watched" {
+    let failed_out = """
+        run-p399472-i399772.service loaded failed failed /usr/bin/bash -c probe
+        run-u16061.service loaded failed failed /bin/sh -c check
+        run-adhoc.service loaded failed failed Transient diagnostic command
+        custom-transient.service loaded failed failed Custom probe unit
+        backup.service loaded failed failed Nightly backup
+    """
+    let names = parse_systemctl_failed_unit_names(failed_out)
+    assert names.len() == 2
+    assert names[0] == "custom-transient.service"
+    assert names[1] == "backup.service"
+
+    let show = parse_systemctl_show("""
+        Id=custom-transient.service
+        LoadState=loaded
+        ActiveState=failed
+        SubState=failed
+        Result=exit-code
+        ExecMainStatus=1
+        Transient=yes
+
+        Id=backup.service
+        LoadState=loaded
+        ActiveState=failed
+        SubState=failed
+        Result=exit-code
+        ExecMainStatus=2
+        Transient=no
+    """)
+    assert show.len() == 2
+    assert show[0].transient == true
+    assert show[1].transient == false
+
+    let no_timers: Vec<SystemdTimerEntry> = []
+    let no_watch: Vec<str> = []
+    let no_max: Vec<TimerMaxAgeRule> = []
+    // Pass both name-based transient and Transient=yes failed units directly into evaluate_systemd_state.
+    let facts = evaluate_systemd_state(
+        "systemd",
+        no_timers.view_of(),
+        ["run-p662076-i662376.service", "custom-transient.service", "backup.service"],
+        show.view_of(),
+        no_watch.view_of(),
+        no_watch.view_of(),
+        no_watch.view_of(),
+        1_767_117_600,
+        0,
+        300,
+        no_max.view_of(),
+    )
+    assert facts.len() == 1
+    assert facts[0].entity_key == "service/systemd:backup.service"
+
+    let entities = sc_facts_to_entities("node-a", "schedule-health@node-a", facts.view_of())
+    let no_sources: Vec<SourceRecord> = []
+    let anoms = evaluate_anomalies(no_sources.view_of(), entities.view_of(), 1_767_117_600, default_thresholds())
+    assert anoms.len() == 1
+    assert anoms[0].dedup_key == "service_unhealthy:node-a:service/systemd:backup.service"
+
+    // Explicitly watched unit is still evaluated even if marked Transient=yes.
+    let watched_facts = evaluate_systemd_state(
+        "systemd",
+        no_timers.view_of(),
+        ["custom-transient.service"],
+        show.view_of(),
+        ["custom-transient.service"],
+        no_watch.view_of(),
+        no_watch.view_of(),
+        1_767_117_600,
+        0,
+        300,
+        no_max.view_of(),
+    )
+    assert watched_facts.len() == 1
+    assert watched_facts[0].entity_key == "service/systemd:custom-transient.service"
+}
