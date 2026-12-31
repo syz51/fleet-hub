@@ -1154,3 +1154,144 @@ test "run_maintenance_tick handles overlapping maintenance windows without new i
         assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 2
     }
 }
+
+test "maintenance window preserves acked and unexpired snoozed states and honors snooze expiry and escalation" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let thresholds = default_thresholds()
+        thresholds.maintenance_windows = [
+            MaintenanceWindowConfig {
+                name: "planned-maint",
+                enabled: true,
+                start_ts: 10_000,
+                end_ts: 12_000,
+                hosts: ["node-a"],
+            },
+        ]
+        let notif = NotificationsConfig {
+            digest_interval_secs: 0,
+            max_items: 20,
+            min_severity: "critical",
+            webhook: WebhookDigestConfig {
+                enabled: true,
+                url: "https://hooks.example.com/digest",
+            },
+        }
+
+        let initial = [
+            make_test_finding("k:acked-stay", "warn", "resource", "node-a", "host/disk", "Disk warn"),
+            make_test_finding("k:snoozed-stay", "warn", "resource", "node-a", "host/mem", "Mem warn"),
+            make_test_finding("k:acked-then-snoozed-exp", "warn", "resource", "node-a", "host/cpu", "CPU warn"),
+            make_test_finding("k:acked-escalate", "warn", "outage", "node-a", "service/api", "API degraded"),
+            make_test_finding("k:snoozed-escalate", "warn", "outage", "node-a", "service/db", "DB degraded"),
+        ]
+        let _ = reconcile_anomalies_with_config(mut store, initial, 9_000, thresholds)?
+        let seeded = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert seeded.len() == 5
+
+        let id_acked_stay: i64 = 0
+        let id_snoozed_stay: i64 = 0
+        let id_acked_snoozed_exp: i64 = 0
+        let id_acked_esc: i64 = 0
+        let id_snoozed_esc: i64 = 0
+        for i in 0..seeded.len() {
+            match seeded[i].dedup_key {
+                "k:acked-stay" => id_acked_stay = seeded[i].id,
+                "k:snoozed-stay" => id_snoozed_stay = seeded[i].id,
+                "k:acked-then-snoozed-exp" => id_acked_snoozed_exp = seeded[i].id,
+                "k:acked-escalate" => id_acked_esc = seeded[i].id,
+                "k:snoozed-escalate" => id_snoozed_esc = seeded[i].id,
+                _ => {},
+            }
+        }
+
+        assert ack_anomaly(mut store, id_acked_stay, 9_100)? == true
+        assert snooze_anomaly(mut store, id_snoozed_stay, 15_000)? == true
+        // Ack first, then snooze with expiry inside the window (11_500): snooze_anomaly clears acked_at.
+        assert ack_anomaly(mut store, id_acked_snoozed_exp, 9_150)? == true
+        assert snooze_anomaly(mut store, id_acked_snoozed_exp, 11_500)? == true
+        assert ack_anomaly(mut store, id_acked_esc, 9_200)? == true
+        assert snooze_anomaly(mut store, id_snoozed_esc, 16_000)? == true
+
+        // Enter maintenance window at t=10_500: all 5 move to suppressed.
+        let rec_mid = reconcile_anomalies_with_config(mut store, initial, 10_500, thresholds)?
+        assert rec_mid.suppressed_findings == 5
+        assert list_anomalies(mut store, AnomalyFilter { state: "suppressed" })?.len() == 5
+        assert list_anomalies(mut store, AnomalyFilter { state: "open" })?.len() == 0
+
+        // Still inside window at t=11_600 (past 11_500 snooze expiry): remains suppressed, not woken early.
+        let _ = expire_snoozed_anomalies(mut store, 11_600)?
+        assert list_anomalies(mut store, AnomalyFilter { state: "suppressed" })?.len() == 5
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+
+        // Exit maintenance window at t=12_500 with two anomalies escalated warn -> critical.
+        let after = [
+            make_test_finding("k:acked-stay", "warn", "resource", "node-a", "host/disk", "Disk warn"),
+            make_test_finding("k:snoozed-stay", "warn", "resource", "node-a", "host/mem", "Mem warn"),
+            make_test_finding("k:acked-then-snoozed-exp", "warn", "resource", "node-a", "host/cpu", "CPU warn"),
+            make_test_finding("k:acked-escalate", "critical", "outage", "node-a", "service/api", "API down"),
+            make_test_finding("k:snoozed-escalate", "critical", "outage", "node-a", "service/db", "DB down"),
+        ]
+        let rec_after = reconcile_anomalies_with_config(mut store, after, 12_500, thresholds)?
+        assert rec_after.suppressed_findings == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "suppressed" })?.len() == 0
+
+        // 1. Acked anomaly returns to acked with original acked_at preserved.
+        let acked_rows = list_anomalies(mut store, AnomalyFilter { state: "acked" })?
+        assert acked_rows.len() == 1
+        assert acked_rows[0].id == id_acked_stay
+        assert acked_rows[0].acked_at == 9_100
+        assert acked_rows[0].snoozed_until == 0
+        assert acked_rows[0].first_seen_at == 9_000
+        assert acked_rows[0].suppressed_by == ""
+
+        // 2. Unexpired snoozed anomaly returns to snoozed with original snoozed_until preserved.
+        let snoozed_rows = list_anomalies(mut store, AnomalyFilter { state: "snoozed" })?
+        assert snoozed_rows.len() == 1
+        assert snoozed_rows[0].id == id_snoozed_stay
+        assert snoozed_rows[0].snoozed_until == 15_000
+        assert snoozed_rows[0].acked_at == 0
+        assert snoozed_rows[0].first_seen_at == 9_000
+        assert snoozed_rows[0].suppressed_by == ""
+
+        // 3. Expired snooze (even though previously acked) and both escalated anomalies wake as active.
+        let active_rows = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_rows.len() == 3
+        let saw_exp = false
+        let saw_acked_esc = false
+        let saw_snoozed_esc = false
+        for i in 0..active_rows.len() {
+            assert active_rows[i].acked_at == 0
+            assert active_rows[i].snoozed_until == 0
+            assert active_rows[i].suppressed_by == ""
+            assert active_rows[i].first_seen_at == 9_000
+            match active_rows[i].dedup_key {
+                "k:acked-then-snoozed-exp" => saw_exp = true,
+                "k:acked-escalate" => {
+                    assert active_rows[i].severity == "critical"
+                    saw_acked_esc = true
+                },
+                "k:snoozed-escalate" => {
+                    assert active_rows[i].severity == "critical"
+                    saw_snoozed_esc = true
+                },
+                _ => assert false,
+            }
+        }
+        assert saw_exp
+        assert saw_acked_esc
+        assert saw_snoozed_esc
+
+        // Both escalated critical anomalies trigger critical digest delivery.
+        let d = dispatch_critical_digests_with_senders(
+            mut store,
+            notif,
+            12_500,
+            { _ => "" },
+            { _ => "" },
+        )?
+        assert d.webhook_sent == 2
+    }
+}

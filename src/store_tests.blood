@@ -113,11 +113,12 @@ test "anomaly reconciliation preserves ack and snooze, escalates severity, and a
         assert resolved.len() == 1
         assert resolved[0].resolved_at == 2600
 
-        // Reappearing reopens it as active.
+        // Reappearing reopens it as active with a fresh first_seen_at while keeping row id.
         reconcile_anomalies(mut store, warn_finding, 2700)?
         let reopened = list_anomalies(mut store, AnomalyFilter { state: "active" })?
         assert reopened.len() == 1
         assert reopened[0].id == aid
+        assert reopened[0].first_seen_at == 2700
     }
 }
 
@@ -1159,5 +1160,176 @@ test "run_maintenance_tick bounds time-dependent entity re-evaluation to 60s cad
         // Backwards clock jump triggers immediate re-evaluation and resolves the anomaly.
         let _ = run_maintenance_tick(mut store, t0, cfg)?
         assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+    }
+}
+
+test "reopening resolved anomaly resets first_seen_at and digest_notified_mask while preserving id" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let crit = [
+            AnomalyFinding {
+                dedup_key: "service_unhealthy:node-a:service/api",
+                severity: "critical",
+                category: "outage",
+                host: "node-a",
+                entity_key: "service/api",
+                title: "API unhealthy",
+                summary: "Service failed",
+                evidence_json: "{\"status\":\"failed\"}",
+            },
+        ]
+        let empty: Vec<AnomalyFinding> = []
+
+        // Open at t=10_000 and mark digest channels notified.
+        reconcile_anomalies(mut store, crit, 10_000)?
+        let active1 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active1.len() == 1
+        let orig_id = active1[0].id
+        assert active1[0].first_seen_at == 10_000
+        mark_digest_notified(mut store, [orig_id], DIGEST_CHANNEL_WEBHOOK | DIGEST_CHANNEL_EMAIL)?
+        let (pending_before, _) = list_pending_digest_anomalies(mut store, DIGEST_CHANNEL_WEBHOOK, "critical", 10)?
+        assert pending_before.len() == 0
+
+        // Still-open update preserves first_seen_at and digest_notified_mask.
+        reconcile_anomalies(mut store, crit, 10_300)?
+        let active2 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active2.len() == 1
+        assert active2[0].id == orig_id
+        assert active2[0].first_seen_at == 10_000
+        assert active2[0].last_seen_at == 10_300
+        let (pending_still, _) = list_pending_digest_anomalies(mut store, DIGEST_CHANNEL_WEBHOOK, "critical", 10)?
+        assert pending_still.len() == 0
+
+        // Auto-resolve at t=11_000, then recur weeks later at t=500_000.
+        reconcile_anomalies(mut store, empty.view_of(), 11_000)?
+        let res1 = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert res1.len() == 1
+        assert res1[0].id == orig_id
+        assert res1[0].resolved_at == 11_000
+
+        // Even if digest_notified_mask were somehow non-zero on the resolved row, reopen resets it.
+        mark_digest_notified(mut store, [orig_id], DIGEST_CHANNEL_WEBHOOK | DIGEST_CHANNEL_EMAIL)?
+        reconcile_anomalies(mut store, crit, 500_000)?
+        let reopened = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert reopened.len() == 1
+        assert reopened[0].id == orig_id
+        assert reopened[0].first_seen_at == 500_000
+        assert reopened[0].last_seen_at == 500_000
+        assert reopened[0].resolved_at == 0
+        let (pending_wh, _) = list_pending_digest_anomalies(mut store, DIGEST_CHANNEL_WEBHOOK, "critical", 10)?
+        let (pending_em, _) = list_pending_digest_anomalies(mut store, DIGEST_CHANNEL_EMAIL, "critical", 10)?
+        assert pending_wh.len() == 1
+        assert pending_wh[0].id == orig_id
+        assert pending_em.len() == 1
+        assert pending_em[0].id == orig_id
+    }
+}
+
+test "manually resolved anomaly preserves resolved_at across reconciles and prunes past retention" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t_open: i64 = 10_000_000
+        let t_resolve: i64 = t_open + 300
+        let finding = [
+            AnomalyFinding {
+                dedup_key: "config_drift:node-a:sshd",
+                severity: "warn",
+                category: "drift",
+                host: "node-a",
+                entity_key: "config/sshd",
+                title: "Config drift on sshd",
+                summary: "Unchanged drift",
+                evidence_json: "{\"hash\":\"abc123\"}",
+            },
+        ]
+
+        reconcile_anomalies(mut store, finding, t_open)?
+        let active = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active.len() == 1
+        let aid = active[0].id
+        assert resolve_anomaly(mut store, aid, t_resolve)? == true
+
+        // Subsequent reconciles while condition persists unchanged must NOT bump resolved_at.
+        reconcile_anomalies(mut store, finding, t_resolve + 600)?
+        reconcile_anomalies(mut store, finding, t_resolve + 86_400)?
+        let t_past_retention = t_resolve + (35 * 86_400)
+        reconcile_anomalies(mut store, finding, t_past_retention)?
+
+        let resolved = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert resolved.len() == 1
+        assert resolved[0].id == aid
+        assert resolved[0].first_seen_at == t_open
+        assert resolved[0].resolved_at == t_resolve
+        assert resolved[0].acked_at == t_resolve
+        assert resolved[0].last_seen_at == t_past_retention
+
+        // Past 30-day retention, prune_resolved_anomalies_bounded can now age out the row.
+        let cutoff = t_past_retention - (30 * 86_400)
+        let pruned = prune_resolved_anomalies_bounded(mut store, cutoff, 100)?
+        assert pruned == 1
+        assert list_anomalies(mut store, AnomalyFilter { state: "all" })?.len() == 0
+
+        // Re-verify that evidence change on a manually resolved anomaly reopens with fresh first_seen_at.
+        reconcile_anomalies(mut store, finding, t_open)?
+        let reopened_seed = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        let aid2 = reopened_seed[0].id
+        assert resolve_anomaly(mut store, aid2, t_resolve)? == true
+        let changed_finding = [
+            AnomalyFinding {
+                dedup_key: "config_drift:node-a:sshd",
+                severity: "warn",
+                category: "drift",
+                host: "node-a",
+                entity_key: "config/sshd",
+                title: "Config drift on sshd",
+                summary: "Drift changed",
+                evidence_json: "{\"hash\":\"def456\"}",
+            },
+        ]
+        reconcile_anomalies(mut store, changed_finding, t_resolve + 1200)?
+        let active_after = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active_after.len() == 1
+        assert active_after[0].id == aid2
+        assert active_after[0].first_seen_at == t_resolve + 1200
+        assert active_after[0].resolved_at == 0
+        assert active_after[0].acked_at == 0
+    }
+}
+
+test "snooze_anomaly clears acked_at on previously acked anomaly" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let finding = [
+            AnomalyFinding {
+                dedup_key: "resource_pressure:node-a:mem",
+                severity: "warn",
+                category: "resource",
+                host: "node-a",
+                entity_key: "host/resources",
+                title: "Memory elevated",
+                summary: "88% used",
+                evidence_json: "{\"mem_used_pct\":88}",
+            },
+        ]
+        reconcile_anomalies(mut store, finding, 1000)?
+        let aid = list_anomalies(mut store, AnomalyFilter { state: "active" })?[0].id
+
+        assert ack_anomaly(mut store, aid, 1050)? == true
+        let acked = list_anomalies(mut store, AnomalyFilter { state: "acked" })?
+        assert acked.len() == 1
+        assert acked[0].acked_at == 1050
+        assert acked[0].snoozed_until == 0
+
+        assert snooze_anomaly(mut store, aid, 2000)? == true
+        let snoozed = list_anomalies(mut store, AnomalyFilter { state: "snoozed" })?
+        assert snoozed.len() == 1
+        assert snoozed[0].acked_at == 0
+        assert snoozed[0].snoozed_until == 2000
     }
 }

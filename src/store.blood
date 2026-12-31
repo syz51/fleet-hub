@@ -1354,7 +1354,7 @@ priv fn reconcile_core(
 
         let q_params = [bsqlite.OwnedVal.text(f.dedup_key)]
         let existing = store.db.query_params(
-            "SELECT id, severity, state, acked_at, snoozed_until, evidence_json, digest_notified_mask FROM anomalies WHERE dedup_key = ?1",
+            "SELECT id, severity, state, acked_at, snoozed_until, evidence_json, digest_notified_mask, first_seen_at, resolved_at FROM anomalies WHERE dedup_key = ?1",
             q_params,
         ) catch {
             e => fail db_err("lookup anomaly", e),
@@ -1394,6 +1394,8 @@ priv fn reconcile_core(
             let prev_snoozed = cell_i64(existing, 0, 4)
             let prev_evidence = cell_str(existing, 0, 5)
             let prev_digest_mask = cell_i64(existing, 0, 6)
+            let prev_first_seen_at = cell_i64(existing, 0, 7)
+            let prev_resolved_at = cell_i64(existing, 0, 8)
             let escalated = severity_rank(f.severity) > severity_rank(prev_sev)
             let evidence_changed = prev_evidence != f.evidence_json
 
@@ -1403,13 +1405,26 @@ priv fn reconcile_core(
                 "resolved" => if prev_acked_at > 0 && !escalated && !evidence_changed { "resolved" } else { "active" },
                 "acked" => if escalated { "active" } else { "acked" },
                 "snoozed" => if escalated || (prev_snoozed > 0 && now >= prev_snoozed) { "active" } else { "snoozed" },
-                "suppressed" => "active",
+                "suppressed" => if escalated {
+                    "active"
+                } else if prev_snoozed > 0 {
+                    if now < prev_snoozed { "snoozed" } else { "active" }
+                } else if prev_acked_at > 0 {
+                    "acked"
+                } else {
+                    "active"
+                },
                 _ => "active",
             }
-            let next_resolved_at = if next_state == "resolved" { now } else { 0 }
+            let next_resolved_at = if next_state == "resolved" {
+                if prev_state == "resolved" && prev_resolved_at > 0 { prev_resolved_at } else { now }
+            } else {
+                0
+            }
             let next_acked = if next_state == "acked" || (next_state == "resolved" && prev_acked_at > 0) { prev_acked_at } else { 0 }
             let next_snoozed = if next_state == "snoozed" { prev_snoozed } else { 0 }
             let reopened = prev_state == "resolved" && next_state == "active"
+            let next_first_seen_at = if reopened { now } else { prev_first_seen_at }
             let next_digest_mask = if reopened || escalated { 0 } else { prev_digest_mask }
             let upd_params = [
                 bsqlite.OwnedVal.text(f.severity),
@@ -1420,6 +1435,7 @@ priv fn reconcile_core(
                 bsqlite.OwnedVal.text(f.summary),
                 bsqlite.OwnedVal.text(f.evidence_json),
                 bsqlite.OwnedVal.text(next_state),
+                bsqlite.OwnedVal.Int(next_first_seen_at),
                 bsqlite.OwnedVal.Int(now),
                 bsqlite.OwnedVal.Int(next_resolved_at),
                 bsqlite.OwnedVal.Int(next_acked),
@@ -1431,7 +1447,7 @@ priv fn reconcile_core(
                 bsqlite.OwnedVal.Int(id),
             ]
             let _ = store.db.exec_params(
-                "UPDATE anomalies SET severity = ?1, category = ?2, host = ?3, entity_key = ?4, title = ?5, summary = ?6, evidence_json = ?7, state = ?8, last_seen_at = ?9, resolved_at = ?10, acked_at = ?11, snoozed_until = ?12, flapping = ?13, flap_count = ?14, suppressed_by = ?15, digest_notified_mask = ?16 WHERE id = ?17",
+                "UPDATE anomalies SET severity = ?1, category = ?2, host = ?3, entity_key = ?4, title = ?5, summary = ?6, evidence_json = ?7, state = ?8, first_seen_at = ?9, last_seen_at = ?10, resolved_at = ?11, acked_at = ?12, snoozed_until = ?13, flapping = ?14, flap_count = ?15, suppressed_by = ?16, digest_notified_mask = ?17 WHERE id = ?18",
                 upd_params,
             ) catch {
                 e => fail db_err("update anomaly", e),
@@ -2066,7 +2082,7 @@ pub fn ack_anomaly(mut store: HubStore, id: i64, now: i64) -> bool needs { std.s
 pub fn snooze_anomaly(mut store: HubStore, id: i64, until_ts: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.Int(until_ts), bsqlite.OwnedVal.Int(id)]
     let changed = store.db.exec_params(
-        "UPDATE anomalies SET state = 'snoozed', snoozed_until = ?1 WHERE id = ?2 AND state NOT IN ('resolved', 'suppressed')",
+        "UPDATE anomalies SET state = 'snoozed', acked_at = 0, snoozed_until = ?1 WHERE id = ?2 AND state NOT IN ('resolved', 'suppressed')",
         params,
     ) catch {
         e => fail db_err("snooze anomaly", e),
