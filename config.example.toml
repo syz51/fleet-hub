@@ -230,12 +230,12 @@ secret_template_critical_age_secs = 172800
 
 [meta_process]
 # Fleet-wide meta-process compliance mode across active board-backed repositories:
-# - "warn_only" (default): emits low-noise `info` warnings across both active+autopilot and active+manual boards.
-# - "enforce_autopilot": promotes active+autopilot=true boards to `enforce_severity` ("warn") while keeping
-#   active+manual (autopilot=false) boards warn-only (`warn_only_severity`).
+# - "enforce_autopilot" (default): promotes active+autopilot=true boards to `enforce_severity` ("warn")
+#   while keeping active+manual (autopilot=false) boards warn-only (`warn_only_severity`).
+# - "warn_only": emits low-noise `info` warnings across both active+autopilot and active+manual boards.
 # - "off": disables meta-process compliance evaluation.
 # Paused/closed/retired/inbox boards, owner-paced opt-outs, unboarded repos, and local:// repos are always excluded.
-mode = "warn_only"
+mode = "enforce_autopilot"
 warn_only_severity = "info"
 enforce_severity = "warn"
 exclude_boards = []

@@ -3936,7 +3936,7 @@ priv fn eval_meta_process_compliance_with_boards(
     mut out: Vec<AnomalyFinding>,
 ) {
     let raw_mode = std.text.ascii_lower_str(cfg.meta_process_mode.trim()).replace("-", "_")
-    let mode = if raw_mode.is_empty() { "warn_only" } else { raw_mode }
+    let mode = if raw_mode.is_empty() { "enforce_autopilot" } else { raw_mode }
     if mode == "off" {
         return
     }
