@@ -1594,8 +1594,39 @@ pub fn expire_snoozed_anomalies(mut store: HubStore, now: i64) -> i64 needs { st
     }
 }
 
-/// Execute periodic staleness reconciliation, snooze expiry, and bounded retention sweeps inside
-/// ONE atomic transaction, followed by periodic bounded WAL checkpoint / vacuum compaction when due.
+priv const META_LAST_TIME_EVAL_AT: str = "last_time_eval_at"
+priv const TIME_EVAL_INTERVAL_SECS: i64 = 60
+
+priv fn has_time_dependent_entities(mut store: HubStore) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let rs = store.db.query(
+        """
+        SELECT 1 FROM entities
+        WHERE kind IN (
+            'token_burn',
+            'ai_quota',
+            'ci_quota',
+            'cloud_budget',
+            'tailscale_peer',
+            'backup_status',
+            'storage_pool',
+            'config_sync',
+            'http_probe',
+            'cert_expiry',
+            'auth_probe',
+            'secret_delivery',
+            'agent_board_device'
+        )
+        LIMIT 1
+        """,
+    ) catch {
+        e => fail db_err("check time-dependent entities", e),
+    }
+    !rs.is_empty()
+}
+
+/// Execute periodic staleness reconciliation, bounded time-dependent entity rule re-evaluation,
+/// snooze expiry, and bounded retention sweeps inside ONE atomic transaction, followed by periodic
+/// bounded WAL checkpoint / vacuum compaction when due.
 pub fn run_maintenance_tick(
     mut store: HubStore,
     now_secs: i64,
@@ -1609,19 +1640,13 @@ pub fn run_maintenance_tick(
         },
     }
     let stale_findings = evaluate_source_staleness(sources.view_of(), now_secs, thresholds)
-    let stale_rec = reconcile_stale_anomalies_with_config(mut store, stale_findings.view_of(), now_secs, thresholds) catch {
-        e => {
-            rollback_tx(mut store)
-            fail e
-        },
-    }
-    let suppressed_findings = stale_rec.suppressed_findings
-    let flapping_held = stale_rec.flapping_held
 
-    // Trigger a full anomaly reconcile on background ticks whenever:
+    // Trigger a full anomaly reconcile (which already includes source staleness) on background
+    // ticks whenever:
     // 1. The active maintenance-window set changed (window start, end, or overlap change),
-    // 2. Any maintenance window is currently active alongside open anomalies, or
-    // 3. Existing anomalies are suppressed or held open by flapping/resolve-grace.
+    // 2. Any maintenance window is currently active alongside open anomalies,
+    // 3. Existing anomalies are suppressed or held open by flapping/resolve-grace, or
+    // 4. Time-dependent entities exist and are due for periodic wall-clock re-evaluation.
     let current_maint_sig = active_maintenance_windows_signature(
         thresholds.maintenance_windows.view_of(),
         now_secs,
@@ -1653,6 +1678,26 @@ pub fn run_maintenance_tick(
         let pending_recheck = if pending_check_rs.is_empty() { 0i64 } else { cell_i64(pending_check_rs, 0, 0) }
         need_full_reconcile = pending_recheck > 0
     }
+    let has_time_entities = has_time_dependent_entities(mut store) catch {
+        e => {
+            rollback_tx(mut store)
+            fail e
+        },
+    }
+    if !need_full_reconcile && has_time_entities {
+        let last_time_eval = get_meta_i64(mut store, META_LAST_TIME_EVAL_AT) catch {
+            e => {
+                rollback_tx(mut store)
+                fail e
+            },
+        }
+        if last_time_eval <= 0 || now_secs < last_time_eval || (now_secs - last_time_eval) >= TIME_EVAL_INTERVAL_SECS {
+            need_full_reconcile = true
+        }
+    }
+
+    let suppressed_findings: u64 = 0
+    let flapping_held: u64 = 0
     if need_full_reconcile {
         let all_entities = list_all_entities(mut store) catch {
             e => {
@@ -1669,6 +1714,23 @@ pub fn run_maintenance_tick(
         }
         suppressed_findings = full_rec.suppressed_findings
         flapping_held = full_rec.flapping_held
+        if has_time_entities {
+            set_meta_i64(mut store, META_LAST_TIME_EVAL_AT, now_secs) catch {
+                e => {
+                    rollback_tx(mut store)
+                    fail e
+                },
+            }
+        }
+    } else {
+        let stale_rec = reconcile_stale_anomalies_with_config(mut store, stale_findings.view_of(), now_secs, thresholds) catch {
+            e => {
+                rollback_tx(mut store)
+                fail e
+            },
+        }
+        suppressed_findings = stale_rec.suppressed_findings
+        flapping_held = stale_rec.flapping_held
     }
     let snoozes_expired = expire_snoozed_anomalies(mut store, now_secs) catch {
         e => {
