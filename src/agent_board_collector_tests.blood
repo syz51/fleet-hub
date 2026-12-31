@@ -210,6 +210,134 @@ test "parse_agent_board_asks_json surfaces open asks across active and paused bo
     assert asks[1].age_secs == 90_000
 }
 
+test "parse_agent_board_boards_json infers closed status from closed flag or closed_at" {
+    let boards_json = """
+        [
+          {"slug": "closed-flag", "status": "", "closed": true, "paused_at": "2026-12-20T00:00:00Z"},
+          {"slug": "closed-ts-str", "status": "", "closed_at": "2026-12-25T12:00:00Z"},
+          {"slug": "closed-ts-num", "status": "", "closed_at": 1798624800},
+          {"slug": "still-active", "status": "", "closed": false, "closed_at": ""},
+          {"slug": "still-active-zero", "status": "", "closed_at": 0},
+          {"slug": "still-paused", "status": "", "closed": false, "closed_at": null, "paused_at": "2026-12-29T00:00:00Z"}
+        ]
+    """
+    let boards = parse_agent_board_boards_json(boards_json)?
+    assert boards.len() == 6
+    assert boards[0].slug == "closed-flag"
+    assert boards[0].status == "closed"
+    assert boards[1].slug == "closed-ts-str"
+    assert boards[1].status == "closed"
+    assert boards[2].slug == "closed-ts-num"
+    assert boards[2].status == "closed"
+    assert boards[3].slug == "still-active"
+    assert boards[3].status == "active"
+    assert boards[4].slug == "still-active-zero"
+    assert boards[4].status == "active"
+    assert boards[5].slug == "still-paused"
+    assert boards[5].status == "paused"
+}
+
+test "parse_agent_board_asks_json and assemble_agent_board_snapshot_facts skip closed and retired boards" {
+    let now: i64 = 1_798_624_800
+    let board_statuses = Map.new<str, str>()
+    board_statuses.insert("active-board", "active")
+    board_statuses.insert("paused-board", "paused")
+    board_statuses.insert("closed-board", "closed")
+    board_statuses.insert("closed-upper-board", "CLOSED")
+    board_statuses.insert("retired-board", "retired")
+    board_statuses.insert("archived-board", "archived")
+    board_statuses.insert("inactive-board", "inactive")
+    board_statuses.insert("deleted-board", "deleted")
+
+    let asks_json = """
+        [
+          {"id": 201, "board": "active-board", "task": "active-1", "question": "Active ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 202, "board": "paused-board", "task": "paused-1", "question": "Paused ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 203, "board": "closed-board", "task": "closed-1", "question": "Closed ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 204, "board": "closed-upper-board", "task": "closed-2", "question": "Upper closed ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 205, "board": "retired-board", "task": "retired-1", "question": "Retired ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 206, "board": "archived-board", "task": "archived-1", "question": "Archived ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 207, "board": "inactive-board", "task": "inactive-1", "question": "Inactive ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 208, "board": "deleted-board", "task": "deleted-1", "question": "Deleted ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 209, "board": "unlisted-closed", "board_status": "retired", "task": "unlisted-1", "question": "Payload retired ask?", "status": "open", "created_at": "2026-12-30T09:00:00Z"}
+        ]
+    """
+    let asks = parse_agent_board_asks_json(asks_json, board_statuses, now)?
+    assert asks.len() == 2
+    assert asks[0].ask_id == "201"
+    assert asks[0].board_status == "active"
+    assert asks[1].ask_id == "202"
+    assert asks[1].board_status == "paused"
+
+    // End-to-end snapshot assembly excludes closed/retired/archived/inactive/deleted asks
+    // (including boards inferred via closed/closed_at/retired/archived fields) from both
+    // emitted agent_board_ask facts and agent_board_health.open_asks.
+    let boards_json = """
+        [
+          {"slug": "active-board", "status": "active"},
+          {"slug": "paused-board", "status": "", "paused_at": "2026-12-30T08:00:00Z"},
+          {"slug": "closed-board", "status": "closed"},
+          {"slug": "closed-flag-board", "status": "", "closed": true},
+          {"slug": "closed-at-board", "status": "", "closed_at": "2026-12-28T00:00:00Z"},
+          {"slug": "retired-board", "status": "", "retired": true},
+          {"slug": "archived-board", "status": "", "archived": true},
+          {"slug": "inactive-board", "status": "inactive"},
+          {"slug": "deleted-board", "status": "deleted"}
+        ]
+    """
+    let snap_asks_json = """
+        [
+          {"id": 301, "board": "active-board", "task": "active-1", "question": "Ship release?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 302, "board": "paused-board", "task": "paused-1", "question": "Unpause board?", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 303, "board": "closed-board", "task": "closed-1", "question": "Old closed ask", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 304, "board": "closed-flag-board", "task": "closed-f-1", "question": "Flag closed ask", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 305, "board": "closed-at-board", "task": "closed-a-1", "question": "Timestamp closed ask", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 306, "board": "retired-board", "task": "retired-1", "question": "Retired ask", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 307, "board": "archived-board", "task": "archived-1", "question": "Archived ask", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 308, "board": "inactive-board", "task": "inactive-1", "question": "Inactive ask", "status": "open", "created_at": "2026-12-30T09:00:00Z"},
+          {"id": 309, "board": "deleted-board", "task": "deleted-1", "question": "Deleted ask", "status": "open", "created_at": "2026-12-30T09:00:00Z"}
+        ]
+    """
+    let facts = assemble_agent_board_snapshot_facts(AgentBoardSnapshotInputs {
+        host: "node-a",
+        endpoint: "board",
+        mode: "cli",
+        boards_json,
+        runs_json: "[]",
+        asks_json: snap_asks_json,
+        leases_json: "[]",
+        devices_json: "[]",
+        now_secs: now,
+    })?
+    let ask_fact_count: i64 = 0
+    let saw_health = false
+    let ents = Vec.new<EntityRecord>()
+    for i in 0..facts.len() {
+        if facts[i].kind == "agent_board_ask" {
+            ask_fact_count += 1
+            assert facts[i].entity_key == "agent-board/ask:301" || facts[i].entity_key == "agent-board/ask:302"
+        }
+        if facts[i].kind == "agent_board_health" {
+            saw_health = true
+            let health = std.json.decode<AgentBoardHealthPayload>(facts[i].payload_json)?
+            assert health.boards_total == 9
+            assert health.boards_active == 1
+            assert health.boards_paused == 1
+            assert health.open_asks == 2
+        }
+        ents.push(ab_test_entity("node-a", facts[i]))
+    }
+    assert saw_health
+    assert ask_fact_count == 2
+
+    let sources: Vec<SourceRecord> = []
+    let findings = evaluate_anomalies(sources.view_of(), ents.view_of(), now, default_thresholds())
+    assert findings.len() == 2
+    assert findings[0].dedup_key == "agent_board_open_ask:301"
+    assert findings[1].dedup_key == "agent_board_open_ask:302"
+    assert findings[1].title.contains("[paused board]")
+}
+
 test "parse_agent_board_leases_json detects expired, done-task, and overly old leases" {
     let now: i64 = 1_798_624_800
     let task_statuses = Map.new<str, str>()

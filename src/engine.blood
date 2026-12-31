@@ -1292,14 +1292,37 @@ priv fn eval_agent_board_run(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
     }
 }
 
-priv fn eval_agent_board_ask(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
-    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "open"))
+priv fn eval_agent_board_ask(
+    e: EntityRecord,
+    board_map: Map<str, BoardMetaState>,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "open").trim())
     if status != "open" {
         return
     }
     let ask_id = json_str(e.payload_json, "ask_id", e.entity_key)
-    let board = json_str(e.payload_json, "board", "")
-    let board_status = std.text.ascii_lower_str(json_str(e.payload_json, "board_status", "active"))
+    let board = json_str(e.payload_json, "board", "").trim()
+    let board_status = std.text.ascii_lower_str(json_str(e.payload_json, "board_status", "").trim())
+    if ab_is_closed_or_retired_board_status(board_status) {
+        return
+    }
+    if !board.is_empty() {
+        let board_key = std.text.ascii_lower_str(board)
+        if board_map.lookup(board_key) is .Some(bm) {
+            if ab_is_closed_or_retired_board_status(bm.status) {
+                return
+            }
+            if board_status.is_empty() && !bm.status.is_empty() {
+                board_status = bm.status.clone()
+            } else if board_status == "active" && (bm.status == "paused" || !bm.paused_at.is_empty()) {
+                board_status = "paused"
+            }
+        }
+    }
+    if board_status.is_empty() {
+        board_status = "active"
+    }
     let task_id = json_str(e.payload_json, "task_id", "")
     let question = json_str(e.payload_json, "question", "")
     let age_secs = json_i64(e.payload_json, "age_secs", 0)
@@ -3906,9 +3929,17 @@ priv fn build_board_state_map(entities: [EntityRecord]) -> Map<str, BoardMetaSta
             continue
         }
         let paused_at = json_str(e.payload_json, "paused_at", "").trim()
+        let closed_at = json_str(e.payload_json, "closed_at", "").trim()
+        let closed_at_ts = json_i64(e.payload_json, "closed_at", 0)
         let raw_status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "").trim())
         let status = if !raw_status.is_empty() {
             raw_status
+        } else if json_bool(e.payload_json, "closed", false) || closed_at_ts > 0 || (!closed_at.is_empty() && closed_at != "0") {
+            "closed"
+        } else if json_bool(e.payload_json, "retired", false) {
+            "retired"
+        } else if json_bool(e.payload_json, "archived", false) {
+            "archived"
         } else if !paused_at.is_empty() {
             "paused"
         } else {
@@ -4165,7 +4196,7 @@ pub fn evaluate_anomalies(
             "alert" => eval_external_alert(e, mut out),
             "agent_board_health" => eval_agent_board_health(e, mut out),
             "agent_board_run" => eval_agent_board_run(e, mut out),
-            "agent_board_ask" => eval_agent_board_ask(e, mut out),
+            "agent_board_ask" => eval_agent_board_ask(e, board_map, mut out),
             "agent_board_lease" => eval_agent_board_lease(e, mut out),
             "agent_board_device" => eval_agent_board_device(e, live_hosts, mut out),
             "agent_board_broken_blocker" => eval_agent_board_broken_blocker(e, mut out),
