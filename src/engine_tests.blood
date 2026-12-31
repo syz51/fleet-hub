@@ -1198,3 +1198,77 @@ test "eval_service ignores transient systemd-run units and ephemeral probe/accep
     assert res[2].dedup_key == "service_unhealthy:node-a:service/docker:monitoring-probe-1"
     assert res[2].severity == "critical"
 }
+
+test "eval_agent_board_ask suppresses closed and retired boards via payload board_status or board_map while alerting on active and paused boards" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Live board entities in board_map
+        mk_entity("node-a", "agent-board/board:live-closed", "agent_board_board",
+            "{\"slug\":\"live-closed\",\"status\":\"closed\"}"),
+        mk_entity("node-a", "agent-board/board:live-closed-at", "agent_board_board",
+            "{\"slug\":\"live-closed-at\",\"status\":\"\",\"closed_at\":\"2026-12-28T00:00:00Z\"}"),
+        mk_entity("node-a", "agent-board/board:live-retired", "agent_board_board",
+            "{\"slug\":\"live-retired\",\"status\":\"retired\"}"),
+        mk_entity("node-a", "agent-board/board:live-archived", "agent_board_board",
+            "{\"slug\":\"live-archived\",\"status\":\"\",\"archived\":true}"),
+        mk_entity("node-a", "agent-board/board:live-inactive", "agent_board_board",
+            "{\"slug\":\"live-inactive\",\"status\":\"inactive\"}"),
+        mk_entity("node-a", "agent-board/board:live-deleted", "agent_board_board",
+            "{\"slug\":\"live-deleted\",\"status\":\"deleted\"}"),
+        mk_entity("node-a", "agent-board/board:live-paused", "agent_board_board",
+            "{\"slug\":\"live-paused\",\"status\":\"paused\"}"),
+        mk_entity("node-a", "agent-board/board:live-active", "agent_board_board",
+            "{\"slug\":\"live-active\",\"status\":\"active\"}"),
+
+        // Suppressed via payload board_status alone (no board entity in board_map)
+        mk_entity("node-a", "agent-board/ask:p-closed", "agent_board_ask",
+            "{\"ask_id\":\"p-closed\",\"board\":\"old-closed\",\"board_status\":\"closed\",\"status\":\"open\",\"question\":\"Closed payload ask\"}"),
+        mk_entity("node-a", "agent-board/ask:p-closed-upper", "agent_board_ask",
+            "{\"ask_id\":\"p-closed-upper\",\"board\":\"old-upper\",\"board_status\":\" CLOSED \",\"status\":\"open\",\"question\":\"Upper closed payload ask\"}"),
+        mk_entity("node-a", "agent-board/ask:p-retired", "agent_board_ask",
+            "{\"ask_id\":\"p-retired\",\"board\":\"old-retired\",\"board_status\":\"retired\",\"status\":\"open\",\"question\":\"Retired payload ask\"}"),
+        mk_entity("node-a", "agent-board/ask:p-archived", "agent_board_ask",
+            "{\"ask_id\":\"p-archived\",\"board\":\"old-archived\",\"board_status\":\"archived\",\"status\":\"open\",\"question\":\"Archived payload ask\"}"),
+        mk_entity("node-a", "agent-board/ask:p-inactive", "agent_board_ask",
+            "{\"ask_id\":\"p-inactive\",\"board\":\"old-inactive\",\"board_status\":\"inactive\",\"status\":\"open\",\"question\":\"Inactive payload ask\"}"),
+        mk_entity("node-a", "agent-board/ask:p-deleted", "agent_board_ask",
+            "{\"ask_id\":\"p-deleted\",\"board\":\"old-deleted\",\"board_status\":\"deleted\",\"status\":\"open\",\"question\":\"Deleted payload ask\"}"),
+
+        // Suppressed via board_map cross-check even when ask payload says active or paused
+        mk_entity("node-a", "agent-board/ask:m-closed", "agent_board_ask",
+            "{\"ask_id\":\"m-closed\",\"board\":\"Live-Closed\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Map closed ask\"}"),
+        mk_entity("node-a", "agent-board/ask:m-closed-at", "agent_board_ask",
+            "{\"ask_id\":\"m-closed-at\",\"board\":\"live-closed-at\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Map closed_at ask\"}"),
+        mk_entity("node-a", "agent-board/ask:m-retired", "agent_board_ask",
+            "{\"ask_id\":\"m-retired\",\"board\":\"live-retired\",\"board_status\":\"paused\",\"status\":\"open\",\"question\":\"Map retired ask\"}"),
+        mk_entity("node-a", "agent-board/ask:m-archived", "agent_board_ask",
+            "{\"ask_id\":\"m-archived\",\"board\":\"live-archived\",\"status\":\"open\",\"question\":\"Map archived ask\"}"),
+        mk_entity("node-a", "agent-board/ask:m-inactive", "agent_board_ask",
+            "{\"ask_id\":\"m-inactive\",\"board\":\"live-inactive\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Map inactive ask\"}"),
+        mk_entity("node-a", "agent-board/ask:m-deleted", "agent_board_ask",
+            "{\"ask_id\":\"m-deleted\",\"board\":\"live-deleted\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Map deleted ask\"}"),
+
+        // Retained: active board ask, paused board ask (via payload), and paused board ask (via board_map)
+        mk_entity("node-a", "agent-board/ask:keep-active", "agent_board_ask",
+            "{\"ask_id\":\"keep-active\",\"board\":\"live-active\",\"task_id\":\"live-active-1\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Approve deploy?\"}"),
+        mk_entity("node-a", "agent-board/ask:keep-paused-payload", "agent_board_ask",
+            "{\"ask_id\":\"keep-paused-payload\",\"board\":\"other-paused\",\"task_id\":\"other-paused-1\",\"board_status\":\"paused\",\"status\":\"open\",\"question\":\"Resume work?\"}"),
+        mk_entity("node-a", "agent-board/ask:keep-paused-map", "agent_board_ask",
+            "{\"ask_id\":\"keep-paused-map\",\"board\":\"live-paused\",\"task_id\":\"live-paused-1\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Check paused board?\"}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert findings.len() == 3
+
+    assert findings[0].dedup_key == "agent_board_open_ask:keep-active"
+    assert findings[0].severity == "warn"
+    assert !findings[0].title.contains("[paused board]")
+
+    assert findings[1].dedup_key == "agent_board_open_ask:keep-paused-payload"
+    assert findings[1].severity == "warn"
+    assert findings[1].title.contains("[paused board]")
+
+    assert findings[2].dedup_key == "agent_board_open_ask:keep-paused-map"
+    assert findings[2].severity == "warn"
+    assert findings[2].title.contains("[paused board]")
+}
