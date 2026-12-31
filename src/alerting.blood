@@ -233,6 +233,26 @@ pub fn matching_maintenance_window(
     .None
 }
 
+/// Return a deterministic sorted signature of maintenance windows active at `now_secs`
+/// (`""` when no maintenance window is active).
+pub fn active_maintenance_windows_signature(
+    windows: [MaintenanceWindowConfig],
+    now_secs: i64,
+) -> str {
+    let active = Vec.new<str>()
+    for i in 0..windows.len {
+        let w = windows[i]
+        if is_maintenance_window_active(w, now_secs) {
+            active.push("${w.name}#$i")
+        }
+    }
+    if active.is_empty() {
+        return ""
+    }
+    active.sort()
+    std.json.encode(active)
+}
+
 /// Parse a JSON array of Unix epoch integers stored in `anomaly_flap_state.events_json`.
 pub fn parse_flap_events(raw_json: str) -> Vec<i64> {
     let out = Vec.new<i64>()
