@@ -89,6 +89,10 @@ test "HTTP ingest, auth check, anomaly lifecycle, entity inspector, healthz, and
         assert met.contains("fleet_hub_entities_total 2\n")
         assert met.ends_with("\n")
 
+        let head_met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Head, "/metrics", "", .None, "", 1050))?
+        assert head_met.starts_with("HTTP/1.1 200 ")
+        assert head_met.contains("text/plain; version=0.0.4; charset=utf-8")
+
         let ui = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/", "", .None, "", 1050))?
         assert ui.starts_with("HTTP/1.1 200 ")
         assert ui.contains("text/html")
@@ -137,11 +141,20 @@ test "HubApp router compiles without conflicts and dispatches live routes" {
         }
         provide { HubApp(cfg) } {
             let router = http.compile_app()?
-            assert router.len() == 14
+            assert router.len() == 15
+            let get_metrics_hit = http.Hit { index: 0, params: [], query: "" }
+            assert router.resolve(http.Method.Get, "/metrics", "", mut get_metrics_hit) is http.Found.Some { index: 5 }
+            let head_metrics_hit = http.Hit { index: 0, params: [], query: "" }
+            assert router.resolve(http.Method.Head, "/metrics", "", mut head_metrics_hit) is http.Found.Some { index: 15 }
+            assert router.route_pattern(15) == .Some("/metrics")
             let hz = http.call(http.Method.Get, "/v1/healthz")
             let wire = resp_body_str(move hz)?
             assert wire.starts_with("HTTP/1.1 200 ")
             assert wire.contains("\"ok\":true")
+            let head_met = http.call(http.Method.Head, "/metrics")
+            let head_met_wire = resp_body_str(move head_met)?
+            assert head_met_wire.starts_with("HTTP/1.1 200 ")
+            assert head_met_wire.contains("text/plain; version=0.0.4; charset=utf-8")
             // Slash-containing keys work through /v1/entity?host=...&key=... under strict path encoding.
             let body = "{\"source_id\":\"s1\",\"host\":\"node-a\",\"expected_interval_secs\":300,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"service/docker:api\",\"kind\":\"service\",\"payload\":{\"name\":\"api\",\"status\":\"running\",\"healthy\":true}}]}"
             let ing = http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", body)
@@ -226,6 +239,8 @@ test "GET endpoints perform zero SQLite writes and background tick updates stale
         assert hz.starts_with("HTTP/1.1 200 ")
         let met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/metrics", "", .None, "", 5000))?
         assert met.starts_with("HTTP/1.1 200 ")
+        let head_met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Head, "/metrics", "", .None, "", 5000))?
+        assert head_met.starts_with("HTTP/1.1 200 ")
         let anoms = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 5000))?
         assert anoms.starts_with("HTTP/1.1 200 ")
         assert anoms.contains("\r\n\r\n[]")

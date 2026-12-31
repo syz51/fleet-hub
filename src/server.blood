@@ -667,6 +667,7 @@ priv fn register_hub_routes(mut b: http.RouterBuilder) fails { http.RouteConflic
     b.add(http.Method.Get, "/v1/healthz", 3)?
     b.add(http.Method.Head, "/v1/healthz", 4)?
     b.add(http.Method.Get, "/metrics", 5)?
+    b.add(http.Method.Head, "/metrics", 15)?
     b.add(http.Method.Post, "/v1/ingest", 6)?
     b.add(http.Method.Get, "/v1/anomalies", 7)?
     b.add(http.Method.Post, "/v1/anomalies/:id/:action", 8)?
