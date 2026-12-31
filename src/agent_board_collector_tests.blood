@@ -495,12 +495,13 @@ test "parse_agent_board_tasks_broken_blockers detects dropped, self, circular, a
           {"id": "t-done", "board": "ops", "status": "done", "title": "Done", "blockers": ["t-dropped"]}
         ]
     """
-    let (statuses, broken_partial) = parse_agent_board_tasks_broken_blockers(tasks_json, "", false)?
+    let empty_boards = Map.new<str, str>()
+    let (statuses, broken_partial) = parse_agent_board_tasks_broken_blockers(tasks_json, "", empty_boards, false)?
     assert statuses.len() == 7
     // Partial set catches dropped, self, and both sides of cycle (4), ignoring dangling ref.
     assert broken_partial.len() == 4
 
-    let (_, broken_complete) = parse_agent_board_tasks_broken_blockers(tasks_json, "", true)?
+    let (_, broken_complete) = parse_agent_board_tasks_broken_blockers(tasks_json, "", empty_boards, true)?
     // Complete set also catches t-dangling -> t-ghost (5).
     assert broken_complete.len() == 5
 }
@@ -521,6 +522,7 @@ test "parse_agent_board_tasks_broken_blockers merges dropped tasks without flagg
     let (statuses, broken) = parse_agent_board_tasks_broken_blockers(
         open_tasks_json,
         dropped_tasks_json,
+        Map.new<str, str>(),
         false,
     )?
     assert statuses.len() == 4
@@ -572,6 +574,101 @@ test "parse_agent_board_tasks_broken_blockers merges dropped tasks without flagg
         }
     }
     assert saw_broken && saw_stale_lease
+}
+
+test "parse_agent_board_tasks_broken_blockers skips closed, retired, and archived boards" {
+    let board_statuses = Map.new<str, str>()
+    board_statuses.insert("active-board", "active")
+    board_statuses.insert("paused-board", "paused")
+    board_statuses.insert("closed-board", "closed")
+    board_statuses.insert("retired-board", "retired")
+    board_statuses.insert("archived-board", "archived")
+
+    let open_tasks_json = """
+        [
+          {"id": "closed-1", "board": "closed-board", "status": "open", "title": "Historical dropped dep", "blockers": ["closed-drop"]},
+          {"id": "closed-2", "board": "closed-board", "status": "blocked", "title": "Historical self block", "blockers": ["closed-2"]},
+          {"id": "closed-3", "board": "closed-board", "status": "open", "title": "Historical missing dep", "blockers": ["closed-ghost"]},
+          {"id": "retired-1", "board": "retired-board", "status": "open", "title": "Retired dropped dep", "blockers": ["closed-drop"]},
+          {"id": "archived-1", "board": "archived-board", "status": "open", "title": "Archived dropped dep", "blockers": ["closed-drop"]},
+          {"id": "active-1", "board": "active-board", "status": "open", "title": "Active task blocked on closed-board dropped task", "blockers": ["closed-drop"]},
+          {"id": "paused-1", "board": "paused-board", "status": "blocked", "title": "Paused task blocked on dropped task", "blockers": ["closed-drop"]}
+        ]
+    """
+    let dropped_tasks_json = """
+        [
+          {"id": "closed-drop", "board": "closed-board", "status": "dropped", "title": "Old dropped task"}
+        ]
+    """
+    let (statuses, broken) = parse_agent_board_tasks_broken_blockers(
+        open_tasks_json,
+        dropped_tasks_json,
+        board_statuses,
+        true,
+    )?
+    // All tasks (including closed/retired boards) remain indexed in statuses for leases and cross-board lookups.
+    assert statuses.len() == 8
+    assert statuses.contains("closed-1")
+    assert statuses.contains("retired-1")
+    assert statuses.contains("closed-drop")
+
+    // Only active-board and paused-board tasks emit broken blockers; closed/retired/archived are skipped.
+    assert broken.len() == 2
+    assert broken[0].task_id == "active-1"
+    assert broken[0].blocker_id == "closed-drop"
+    assert broken[1].task_id == "paused-1"
+    assert broken[1].blocker_id == "closed-drop"
+
+    // End-to-end snapshot assembly + anomaly evaluation emits zero anomalies for closed/retired boards.
+    let now: i64 = 1_798_624_800
+    let boards_json = """
+        [
+          {"slug": "active-board", "status": "active"},
+          {"slug": "closed-board", "status": "closed"},
+          {"slug": "retired-board", "status": "retired"},
+          {"slug": "archived-board", "status": "", "archived": true}
+        ]
+    """
+    let e2e_tasks_json = """
+        [
+          {"id": "closed-1", "board": "closed-board", "status": "open", "title": "Historical dropped dep", "blockers": ["closed-drop"]},
+          {"id": "retired-1", "board": "retired-board", "status": "open", "title": "Retired dropped dep", "blockers": ["closed-drop"]},
+          {"id": "archived-1", "board": "archived-board", "status": "open", "title": "Archived dropped dep", "blockers": ["closed-drop"]},
+          {"id": "active-1", "board": "active-board", "status": "open", "title": "Active dropped dep", "blockers": ["closed-drop"]}
+        ]
+    """
+    let facts = assemble_agent_board_snapshot_facts(AgentBoardSnapshotInputs {
+        host: "node-a",
+        endpoint: "board",
+        mode: "cli",
+        boards_json,
+        runs_json: "[]",
+        asks_json: "[]",
+        leases_json: "[]",
+        devices_json: "[]",
+        tasks_json: e2e_tasks_json,
+        tasks_complete: true,
+        dropped_tasks_json,
+        open_tasks_complete: true,
+        now_secs: now,
+    })?
+    let saw_health = false
+    let ents = Vec.new<EntityRecord>()
+    for i in 0..facts.len() {
+        if facts[i].kind == "agent_board_health" {
+            saw_health = true
+            assert facts[i].payload_json.contains("\"broken_blockers\":1")
+        }
+        if facts[i].kind == "agent_board_broken_blocker" {
+            assert facts[i].entity_key == "agent-board/broken-blocker:active-1:closed-drop"
+        }
+        ents.push(ab_test_entity("node-a", facts[i]))
+    }
+    assert saw_health
+    let sources: Vec<SourceRecord> = []
+    let findings = evaluate_anomalies(sources.view_of(), ents.view_of(), now, default_thresholds())
+    assert findings.len() == 1
+    assert findings[0].dedup_key == "agent_board_broken_blocker:active-1:closed-drop"
 }
 
 test "parse_agent_board_schedules_json parses report-host and agent-schedule snapshots into schedule_run facts" {
