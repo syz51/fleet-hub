@@ -426,3 +426,68 @@ test "parse_meta_process_collector_toml and build_meta_process_collect_config pa
         assert (try build_meta_process_collect_config(["--unknown-flag"])).is_err()
     }
 }
+
+test "parse_meta_process_boards_json and collect_meta_process_facts classify closed, retired, and archived flags and closed_at" {
+    let boards_json = """
+    [
+      {"slug":"closed-flag-omitted","closed":true,"repos":["github.com/example/closed-flag-omitted"]},
+      {"slug":"closed-flag-active","status":"active","closed":true,"repos":["github.com/example/closed-flag-active"]},
+      {"slug":"closed-at-str-omitted","closed_at":"2026-12-31T00:00:00Z","repos":["github.com/example/closed-at-str-omitted"]},
+      {"slug":"closed-at-str-active","status":"active","closed_at":"2026-12-31T00:00:00Z","repos":["github.com/example/closed-at-str-active"]},
+      {"slug":"closed-at-int-omitted","closed_at":1735689600,"repos":["github.com/example/closed-at-int-omitted"]},
+      {"slug":"closed-at-int-active","status":"active","closed_at":1735689600,"repos":["github.com/example/closed-at-int-active"]},
+      {"slug":"retired-flag-omitted","retired":true,"repos":["github.com/example/retired-flag-omitted"]},
+      {"slug":"retired-flag-active","status":"active","retired":true,"repos":["github.com/example/retired-flag-active"]},
+      {"slug":"archived-flag-omitted","archived":true,"repos":["github.com/example/archived-flag-omitted"]},
+      {"slug":"archived-flag-active","status":"active","archived":true,"repos":["github.com/example/archived-flag-active"]},
+      {"slug":"paused-explicit","status":"paused","closed":true,"repos":["github.com/example/paused-explicit"]},
+      {"slug":"active-null-closed-at","status":"active","closed":false,"retired":false,"archived":false,"closed_at":null,"repos":["github.com/example/active-null-closed-at"]},
+      {"slug":"active-empty-closed-at","closed_at":"","repos":["github.com/example/active-empty-closed-at"]},
+      {"slug":"active-str-zero-closed-at","status":"active","closed_at":"0","repos":["github.com/example/active-str-zero-closed-at"]},
+      {"slug":"active-int-zero-closed-at","closed_at":0,"repos":["github.com/example/active-int-zero-closed-at"]}
+    ]
+    """
+    let boards = parse_meta_process_boards_json(boards_json)?
+    assert boards.len() == 15
+    assert boards[0].status == "closed"
+    assert boards[1].status == "closed"
+    assert boards[2].status == "closed"
+    assert boards[3].status == "closed"
+    assert boards[4].status == "closed"
+    assert boards[5].status == "closed"
+    assert boards[6].status == "retired"
+    assert boards[7].status == "retired"
+    assert boards[8].status == "archived"
+    assert boards[9].status == "archived"
+    assert boards[10].status == "paused"
+    assert boards[11].status == "active"
+    assert boards[12].status == "active"
+    assert boards[13].status == "active"
+    assert boards[14].status == "active"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-mp-closed-")?
+        defer { let _ = try tmp.close() }
+        let root = tmp.path()
+        let repos_root = std.path.join(root, "repos")
+        std.sys.Fs.make_dir_all(repos_root)?
+
+        for i in 0..boards.len() {
+            let repo_dir = std.path.join(repos_root, boards[i].slug)
+            std.sys.Fs.make_dir_all(repo_dir)?
+        }
+
+        let cfg = MetaProcessCollectConfig {
+            host: "node-a",
+            repo_roots: [repos_root].to_vec(),
+        }
+
+        let (facts, any_failed) = collect_meta_process_facts(cfg, boards.view_of())
+        assert !any_failed
+        assert facts.len() == 4
+        assert facts[0].entity_key == "meta_process/active-null-closed-at:active-null-closed-at"
+        assert facts[1].entity_key == "meta_process/active-empty-closed-at:active-empty-closed-at"
+        assert facts[2].entity_key == "meta_process/active-str-zero-closed-at:active-str-zero-closed-at"
+        assert facts[3].entity_key == "meta_process/active-int-zero-closed-at:active-int-zero-closed-at"
+    }
+}
