@@ -2579,6 +2579,67 @@ pub fn count_prs_json(prs_json: str, now_secs: i64, stall_hours: i64) -> (i64, i
     (open, stalled)
 }
 
+/// Returns `true` when `s` is a valid GitHub owner/organization segment.
+priv fn is_valid_github_owner(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    let first_alnum = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || (first >= '0' && first <= '9')
+    if !first_alnum || s.byte(s.len() - 1) == '-' {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns `true` when `s` is a valid GitHub repository name segment.
+priv fn is_valid_github_repo_name(s: str) -> bool {
+    if s.is_empty() || s == "." || s == ".." {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse a GitHub repository identifier in `<owner>/<repo>` or `github.com/<owner>/<repo>`
+/// form, returning the normalized `<owner>/<repo>` slug for `gh` CLI/API probes.
+/// Returns `.None` for non-GitHub or local-only repo keys (e.g. `local://*`, `file://*`,
+/// `gitlab.com/*`, paths, or bare names).
+pub fn parse_github_repo_slug(repo: str) -> Option<str> {
+    let clean = repo.trim()
+    if clean.is_empty() || clean.contains("://") {
+        return .None
+    }
+    let parts = clean.split("/")
+    let (owner, name) = if parts.len() == 2 {
+        (parts[0].clone(), parts[1].clone())
+    } else if parts.len() == 3 {
+        if std.text.ascii_lower_str(parts[0]) != "github.com" {
+            return .None
+        }
+        (parts[1].clone(), parts[2].clone())
+    } else {
+        return .None
+    }
+    if !is_valid_github_owner(owner) || !is_valid_github_repo_name(name) {
+        return .None
+    }
+    .Some("$owner/$name")
+}
+
 pub struct RepoStateSpec {
     pub repo: str,
     pub default_branch: str = "",
@@ -3790,9 +3851,9 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
     let failing_ci: i64 = 0
     let failing_checks = Vec.new<str>()
     let default_branch = opts.branch.trim()
-    if !opts.repo.is_empty() {
+    if parse_github_repo_slug(opts.repo) is .Some(gh_repo) {
         if default_branch.is_empty() {
-            match run_cmd_probe("gh", ["repo", "view", opts.repo.clone(), "--json", "defaultBranchRef"]) {
+            match run_cmd_probe("gh", ["repo", "view", gh_repo.clone(), "--json", "defaultBranchRef"]) {
                 CmdProbe.Ok(view_out) => {
                     let parsed_b = parse_default_branch_json(view_out)
                     default_branch = if parsed_b.is_empty() { "main" } else { parsed_b }
@@ -3809,7 +3870,7 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
         let check_runs_json = ""
         let commit_status_json = ""
         let workflow_runs_json = ""
-        match run_cmd_probe("gh", ["api", "repos/${opts.repo}/commits/$default_branch/check-runs?per_page=100"]) {
+        match run_cmd_probe("gh", ["api", "repos/$gh_repo/commits/$default_branch/check-runs?per_page=100"]) {
             CmdProbe.Ok(out) => check_runs_json = out,
             CmdProbe.Failed(err) => {
                 any_probe_failed = true
@@ -3817,7 +3878,7 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
             },
             CmdProbe.Missing => (),
         }
-        match run_cmd_probe("gh", ["api", "repos/${opts.repo}/commits/$default_branch/status"]) {
+        match run_cmd_probe("gh", ["api", "repos/$gh_repo/commits/$default_branch/status"]) {
             CmdProbe.Ok(out) => commit_status_json = out,
             CmdProbe.Failed(err) => {
                 any_probe_failed = true
@@ -3834,7 +3895,7 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
         })
         if ci_eval.evaluated_signals == 0 {
             match run_cmd_probe("gh", [
-                "run", "list", "-R", opts.repo.clone(),
+                "run", "list", "-R", gh_repo.clone(),
                 "--branch", default_branch.clone(),
                 "--limit", "20",
                 "--json", "workflowName,headBranch,headSha,status,conclusion,createdAt,event",
@@ -3863,7 +3924,7 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
             }
         }
 
-        match run_cmd_probe("gh", ["pr", "list", "-R", opts.repo.clone(), "--state", "open", "--json", "number,updatedAt"]) {
+        match run_cmd_probe("gh", ["pr", "list", "-R", gh_repo.clone(), "--state", "open", "--json", "number,updatedAt"]) {
             CmdProbe.Ok(prs_out) => {
                 let (op, st) = count_prs_json(prs_out, now_secs, 24)
                 open_prs = op

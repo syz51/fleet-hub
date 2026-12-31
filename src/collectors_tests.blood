@@ -848,3 +848,143 @@ test "list_macos_jetsam_reports_in tracks directory rotation, legacy state upgra
         assert list_macos_jetsam_reports_in(tmp.join("nonexistent-dir")?) is .None
     }
 }
+
+test "parse_github_repo_slug accepts GitHub owner/repo and rejects local:// and non-GitHub keys" {
+    assert parse_github_repo_slug("example/app") == .Some("example/app")
+    assert parse_github_repo_slug("  my-org/my_repo.v2  ") == .Some("my-org/my_repo.v2")
+    assert parse_github_repo_slug("example/.github") == .Some("example/.github")
+    assert parse_github_repo_slug("github.com/example/app") == .Some("example/app")
+    assert parse_github_repo_slug("GitHub.com/Example/App") == .Some("Example/App")
+
+    assert parse_github_repo_slug("") is .None
+    assert parse_github_repo_slug("   ") is .None
+    assert parse_github_repo_slug("local://example-app") is .None
+    assert parse_github_repo_slug("local://owner/repo") is .None
+    assert parse_github_repo_slug("LOCAL://personal-workbench") is .None
+    assert parse_github_repo_slug("file:///tmp/repo") is .None
+    assert parse_github_repo_slug("https://github.com/example/app") is .None
+    assert parse_github_repo_slug("gitlab.com/example/app") is .None
+    assert parse_github_repo_slug("bitbucket.org/example/app") is .None
+    assert parse_github_repo_slug("github.com/only-owner") is .None
+    assert parse_github_repo_slug("github.com/example/app/extra") is .None
+    assert parse_github_repo_slug("/tmp/repo") is .None
+    assert parse_github_repo_slug("~/repo") is .None
+    assert parse_github_repo_slug("./repo") is .None
+    assert parse_github_repo_slug("../repo") is .None
+    assert parse_github_repo_slug("bare-repo") is .None
+    assert parse_github_repo_slug("example/.") is .None
+    assert parse_github_repo_slug("example/..") is .None
+    assert parse_github_repo_slug("-bad/repo") is .None
+    assert parse_github_repo_slug("bad-/repo") is .None
+    assert parse_github_repo_slug("example/bad repo") is .None
+}
+
+test "run_collect_repo skips gh probes for local:// and non-GitHub repos while keeping local git hygiene" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-local-repo-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let repo_dir = tmp.join("local-app")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        assert run_cmd_exec("git", ["-C", repo_dir.clone(), "init", "-q"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", repo_dir.clone(), "config", "user.email", "test@example.com"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", repo_dir.clone(), "config", "user.name", "Test Bot"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(repo_dir, "README.md"), "hello\n")?
+        assert run_cmd_exec("git", ["-C", repo_dir.clone(), "add", "README.md"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", repo_dir.clone(), "commit", "-q", "-m", "init"]) is CmdExecResult.Ok { .. }
+        let expected_sha = match run_cmd_exec("git", ["-C", repo_dir.clone(), "rev-parse", "--short=12", "HEAD"]) {
+            CmdExecResult.Ok { stdout, .. } => stdout.trim(),
+            _ => "",
+        }
+        assert !expected_sha.is_empty()
+
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        // 1. local:// repo without checkout_path skips all gh-* probes and emits 0 anomalies.
+        let env_no_checkout = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_repo(RepoCollectOptions {
+                host: "node-a",
+                repo: "local://example-app",
+                dry_run: true,
+            })
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert env_no_checkout.contains("\"source_id\":\"repo-drift@node-a:local://example-app\"")
+        assert env_no_checkout.contains("\"replace_source\":true")
+        assert env_no_checkout.contains("\"kind\":\"repo_state\"")
+        assert !env_no_checkout.contains("collector_probe")
+        assert !env_no_checkout.contains("gh-repo-view")
+        assert !env_no_checkout.contains("gh-check-runs")
+        assert !env_no_checkout.contains("gh-commit-status")
+        assert !env_no_checkout.contains("gh-run-list")
+        assert !env_no_checkout.contains("gh-pr-list")
+        let r1 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env_no_checkout, 4000))?
+        assert r1.starts_with("HTTP/1.1 200 ")
+        assert r1.contains("\"active_anomalies\":0")
+
+        // 2. local:// repo with clean local checkout collects HEAD SHA and clean git hygiene with 0 anomalies.
+        let env_clean = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_repo(RepoCollectOptions {
+                host: "node-a",
+                repo: "local://example-app",
+                checkout_path: repo_dir.clone(),
+                dry_run: true,
+            })
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert env_clean.contains("\"replace_source\":true")
+        assert env_clean.contains("\"default_sha\":\"$expected_sha\"")
+        assert env_clean.contains("\"dirty_main\":false")
+        assert !env_clean.contains("collector_probe")
+        let r2 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env_clean, 4100))?
+        assert r2.starts_with("HTTP/1.1 200 ")
+        assert r2.contains("\"active_anomalies\":0")
+
+        // 3. local:// repo with dirty local checkout still reports local checkout hygiene drift (no gh probes).
+        std.sys.write_text(std.path.join(repo_dir, "README.md"), "dirty change\n")?
+        let env_dirty = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_repo(RepoCollectOptions {
+                host: "node-a",
+                repo: "local://example-app",
+                checkout_path: repo_dir,
+                dry_run: true,
+            })
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert env_dirty.contains("\"replace_source\":true")
+        assert env_dirty.contains("\"dirty_main\":true")
+        assert !env_dirty.contains("collector_probe")
+        let r3 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env_dirty, 4200))?
+        assert r3.starts_with("HTTP/1.1 200 ")
+        assert r3.contains("\"active_anomalies\":1")
+        let anoms = list_anomalies(mut store, AnomalyFilter { host: "node-a", state: "active" })?
+        assert anoms.len() == 1
+        assert anoms[0].dedup_key == "worktree_hygiene:node-a:local://example-app"
+
+        // 4. Non-GitHub host repo key (e.g. gitlab.com/example/app) also skips gh probes cleanly.
+        let env_gitlab = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_repo(RepoCollectOptions {
+                host: "node-a",
+                repo: "gitlab.com/example/app",
+                dry_run: true,
+            })
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert env_gitlab.contains("\"replace_source\":true")
+        assert !env_gitlab.contains("collector_probe")
+    }
+}
