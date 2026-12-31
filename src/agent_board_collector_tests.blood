@@ -803,6 +803,50 @@ test "parse_agent_board_tasks_broken_blockers skips closed, retired, and archive
     assert findings[0].dedup_key == "agent_board_broken_blocker:active-1:closed-drop"
 }
 
+test "parse_agent_board_tasks_broken_blockers skips mixed-case closed and retired board tasks" {
+    let board_statuses = Map.new<str, str>()
+    board_statuses.insert("active-board", "active")
+    board_statuses.insert("paused-board", "paused")
+    board_statuses.insert("closed-board", "closed")
+    board_statuses.insert("retired-board", "RETIRED")
+    board_statuses.insert("archived-board", "archived")
+
+    let open_tasks_json = """
+        [
+          {"id": "closed-mixed-1", "board": "Closed-Board", "status": "open", "title": "Mixed-case closed dep", "blockers": ["closed-drop"]},
+          {"id": "closed-upper-2", "board": "CLOSED-BOARD", "status": "blocked", "title": "Upper-case closed self block", "blockers": ["closed-upper-2"]},
+          {"id": "retired-mixed-1", "board": "Retired-Board", "status": "open", "title": "Mixed-case retired dep", "blockers": ["closed-drop"]},
+          {"id": "archived-mixed-1", "board": "Archived-Board", "status": "open", "title": "Mixed-case archived dep", "blockers": ["closed-drop"]},
+          {"id": "active-mixed-1", "board": "Active-Board", "status": "open", "title": "Mixed-case active dep", "blockers": ["closed-drop"]},
+          {"id": "paused-mixed-1", "board": "PAUSED-BOARD", "status": "blocked", "title": "Upper-case paused dep", "blockers": ["closed-drop"]}
+        ]
+    """
+    let dropped_tasks_json = """
+        [
+          {"id": "closed-drop", "board": "Closed-Board", "status": "dropped", "title": "Old dropped task"}
+        ]
+    """
+    let (statuses, broken) = parse_agent_board_tasks_broken_blockers(
+        open_tasks_json,
+        dropped_tasks_json,
+        board_statuses,
+        true,
+    )?
+    // All tasks remain indexed in statuses even when their mixed-case closed boards are skipped.
+    assert statuses.len() == 7
+    assert statuses.contains("closed-mixed-1")
+    assert statuses.contains("closed-upper-2")
+    assert statuses.contains("retired-mixed-1")
+    assert statuses.contains("archived-mixed-1")
+
+    // Only active-board and paused-board tasks emit broken blockers.
+    assert broken.len() == 2
+    assert broken[0].task_id == "active-mixed-1"
+    assert broken[0].blocker_id == "closed-drop"
+    assert broken[1].task_id == "paused-mixed-1"
+    assert broken[1].blocker_id == "closed-drop"
+}
+
 test "assemble_agent_board_snapshot_facts excludes closed and retired boards from boards_active" {
     let now: i64 = 1_798_624_800
     let boards_json = """

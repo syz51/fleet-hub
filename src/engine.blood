@@ -1497,9 +1497,25 @@ priv fn eval_agent_board_device(
     }
 }
 
-priv fn eval_agent_board_broken_blocker(e: EntityRecord, mut out: Vec<AnomalyFinding>) {
+priv fn eval_agent_board_broken_blocker(
+    e: EntityRecord,
+    board_map: Map<str, BoardMetaState>,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let board = json_str(e.payload_json, "board", "").trim()
+    let board_status = std.text.ascii_lower_str(json_str(e.payload_json, "board_status", "").trim())
+    if ab_is_closed_or_retired_board_status(board_status) {
+        return
+    }
+    if !board.is_empty() {
+        let board_key = std.text.ascii_lower_str(board)
+        if board_map.lookup(board_key) is .Some(bm) {
+            if ab_is_closed_or_retired_board_status(bm.status) {
+                return
+            }
+        }
+    }
     let task_id = json_str(e.payload_json, "task_id", e.entity_key)
-    let board = json_str(e.payload_json, "board", "")
     let task_status = json_str(e.payload_json, "task_status", "open")
     let blocker_id = json_str(e.payload_json, "blocker_id", "unknown")
     let reason = json_str(e.payload_json, "reason", "broken blocker")
@@ -4199,7 +4215,7 @@ pub fn evaluate_anomalies(
             "agent_board_ask" => eval_agent_board_ask(e, board_map, mut out),
             "agent_board_lease" => eval_agent_board_lease(e, mut out),
             "agent_board_device" => eval_agent_board_device(e, live_hosts, mut out),
-            "agent_board_broken_blocker" => eval_agent_board_broken_blocker(e, mut out),
+            "agent_board_broken_blocker" => eval_agent_board_broken_blocker(e, board_map, mut out),
             "agent_board_watch_log" => eval_agent_board_watch_log(e, mut out),
             "agent_board_deploy_train" => eval_agent_board_deploy_train(e, mut out),
             "token_burn" => eval_token_burn(e, now_secs, cfg, mut out),

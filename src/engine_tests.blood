@@ -1272,3 +1272,77 @@ test "eval_agent_board_ask suppresses closed and retired boards via payload boar
     assert findings[2].severity == "warn"
     assert findings[2].title.contains("[paused board]")
 }
+
+test "eval_agent_board_broken_blocker suppresses closed and retired boards via payload board_status or board_map while alerting on active and paused boards" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Live board entities in board_map
+        mk_entity("node-a", "agent-board/board:live-closed", "agent_board_board",
+            "{\"slug\":\"live-closed\",\"status\":\"closed\"}"),
+        mk_entity("node-a", "agent-board/board:live-closed-at", "agent_board_board",
+            "{\"slug\":\"live-closed-at\",\"status\":\"\",\"closed_at\":\"2026-12-28T00:00:00Z\"}"),
+        mk_entity("node-a", "agent-board/board:live-retired", "agent_board_board",
+            "{\"slug\":\"live-retired\",\"status\":\"retired\"}"),
+        mk_entity("node-a", "agent-board/board:live-archived", "agent_board_board",
+            "{\"slug\":\"live-archived\",\"status\":\"\",\"archived\":true}"),
+        mk_entity("node-a", "agent-board/board:live-inactive", "agent_board_board",
+            "{\"slug\":\"live-inactive\",\"status\":\"inactive\"}"),
+        mk_entity("node-a", "agent-board/board:live-deleted", "agent_board_board",
+            "{\"slug\":\"live-deleted\",\"status\":\"deleted\"}"),
+        mk_entity("node-a", "agent-board/board:live-paused", "agent_board_board",
+            "{\"slug\":\"live-paused\",\"status\":\"paused\"}"),
+        mk_entity("node-a", "agent-board/board:live-active", "agent_board_board",
+            "{\"slug\":\"live-active\",\"status\":\"active\"}"),
+
+        // Suppressed via optional payload board_status alone (no board entity in board_map)
+        mk_entity("node-a", "agent-board/broken-blocker:p-closed:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"p-closed\",\"board\":\"old-closed\",\"board_status\":\"closed\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:p-closed-upper:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"p-closed-upper\",\"board\":\"old-upper\",\"board_status\":\" CLOSED \",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:p-retired:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"p-retired\",\"board\":\"old-retired\",\"board_status\":\"retired\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:p-archived:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"p-archived\",\"board\":\"old-archived\",\"board_status\":\"archived\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:p-inactive:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"p-inactive\",\"board\":\"old-inactive\",\"board_status\":\"inactive\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:p-deleted:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"p-deleted\",\"board\":\"old-deleted\",\"board_status\":\"deleted\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+
+        // Suppressed via board_map cross-check even when payload omits board_status or says active/paused,
+        // including mixed-case board slug lookup.
+        mk_entity("node-a", "agent-board/broken-blocker:m-closed:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"m-closed\",\"board\":\"Live-Closed\",\"board_status\":\"active\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:m-closed-at:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"m-closed-at\",\"board\":\"live-closed-at\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:m-retired:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"m-retired\",\"board\":\"LIVE-RETIRED\",\"board_status\":\"paused\",\"task_status\":\"blocked\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:m-archived:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"m-archived\",\"board\":\"live-archived\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:m-inactive:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"m-inactive\",\"board\":\"live-inactive\",\"board_status\":\"active\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:m-deleted:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"m-deleted\",\"board\":\"live-deleted\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+
+        // Retained: active board, paused board (via board_map), paused board (via payload), and unlisted board
+        mk_entity("node-a", "agent-board/broken-blocker:keep-active:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"keep-active\",\"board\":\"live-active\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:keep-paused-map:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"keep-paused-map\",\"board\":\"Live-Paused\",\"task_status\":\"blocked\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:keep-paused-payload:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"keep-paused-payload\",\"board\":\"other-paused\",\"board_status\":\"paused\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:keep-unlisted:b-1", "agent_board_broken_blocker",
+            "{\"task_id\":\"keep-unlisted\",\"board\":\"unlisted-board\",\"task_status\":\"open\",\"blocker_id\":\"b-1\",\"reason\":\"blocker task was dropped\"}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    assert findings.len() == 4
+
+    assert findings[0].dedup_key == "agent_board_broken_blocker:keep-active:b-1"
+    assert findings[0].severity == "warn"
+    assert findings[1].dedup_key == "agent_board_broken_blocker:keep-paused-map:b-1"
+    assert findings[1].severity == "warn"
+    assert findings[2].dedup_key == "agent_board_broken_blocker:keep-paused-payload:b-1"
+    assert findings[2].severity == "warn"
+    assert findings[3].dedup_key == "agent_board_broken_blocker:keep-unlisted:b-1"
+    assert findings[3].severity == "warn"
+}

@@ -1283,10 +1283,9 @@ pub fn parse_agent_board_tasks_broken_blockers(
             continue
         }
         if !t.board.is_empty() {
-            if board_statuses.lookup(t.board) is .Some(bst) {
-                if ab_is_closed_or_retired_board_status(bst) {
-                    continue
-                }
+            let bst = board_statuses.lookup(t.board) ?? (board_statuses.lookup(std.text.ascii_lower_str(t.board)) ?? "")
+            if ab_is_closed_or_retired_board_status(bst) {
+                continue
             }
         }
         for bi in 0..t.blockers.len() {
