@@ -501,6 +501,142 @@ test "probe_runner_projects catches missing boards, missing/non-git checkouts, a
     }
 }
 
+test "parse_active_boards_json and probe_runner_projects classify closed boards as retired" {
+    let raw_json = """
+        {
+          "boards": [
+            {"slug": "active-clean", "status": "active", "closed": false, "closed_at": null, "runners": ["node-a"]},
+            {"slug": "active-blank-ts", "status": "active", "closed_at": "   ", "runners": ["node-a"]},
+            {"slug": "active-zero-ts", "status": "active", "closed_at": 0, "runners": ["node-a"]},
+            {"slug": "closed-status", "status": "closed", "runners": ["node-a"]},
+            {"slug": "closed-upper", "status": " CLOSED ", "runners": ["node-a"]},
+            {"slug": "closed-bool", "status": "active", "closed": true, "runners": ["node-a"]},
+            {"slug": "closed-at-str", "status": "active", "closed_at": "2026-12-01T00:00:00Z", "runners": ["node-a"]},
+            {"slug": "closed-at-num", "status": "active", "closed_at": 1760000000, "runners": ["node-a"]}
+          ]
+        }
+    """
+    let inv = parse_active_boards_json(raw_json, "node-a", "node-a")?
+    assert inv.active.len() == 3
+    assert inv.active.contains("active-clean")
+    assert inv.active.contains("active-blank-ts")
+    assert inv.active.contains("active-zero-ts")
+    assert inv.retired.len() == 5
+    assert inv.retired.contains("closed-status")
+    assert inv.retired.contains("closed-upper")
+    assert inv.retired.contains("closed-bool")
+    assert inv.retired.contains("closed-at-str")
+    assert inv.retired.contains("closed-at-num")
+
+    // Verify parse_runner_projects_toml recognizes closed = true alongside retired/archived.
+    let parsed_proj = parse_runner_projects_toml("""
+        [projects.active-clean]
+        path = "/tmp/active-clean"
+        closed = false
+
+        [projects.local-closed]
+        path = "/tmp/local-closed"
+        closed = true
+    """)?
+    assert parsed_proj.len() == 2
+    let saw_open = false
+    let saw_closed = false
+    for i in 0..parsed_proj.len() {
+        if parsed_proj[i].slug == "active-clean" {
+            assert !parsed_proj[i].retired
+            saw_open = true
+        } else if parsed_proj[i].slug == "local-closed" {
+            assert parsed_proj[i].retired
+            saw_closed = true
+        }
+    }
+    assert saw_open && saw_closed
+
+    // End-to-end runner project parity evaluation.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-closed-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let repo_a = tmp.join("active-clean")?
+        let _ = dt_init_git_repo(repo_a)?
+        let repo_b = tmp.join("active-blank-ts")?
+        let _ = dt_init_git_repo(repo_b)?
+        let repo_c = tmp.join("active-zero-ts")?
+        let _ = dt_init_git_repo(repo_c)?
+
+        let boards_json = tmp.join("boards.json")?
+        std.sys.write_text(boards_json, raw_json)?
+        let sources: Vec<SourceRecord> = []
+
+        // 1. Runner cleanly omits all closed boards -> healthy, zero missing-project drift.
+        let clean_runner = tmp.join("runner-clean.toml")?
+        std.sys.write_text(clean_runner, """
+            [projects]
+            active-clean = "$repo_a"
+            active-blank-ts = "$repo_b"
+            active-zero-ts = "$repo_c"
+        """)?
+        let (clean_fact, clean_err) = probe_runner_projects(
+            RunnerProjectsSpec {
+                enabled: true,
+                runner_config_path: clean_runner,
+                active_boards_file: boards_json.clone(),
+            },
+            "node-a",
+            "runner",
+            [],
+            [],
+        )
+        assert !clean_err
+        assert clean_fact.payload_json.contains("\"healthy\":true")
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", clean_fact)], 1_760_000_000, default_thresholds()).len() == 0
+
+        // 2. Runner still keeps closed boards (and a project with closed = true) -> flagged as stale/retired.
+        let stale_runner = tmp.join("runner-stale.toml")?
+        std.sys.write_text(stale_runner, """
+            [projects]
+            active-clean = "$repo_a"
+            active-blank-ts = "$repo_b"
+            active-zero-ts = "$repo_c"
+            closed-status = "$repo_a"
+            closed-bool = "$repo_a"
+            closed-at-str = "$repo_a"
+            closed-at-num = "$repo_a"
+
+            [projects.local-closed]
+            path = "$repo_a"
+            closed = true
+        """)?
+        let (stale_fact, stale_err) = probe_runner_projects(
+            RunnerProjectsSpec {
+                enabled: true,
+                runner_config_path: stale_runner,
+                active_boards_file: boards_json,
+                flag_unmapped_projects: false,
+            },
+            "node-a",
+            "runner",
+            [],
+            [],
+        )
+        assert !stale_err
+        assert stale_fact.payload_json.contains("\"healthy\":false")
+        let findings = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", stale_fact)], 1_760_000_000, default_thresholds())
+        assert findings.len() == 1
+        assert findings[0].dedup_key == "runner_parity_drift:node-a:projects"
+        assert !findings[0].summary.contains("missing [projects]")
+        assert findings[0].summary.contains("stale/retired [projects] entry(s):")
+        assert findings[0].summary.contains("closed-status")
+        assert findings[0].summary.contains("closed-bool")
+        assert findings[0].summary.contains("closed-at-str")
+        assert findings[0].summary.contains("closed-at-num")
+        assert findings[0].summary.contains("local-closed")
+    }
+}
+
 // ============================================================================
 // 5. Deploy & Upstream Release Drift Tests (Container, Service, Binary)
 // ============================================================================
