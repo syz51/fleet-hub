@@ -1102,3 +1102,27 @@ test "macOS pmset thermal parsing honors cpu_speed_limit_warn_pct end-to-end wit
     assert !explicit_findings[0].summary.contains("pkg=")
     assert !explicit_findings[0].summary.contains("core=")
 }
+
+test "workstation collector skips transient systemd-user units and ephemeral probe containers" {
+    let user_failed = """
+        run-u16061.service loaded failed failed /bin/sh -c test
+        ● run-p606322-i606622.service loaded failed failed /usr/bin/env bash -c probe
+        run-probe.service loaded failed failed Transient user probe
+        ● sync-agent.service loaded failed failed User Sync Agent
+    """
+    let ufacts = parse_systemd_user_failed_facts(user_failed)
+    assert ufacts.len() == 1
+    assert ufacts[0].entity_key == "service/systemd-user:sync-agent.service"
+
+    let docker_out = "win-vm\texited\tExited (0) 3 hours ago\texample/kvm-vm:1\t\n"
+    docker_out.push("audit-acceptance-debian13-99\texited\tExited (1) 1 hour ago\texample/debian:13\t\n")
+    docker_out.push("ephemeral-check\texited\tExited (2) 10 minutes ago\texample/probe:1\tfleet.probe=true\n")
+    docker_out.push("api\texited\tExited (1) 2 minutes ago\texample/api:1\tcom.docker.compose.oneoff=False\n")
+    let allow = ["win-vm"]
+    let dfacts = parse_docker_ps_facts_with_allowlist(docker_out, allow)
+    assert dfacts.len() == 2
+    assert dfacts[0].entity_key == "service/docker:win-vm"
+    assert dfacts[0].payload_json.contains("\"expected_stopped\":true")
+    assert dfacts[1].entity_key == "service/docker:api"
+    assert dfacts[1].payload_json.contains("\"healthy\":false")
+}

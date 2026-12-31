@@ -140,7 +140,15 @@ priv fn eval_service(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anomal
     let manager = json_str(e.payload_json, "manager", "service")
     let status = json_str(e.payload_json, "status", "unknown")
     let healthy = json_bool(e.payload_json, "healthy", true)
+    let detail = json_str(e.payload_json, "detail", "")
     let low = std.text.ascii_lower_str(status)
+    let mgr_low = std.text.ascii_lower_str(manager)
+    if (mgr_low == "systemd" || mgr_low == "systemd-user") && is_transient_systemd_unit(name, detail) {
+        return
+    }
+    if mgr_low == "docker" && is_ephemeral_probe_container(name, "") {
+        return
+    }
     let expected_stopped = json_bool(e.payload_json, "expected_stopped", false) ||
         is_expected_stopped_service(cfg, e, manager, name)
     if expected_stopped && is_stopped_only_status(low) {
@@ -149,7 +157,6 @@ priv fn eval_service(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anomal
     if !healthy || is_unhealthy_status(status) {
         let sev = if low == "degraded" { "warn" } else { "critical" }
         let exit_code = json_i64(e.payload_json, "exit_code", 0)
-        let detail = json_str(e.payload_json, "detail", "")
         let exit_tag = if exit_code != 0 { ", exit_code=$exit_code" } else { "" }
         let detail_tag = if detail.is_empty() { "" } else { " ($detail)" }
         out.push(AnomalyFinding {
