@@ -1008,7 +1008,7 @@ priv fn ck_cur_error_text(cur: std.json.Cursor, key: str) -> str {
         return ""
     }
     if ek == std.json.Kind.Str {
-        return ck_cur_as_str(err_cur) ?? ""
+        return (ck_cur_as_str(err_cur) ?? "").trim()
     }
     if ek != std.json.Kind.Object {
         return ""
@@ -1420,11 +1420,16 @@ priv fn ck_extract_flat_transcript_event(cur: std.json.Cursor) -> TranscriptEven
 
     let st = ck_cur_opt_str(cur, "status")
     let exit_code = ck_cur_i64(cur, "exit_code", 0)
-    let is_err_flag = ck_cur_bool(cur, "is_error", false)
+    if exit_code == 0 {
+        exit_code = ck_cur_i64(cur, "exitCode", 0)
+    }
     let hook_name = ck_cur_opt_str(cur, "hook")
     let tool_name = ck_extract_first_tool_name(cur)
 
-    let err_msg = ck_cur_opt_str(cur, "error")
+    let err_msg = ck_cur_error_text(cur, "error")
+    let is_err_flag = ck_cur_bool(cur, "is_error", false) ||
+        ck_cur_bool(cur, "isError", false) ||
+        !err_msg.is_empty()
     let msg_text = ck_cur_opt_str(cur, "message")
     let content_text = ck_cur_opt_str(cur, "content")
     if content_text.is_empty() {
@@ -1558,16 +1563,21 @@ pub fn analyze_transcript_jsonl(
         last_event_type = ev_type.clone()
         last_status = st.clone()
 
-        let is_hook_err = !ev.is_non_tool_turn && ck_is_hook_error_text(low_text, hook_name, ev_type_low)
-        let is_step_error = is_err_flag ||
+        let has_explicit_hook_marker = !hook_name.is_empty() || ev_type_low.contains("hook")
+        let has_error_marker = is_err_flag ||
+            !ev.err_msg.is_empty() ||
             exit_code != 0 ||
             ck_is_terminal_failure_status(st_low) ||
             st_low == "blocked" ||
             st_low == "denied" ||
             ev_type_low.contains("error") ||
             ev_type_low.contains("failed") ||
-            ev_type_low.contains("timeout") ||
-            (is_hook_err && (low_text.contains("denied") || low_text.contains("blocked") || low_text.contains("refused")))
+            ev_type_low.contains("timeout")
+        let is_step_error = has_error_marker ||
+            (!ev.is_non_tool_turn &&
+                has_explicit_hook_marker &&
+                (low_text.contains("denied") || low_text.contains("blocked") || low_text.contains("refused")))
+        let is_hook_err = is_step_error && !ev.is_non_tool_turn && ck_is_hook_error_text(low_text, hook_name, ev_type_low)
 
         if is_step_error {
             error_event_count += 1
@@ -2524,7 +2534,210 @@ pub fn parse_schedule_run_artifact_json(raw_json: str) -> ScheduleRunArtifact fa
     }
 }
 
+priv fn ck_is_word_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn ck_is_singular_summary_noun(word: str) -> bool {
+    match word {
+        "finding" | "warning" | "error" | "issue" | "anomaly" | "failure" | "alert" | "violation" | "incident" => true,
+        _ => false,
+    }
+}
+
+priv fn ck_is_plural_summary_noun(word: str) -> bool {
+    match word {
+        "findings" | "warnings" | "errors" | "issues" | "anomalies" | "failures" | "alerts" | "violations" | "incidents" => true,
+        _ => false,
+    }
+}
+
+priv fn ck_is_summary_noun(word: str) -> bool {
+    ck_is_singular_summary_noun(word) || ck_is_plural_summary_noun(word)
+}
+
+priv fn ck_is_negatable_signal_word(word: str) -> bool {
+    match word {
+        "degraded" | "unreachable" | "unauthorized" | "stale" | "timeout" | "timeouts" => true,
+        _ => false,
+    }
+}
+
+priv fn ck_is_positive_int_word(word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    let any_nonzero = false
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        if b != '0' {
+            any_nonzero = true
+        }
+    }
+    any_nonzero
+}
+
+priv fn ck_has_explicit_log_error_prefix(low: str) -> bool {
+    let trimmed = low.trim()
+    let start: u64 = 0
+    while start < trimmed.len() {
+        let b = trimmed.byte(start)
+        if b == '-' || b == '*' || b == '>' || b == ' ' || b == '\t' {
+            start += 1
+        } else {
+            break
+        }
+    }
+    let body_raw = trimmed[start..trimmed.len()].clone()
+    let body = body_raw.replace("*", "").replace("`", "")
+    let is_zero_tag = body.starts_with("warnings: 0") ||
+        body.starts_with("warning: none") ||
+        body.starts_with("warnings: none") ||
+        body.starts_with("errors: 0") ||
+        body.starts_with("error: none") ||
+        body.starts_with("errors: none")
+    if is_zero_tag {
+        return false
+    }
+    body.starts_with("warning:") ||
+        body.starts_with("warn:") ||
+        body.starts_with("[warn]") ||
+        body.starts_with("[warning]") ||
+        body.starts_with("error:") ||
+        body.starts_with("[error]") ||
+        body.starts_with("traceback (most recent call last)") ||
+        body.starts_with("panic:")
+}
+
+priv fn ck_has_positive_finding_count(low: str) -> bool {
+    let n = low.len()
+    let i: u64 = 0
+    let pos_remaining: i64 = 0
+    while i < n {
+        let b = low.byte(i)
+        if ck_is_word_char(b) {
+            let w_start = i
+            while i < n && ck_is_word_char(low.byte(i)) {
+                i += 1
+            }
+            let w = low[w_start..i]
+            if ck_is_positive_int_word(w) {
+                pos_remaining = 3
+            } else if pos_remaining > 0 {
+                if w == "0" || w == "no" || w == "zero" {
+                    pos_remaining = 0
+                } else if ck_is_summary_noun(w) {
+                    return true
+                } else {
+                    pos_remaining -= 1
+                }
+            }
+            continue
+        }
+        if b == ',' || b == '.' || b == ';' || b == ':' || b == '!' || b == '?' || b == '(' || b == ')' || b == '\n' {
+            pos_remaining = 0
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ck_has_negated_summary_phrase(low: str) -> bool {
+    let n = low.len()
+    let i: u64 = 0
+    let neg_remaining: i64 = 0
+    let neg_words_seen: i64 = 0
+    let after_noun_kind: i64 = 0
+
+    while i < n {
+        let b = low.byte(i)
+        if ck_is_word_char(b) {
+            let w_start = i
+            while i < n && ck_is_word_char(low.byte(i)) {
+                i += 1
+            }
+            let w = low[w_start..i]
+            if after_noun_kind > 0 {
+                if w == "none" || w == "zero" {
+                    return true
+                }
+                if after_noun_kind == 2 && w == "0" {
+                    return true
+                }
+            }
+            after_noun_kind = 0
+
+            if w == "no" || w == "zero" || w == "0" || w == "without" {
+                neg_remaining = 12
+                neg_words_seen = 0
+            } else if neg_remaining > 0 {
+                if w == "but" || w == "however" || w == "except" || ck_is_positive_int_word(w) {
+                    neg_remaining = 0
+                    neg_words_seen = 0
+                } else {
+                    neg_words_seen += 1
+                    if ck_is_summary_noun(w) {
+                        return true
+                    }
+                    if neg_words_seen <= 3 && ck_is_negatable_signal_word(w) {
+                        return true
+                    }
+                    neg_remaining -= 1
+                }
+            }
+
+            if ck_is_plural_summary_noun(w) {
+                after_noun_kind = 2
+            } else if ck_is_singular_summary_noun(w) {
+                after_noun_kind = 1
+            }
+            continue
+        }
+
+        let is_decimal_dot = b == '.' &&
+            i > 0 &&
+            i + 1 < n &&
+            low.byte(i - 1) >= '0' && low.byte(i - 1) <= '9' &&
+            low.byte(i + 1) >= '0' && low.byte(i + 1) <= '9'
+        if (b == '.' && !is_decimal_dot) || b == ';' || b == '!' || b == '?' || b == ':' || b == '\n' {
+            neg_remaining = 0
+            neg_words_seen = 0
+        }
+        if b != ':' && b != '=' && b != '*' && b != '`' && b != ' ' && b != '\t' {
+            after_noun_kind = 0
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn ck_has_contrasting_warning_clause(low: str) -> bool {
+    let markers = [" but ", " however ", "; warning:", "; warn:", "; error:", "; [warn]", "; [error]"]
+    for i in 0..markers.len {
+        let m = markers[i]
+        if (try low.find(m)) is .Ok(idx) {
+            let tail = low[(idx + 1)..low.len()].trim()
+            if ck_has_semantic_warning_signal(tail) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn ck_is_benign_zero_warning_line(low: str) -> bool {
+    if ck_has_explicit_log_error_prefix(low) {
+        return false
+    }
+    if ck_has_contrasting_warning_clause(low) {
+        return false
+    }
+    if ck_has_positive_finding_count(low) {
+        return false
+    }
     low.contains("0 warning") ||
         low.contains("no warning") ||
         low.contains("without warning") ||
@@ -2539,7 +2752,8 @@ priv fn ck_is_benign_zero_warning_line(low: str) -> bool {
         low.contains("no issues") ||
         low.contains("no anomalies") ||
         low.contains("all checks passed") ||
-        low.contains("all clear")
+        low.contains("all clear") ||
+        ck_has_negated_summary_phrase(low)
 }
 
 priv fn ck_has_semantic_warning_signal(low: str) -> bool {
@@ -2610,7 +2824,15 @@ pub fn detect_semantic_warnings(
     let seen = Set.new<str>()
 
     for i in 0..explicit_warnings.len {
-        ck_push_unique_warning(mut out, mut seen, explicit_warnings[i])
+        let ew = explicit_warnings[i].trim()
+        if ew.is_empty() {
+            continue
+        }
+        let ew_low = std.text.ascii_lower_str(ew)
+        if ck_is_benign_zero_warning_line(ew_low) {
+            continue
+        }
+        ck_push_unique_warning(mut out, mut seen, ew)
     }
     if !alert_error.trim().is_empty() {
         ck_push_unique_warning(mut out, mut seen, "alert_error: $alert_error")
