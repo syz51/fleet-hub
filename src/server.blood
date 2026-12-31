@@ -504,7 +504,7 @@ pub fn dispatch_request_with_auth(
                     e => return http.Response.error_json(500, "store_error", e.message),
                 }
                 if !ok {
-                    return http.Response.error_json(404, "not_found", "anomaly not found or already resolved")
+                    return http.Response.error_json(404, "not_found", "anomaly not found, already resolved, or suppressed")
                 }
                 return http.Response.json(200, ActionResponse { ok: true, id, action: "ack" })
             }
@@ -529,7 +529,7 @@ pub fn dispatch_request_with_auth(
                     e => return http.Response.error_json(500, "store_error", e.message),
                 }
                 if !ok {
-                    return http.Response.error_json(404, "not_found", "anomaly not found or already resolved")
+                    return http.Response.error_json(404, "not_found", "anomaly not found, already resolved, or suppressed")
                 }
                 return http.Response.json(200, ActionResponse { ok: true, id, action: "snooze" })
             }
