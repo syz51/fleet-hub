@@ -339,3 +339,185 @@ test "render_ui_html uses /v1/entities?limit=1000, indicates Inspector truncatio
     assert click_fn.contains("inspectEntity(btn.dataset.host, btn.dataset.key, btn.dataset.sourceId || \"\")")
     assert click_fn.contains("inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || \"\")")
 }
+
+test "render_ui_html wires lazy Inspector Recent Diffs without touching default anomaly-only refresh" {
+    let html = render_ui_html()
+
+    // Default anomaly-only view makes no /v1/diffs request during refresh().
+    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert !refresh_fn.contains("/v1/diffs")
+
+    // #anomalies-view remains strictly anomaly-only; Recent Diffs lives inside #inspector-view.
+    let anom_section = slice_between(html, "<section id=\"anomalies-view\">", "<section id=\"inspector-view\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert !anom_section.contains("recent-diffs-list")
+    let insp_section = slice_between(html, "<section id=\"inspector-view\"", "</main>") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert insp_section.contains("id=\"recent-diffs-list\"")
+    assert insp_section.contains("id=\"recent-diffs-count\"")
+
+    // loadInspector() lazily fetches /v1/diffs?limit=50, filters by search, and handles 401/403.
+    let insp_fn = slice_between(html, "async function loadInspector()", "async function inspectEntity(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert insp_fn.contains("api(\"/v1/diffs?limit=50\")")
+    assert insp_fn.contains("matchesInspectorSearch(d, qLower)")
+    assert insp_fn.contains("filteredDiffs.map(renderRecentDiffRow)")
+    assert insp_fn.contains("clearAuthLockedView(e.status)")
+
+    // Auth-locked clearing empties recent diffs list and count.
+    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert clear_fn.contains("document.getElementById(\"recent-diffs-list\")")
+    assert clear_fn.contains("document.getElementById(\"recent-diffs-count\")")
+
+    // Recent Diffs rows emit exact (host, entity_key, source_id) data attributes for inspectEntity.
+    let recent_row_fn = slice_between(html, "function renderRecentDiffRow(d)", "function getToken()") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert recent_row_fn.contains(r#"data-inspect-host="${esc(d.host)}""#)
+    assert recent_row_fn.contains(r#"data-inspect-key="${esc(d.entity_key)}""#)
+    assert recent_row_fn.contains(r#"data-inspect-source="${esc(d.source_id || "")}""#)
+}
+
+test "render_ui_html renders field-level prev_payload_json diffs with initial transition and raw JSON inspection" {
+    let html = render_ui_html()
+
+    let diff_helpers = slice_between(html, "function collectObjectDiffs(", "function renderRecentDiffRow(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert diff_helpers.contains("collectObjectDiffs(")
+    assert diff_helpers.contains("op: \"added\"")
+    assert diff_helpers.contains("op: \"removed\"")
+    assert diff_helpers.contains("op: \"changed\"")
+    assert diff_helpers.contains("diffPayloads(t.prev_payload_json, t.next_payload_json, t.prev_hash)")
+    assert diff_helpers.contains("class=\"diff-entry added\"")
+    assert diff_helpers.contains("class=\"diff-entry removed\"")
+    assert diff_helpers.contains("class=\"diff-entry changed\"")
+    assert diff_helpers.contains("<details class=\"diff-raw\">")
+    assert diff_helpers.contains("<summary>Raw JSON</summary>")
+    assert diff_helpers.contains("prettyJson(t.prev_payload_json)")
+    assert diff_helpers.contains("prettyJson(t.next_payload_json)")
+
+    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId)", "document.addEventListener(\"click\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert detail_fn.contains("(data.transitions || []).map(renderTransitionDiff)")
+    assert detail_fn.contains("clearAuthLockedView(e.status)")
+}
+
+test "Web UI /v1/diffs and /v1/entity expose prev/next change-diff history with source_id scoping and read auth" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        upsert_source(mut store, "systemd@node-a", "node-a", 60, 1_000, "ok", "{}")?
+        upsert_source(mut store, "docker@node-a", "node-a", 60, 1_000, "ok", "{}")?
+
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "systemd@node-a",
+            FactInput {
+                entity_key: "service/api",
+                kind: "service",
+                payload_json: "{\"status\":\"active\",\"restarts\":0,\"tag\":\"v1\"}",
+            },
+            1_000,
+        )?
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "docker@node-a",
+            FactInput {
+                entity_key: "service/api",
+                kind: "container",
+                payload_json: "{\"status\":\"running\",\"image\":\"example/app:1\"}",
+            },
+            1_010,
+        )?
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "systemd@node-a",
+            FactInput {
+                entity_key: "service/api",
+                kind: "service",
+                payload_json: "{\"status\":\"failed\",\"restarts\":2,\"exit_code\":137}",
+            },
+            1_050,
+        )?
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            thresholds: default_thresholds(),
+            auth: AuthConfig {
+                require_read_auth: true,
+                tokens: [
+                    AuthTokenRule {
+                        id: "reader",
+                        role: "read",
+                        secrets: ["read-secret"],
+                    },
+                    AuthTokenRule {
+                        id: "ingester",
+                        role: "ingest",
+                        secrets: ["ingest-secret"],
+                    },
+                ],
+            },
+        }
+
+        // Unauthenticated /v1/diffs -> 401; ingest-only token -> 403.
+        let unauth_diffs = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/diffs", "limit=50", .None, "", 1_100))?
+        assert unauth_diffs.starts_with("HTTP/1.1 401 ")
+        let forbid_diffs = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/diffs", "limit=50", .Some("Bearer ingest-secret"), "", 1_100))?
+        assert forbid_diffs.starts_with("HTTP/1.1 403 ")
+
+        // Read token -> 200 with prev_payload_json, next_payload_json, and source_id.
+        let ok_diffs = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/diffs", "limit=50", .Some("Bearer read-secret"), "", 1_100))?
+        assert ok_diffs.starts_with("HTTP/1.1 200 ")
+        assert ok_diffs.contains("\"source_id\":\"systemd@node-a\"")
+        assert ok_diffs.contains("\"source_id\":\"docker@node-a\"")
+        assert ok_diffs.contains("\"prev_payload_json\":\"{\\\"status\\\":\\\"active\\\",\\\"restarts\\\":0,\\\"tag\\\":\\\"v1\\\"}\"")
+        assert ok_diffs.contains("\"next_payload_json\":\"{\\\"status\\\":\\\"failed\\\",\\\"restarts\\\":2,\\\"exit_code\\\":137}\"")
+
+        // Scoped /v1/entity returns only systemd@node-a transitions (not docker@node-a).
+        let ent_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=service%2Fapi&source_id=systemd%40node-a", .Some("Bearer read-secret"), "", 1_100))?
+        assert ent_wire.starts_with("HTTP/1.1 200 ")
+        assert ent_wire.contains("\"source_id\":\"systemd@node-a\"")
+        assert ent_wire.contains("\"prev_payload_json\":\"\"")
+        assert ent_wire.contains("\\\"exit_code\\\":137")
+        assert !ent_wire.contains("docker@node-a")
+    }
+}

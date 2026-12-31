@@ -518,6 +518,167 @@ pub fn render_ui_html() -> str {
     align-items: center;
     gap: 10px;
   }
+  .diff-feed {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 380px;
+    overflow-y: auto;
+  }
+  .diff-feed-row {
+    width: 100%;
+    text-align: left;
+    border: 1px solid transparent;
+    background: transparent;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .diff-feed-row:hover {
+    background: var(--panel-2);
+    border-color: var(--border);
+  }
+  .diff-feed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .diff-feed-target {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .diff-feed-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .diff-feed-preview {
+    color: var(--muted);
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .diff-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .diff-badge {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 5px;
+  }
+  .diff-badge.added { background: var(--ok-soft); color: #86efac; }
+  .diff-badge.changed { background: var(--warn-soft); color: #fcd34d; }
+  .diff-badge.removed { background: var(--crit-soft); color: #fca5a5; }
+  .diff-badge.initial { background: var(--info-soft); color: #7dd3fc; }
+  .diff-badge.muted { background: var(--panel-2); color: var(--muted); }
+  .diff-card {
+    margin-top: 10px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #0e131b;
+  }
+  .diff-card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .diff-card-meta {
+    font-size: 12px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .diff-entries {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .diff-entry {
+    display: grid;
+    grid-template-columns: 16px minmax(96px, auto) 1fr;
+    gap: 8px;
+    align-items: baseline;
+    padding: 4px 8px;
+    border-radius: 5px;
+    border-left: 2px solid transparent;
+    word-break: break-word;
+  }
+  .diff-entry.added {
+    background: rgba(34, 197, 94, 0.08);
+    border-left-color: var(--ok);
+  }
+  .diff-entry.removed {
+    background: rgba(239, 68, 68, 0.09);
+    border-left-color: var(--crit);
+  }
+  .diff-entry.changed {
+    background: rgba(245, 158, 11, 0.08);
+    border-left-color: var(--warn);
+  }
+  .diff-op { font-weight: 700; text-align: center; }
+  .diff-entry.added .diff-op { color: #86efac; }
+  .diff-entry.removed .diff-op { color: #fca5a5; }
+  .diff-entry.changed .diff-op { color: #fcd34d; }
+  .diff-path { color: var(--text); font-weight: 600; }
+  .diff-val { color: #cbd5e1; }
+  .diff-before { color: #fca5a5; text-decoration: line-through; opacity: 0.9; }
+  .diff-arrow { color: var(--muted); margin: 0 3px; }
+  .diff-after { color: #86efac; }
+  .diff-empty, .diff-more {
+    color: var(--muted);
+    font-size: 12px;
+    font-family: var(--mono);
+    padding: 4px 2px;
+  }
+  .diff-raw {
+    margin-top: 8px;
+  }
+  .diff-raw summary {
+    cursor: pointer;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    user-select: none;
+  }
+  .diff-raw summary:hover { color: var(--text); }
+  .diff-raw-grid {
+    margin-top: 6px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 780px) { .diff-raw-grid { grid-template-columns: 1fr; } }
+  .diff-raw-label {
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
 </style>
 </head>
 <body>
@@ -570,6 +731,10 @@ pub fn render_ui_html() -> str {
         <div id="entities-list"></div>
       </div>
     </div>
+    <div class="box" style="margin-top:14px;">
+      <h2>Recent Diffs <span id="recent-diffs-count" style="font-weight:400;color:var(--muted);"></span></h2>
+      <div id="recent-diffs-list" class="diff-feed"></div>
+    </div>
     <div id="entity-detail" class="box" style="margin-top:14px;display:none;"></div>
   </section>
 </main>
@@ -608,6 +773,7 @@ const state = {
   healthCriticalAnomalies: 0,
   loaded: false,
   refreshSeq: 0,
+  inspectorSeq: 0,
 };
 
 function readStateFromUrl() {
@@ -710,6 +876,214 @@ function esc(s) {
   }[c]));
 }
 
+function tryParseJson(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return { ok: false, empty: true, value: undefined };
+  try {
+    return { ok: true, empty: false, value: JSON.parse(raw) };
+  } catch (_) {
+    return { ok: false, empty: false, value: raw };
+  }
+}
+
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function canonicalJson(v) {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
+  const keys = Object.keys(v).sort();
+  return "{" + keys.map(k => JSON.stringify(k) + ":" + canonicalJson(v[k])).join(",") + "}";
+}
+
+function shortHash(h) {
+  const s = String(h || "").trim();
+  return s.length > 12 ? s.slice(0, 12) : s;
+}
+
+function formatDiffValue(v, maxLen) {
+  const limit = maxLen || 120;
+  let text;
+  if (v === undefined) text = "";
+  else if (typeof v === "string") text = JSON.stringify(v);
+  else if (v === null || typeof v !== "object") text = String(v);
+  else text = canonicalJson(v);
+  return text.length > limit ? (text.slice(0, limit - 1) + "…") : text;
+}
+
+function collectObjectDiffs(prevObj, nextObj, prefix, depth, out) {
+  const keys = Array.from(new Set(Object.keys(prevObj).concat(Object.keys(nextObj)))).sort();
+  for (const k of keys) {
+    const path = prefix ? (prefix + "." + k) : k;
+    const hasPrev = Object.prototype.hasOwnProperty.call(prevObj, k);
+    const hasNext = Object.prototype.hasOwnProperty.call(nextObj, k);
+    if (!hasPrev && hasNext) {
+      out.push({ op: "added", path, next: nextObj[k] });
+    } else if (hasPrev && !hasNext) {
+      out.push({ op: "removed", path, prev: prevObj[k] });
+    } else {
+      const pv = prevObj[k];
+      const nv = nextObj[k];
+      if (canonicalJson(pv) === canonicalJson(nv)) continue;
+      if (depth < 4 && isPlainObject(pv) && isPlainObject(nv)) {
+        collectObjectDiffs(pv, nv, path, depth + 1, out);
+      } else {
+        out.push({ op: "changed", path, prev: pv, next: nv });
+      }
+    }
+  }
+}
+
+function diffPayloads(prevRaw, nextRaw, prevHash) {
+  const prevEmpty = !(typeof prevRaw === "string" && prevRaw.trim().length > 0);
+  const nextParsed = tryParseJson(nextRaw);
+  const entries = [];
+
+  if (prevEmpty) {
+    if (nextParsed.ok && isPlainObject(nextParsed.value)) {
+      const keys = Object.keys(nextParsed.value).sort();
+      for (const k of keys) {
+        entries.push({ op: "added", path: k, next: nextParsed.value[k] });
+      }
+    } else if (!nextParsed.empty) {
+      entries.push({
+        op: "added",
+        path: nextParsed.ok ? "(value)" : "(raw)",
+        next: nextParsed.ok ? nextParsed.value : String(nextRaw),
+      });
+    }
+    const isInitial = !(typeof prevHash === "string" && prevHash.trim().length > 0);
+    return { isInitial, entries, added: entries.length, changed: 0, removed: 0 };
+  }
+
+  const prevParsed = tryParseJson(prevRaw);
+  if (prevParsed.ok && nextParsed.ok) {
+    if (isPlainObject(prevParsed.value) && isPlainObject(nextParsed.value)) {
+      collectObjectDiffs(prevParsed.value, nextParsed.value, "", 0, entries);
+    } else if (canonicalJson(prevParsed.value) !== canonicalJson(nextParsed.value)) {
+      entries.push({ op: "changed", path: "(value)", prev: prevParsed.value, next: nextParsed.value });
+    }
+  } else if (String(prevRaw) !== String(nextRaw)) {
+    entries.push({ op: "changed", path: "(raw)", prev: String(prevRaw), next: String(nextRaw) });
+  }
+
+  let added = 0;
+  let changed = 0;
+  let removed = 0;
+  for (const e of entries) {
+    if (e.op === "added") added += 1;
+    else if (e.op === "removed") removed += 1;
+    else changed += 1;
+  }
+  return { isInitial: false, entries, added, changed, removed };
+}
+
+function renderDiffBadges(diff) {
+  if (diff.isInitial) {
+    const label = diff.entries.length > 0
+      ? ("initial · " + diff.entries.length + " field" + (diff.entries.length === 1 ? "" : "s"))
+      : "initial";
+    return `<span class="diff-badge initial">${esc(label)}</span>`;
+  }
+  const parts = [];
+  if (diff.added > 0) parts.push(`<span class="diff-badge added">+${diff.added}</span>`);
+  if (diff.changed > 0) parts.push(`<span class="diff-badge changed">~${diff.changed}</span>`);
+  if (diff.removed > 0) parts.push(`<span class="diff-badge removed">-${diff.removed}</span>`);
+  if (parts.length === 0) parts.push(`<span class="diff-badge muted">unchanged</span>`);
+  return parts.join("");
+}
+
+function summarizeDiffPreview(diff) {
+  if (diff.entries.length === 0) {
+    return diff.isInitial ? "initial empty snapshot" : "no semantic field changes";
+  }
+  const maxItems = 2;
+  const shown = diff.entries.slice(0, maxItems).map(e => {
+    if (e.op === "added") return "+ " + e.path + ": " + formatDiffValue(e.next, 48);
+    if (e.op === "removed") return "- " + e.path + ": " + formatDiffValue(e.prev, 48);
+    return "~ " + e.path + ": " + formatDiffValue(e.prev, 32) + " → " + formatDiffValue(e.next, 32);
+  });
+  const extra = diff.entries.length > maxItems ? (" · +" + (diff.entries.length - maxItems) + " more") : "";
+  return shown.join(" · ") + extra;
+}
+
+function renderTransitionDiff(t) {
+  const diff = diffPayloads(t.prev_payload_json, t.next_payload_json, t.prev_hash);
+  const maxRows = diff.isInitial ? 20 : 40;
+  const visible = diff.entries.slice(0, maxRows);
+  const hiddenCount = diff.entries.length - visible.length;
+
+  let bodyHtml;
+  if (diff.entries.length === 0) {
+    bodyHtml = `<div class="diff-empty">${diff.isInitial ? "Initial empty payload." : "No semantic field changes (formatting or key order changed)."}</div>`;
+  } else {
+    const rowsHtml = visible.map(e => {
+      if (e.op === "added") {
+        return `<div class="diff-entry added"><span class="diff-op">+</span><span class="diff-path">${esc(e.path)}</span><span class="diff-val">${esc(formatDiffValue(e.next, 140))}</span></div>`;
+      }
+      if (e.op === "removed") {
+        return `<div class="diff-entry removed"><span class="diff-op">-</span><span class="diff-path">${esc(e.path)}</span><span class="diff-val">${esc(formatDiffValue(e.prev, 140))}</span></div>`;
+      }
+      return `<div class="diff-entry changed"><span class="diff-op">~</span><span class="diff-path">${esc(e.path)}</span><span class="diff-val"><span class="diff-before">${esc(formatDiffValue(e.prev, 90))}</span> <span class="diff-arrow">→</span> <span class="diff-after">${esc(formatDiffValue(e.next, 90))}</span></span></div>`;
+    }).join("");
+    const moreHtml = hiddenCount > 0
+      ? `<div class="diff-more">+${hiddenCount} more field${hiddenCount === 1 ? "" : "s"} — expand Raw JSON below</div>`
+      : "";
+    bodyHtml = `<div class="diff-entries">${rowsHtml}${moreHtml}</div>`;
+  }
+
+  const hasPrev = Boolean(typeof t.prev_payload_json === "string" && t.prev_payload_json.trim());
+  const rawHtml = hasPrev
+    ? `<div class="diff-raw-grid">
+        <div><div class="diff-raw-label">Before (${esc(shortHash(t.prev_hash) || "prev")})</div><pre>${esc(prettyJson(t.prev_payload_json))}</pre></div>
+        <div><div class="diff-raw-label">After (${esc(shortHash(t.next_hash) || "next")})</div><pre>${esc(prettyJson(t.next_payload_json))}</pre></div>
+      </div>`
+    : `<pre>${esc(prettyJson(t.next_payload_json))}</pre>`;
+
+  const prevHashLabel = t.prev_hash ? shortHash(t.prev_hash) : "(initial)";
+  const nextHashLabel = shortHash(t.next_hash);
+  const hashTitle = (t.prev_hash || "(initial)") + " → " + (t.next_hash || "");
+
+  return `<div class="diff-card" data-transition-id="${esc(t.id || "")}">
+    <div class="diff-card-head">
+      <span class="diff-card-meta" title="${esc(hashTitle)}">${renderTime(t.changed_at, "ago")} · ${esc(prevHashLabel)} → ${esc(nextHashLabel)}</span>
+      <span class="diff-badges">${renderDiffBadges(diff)}</span>
+    </div>
+    ${bodyHtml}
+    <details class="diff-raw">
+      <summary>Raw JSON</summary>
+      ${rawHtml}
+    </details>
+  </div>`;
+}
+
+function matchesInspectorSearch(d, qLower) {
+  if (!qLower) return true;
+  const fields = [d.host, d.entity_key, d.source_id, d.kind, d.prev_payload_json, d.next_payload_json];
+  for (const f of fields) {
+    if (f && String(f).toLowerCase().includes(qLower)) return true;
+  }
+  return false;
+}
+
+function renderRecentDiffRow(d) {
+  const diff = diffPayloads(d.prev_payload_json, d.next_payload_json, d.prev_hash);
+  const preview = summarizeDiffPreview(diff);
+  return `<button type="button" class="diff-feed-row" data-diff-id="${esc(d.id || "")}" data-inspect-host="${esc(d.host)}" data-inspect-key="${esc(d.entity_key)}" data-inspect-source="${esc(d.source_id || "")}">
+    <div class="diff-feed-top">
+      <span class="diff-feed-target">
+        <span>${esc(d.host)} / ${esc(d.entity_key)}</span>${d.source_id ? ` <span style="color:var(--muted);">(${esc(d.source_id)})</span>` : ""}
+        <span class="tag">${esc(d.kind)}</span>
+      </span>
+      <span class="diff-feed-meta">
+        <span class="diff-badges">${renderDiffBadges(diff)}</span>
+        <span>${renderTime(d.changed_at, "ago")}</span>
+      </span>
+    </div>
+    <div class="diff-feed-preview">${esc(preview)}</div>
+  </button>`;
+}
+
 function getToken() {
   try { return sessionStorage.getItem("fleet_hub_token") || ""; } catch (_) { return ""; }
 }
@@ -792,6 +1166,10 @@ function clearAuthLockedView(status) {
     entTruncEl.textContent = "";
   }
   document.getElementById("entities-list").innerHTML = "";
+  const diffsCountEl = document.getElementById("recent-diffs-count");
+  if (diffsCountEl) diffsCountEl.textContent = "";
+  const diffsEl = document.getElementById("recent-diffs-list");
+  if (diffsEl) diffsEl.innerHTML = "";
   const detail = document.getElementById("entity-detail");
   detail.style.display = "none";
   detail.innerHTML = "";
@@ -1335,12 +1713,15 @@ async function refresh() {
 }
 
 async function loadInspector() {
+  const seq = ++state.inspectorSeq;
   try {
     const q = document.getElementById("entity-search").value.trim();
-    const [sources, entities] = await Promise.all([
+    const [sources, entities, diffs] = await Promise.all([
       api("/v1/sources"),
       api("/v1/entities?limit=1000" + (q ? "&q=" + encodeURIComponent(q) : "")),
+      api("/v1/diffs?limit=50"),
     ]);
+    if (seq !== state.inspectorSeq) return;
     showErr("");
     const sEl = document.getElementById("sources-list");
     sEl.innerHTML = sources.length === 0
@@ -1367,7 +1748,24 @@ async function loadInspector() {
     eEl.innerHTML = entities.length === 0
       ? `<div style="color:var(--muted);font-size:13px;">No entities match.</div>`
       : entities.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}"><span>${esc(e.host)} / ${esc(e.entity_key)}${e.source_id ? ` <span style="color:var(--muted);">(${esc(e.source_id)})</span>` : ""}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
+
+    const diffRows = Array.isArray(diffs) ? diffs : [];
+    const qLower = q.toLowerCase();
+    const filteredDiffs = qLower ? diffRows.filter(d => matchesInspectorSearch(d, qLower)) : diffRows;
+    const diffsCountEl = document.getElementById("recent-diffs-count");
+    if (diffsCountEl) {
+      diffsCountEl.textContent = diffRows.length === 0
+        ? ""
+        : (qLower ? ("(" + filteredDiffs.length + " / " + diffRows.length + ")") : ("(" + diffRows.length + ")"));
+    }
+    const dEl = document.getElementById("recent-diffs-list");
+    if (dEl) {
+      dEl.innerHTML = filteredDiffs.length === 0
+        ? `<div style="color:var(--muted);font-size:13px;">${diffRows.length === 0 ? "No recent diffs recorded yet." : "No recent diffs match."}</div>`
+        : filteredDiffs.map(renderRecentDiffRow).join("");
+    }
   } catch (e) {
+    if (seq !== state.inspectorSeq) return;
     if (e && (e.status === 401 || e.status === 403)) {
       clearAuthLockedView(e.status);
     }
@@ -1387,16 +1785,19 @@ async function inspectEntity(host, key, sourceId) {
     let url = "/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key);
     if (sourceId) url += "&source_id=" + encodeURIComponent(sourceId);
     const data = await api(url);
-    const trs = (data.transitions || []).map(t => `<div style="margin-top:8px;">
-      <div style="font-size:12px;color:var(--muted);font-family:var(--mono);">${renderTime(t.changed_at, "ago")} · ${esc(t.prev_hash || "(initial)")} → ${esc(t.next_hash)}</div>
-      <pre>${esc(prettyJson(t.next_payload_json))}</pre>
-    </div>`).join("");
+    const trs = (data.transitions || []).map(renderTransitionDiff).join("");
     box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)} (${esc(data.entity.kind)})</h2>
       <div class="meta-line"><span>source: ${esc(data.entity.source_id)}</span><span>hash: ${esc(data.entity.payload_hash)}</span><span>updated: ${renderTime(data.entity.updated_at, "ago")}</span></div>
       <pre>${esc(prettyJson(data.entity.payload_json))}</pre>
       <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
       ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
+    if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
   } catch (e) {
+    if (e && (e.status === 401 || e.status === 403)) {
+      clearAuthLockedView(e.status);
+      showErr(formatApiError("Failed to load entity", e));
+      return;
+    }
     box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)}${sourceId ? " (" + esc(sourceId) + ")" : ""}</h2><div style="color:#fca5a5;">${esc(formatApiError("Failed to load entity", e))}</div>`;
   }
 }
