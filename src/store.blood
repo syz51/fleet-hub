@@ -1993,7 +1993,7 @@ pub fn count_active_anomalies(mut store: HubStore) -> u64 needs { std.sys.Fs } f
 pub fn ack_anomaly(mut store: HubStore, id: i64, now: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.Int(now), bsqlite.OwnedVal.Int(id)]
     let changed = store.db.exec_params(
-        "UPDATE anomalies SET state = 'acked', acked_at = ?1, snoozed_until = 0 WHERE id = ?2 AND state != 'resolved'",
+        "UPDATE anomalies SET state = 'acked', acked_at = ?1, snoozed_until = 0 WHERE id = ?2 AND state NOT IN ('resolved', 'suppressed')",
         params,
     ) catch {
         e => fail db_err("ack anomaly", e),
@@ -2004,7 +2004,7 @@ pub fn ack_anomaly(mut store: HubStore, id: i64, now: i64) -> bool needs { std.s
 pub fn snooze_anomaly(mut store: HubStore, id: i64, until_ts: i64) -> bool needs { std.sys.Fs } fails { StoreError } {
     let params = [bsqlite.OwnedVal.Int(until_ts), bsqlite.OwnedVal.Int(id)]
     let changed = store.db.exec_params(
-        "UPDATE anomalies SET state = 'snoozed', snoozed_until = ?1 WHERE id = ?2 AND state != 'resolved'",
+        "UPDATE anomalies SET state = 'snoozed', snoozed_until = ?1 WHERE id = ?2 AND state NOT IN ('resolved', 'suppressed')",
         params,
     ) catch {
         e => fail db_err("snooze anomaly", e),

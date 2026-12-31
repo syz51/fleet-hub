@@ -971,3 +971,61 @@ test "list_anomalies prioritizes open states ahead of >200 older resolved critic
         assert resolved_rows[199].resolved_at == hist_t + 100 + 20
     }
 }
+
+test "ack_anomaly and snooze_anomaly reject maintenance-suppressed anomalies while resolve succeeds" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t: i64 = 10_000
+        let findings = [
+            AnomalyFinding {
+                dedup_key: "sup:mut:test",
+                severity: "critical",
+                category: "outage",
+                host: "node-a",
+                entity_key: "service/api",
+                title: "API outage during maintenance",
+                summary: "Service restarting",
+                evidence_json: "{}",
+            },
+        ]
+        reconcile_anomalies(mut store, findings, t)?
+        let maint_cfg = ThresholdsConfig {
+            maintenance_windows: [
+                MaintenanceWindowConfig {
+                    name: "planned-maint",
+                    hosts: ["node-a"],
+                    start_ts: t - 60,
+                    end_ts: t + 3600,
+                },
+            ],
+        }
+        let _ = reconcile_anomalies_with_config(mut store, findings, t + 5, maint_cfg)?
+
+        let sup_rows = list_anomalies(mut store, AnomalyFilter { state: "suppressed" })?
+        assert sup_rows.len() == 1
+        let sup_id = sup_rows[0].id
+        assert sup_rows[0].suppressed_by == "planned-maint"
+
+        // Ack and snooze must reject suppressed rows without mutating state or metadata.
+        assert ack_anomaly(mut store, sup_id, t + 10)? == false
+        assert snooze_anomaly(mut store, sup_id, t + 3600)? == false
+
+        let still_sup = list_anomalies(mut store, AnomalyFilter { state: "suppressed" })?
+        assert still_sup.len() == 1
+        assert still_sup[0].id == sup_id
+        assert still_sup[0].state == "suppressed"
+        assert still_sup[0].suppressed_by == "planned-maint"
+        assert still_sup[0].acked_at == 0
+        assert still_sup[0].snoozed_until == 0
+
+        // Manual resolve still succeeds and clears suppressed_by; subsequent ack/snooze stay rejected.
+        assert resolve_anomaly(mut store, sup_id, t + 20)? == true
+        let resolved = list_anomalies(mut store, AnomalyFilter { state: "resolved" })?
+        assert resolved.len() == 1
+        assert resolved[0].suppressed_by == ""
+        assert ack_anomaly(mut store, sup_id, t + 30)? == false
+        assert snooze_anomaly(mut store, sup_id, t + 3600)? == false
+    }
+}

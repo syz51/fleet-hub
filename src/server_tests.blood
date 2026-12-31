@@ -388,3 +388,122 @@ test "DELETE /v1/sources enforces bearer auth, validates params, and atomically 
         }
     }
 }
+
+test "POST /v1/anomalies ack and snooze reject maintenance-suppressed anomalies cleanly" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let thresholds = ThresholdsConfig {
+            maintenance_windows: [
+                MaintenanceWindowConfig {
+                    name: "node-a-window",
+                    hosts: ["node-a"],
+                    start_ts: 1000,
+                    end_ts: 5000,
+                },
+            ],
+        }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "admin-token",
+            thresholds,
+        }
+
+        let unhealthy = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 300,
+                "observed_at": 900,
+                "facts": [
+                    {
+                        "entity_key": "service/api",
+                        "kind": "service",
+                        "payload": {"name": "api", "status": "restarting", "healthy": false}
+                    }
+                ]
+            }
+        """
+        // Ingest before maintenance window opens active anomaly id=1.
+        let pre = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer admin-token"), unhealthy, 900))?
+        assert pre.starts_with("HTTP/1.1 200 ")
+        assert pre.contains("\"active_anomalies\":1")
+
+        // Ingest during maintenance window moves anomaly id=1 to suppressed.
+        let during = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer admin-token"), unhealthy, 1500))?
+        assert during.starts_with("HTTP/1.1 200 ")
+        assert during.contains("\"active_anomalies\":0")
+
+        let sup_list = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=suppressed", .None, "", 1505))?
+        assert sup_list.starts_with("HTTP/1.1 200 ")
+        assert sup_list.contains("\"state\":\"suppressed\"")
+        assert sup_list.contains("\"suppressed_by\":\"node-a-window\"")
+
+        // Ack and snooze reject the suppressed anomaly cleanly with 404.
+        let ack_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/ack", "", .Some("Bearer admin-token"), "{}", 1510))?
+        assert ack_resp.starts_with("HTTP/1.1 404 ")
+        assert ack_resp.contains("suppressed")
+
+        let snz_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/snooze", "", .Some("Bearer admin-token"), "{\"duration_secs\":600}", 1520))?
+        assert snz_resp.starts_with("HTTP/1.1 404 ")
+        assert snz_resp.contains("suppressed")
+
+        // Anomaly remains suppressed and absent from open anomalies.
+        let open_after = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=open", .None, "", 1525))?
+        assert open_after.contains("\r\n\r\n[]")
+        let sup_after = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=suppressed", .None, "", 1525))?
+        assert sup_after.contains("\"suppressed_by\":\"node-a-window\"")
+
+        // Resolve remains permitted on suppressed anomalies.
+        let res_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/resolve", "", .Some("Bearer admin-token"), "{}", 1530))?
+        assert res_resp.starts_with("HTTP/1.1 200 ")
+    }
+}
+
+test "GET /v1/entities?limit=1000 returns entities beyond default 200 cap" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let now: i64 = 10_000
+        begin_tx(mut store)?
+        upsert_source(mut store, "src-bulk@node-a", "node-a", 300, now, "ok", "{}")?
+        for i in 0i64..210i64 {
+            let pad = if i < 10 {
+                "00$i"
+            } else if i < 100 {
+                "0$i"
+            } else {
+                "$i"
+            }
+            let _ = upsert_entity(mut store, "node-a", "src-bulk@node-a", FactInput {
+                entity_key: "item/$pad",
+                kind: "service",
+                payload_json: "{\"idx\":$i}",
+            }, now)?
+        }
+        commit_tx(mut store)?
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        let default_wire = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "", .None, "", now + 10))?
+        assert default_wire.starts_with("HTTP/1.1 200 ")
+        assert default_wire.contains("\"item/000\"")
+        assert default_wire.contains("\"item/199\"")
+        assert !default_wire.contains("\"item/200\"")
+        assert !default_wire.contains("\"item/209\"")
+
+        let full_wire = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000", .None, "", now + 10))?
+        assert full_wire.starts_with("HTTP/1.1 200 ")
+        assert full_wire.contains("\"item/000\"")
+        assert full_wire.contains("\"item/200\"")
+        assert full_wire.contains("\"item/209\"")
+    }
+}
