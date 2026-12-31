@@ -264,7 +264,7 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let probe_auth_critical_days: i64 = 1
     let probe_secret_template_max_age_secs: i64 = 86_400
     let probe_secret_template_critical_age_secs: i64 = 172_800
-    let meta_process_mode = "warn_only"
+    let meta_process_mode = "enforce_autopilot"
     let meta_process_warn_only_severity = "info"
     let meta_process_enforce_severity = "warn"
     let meta_process_exclude_boards = Vec.new<str>()

@@ -59,6 +59,7 @@ pub struct MetaProcessRepoMapping {
     pub is_public: bool = false,
     pub retired: bool = false,
     pub owner_paced: bool = false,
+    pub skip_repos_txt: bool = false,
 }
 
 /// Configuration for `fleet-hub collect meta-process`.
@@ -89,6 +90,8 @@ pub struct WorkflowCiInspection {
     pub has_pull_request_trigger: bool = false,
     pub unpinned_actions: Vec<str> = [],
     pub has_public_hygiene_gate: bool = false,
+    pub runs_cargo_test: bool = false,
+    pub runs_cargo_workspace_test: bool = false,
 }
 
 /// Result of inspecting a repository's `research.toml` file.
@@ -323,13 +326,20 @@ pub fn inspect_workflow_ci_yaml(filename: str, yaml_text: str) -> WorkflowCiInsp
             }
         }
 
-        // Check for Tier-1 public hygiene CI gate invocations.
+        // Check for Tier-1 public hygiene CI gate invocations (structural scanners, gitleaks, contract tests).
         if low.contains("check_public_hygiene") ||
             low.contains("check-public-hygiene") ||
             low.contains("public_hygiene") ||
             low.contains("public-hygiene") ||
-            low.contains("repo_contracts") {
+            low.contains("repo_contracts") ||
+            low.contains("gitleaks") {
             res.has_public_hygiene_gate = true
+        }
+        if low.contains("cargo test") || low.contains("cargo nextest") {
+            res.runs_cargo_test = true
+            if low.contains("--workspace") {
+                res.runs_cargo_workspace_test = true
+            }
         }
     }
     res
@@ -662,10 +672,38 @@ priv fn mp_checkout_in_repos_txt(
     false
 }
 
+priv fn mp_is_config_sync_root(checkout_path: str) -> bool needs { std.sys.Fs } {
+    mp_is_file(std.path.join(checkout_path, "config-sync/config_sync.py"))
+}
+
+priv fn mp_has_cargo_repo_contracts_test(checkout_path: str, workspace_test: bool) -> bool needs { std.sys.Fs } {
+    if mp_is_file(std.path.join(checkout_path, "tests/repo_contracts.rs")) {
+        return true
+    }
+    if !workspace_test {
+        return false
+    }
+    let crates_dir = std.path.join(checkout_path, "crates")
+    if !mp_is_dir(crates_dir) {
+        return false
+    }
+    let entries = std.sys.Fs.list(crates_dir) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    for i in 0..entries.len() {
+        let candidate = std.path.join(std.path.join(crates_dir, entries[i].name), "tests/repo_contracts.rs")
+        if mp_is_file(candidate) {
+            return true
+        }
+    }
+    false
+}
+
 /// Options controlling single-repo meta-process compliance probing.
 pub struct MetaProcessProbeOptions {
     pub is_public: bool = false,
     pub repos_txt_checked: bool = false,
+    pub skip_repos_txt: bool = false,
     pub home_dir: str = "",
 }
 
@@ -728,6 +766,8 @@ pub fn probe_repo_meta_process_compliance(
     let wf_dir = std.path.join(checkout_path, ".github/workflows")
     let has_pr_ci = false
     let has_public_hygiene_in_ci = false
+    let has_pr_cargo_test = false
+    let has_pr_cargo_workspace_test = false
     let unpinned = Vec.new<str>()
     if mp_is_dir(wf_dir) {
         let entries = std.sys.Fs.list(wf_dir) catch {
@@ -752,12 +792,23 @@ pub fn probe_repo_meta_process_compliance(
                 if insp.has_public_hygiene_gate {
                     has_public_hygiene_in_ci = true
                 }
+                if insp.runs_cargo_test {
+                    has_pr_cargo_test = true
+                }
+                if insp.runs_cargo_workspace_test {
+                    has_pr_cargo_workspace_test = true
+                }
             }
             for j in 0..insp.unpinned_actions.len() {
                 if unpinned.len() < MAX_UNPINNED_ACTION_SAMPLES {
                     mp_push_unique(mut unpinned, insp.unpinned_actions[j])
                 }
             }
+        }
+    }
+    if !has_public_hygiene_in_ci && has_pr_cargo_test {
+        if mp_has_cargo_repo_contracts_test(checkout_path, has_pr_cargo_workspace_test) {
+            has_public_hygiene_in_ci = true
         }
     }
     payload.has_pr_ci = has_pr_ci
@@ -807,11 +858,15 @@ pub fn probe_repo_meta_process_compliance(
         }
     }
 
-    // Check 4: `config-sync` `repos.txt` parity.
+    // Check 4: `config-sync` `repos.txt` parity (primary config-sync root and explicit opt-outs are natively synced).
     if repos_txt_checked {
-        payload.in_config_sync_repos = mp_checkout_in_repos_txt(checkout_path, repos_txt_entries, home_dir)
-        if !payload.in_config_sync_repos {
-            payload.config_sync_repos_reason = "checkout '$checkout_path' missing from config-sync repos.txt"
+        if opts.skip_repos_txt || mp_is_config_sync_root(checkout_path) {
+            payload.in_config_sync_repos = true
+        } else {
+            payload.in_config_sync_repos = mp_checkout_in_repos_txt(checkout_path, repos_txt_entries, home_dir)
+            if !payload.in_config_sync_repos {
+                payload.config_sync_repos_reason = "checkout '$checkout_path' missing from config-sync repos.txt"
+            }
         }
     }
 
@@ -831,6 +886,7 @@ priv fn find_repo_mapping(mappings: [MetaProcessRepoMapping], repo: str) -> Opti
                 is_public: m.is_public,
                 retired: m.retired,
                 owner_paced: m.owner_paced,
+                skip_repos_txt: m.skip_repos_txt,
             })
         }
     }
@@ -917,6 +973,7 @@ pub fn collect_meta_process_facts(
                 cfg.home_dir,
             )
 
+            let skip_repos_txt = if map_opt is .Some(m) { m.skip_repos_txt } else { false }
             let payload = probe_repo_meta_process_compliance(
                 b,
                 repo,
@@ -925,6 +982,7 @@ pub fn collect_meta_process_facts(
                 MetaProcessProbeOptions {
                     is_public,
                     repos_txt_checked,
+                    skip_repos_txt,
                     home_dir: cfg.home_dir.clone(),
                 },
             )
@@ -1068,6 +1126,7 @@ pub fn parse_meta_process_collector_toml(raw_toml: str) -> MetaProcessCollectCon
                     is_public: mp_toml_bool(ent, sec, "is_public")? ?? false,
                     retired: mp_toml_bool(ent, sec, "retired")? ?? false,
                     owner_paced: mp_toml_bool(ent, sec, "owner_paced")? ?? false,
+                    skip_repos_txt: mp_toml_bool(ent, sec, "skip_repos_txt")? ?? false,
                 })
             }
         }

@@ -899,10 +899,10 @@ test "eval_thermal_health honors cpu_speed_limit_warn_pct and omits Linux pkg/co
     assert !strict_findings[0].summary.contains("pkg=")
 }
 
-test "eval_meta_process_compliance runs warn-only by default and enforces all 5 compliance checks" {
+test "eval_meta_process_compliance actively enforces autopilot boards by default and checks all 5 compliance rules" {
     let sources: Vec<SourceRecord> = []
     let cfg = default_thresholds()
-    assert cfg.meta_process_mode == "warn_only"
+    assert cfg.meta_process_mode == "enforce_autopilot"
 
     let compliant_payload = std.json.encode(MetaProcessCompliancePayload {
         repo: "github.com/example/clean-app",
@@ -968,10 +968,10 @@ test "eval_meta_process_compliance runs warn-only by default and enforces all 5 
     let findings = evaluate_anomalies(sources.view_of(), entities, 2000, cfg)
     assert findings.len() == 1
     assert findings[0].dedup_key == "meta_process_compliance:drifting-pub:github.com/example/drifting-pub"
-    assert findings[0].severity == "info"
+    assert findings[0].severity == "warn"
     assert findings[0].category == "compliance"
-    assert findings[0].title.starts_with("[warn-only] ")
-    assert findings[0].summary.contains("[warn-only/autopilot]")
+    assert !findings[0].title.starts_with("[warn-only] ")
+    assert findings[0].summary.contains("[enforced/autopilot]")
     assert findings[0].summary.contains("AGENTS.md or GEMINI.md")
     assert findings[0].summary.contains("pull_request CI")
     assert findings[0].summary.contains("ci.yml:actions/checkout@v4")
@@ -979,7 +979,7 @@ test "eval_meta_process_compliance runs warn-only by default and enforces all 5 
     assert findings[0].summary.contains("repos.txt")
     assert findings[0].summary.contains("Tier-1 public hygiene")
     assert findings[0].evidence_json.contains("\"tier\":\"autopilot\"")
-    assert findings[0].evidence_json.contains("\"enforcement\":\"warn-only\"")
+    assert findings[0].evidence_json.contains("\"enforcement\":\"enforced\"")
 }
 
 priv fn mk_failing_meta_process_payload(
@@ -1087,23 +1087,10 @@ test "eval_meta_process_compliance distinguishes active+autopilot vs active+manu
     )
     let entities = [autopilot_entity, manual_entity]
 
-    // Track 3E-1 default (`warn_only`): both active tiers stay warn-only (`info`), tagged by tier.
-    let warn_cfg = default_thresholds()
-    let warn_res = evaluate_anomalies(sources.view_of(), entities, 2000, warn_cfg)
-    assert warn_res.len() == 2
-    assert warn_res[0].severity == "info"
-    assert warn_res[0].title.starts_with("[warn-only] ")
-    assert warn_res[0].evidence_json.contains("\"tier\":\"autopilot\"")
-    assert warn_res[0].evidence_json.contains("\"enforcement\":\"warn-only\"")
-    assert warn_res[1].severity == "info"
-    assert warn_res[1].title.starts_with("[warn-only] ")
-    assert warn_res[1].evidence_json.contains("\"tier\":\"manual\"")
-    assert warn_res[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
-
-    // Track 3E-2 readiness (`enforce_autopilot`): active+autopilot promotes to `warn` (`enforced`),
+    // Default mode (`enforce_autopilot`): active+autopilot promotes to `warn` (`enforced`),
     // while active+manual stays warn-only (`info`) to prevent alert storms.
     let enforce_cfg = default_thresholds()
-    enforce_cfg.meta_process_mode = "enforce_autopilot"
+    assert enforce_cfg.meta_process_mode == "enforce_autopilot"
     let enf_res = evaluate_anomalies(sources.view_of(), entities, 2000, enforce_cfg)
     assert enf_res.len() == 2
     assert enf_res[0].severity == "warn"
@@ -1118,6 +1105,30 @@ test "eval_meta_process_compliance distinguishes active+autopilot vs active+manu
     assert enf_res[1].evidence_json.contains("\"tier\":\"manual\"")
     assert enf_res[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
 
+    // Explicit `warn_only` opt-out keeps both active tiers warn-only (`info`), tagged by tier.
+    let warn_cfg = default_thresholds()
+    warn_cfg.meta_process_mode = "warn_only"
+    let warn_res = evaluate_anomalies(sources.view_of(), entities, 2000, warn_cfg)
+    assert warn_res.len() == 2
+    assert warn_res[0].severity == "info"
+    assert warn_res[0].title.starts_with("[warn-only] ")
+    assert warn_res[0].evidence_json.contains("\"tier\":\"autopilot\"")
+    assert warn_res[0].evidence_json.contains("\"enforcement\":\"warn-only\"")
+    assert warn_res[1].severity == "info"
+    assert warn_res[1].title.starts_with("[warn-only] ")
+    assert warn_res[1].evidence_json.contains("\"tier\":\"manual\"")
+    assert warn_res[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
+
+    // Empty mode string falls back to default active enforcement (`enforce_autopilot`).
+    let empty_mode_cfg = default_thresholds()
+    empty_mode_cfg.meta_process_mode = ""
+    let empty_res = evaluate_anomalies(sources.view_of(), entities, 2000, empty_mode_cfg)
+    assert empty_res.len() == 2
+    assert empty_res[0].severity == "warn"
+    assert empty_res[0].evidence_json.contains("\"enforcement\":\"enforced\"")
+    assert empty_res[1].severity == "info"
+    assert empty_res[1].evidence_json.contains("\"enforcement\":\"warn-only\"")
+
     // Mode `off` disables all compliance evaluation.
     let off_cfg = default_thresholds()
     off_cfg.meta_process_mode = "off"
@@ -1125,9 +1136,17 @@ test "eval_meta_process_compliance distinguishes active+autopilot vs active+manu
 }
 
 test "parse_config_toml parses and validates [meta_process] settings" {
+    let default_cfg = parse_config_toml("") catch {
+        e => {
+            assert false
+            default_file_config()
+        },
+    }
+    assert default_cfg.thresholds.meta_process_mode == "enforce_autopilot"
+
     let raw = """
     [meta_process]
-    mode = "enforce-autopilot"
+    mode = "warn-only"
     warn_only_severity = "info"
     enforce_severity = "warn"
     exclude_boards = ["sandbox-board"]
@@ -1139,7 +1158,7 @@ test "parse_config_toml parses and validates [meta_process] settings" {
             default_file_config()
         },
     }
-    assert cfg.thresholds.meta_process_mode == "enforce_autopilot"
+    assert cfg.thresholds.meta_process_mode == "warn_only"
     assert cfg.thresholds.meta_process_warn_only_severity == "info"
     assert cfg.thresholds.meta_process_enforce_severity == "warn"
     assert cfg.thresholds.meta_process_exclude_boards.len() == 1
