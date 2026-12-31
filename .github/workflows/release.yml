@@ -123,6 +123,10 @@ jobs:
       - name: Extract OCI metadata
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        env:
+          # Emit OCI annotations (including org.opencontainers.image.source) on both
+          # the image manifest and the OCI image index generated for provenance.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
           images: ${{ steps.release_meta.outputs.image }}
           flavor: |
@@ -162,7 +166,8 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push container image to GHCR
-        id: push
+        id: push_initial
+        continue-on-error: true
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -172,7 +177,47 @@ jobs:
           build-args: |
             BLOOD_VERSION=${{ env.BLOOD_VERSION }}
           labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
           cache-from: type=gha,scope=container-linux-amd64
+
+      - name: Wait before GHCR push retry
+        if: ${{ !cancelled() && steps.push_initial.outcome == 'failure' }}
+        run: |
+          echo "Initial GHCR push failed (e.g., brand-new package creation/linking propagation); waiting 10s before one retry..."
+          sleep 10
+
+      - name: Retry container image push to GHCR
+        id: push_retry
+        if: ${{ !cancelled() && steps.push_initial.outcome == 'failure' }}
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          cache-from: type=gha,scope=container-linux-amd64
+
+      - name: Resolve published GHCR digest
+        id: push
+        env:
+          INITIAL_OUTCOME: ${{ steps.push_initial.outcome }}
+          INITIAL_DIGEST: ${{ steps.push_initial.outputs.digest }}
+          RETRY_DIGEST: ${{ steps.push_retry.outputs.digest }}
+        run: |
+          if [ "${INITIAL_OUTCOME}" = "success" ]; then
+            DIGEST="${INITIAL_DIGEST}"
+          else
+            DIGEST="${RETRY_DIGEST}"
+          fi
+          if ! printf '%s' "${DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "Expected immutable sha256 digest from GHCR push step, got: '${DIGEST}'" >&2
+            exit 1
+          fi
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
 
       - name: Verify published GHCR image by immutable digest
         id: verify_published
