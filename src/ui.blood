@@ -566,6 +566,7 @@ pub fn render_ui_html() -> str {
       </div>
       <div class="box">
         <h2>Tracked Entities</h2>
+        <div id="entities-truncation" class="warn-banner" role="status" style="margin-bottom:10px;padding:7px 10px;font-size:12px;"></div>
         <div id="entities-list"></div>
       </div>
     </div>
@@ -785,6 +786,11 @@ function clearAuthLockedView(status) {
   metaEl.innerHTML = "";
   document.getElementById("anomaly-list").innerHTML = "";
   document.getElementById("sources-list").innerHTML = "";
+  const entTruncEl = document.getElementById("entities-truncation");
+  if (entTruncEl) {
+    entTruncEl.style.display = "none";
+    entTruncEl.textContent = "";
+  }
   document.getElementById("entities-list").innerHTML = "";
   const detail = document.getElementById("entity-detail");
   detail.style.display = "none";
@@ -1037,10 +1043,10 @@ function renderCard(a) {
       </div>
       <div class="actions">
         ${a.state === "active" ? `<button data-act="ack" data-id="${a.id}" type="button">Ack</button>` : ""}
-        ${a.state !== "resolved" ? `<button data-act="snooze" data-id="${a.id}" type="button">Snooze 1h</button>` : ""}
+        ${a.state !== "resolved" && a.state !== "suppressed" ? `<button data-act="snooze" data-id="${a.id}" type="button">Snooze 1h</button>` : ""}
         ${a.state !== "resolved" ? `<button data-act="resolve" data-id="${a.id}" type="button">Resolve</button>` : ""}
         <button data-act="evidence" data-id="${a.id}" type="button">${isOpen ? "Hide evidence" : "Evidence"}</button>
-        <button data-act="inspect" data-host="${esc(a.host)}" data-key="${esc(a.entity_key)}" type="button">Inspect</button>
+        <button data-act="inspect" data-host="${esc(a.host)}" data-key="${esc(a.entity_key)}" data-source-id="${esc(srcId)}" type="button">Inspect</button>
       </div>
     </div>
     ${isOpen ? `<div class="evidence"><pre>${esc(prettyJson(a.evidence_json))}</pre></div>` : ""}
@@ -1296,7 +1302,7 @@ async function refresh() {
     const entitySources = new Map();
     if (combinedAnomalies.length > 0) {
       try {
-        const entities = await api("/v1/entities");
+        const entities = await api("/v1/entities?limit=1000");
         if (seq !== state.refreshSeq) return;
         for (const e of entities) {
           if (e && e.host && e.entity_key && e.source_id) {
@@ -1333,7 +1339,7 @@ async function loadInspector() {
     const q = document.getElementById("entity-search").value.trim();
     const [sources, entities] = await Promise.all([
       api("/v1/sources"),
-      api("/v1/entities" + (q ? "?q=" + encodeURIComponent(q) : "")),
+      api("/v1/entities?limit=1000" + (q ? "&q=" + encodeURIComponent(q) : "")),
     ]);
     showErr("");
     const sEl = document.getElementById("sources-list");
@@ -1341,10 +1347,26 @@ async function loadInspector() {
       ? `<div style="color:var(--muted);font-size:13px;">No sources registered yet.</div>`
       : sources.map(s => `<div class="row-item"><span>${esc(s.source_id)} (${esc(s.host)})</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${renderTime(s.last_seen_at, "ago")}</span></div>`).join("");
 
+    const entTruncEl = document.getElementById("entities-truncation");
+    if (entTruncEl) {
+      if (!q && state.entitiesCount > entities.length) {
+        entTruncEl.textContent = "Showing " + entities.length + " of " + state.entitiesCount +
+          " tracked entities (truncated by UI query limit). Use search to filter or query /v1/entities with offset.";
+        entTruncEl.style.display = "block";
+      } else if (q && entities.length >= 1000) {
+        entTruncEl.textContent = "Showing first " + entities.length +
+          " matching entities (UI query limit reached). Refine search or query /v1/entities with offset.";
+        entTruncEl.style.display = "block";
+      } else {
+        entTruncEl.style.display = "none";
+        entTruncEl.textContent = "";
+      }
+    }
+
     const eEl = document.getElementById("entities-list");
     eEl.innerHTML = entities.length === 0
       ? `<div style="color:var(--muted);font-size:13px;">No entities match.</div>`
-      : entities.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}"><span>${esc(e.host)} / ${esc(e.entity_key)}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
+      : entities.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}"><span>${esc(e.host)} / ${esc(e.entity_key)}${e.source_id ? ` <span style="color:var(--muted);">(${esc(e.source_id)})</span>` : ""}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
   } catch (e) {
     if (e && (e.status === 401 || e.status === 403)) {
       clearAuthLockedView(e.status);
@@ -1353,7 +1375,7 @@ async function loadInspector() {
   }
 }
 
-async function inspectEntity(host, key) {
+async function inspectEntity(host, key, sourceId) {
   state.inspector = true;
   document.getElementById("inspector-view").classList.add("open");
   document.getElementById("anomalies-view").style.display = "none";
@@ -1362,7 +1384,9 @@ async function inspectEntity(host, key) {
   const box = document.getElementById("entity-detail");
   box.style.display = "block";
   try {
-    const data = await api("/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key));
+    let url = "/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key);
+    if (sourceId) url += "&source_id=" + encodeURIComponent(sourceId);
+    const data = await api(url);
     const trs = (data.transitions || []).map(t => `<div style="margin-top:8px;">
       <div style="font-size:12px;color:var(--muted);font-family:var(--mono);">${renderTime(t.changed_at, "ago")} · ${esc(t.prev_hash || "(initial)")} → ${esc(t.next_hash)}</div>
       <pre>${esc(prettyJson(t.next_payload_json))}</pre>
@@ -1373,7 +1397,7 @@ async function inspectEntity(host, key) {
       <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
       ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
   } catch (e) {
-    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)}</h2><div style="color:#fca5a5;">${esc(formatApiError("Failed to load entity", e))}</div>`;
+    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)}${sourceId ? " (" + esc(sourceId) + ")" : ""}</h2><div style="color:#fca5a5;">${esc(formatApiError("Failed to load entity", e))}</div>`;
   }
 }
 
@@ -1451,7 +1475,7 @@ document.addEventListener("click", async (ev) => {
       return;
     }
     if (act === "inspect") {
-      await inspectEntity(btn.dataset.host, btn.dataset.key);
+      await inspectEntity(btn.dataset.host, btn.dataset.key, btn.dataset.sourceId || "");
       return;
     }
     try {
@@ -1489,7 +1513,7 @@ document.addEventListener("click", async (ev) => {
 
   const row = ev.target.closest("[data-inspect-host]");
   if (row) {
-    await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey);
+    await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || "");
   }
 });
 

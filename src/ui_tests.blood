@@ -273,3 +273,69 @@ test "Web UI /v1/anomalies?state=suppressed returns suppressed_by and /v1/anomal
         assert !sup_wire.contains("\"service/docker:api\"")
     }
 }
+
+test "render_ui_html uses /v1/entities?limit=1000, indicates Inspector truncation, passes source_id, and hides Snooze 1h on suppressed cards" {
+    let html = render_ui_html()
+
+    // Inspector includes a dedicated truncation banner cleared on auth lock.
+    assert html.contains("id=\"entities-truncation\"")
+    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert clear_fn.contains("document.getElementById(\"entities-truncation\")")
+
+    // refresh() fetches up to 1000 entities for entitySources rather than default-capped 200.
+    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert refresh_fn.contains("api(\"/v1/entities?limit=1000\")")
+    assert !refresh_fn.contains("api(\"/v1/entities\")")
+
+    // loadInspector() fetches /v1/entities?limit=1000, renders truncation notice, and emits data-inspect-source.
+    let insp_fn = slice_between(html, "async function loadInspector()", "async function inspectEntity(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert insp_fn.contains("api(\"/v1/entities?limit=1000\"")
+    assert insp_fn.contains("\"&q=\" + encodeURIComponent(q)")
+    assert insp_fn.contains("document.getElementById(\"entities-truncation\")")
+    assert insp_fn.contains("!q && state.entitiesCount > entities.length")
+    assert insp_fn.contains(r#"data-inspect-source="${esc(e.source_id || "")}""#)
+
+    // renderCard() hides Snooze 1h on suppressed anomalies and attaches data-source-id to Inspect.
+    let card_fn = slice_between(html, "function renderCard(a)", "function renderCluster(group)") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert card_fn.contains("a.state !== \"resolved\" && a.state !== \"suppressed\"")
+    assert card_fn.contains(r#"data-source-id="${esc(srcId)}""#)
+
+    // inspectEntity(host, key, sourceId) passes &source_id=... when present.
+    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId)", "document.addEventListener(\"click\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert detail_fn.contains("if (sourceId) url += \"&source_id=\" + encodeURIComponent(sourceId);")
+
+    // Both anomaly card Inspect button and Inspector row pass source_id to inspectEntity.
+    let click_fn = slice_between(html, "document.addEventListener(\"click\"", "window.addEventListener(\"popstate\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert click_fn.contains("inspectEntity(btn.dataset.host, btn.dataset.key, btn.dataset.sourceId || \"\")")
+    assert click_fn.contains("inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || \"\")")
+}
