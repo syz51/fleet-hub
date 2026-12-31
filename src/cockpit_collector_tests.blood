@@ -853,3 +853,145 @@ test "analyze_transcript_jsonl parses board ACP JSON-RPC frames for healthy, fai
     let a_young = analyze_transcript_jsonl(acp_stuck, young_now, 1800, 3)
     assert a_young.stuck == false
 }
+
+test "analyze_transcript_jsonl ignores read_file hook source text and still catches real hook error loops" {
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:15:00Z")?.ns / 1_000_000_000
+
+    // 1. Repeated flat read_file outputs returning hook source code (no error marker) -> NOT an error loop.
+    let tr_read_hook_src = """
+        {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:50:00Z","tool_calls":[{"name":"read_file"}],"content":""}
+        {"step_index":2,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:01Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by guard-main-checkout';"}
+        {"step_index":3,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:02Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Pre-tool hook blocked edit on main checkout';"}
+        {"step_index":4,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:03Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by guard-main-checkout';"}
+        {"step_index":5,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:04Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by guard-main-checkout';"}
+        {"step_index":6,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":7,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":8,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":9,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:51:00Z","response":"Finished reading hook scripts."}
+    """
+    let a_flat = analyze_transcript_jsonl(tr_read_hook_src, now_secs, 1800, 3)
+    assert a_flat.failed == false
+    assert a_flat.has_error_loop == false
+    assert a_flat.error_event_count == 0
+
+    // 2. Repeated ACP tool_call_update read_file outputs with completed status -> NOT an error loop.
+    let acp_read_hook_src = """
+        {"at":"2026-12-30T09:50:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"read_file","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:50:01Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:02Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:03Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:04Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:05Z","dir":"agent","payload":{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_acp_read = analyze_transcript_jsonl(acp_read_hook_src, now_secs, 1800, 3)
+    assert a_acp_read.failed == false
+    assert a_acp_read.has_error_loop == false
+    assert a_acp_read.error_event_count == 0
+
+    // 3. Real hook denial loop marked with is_error=true (without explicit hook field) IS still detected.
+    let tr_real_hook = """
+        {"step_index":1,"type":"GENERIC","status":"DONE","is_error":true,"tool_name":"edit_file","created_at":"2026-12-30T09:51:00Z","content":"Tool call denied by pre-tool hook: blocked by guard-main-checkout at line 10"}
+        {"step_index":2,"type":"GENERIC","status":"DONE","is_error":true,"tool_name":"edit_file","created_at":"2026-12-30T09:52:00Z","content":"Tool call denied by pre-tool hook: blocked by guard-main-checkout at line 20"}
+        {"step_index":3,"type":"GENERIC","status":"DONE","is_error":true,"tool_name":"edit_file","created_at":"2026-12-30T09:53:00Z","content":"Tool call denied by pre-tool hook: blocked by guard-main-checkout at line 30"}
+        {"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:54:00Z","response":"Switched to a worktree."}
+    """
+    let a_real = analyze_transcript_jsonl(tr_real_hook, now_secs, 1800, 3)
+    assert a_real.failed == false
+    assert a_real.has_error_loop == true
+    assert a_real.loop_kind == "hook"
+    assert a_real.loop_count == 3
+
+    // 4. Real ACP tool_call_update hook denial with status=failed IS still detected.
+    let acp_real_hook = """
+        {"at":"2026-12-30T09:51:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"edit_file","status":"failed","rawOutput":{"is_error":true,"output":"Pre-tool hook blocked edit in /Users/alice/repo line 12"}}}}}
+        {"at":"2026-12-30T09:52:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"edit_file","status":"failed","rawOutput":{"is_error":true,"output":"Pre-tool hook blocked edit in /Users/alice/repo line 24"}}}}}
+        {"at":"2026-12-30T09:53:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"edit_file","status":"failed","rawOutput":{"is_error":true,"output":"Pre-tool hook blocked edit in /Users/alice/repo line 36"}}}}}
+        {"at":"2026-12-30T09:54:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_acp_real = analyze_transcript_jsonl(acp_real_hook, now_secs, 1800, 3)
+    assert a_acp_real.failed == false
+    assert a_acp_real.has_error_loop == true
+    assert a_acp_real.loop_kind == "hook"
+    assert a_acp_real.loop_count == 3
+}
+
+test "detect_semantic_warnings ignores negated 'No ... findings' summaries while keeping genuine warnings" {
+    let benign_stdout = """
+        # Daily Security Review
+        - **No P1 / actively exploited / supply-chain breach findings.**
+        - **No P1 / actively exploited / supply-chain breach findings.** (checked unauthorized logins, degraded units, stale data)
+        - **Findings:** 0
+        - **Findings:** None
+        - **Warning:** None
+        - No critical or high-severity findings detected (0 warnings).
+        - All checks passed (12 hosts, 0 warnings).
+        - No degraded services or unreachable hosts observed.
+        - No new unauthorized access attempts found.
+        - ⚠ - **No P1 / actively exploited / supply-chain breach findings.**
+    """
+    let explicit_benign = [
+        "- **No P1 / actively exploited / supply-chain breach findings.**",
+        "0 warnings",
+    ]
+    let clean = detect_semantic_warnings(benign_stdout, "", 0, "", "", explicit_benign)
+    assert clean.is_empty()
+
+    // Genuine warnings containing 'no' or '0' or a contrasting 'but' clause or non-zero count must NOT be suppressed.
+    let mixed_stdout = """
+        - **No P1 / actively exploited / supply-chain breach findings.**
+        WARNING: no space left on device /var/log
+        Could not connect to peer: no route to host
+        ERROR: failed to write report (0 findings written)
+        No P1 findings, but permission denied on /Users/alice/audit.log
+        No P0 findings, 2 critical P1 findings (degraded service)
+    """
+    let warns = detect_semantic_warnings(mixed_stdout, "", 0, "", "", [])
+    assert warns.len() == 5
+    assert warns[0].contains("no space left on device")
+    assert warns[1].contains("no route to host")
+    assert warns[2].contains("failed to write report")
+    assert warns[3].contains("permission denied")
+    assert !warns[3].contains("/Users/alice/")
+    assert warns[3].contains("~/audit.log")
+    assert warns[4].contains("2 critical P1 findings")
+
+    // End-to-end schedule evaluation confirms exit-0 job with negated summary raises no anomaly.
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:00:00Z")?.ns / 1_000_000_000
+    let job = ScheduleJobStatus {
+        id: "daily-security-review",
+        title: "Daily Security Review",
+        enabled: true,
+        schedule: "daily 08:00",
+        loaded: true,
+        last_status: "ok",
+        last_run_at: "2026-12-30T08:00:00Z",
+    }
+    let art = ScheduleRunArtifact {
+        run_id: "20261230T080000Z-sec01",
+        job_id: "daily-security-review",
+        status: "ok",
+        exit_code: 0,
+        finished_at: "2026-12-30T08:01:00Z",
+        stdout_text: benign_stdout,
+        explicit_warnings: ["- **No P1 / actively exploited / supply-chain breach findings.**"],
+    }
+    let sfacts = build_schedule_facts("node-a", [job], [Option.Some(art)], now_secs, true)
+    let entities = Vec.new<EntityRecord>()
+    for i in 0..sfacts.len() {
+        let f = sfacts[i]
+        entities.push(EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+    let findings = evaluate_anomalies([], entities.view_of(), now_secs, default_thresholds())
+    assert findings.is_empty()
+}
