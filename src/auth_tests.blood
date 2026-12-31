@@ -294,6 +294,7 @@ test "optional read-auth mode protects GET /v1/* endpoints while keeping /v1/hea
         assert auth_resp_wire(move dispatch_request(mut store, cfg_open_healthz, http.Method.Get, "/v1/healthz", "", .None, "", 2010))?.starts_with("HTTP/1.1 200 ")
         assert auth_resp_wire(move dispatch_request(mut store, cfg_open_healthz, http.Method.Head, "/v1/healthz", "", .None, "", 2010))?.starts_with("HTTP/1.1 200 ")
         assert auth_resp_wire(move dispatch_request(mut store, cfg_open_healthz, http.Method.Get, "/metrics", "", .None, "", 2010))?.starts_with("HTTP/1.1 200 ")
+        assert auth_resp_wire(move dispatch_request(mut store, cfg_open_healthz, http.Method.Head, "/metrics", "", .None, "", 2010))?.starts_with("HTTP/1.1 200 ")
         assert auth_resp_wire(move dispatch_request(mut store, cfg_open_healthz, http.Method.Get, "/", "", .None, "", 2010))?.starts_with("HTTP/1.1 200 ")
 
         // When protect_healthz=true and protect_metrics=true, both require read or admin bearer auth.
@@ -315,6 +316,10 @@ test "optional read-auth mode protects GET /v1/* endpoints while keeping /v1/hea
         assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Get, "/metrics", "", .None, "", 2020))?.starts_with("HTTP/1.1 401 ")
         assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Get, "/metrics", "", .Some("Bearer ing-tok"), "", 2020))?.starts_with("HTTP/1.1 403 ")
         assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Get, "/metrics", "", .Some("Bearer adm-tok"), "", 2020))?.starts_with("HTTP/1.1 200 ")
+        assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Head, "/metrics", "", .None, "", 2020))?.starts_with("HTTP/1.1 401 ")
+        assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Head, "/metrics", "", .Some("Bearer ing-tok"), "", 2020))?.starts_with("HTTP/1.1 403 ")
+        assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Head, "/metrics", "", .Some("Bearer rd-tok"), "", 2020))?.starts_with("HTTP/1.1 200 ")
+        assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Head, "/metrics", "", .Some("Bearer adm-tok"), "", 2020))?.starts_with("HTTP/1.1 200 ")
         assert auth_resp_wire(move dispatch_request(mut store, cfg_strict, http.Method.Get, "/", "", .None, "", 2020))?.starts_with("HTTP/1.1 200 ")
 
         // Fail-closed check: require_read_auth=true with zero tokens rejects requests with 401.
@@ -550,5 +555,66 @@ test "parse_tokens_file_toml and [auth] validation reject malformed or unsafe au
             tokens_file = "does-not-exist.toml"
         """)?
         assert (try build_serve_config(["--config", missing_tf_cfg])).is_err()
+    }
+}
+
+test "HubApp routes HEAD /metrics and enforces auth.protect_metrics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-head-metrics-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("metrics-auth.db")?
+        {
+            let init_db = init_store(db_path)?
+            close_store(move init_db)
+        }
+
+        let tokens = [
+            AuthTokenRule { id: "adm", role: "admin", secrets: ["adm-tok"].to_vec() },
+            AuthTokenRule { id: "ing", role: "ingest", secrets: ["ing-tok"].to_vec(), hosts: ["node-a"].to_vec() },
+            AuthTokenRule { id: "rd", role: "read", secrets: ["rd-tok"].to_vec() },
+        ].to_vec()
+
+        let cfg_open = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            thresholds: default_thresholds(),
+            auth: AuthConfig {
+                require_read_auth: true,
+                protect_healthz: false,
+                protect_metrics: false,
+                tokens,
+            },
+        }
+        provide { HubApp(cfg_open) } {
+            let head_open = auth_resp_wire(move http.call(http.Method.Head, "/metrics"))?
+            assert head_open.starts_with("HTTP/1.1 200 ")
+        }
+
+        let cfg_protected = ServerConfig {
+            db_path,
+            port: 9490,
+            thresholds: default_thresholds(),
+            auth: AuthConfig {
+                require_read_auth: true,
+                protect_healthz: false,
+                protect_metrics: true,
+                tokens: clone_auth_config(cfg_open.auth).tokens,
+            },
+        }
+        provide { HubApp(cfg_protected) } {
+            let head_unauth = auth_resp_wire(move http.call(http.Method.Head, "/metrics"))?
+            assert head_unauth.starts_with("HTTP/1.1 401 ")
+            assert head_unauth.contains("WWW-Authenticate: Bearer")
+            let head_ingest = auth_resp_wire(move http.call(http.Method.Head, "/metrics", "Authorization: Bearer ing-tok\r\n", ""))?
+            assert head_ingest.starts_with("HTTP/1.1 403 ")
+            let head_read = auth_resp_wire(move http.call(http.Method.Head, "/metrics", "Authorization: Bearer rd-tok\r\n", ""))?
+            assert head_read.starts_with("HTTP/1.1 200 ")
+            let head_admin = auth_resp_wire(move http.call(http.Method.Head, "/metrics", "Authorization: Bearer adm-tok\r\n", ""))?
+            assert head_admin.starts_with("HTTP/1.1 200 ")
+        }
     }
 }
