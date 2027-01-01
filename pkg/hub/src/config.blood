@@ -1,0 +1,1960 @@
+namespace fleet_hub
+
+/// Configuration loading or validation failure.
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// Parsed representation of `fleet-hub` TOML configuration (`--config <path>`).
+pub struct HubFileConfig {
+    pub config_path: str = "",
+    pub bind: str = "127.0.0.1",
+    pub port: u16 = 9490,
+    pub db_path: str = "./fleet-hub.db",
+    pub ui_dir: str = "",
+    pub ingest_token_env: str = "FLEET_HUB_INGEST_TOKEN",
+    pub ingest_token_envs: Vec<str> = [],
+    pub tick_interval_secs: i64 = 15,
+    pub auth_require_read: bool = false,
+    pub auth_protect_healthz: bool = false,
+    pub auth_protect_metrics: bool = false,
+    pub auth_tokens_file: str = "",
+    pub auth_token_specs: Vec<AuthTokenSpec> = [],
+    pub thresholds: fleet_core.ThresholdsConfig = fleet_core.ThresholdsConfig {},
+    pub notifications: fleet_core.NotificationsConfig = fleet_core.NotificationsConfig {},
+}
+
+pub fn default_file_config() -> HubFileConfig {
+    HubFileConfig {
+        thresholds: fleet_core.default_thresholds(),
+    }
+}
+
+priv fn opt_table_field(tbl: toml.Value, section: str, key: str) -> Option<toml.Value> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Table { .. } => .Some(val),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be a table" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn opt_str_field(tbl: toml.Value, section: str, key: str) -> Option<str> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn opt_i64_field(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn opt_bool_field(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Bool { v } => .Some(v),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn opt_str_list_field(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn validate_pct(section: str, key: str, v: i64) -> i64 fails { fleet_core.ConfigError } {
+    if v < 1 || v > 100 {
+        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be between 1 and 100 (got $v)" }
+    }
+    v
+}
+
+priv fn validate_range(section: str, key: str, v: i64, lo: i64, hi: i64) -> i64 fails { fleet_core.ConfigError } {
+    if v < lo || v > hi {
+        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be between $lo and $hi (got $v)" }
+    }
+    v
+}
+
+priv fn validate_severity(section: str, key: str, raw: str) -> str fails { fleet_core.ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low != "info" && low != "warn" && low != "critical" {
+        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of info, warn, critical (got '$raw')" }
+    }
+    low
+}
+
+priv fn validate_skew_compare(section: str, key: str, raw: str) -> str fails { fleet_core.ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low != "exact" && low != "major.minor" && low != "major" {
+        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of exact, major.minor, major (got '$raw')" }
+    }
+    low
+}
+
+priv fn validate_dependabot_severity(section: str, key: str, raw: str) -> str fails { fleet_core.ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "low" | "medium" | "high" | "critical" => low,
+        "moderate" => "medium",
+        _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of low, medium, high, critical (got '$raw')" },
+    }
+}
+
+priv fn validate_meta_process_mode(section: str, key: str, raw: str) -> str fails { fleet_core.ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim()).replace("-", "_")
+    if low != "warn_only" && low != "enforce_autopilot" && low != "off" {
+        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of warn_only, enforce_autopilot, off (got '$raw')" }
+    }
+    low
+}
+
+priv fn upsert_skew_tool_pin(mut policies: Vec<fleet_core.ToolSkewPolicy>, tool: str, pin: str) {
+    for i in 0..policies.len() {
+        if policies[i].tool == tool {
+            if policies[i].pin.is_empty() {
+                policies[i].pin = pin.clone()
+            }
+            return
+        }
+    }
+    policies.push(fleet_core.ToolSkewPolicy {
+        tool: tool.clone(),
+        pin: pin.clone(),
+    })
+}
+
+/// Parse and validate a `fleet-hub` TOML configuration document.
+pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.ConfigError { message: "TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let bind = "127.0.0.1"
+    let port: u16 = 9490
+    let db_path = "./fleet-hub.db"
+    let ui_dir = ""
+    let ingest_token_env = "FLEET_HUB_INGEST_TOKEN"
+    let ingest_token_envs = Vec.new<str>()
+    let tick_interval_secs: i64 = 15
+    let auth_require_read = false
+    let auth_protect_healthz = false
+    let auth_protect_metrics = false
+    let auth_tokens_file = ""
+    let auth_token_specs = Vec.new<AuthTokenSpec>()
+
+    let disk_warn_pct: i64 = 85
+    let disk_critical_pct: i64 = 92
+    let disk_free_warn_gib: i64 = 10
+    let disk_free_critical_gib: i64 = 5
+    let inode_warn_pct: i64 = 85
+    let inode_critical_pct: i64 = 95
+    let btrfs_metadata_warn_pct: i64 = 85
+    let btrfs_metadata_critical_pct: i64 = 95
+    let btrfs_unallocated_warn_gib: i64 = 5
+    let btrfs_unallocated_critical_gib: i64 = 2
+    let docker_reclaimable_warn_mb: i64 = 5120
+    let docker_reclaimable_critical_mb: i64 = 20480
+    let docker_images_reclaimable_warn_mb: i64 = 0
+    let docker_images_reclaimable_critical_mb: i64 = 0
+    let docker_containers_reclaimable_warn_mb: i64 = 0
+    let docker_containers_reclaimable_critical_mb: i64 = 0
+    let docker_volumes_reclaimable_warn_mb: i64 = 0
+    let docker_volumes_reclaimable_critical_mb: i64 = 0
+    let docker_build_cache_reclaimable_warn_mb: i64 = 0
+    let docker_build_cache_reclaimable_critical_mb: i64 = 0
+    let journald_warn_mb: i64 = 1024
+    let journald_critical_mb: i64 = 4096
+    let memory_warn_pct: i64 = 90
+    let memory_critical_pct: i64 = 96
+    let swap_warn_pct: i64 = 80
+    let swap_critical_pct: i64 = 95
+    let load_warn_per_cpu_pct: i64 = 200
+    let load_critical_per_cpu_pct: i64 = 400
+    let psi_io_warn_pct: i64 = 20
+    let psi_io_critical_pct: i64 = 50
+    let psi_mem_warn_pct: i64 = 15
+    let psi_mem_critical_pct: i64 = 40
+    let stale_grace_secs: i64 = 30
+    let pr_stalled_hours: i64 = 24
+    let transition_retention_days: i64 = 30
+    let resolved_anomaly_retention_days: i64 = 90
+    let retention_prune_batch_size: i64 = 5000
+    let wal_autocheckpoint_pages: i64 = 1000
+    let compaction_interval_secs: i64 = 3600
+    let vacuum_freelist_pages: i64 = 256
+    let vacuum_max_pages: i64 = 65536
+
+    let skew_enabled = true
+    let skew_severity = "warn"
+    let skew_compare = "exact"
+    let skew_group_by_os = false
+    let skew_ignore_tools = Vec.new<str>()
+    let skew_require_tools = Vec.new<str>()
+    let skew_tool_policies = Vec.new<fleet_core.ToolSkewPolicy>()
+
+    let ignore_mounts = Vec.new<str>()
+    let mount_overrides = Vec.new<fleet_core.MountThresholdOverride>()
+    let expected_stopped_services = Vec.new<str>()
+    let vm_max_running_secs: i64 = 14_400
+    let vm_eval_license_warn_days: i64 = 14
+    let thermal_warn_c: i64 = 85
+    let thermal_critical_c: i64 = 95
+    let cpu_speed_limit_warn_pct: i64 = 95
+    let power_battery_wear_warn_pct: i64 = 30
+    let power_battery_wear_critical_pct: i64 = 50
+    let power_battery_cycles_warn: i64 = 0
+    let power_battery_cycles_critical: i64 = 0
+    let power_min_charger_watts: i64 = 0
+    let smart_wear_warn_pct: i64 = 80
+    let smart_wear_critical_pct: i64 = 95
+    let smart_spare_warn_pct: i64 = 20
+    let smart_spare_critical_pct: i64 = 10
+    let smart_temp_warn_c: i64 = 70
+    let smart_temp_critical_c: i64 = 80
+    let smart_unsafe_shutdowns_warn: i64 = 1
+    let smart_unsafe_shutdowns_critical: i64 = 5
+    let snapper_snapshots_warn: i64 = 50
+    let snapper_snapshots_critical: i64 = 100
+    let snapper_used_warn_gib: i64 = 50
+    let snapper_used_critical_gib: i64 = 100
+    let ntp_offset_warn_ms: i64 = 100
+    let ntp_offset_critical_ms: i64 = 1000
+    let kernel_reboot_required_severity = "warn"
+    let kernel_error_burst_warn: i64 = 5
+    let kernel_error_burst_critical: i64 = 20
+    let stability_unexpected_reboot_enabled = false
+    let stability_unexpected_reboot_severity = "warn"
+    let stability_panic_burst_warn: i64 = 0
+    let stability_panic_burst_critical: i64 = 0
+    let stability_crash_burst_warn: i64 = 0
+    let stability_crash_burst_critical: i64 = 0
+    let security_sshd_warn: i64 = 5
+    let security_sshd_critical: i64 = 25
+    let security_vault_denials_warn: i64 = 1
+    let security_vault_denials_critical: i64 = 10
+    let security_ci_guard_refusals_warn: i64 = 1
+    let security_ci_guard_refusals_critical: i64 = 10
+    let security_hub_auth_errors_warn: i64 = 3
+    let security_hub_auth_errors_critical: i64 = 20
+    let security_firewall_drop_warn: i64 = 10
+    let security_firewall_drop_critical: i64 = 100
+    let security_audit_min_severity = "warn"
+    let security_audit_kev_always_critical = true
+    let security_audit_malware_always_critical = true
+    let security_audit_ignore_advisories = Vec.new<str>()
+    let security_audit_homebrew_warn_count: i64 = 1
+    let security_audit_homebrew_critical_count: i64 = 0
+    let security_audit_xprotect_max_age_days: i64 = 30
+    let security_audit_xprotect_critical_age_days: i64 = 60
+    let security_audit_config_integrity_severity = "critical"
+    let security_audit_github_dependabot_min_severity = "high"
+    let budget_token_spike_warn_pct: i64 = 200
+    let budget_token_spike_critical_pct: i64 = 400
+    let budget_token_spike_min_tokens: i64 = 0
+    let budget_cost_spike_min_cents: i64 = 0
+    let budget_daily_tokens_warn: i64 = 50_000_000
+    let budget_daily_tokens_critical: i64 = 150_000_000
+    let budget_daily_cost_warn_cents: i64 = 5000
+    let budget_daily_cost_critical_cents: i64 = 15000
+    let budget_ai_429_warn_count: i64 = 5
+    let budget_ai_429_critical_count: i64 = 20
+    let budget_ai_quota_warn_pct: i64 = 80
+    let budget_ai_quota_critical_pct: i64 = 95
+    let budget_ci_remaining_warn_pct: i64 = 20
+    let budget_ci_remaining_critical_pct: i64 = 10
+    let budget_cloud_warn_pct: i64 = 80
+    let budget_cloud_critical_pct: i64 = 95
+    let budget_cloud_noncurrent_warn_pct: i64 = 30
+    let budget_cloud_noncurrent_critical_pct: i64 = 60
+    let budget_cloud_spend_warn_pct: i64 = 80
+    let budget_cloud_spend_critical_pct: i64 = 100
+    let budget_cloud_spend_spike_warn_pct: i64 = 200
+    let budget_cloud_spend_spike_critical_pct: i64 = 300
+    let budget_cloud_spend_min_cents: i64 = 0
+    let budget_telemetry_max_age_secs: i64 = 86_400
+    let mesh_key_expiry_warn_days: i64 = 14
+    let mesh_key_expiry_critical_days: i64 = 3
+    let link_wifi_rssi_warn_dbm: i64 = -75
+    let link_wifi_rssi_critical_dbm: i64 = -85
+    let link_wifi_signal_warn_pct: i64 = 35
+    let link_wifi_signal_critical_pct: i64 = 20
+    let link_wifi_disconnects_warn: i64 = 3
+    let link_wifi_disconnects_critical: i64 = 10
+    let link_gateway_loss_warn_pct: i64 = 20
+    let link_gateway_loss_critical_pct: i64 = 50
+    let link_gateway_rtt_warn_ms: i64 = 50
+    let link_gateway_rtt_critical_ms: i64 = 200
+    let notification_failure_warn_count: i64 = 1
+    let notification_failure_critical_count: i64 = 3
+    let backup_max_age_secs: i64 = 86_400
+    let backup_critical_age_secs: i64 = 172_800
+    let backup_integrity_max_age_secs: i64 = 0
+    let backup_integrity_critical_age_secs: i64 = 0
+    let storage_pool_warn_pct: i64 = 80
+    let storage_pool_critical_pct: i64 = 92
+    let storage_pool_max_age_secs: i64 = 86_400
+    let sqlite_db_warn_mb: i64 = 512
+    let sqlite_db_critical_mb: i64 = 2048
+    let sqlite_wal_warn_mb: i64 = 64
+    let sqlite_wal_critical_mb: i64 = 256
+    let state_dir_entries_warn: i64 = 500
+    let state_dir_entries_critical: i64 = 2000
+    let state_dir_size_warn_mb: i64 = 0
+    let state_dir_size_critical_mb: i64 = 0
+    let config_sync_max_age_secs: i64 = 86_400
+    let config_sync_critical_age_secs: i64 = 172_800
+    let terraform_max_age_secs: i64 = 86_400
+    let terraform_critical_age_secs: i64 = 172_800
+    let terraform_drift_severity = "warn"
+    let probe_cert_warn_days: i64 = 14
+    let probe_cert_critical_days: i64 = 3
+    let probe_http_latency_warn_ms: i64 = 0
+    let probe_auth_warn_days: i64 = 7
+    let probe_auth_critical_days: i64 = 1
+    let probe_secret_template_max_age_secs: i64 = 86_400
+    let probe_secret_template_critical_age_secs: i64 = 172_800
+    let probe_postgres_conn_warn_pct: i64 = 80
+    let probe_postgres_conn_critical_pct: i64 = 95
+    let probe_postgres_db_size_warn_mb: i64 = 0
+    let probe_postgres_db_size_critical_mb: i64 = 0
+    let probe_postgres_dead_tuple_warn_pct: i64 = 20
+    let probe_postgres_dead_tuple_critical_pct: i64 = 40
+    let probe_postgres_autovacuum_max_age_secs: i64 = 86_400
+    let probe_postgres_autovacuum_critical_age_secs: i64 = 259_200
+    let probe_postgres_restore_drill_max_age_secs: i64 = 2_592_000
+    let probe_postgres_restore_drill_critical_age_secs: i64 = 5_184_000
+    let probe_expiry_warn_days: i64 = 14
+    let probe_expiry_critical_days: i64 = 3
+    let probe_expiry_usage_warn_pct: i64 = 80
+    let probe_expiry_usage_critical_pct: i64 = 95
+    let probe_domain_warn_days: i64 = 30
+    let probe_domain_critical_days: i64 = 14
+    let probe_cloudflared_min_ha_connections: i64 = 4
+    let probe_proxy_latency_warn_ms: i64 = 0
+    let meta_process_mode = "enforce_autopilot"
+    let meta_process_warn_only_severity = "info"
+    let meta_process_enforce_severity = "warn"
+    let meta_process_exclude_boards = Vec.new<str>()
+    let meta_process_exclude_repos = Vec.new<str>()
+    let flapping = fleet_core.FlappingConfig {}
+    let maintenance_windows = Vec.new<fleet_core.MaintenanceWindowConfig>()
+    let notifications = fleet_core.NotificationsConfig {}
+
+    if fleet_core.opt_table_field(doc, "root", "server")? is .Some(srv) {
+        if fleet_core.opt_str_field(srv, "server", "bind")? is .Some(b) {
+            let _ = parse_ipv4(b) catch {
+                std.Malformed { .. } => fail fleet_core.ConfigError { message: "config field 'server.bind' is not a valid IPv4 address: '$b'" },
+            }
+            bind = b
+        }
+        if fleet_core.opt_i64_field(srv, "server", "port")? is .Some(p) {
+            let valid_p = fleet_core.validate_range("server", "port", p, 1, 65535)?
+            port = valid_p.to_u16()
+        }
+        if fleet_core.opt_str_field(srv, "server", "db_path")? is .Some(p) {
+            if p.trim().is_empty() {
+                fail fleet_core.ConfigError { message: "config field 'server.db_path' must not be empty" }
+            }
+            db_path = p
+        }
+        if fleet_core.opt_str_field(srv, "server", "ui_dir")? is .Some(p) {
+            ui_dir = p.trim()
+        }
+        if fleet_core.opt_str_field(srv, "server", "ingest_token_env")? is .Some(env_name) {
+            ingest_token_env = env_name
+        }
+        if fleet_core.opt_str_list_field(srv, "server", "ingest_token_envs")? is .Some(env_list) {
+            for i in 0..env_list.len() {
+                let trimmed = env_list[i].trim()
+                if trimmed.is_empty() {
+                    fail fleet_core.ConfigError { message: "config field 'server.ingest_token_envs[$i]' must not be empty" }
+                }
+                ingest_token_envs.push(trimmed)
+            }
+        }
+        if fleet_core.opt_i64_field(srv, "server", "tick_interval_secs")? is .Some(t) {
+            tick_interval_secs = fleet_core.validate_range("server", "tick_interval_secs", t, 1, 3600)?
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "auth")? is .Some(auth_tbl) {
+        if fleet_core.opt_bool_field(auth_tbl, "auth", "require_read_auth")? is .Some(v) {
+            auth_require_read = v
+        }
+        if fleet_core.opt_bool_field(auth_tbl, "auth", "protect_healthz")? is .Some(v) {
+            auth_protect_healthz = v
+        }
+        if fleet_core.opt_bool_field(auth_tbl, "auth", "protect_metrics")? is .Some(v) {
+            auth_protect_metrics = v
+        }
+        if fleet_core.opt_str_field(auth_tbl, "auth", "tokens_file")? is .Some(tf) {
+            let trimmed = tf.trim()
+            if !tf.is_empty() && trimmed.is_empty() {
+                fail fleet_core.ConfigError { message: "config field 'auth.tokens_file' must not be whitespace-only" }
+            }
+            auth_tokens_file = trimmed
+        }
+        auth_token_specs = parse_token_spec_array(auth_tbl, "auth", "tokens")?
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "thresholds")? is .Some(th) {
+        if fleet_core.opt_i64_field(th, "thresholds", "disk_warn_pct")? is .Some(v) {
+            disk_warn_pct = fleet_core.validate_pct("thresholds", "disk_warn_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "disk_critical_pct")? is .Some(v) {
+            disk_critical_pct = fleet_core.validate_pct("thresholds", "disk_critical_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "disk_free_warn_gib")? is .Some(v) {
+            disk_free_warn_gib = fleet_core.validate_range("thresholds", "disk_free_warn_gib", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "disk_free_critical_gib")? is .Some(v) {
+            disk_free_critical_gib = fleet_core.validate_range("thresholds", "disk_free_critical_gib", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "inode_warn_pct")? is .Some(v) {
+            inode_warn_pct = fleet_core.validate_pct("thresholds", "inode_warn_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "inode_critical_pct")? is .Some(v) {
+            inode_critical_pct = fleet_core.validate_pct("thresholds", "inode_critical_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "btrfs_metadata_warn_pct")? is .Some(v) {
+            btrfs_metadata_warn_pct = fleet_core.validate_pct("thresholds", "btrfs_metadata_warn_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "btrfs_metadata_critical_pct")? is .Some(v) {
+            btrfs_metadata_critical_pct = fleet_core.validate_pct("thresholds", "btrfs_metadata_critical_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "btrfs_unallocated_warn_gib")? is .Some(v) {
+            btrfs_unallocated_warn_gib = fleet_core.validate_range("thresholds", "btrfs_unallocated_warn_gib", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "btrfs_unallocated_critical_gib")? is .Some(v) {
+            btrfs_unallocated_critical_gib = fleet_core.validate_range("thresholds", "btrfs_unallocated_critical_gib", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_reclaimable_warn_mb")? is .Some(v) {
+            docker_reclaimable_warn_mb = fleet_core.validate_range("thresholds", "docker_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_reclaimable_critical_mb")? is .Some(v) {
+            docker_reclaimable_critical_mb = fleet_core.validate_range("thresholds", "docker_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_images_reclaimable_warn_mb")? is .Some(v) {
+            docker_images_reclaimable_warn_mb = fleet_core.validate_range("thresholds", "docker_images_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_images_reclaimable_critical_mb")? is .Some(v) {
+            docker_images_reclaimable_critical_mb = fleet_core.validate_range("thresholds", "docker_images_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_containers_reclaimable_warn_mb")? is .Some(v) {
+            docker_containers_reclaimable_warn_mb = fleet_core.validate_range("thresholds", "docker_containers_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_containers_reclaimable_critical_mb")? is .Some(v) {
+            docker_containers_reclaimable_critical_mb = fleet_core.validate_range("thresholds", "docker_containers_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_volumes_reclaimable_warn_mb")? is .Some(v) {
+            docker_volumes_reclaimable_warn_mb = fleet_core.validate_range("thresholds", "docker_volumes_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_volumes_reclaimable_critical_mb")? is .Some(v) {
+            docker_volumes_reclaimable_critical_mb = fleet_core.validate_range("thresholds", "docker_volumes_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_build_cache_reclaimable_warn_mb")? is .Some(v) {
+            docker_build_cache_reclaimable_warn_mb = fleet_core.validate_range("thresholds", "docker_build_cache_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "docker_build_cache_reclaimable_critical_mb")? is .Some(v) {
+            docker_build_cache_reclaimable_critical_mb = fleet_core.validate_range("thresholds", "docker_build_cache_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "journald_warn_mb")? is .Some(v) {
+            journald_warn_mb = fleet_core.validate_range("thresholds", "journald_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "journald_critical_mb")? is .Some(v) {
+            journald_critical_mb = fleet_core.validate_range("thresholds", "journald_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "memory_warn_pct")? is .Some(v) {
+            memory_warn_pct = fleet_core.validate_pct("thresholds", "memory_warn_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "memory_critical_pct")? is .Some(v) {
+            memory_critical_pct = fleet_core.validate_pct("thresholds", "memory_critical_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "swap_warn_pct")? is .Some(v) {
+            swap_warn_pct = fleet_core.validate_pct("thresholds", "swap_warn_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "swap_critical_pct")? is .Some(v) {
+            swap_critical_pct = fleet_core.validate_pct("thresholds", "swap_critical_pct", v)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "load_warn_per_cpu_pct")? is .Some(v) {
+            load_warn_per_cpu_pct = fleet_core.validate_range("thresholds", "load_warn_per_cpu_pct", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "load_critical_per_cpu_pct")? is .Some(v) {
+            load_critical_per_cpu_pct = fleet_core.validate_range("thresholds", "load_critical_per_cpu_pct", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "psi_io_warn_pct")? is .Some(v) {
+            psi_io_warn_pct = fleet_core.validate_range("thresholds", "psi_io_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "psi_io_critical_pct")? is .Some(v) {
+            psi_io_critical_pct = fleet_core.validate_range("thresholds", "psi_io_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "psi_mem_warn_pct")? is .Some(v) {
+            psi_mem_warn_pct = fleet_core.validate_range("thresholds", "psi_mem_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "psi_mem_critical_pct")? is .Some(v) {
+            psi_mem_critical_pct = fleet_core.validate_range("thresholds", "psi_mem_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "stale_grace_secs")? is .Some(v) {
+            stale_grace_secs = fleet_core.validate_range("thresholds", "stale_grace_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "pr_stalled_hours")? is .Some(v) {
+            pr_stalled_hours = fleet_core.validate_range("thresholds", "pr_stalled_hours", v, 0, 8760)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "transition_retention_days")? is .Some(v) {
+            transition_retention_days = fleet_core.validate_range("thresholds", "transition_retention_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "resolved_anomaly_retention_days")? is .Some(v) {
+            resolved_anomaly_retention_days = fleet_core.validate_range("thresholds", "resolved_anomaly_retention_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "vm_max_running_secs")? is .Some(v) {
+            vm_max_running_secs = fleet_core.validate_range("thresholds", "vm_max_running_secs", v, 0, 604_800)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "vm_eval_license_warn_days")? is .Some(v) {
+            vm_eval_license_warn_days = fleet_core.validate_range("thresholds", "vm_eval_license_warn_days", v, 0, 365)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "thermal_warn_c")? is .Some(v) {
+            thermal_warn_c = fleet_core.validate_range("thresholds", "thermal_warn_c", v, 1, 150)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "thermal_critical_c")? is .Some(v) {
+            thermal_critical_c = fleet_core.validate_range("thresholds", "thermal_critical_c", v, 1, 150)?
+        }
+        if fleet_core.opt_i64_field(th, "thresholds", "cpu_speed_limit_warn_pct")? is .Some(v) {
+            cpu_speed_limit_warn_pct = fleet_core.validate_pct("thresholds", "cpu_speed_limit_warn_pct", v)?
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "retention")? is .Some(ret) {
+        if fleet_core.opt_i64_field(ret, "retention", "transition_retention_days")? is .Some(v) {
+            transition_retention_days = fleet_core.validate_range("retention", "transition_retention_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(ret, "retention", "resolved_anomaly_retention_days")? is .Some(v) {
+            resolved_anomaly_retention_days = fleet_core.validate_range("retention", "resolved_anomaly_retention_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(ret, "retention", "prune_batch_size")? is .Some(v) {
+            retention_prune_batch_size = fleet_core.validate_range("retention", "prune_batch_size", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(ret, "retention", "wal_autocheckpoint_pages")? is .Some(v) {
+            wal_autocheckpoint_pages = fleet_core.validate_range("retention", "wal_autocheckpoint_pages", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(ret, "retention", "compaction_interval_secs")? is .Some(v) {
+            compaction_interval_secs = fleet_core.validate_range("retention", "compaction_interval_secs", v, 0, 604_800)?
+        }
+        if fleet_core.opt_i64_field(ret, "retention", "vacuum_freelist_pages")? is .Some(v) {
+            vacuum_freelist_pages = fleet_core.validate_range("retention", "vacuum_freelist_pages", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(ret, "retention", "vacuum_max_pages")? is .Some(v) {
+            vacuum_max_pages = fleet_core.validate_range("retention", "vacuum_max_pages", v, 0, 10_000_000)?
+        }
+    }
+
+    if disk_warn_pct > disk_critical_pct {
+        fail fleet_core.ConfigError { message: "thresholds.disk_warn_pct ($disk_warn_pct) must not exceed disk_critical_pct ($disk_critical_pct)" }
+    }
+    if disk_free_warn_gib > 0 && disk_free_critical_gib > disk_free_warn_gib {
+        fail fleet_core.ConfigError { message: "thresholds.disk_free_critical_gib ($disk_free_critical_gib) must not exceed disk_free_warn_gib ($disk_free_warn_gib)" }
+    }
+    if inode_warn_pct > inode_critical_pct {
+        fail fleet_core.ConfigError { message: "thresholds.inode_warn_pct ($inode_warn_pct) must not exceed inode_critical_pct ($inode_critical_pct)" }
+    }
+    if btrfs_metadata_warn_pct > btrfs_metadata_critical_pct {
+        fail fleet_core.ConfigError { message: "thresholds.btrfs_metadata_warn_pct ($btrfs_metadata_warn_pct) must not exceed btrfs_metadata_critical_pct ($btrfs_metadata_critical_pct)" }
+    }
+    if btrfs_unallocated_warn_gib > 0 && btrfs_unallocated_critical_gib > btrfs_unallocated_warn_gib {
+        fail fleet_core.ConfigError { message: "thresholds.btrfs_unallocated_critical_gib ($btrfs_unallocated_critical_gib) must not exceed btrfs_unallocated_warn_gib ($btrfs_unallocated_warn_gib)" }
+    }
+    if docker_reclaimable_warn_mb > 0 && docker_reclaimable_critical_mb > 0 && docker_reclaimable_warn_mb > docker_reclaimable_critical_mb {
+        fail fleet_core.ConfigError { message: "thresholds.docker_reclaimable_warn_mb ($docker_reclaimable_warn_mb) must not exceed docker_reclaimable_critical_mb ($docker_reclaimable_critical_mb)" }
+    }
+    if docker_images_reclaimable_warn_mb > 0 && docker_images_reclaimable_critical_mb > 0 && docker_images_reclaimable_warn_mb > docker_images_reclaimable_critical_mb {
+        fail fleet_core.ConfigError { message: "thresholds.docker_images_reclaimable_warn_mb ($docker_images_reclaimable_warn_mb) must not exceed docker_images_reclaimable_critical_mb ($docker_images_reclaimable_critical_mb)" }
+    }
+    if docker_containers_reclaimable_warn_mb > 0 && docker_containers_reclaimable_critical_mb > 0 && docker_containers_reclaimable_warn_mb > docker_containers_reclaimable_critical_mb {
+        fail fleet_core.ConfigError { message: "thresholds.docker_containers_reclaimable_warn_mb ($docker_containers_reclaimable_warn_mb) must not exceed docker_containers_reclaimable_critical_mb ($docker_containers_reclaimable_critical_mb)" }
+    }
+    if docker_volumes_reclaimable_warn_mb > 0 && docker_volumes_reclaimable_critical_mb > 0 && docker_volumes_reclaimable_warn_mb > docker_volumes_reclaimable_critical_mb {
+        fail fleet_core.ConfigError { message: "thresholds.docker_volumes_reclaimable_warn_mb ($docker_volumes_reclaimable_warn_mb) must not exceed docker_volumes_reclaimable_critical_mb ($docker_volumes_reclaimable_critical_mb)" }
+    }
+    if docker_build_cache_reclaimable_warn_mb > 0 && docker_build_cache_reclaimable_critical_mb > 0 && docker_build_cache_reclaimable_warn_mb > docker_build_cache_reclaimable_critical_mb {
+        fail fleet_core.ConfigError { message: "thresholds.docker_build_cache_reclaimable_warn_mb ($docker_build_cache_reclaimable_warn_mb) must not exceed docker_build_cache_reclaimable_critical_mb ($docker_build_cache_reclaimable_critical_mb)" }
+    }
+    if journald_warn_mb > 0 && journald_critical_mb > 0 && journald_warn_mb > journald_critical_mb {
+        fail fleet_core.ConfigError { message: "thresholds.journald_warn_mb ($journald_warn_mb) must not exceed journald_critical_mb ($journald_critical_mb)" }
+    }
+    if memory_warn_pct > memory_critical_pct {
+        fail fleet_core.ConfigError { message: "thresholds.memory_warn_pct ($memory_warn_pct) must not exceed memory_critical_pct ($memory_critical_pct)" }
+    }
+    if swap_warn_pct > swap_critical_pct {
+        fail fleet_core.ConfigError { message: "thresholds.swap_warn_pct ($swap_warn_pct) must not exceed swap_critical_pct ($swap_critical_pct)" }
+    }
+    if load_warn_per_cpu_pct > 0 && load_critical_per_cpu_pct > 0 && load_warn_per_cpu_pct > load_critical_per_cpu_pct {
+        fail fleet_core.ConfigError { message: "thresholds.load_warn_per_cpu_pct ($load_warn_per_cpu_pct) must not exceed load_critical_per_cpu_pct ($load_critical_per_cpu_pct)" }
+    }
+    if psi_io_warn_pct > 0 && psi_io_critical_pct > 0 && psi_io_warn_pct > psi_io_critical_pct {
+        fail fleet_core.ConfigError { message: "thresholds.psi_io_warn_pct ($psi_io_warn_pct) must not exceed psi_io_critical_pct ($psi_io_critical_pct)" }
+    }
+    if psi_mem_warn_pct > 0 && psi_mem_critical_pct > 0 && psi_mem_warn_pct > psi_mem_critical_pct {
+        fail fleet_core.ConfigError { message: "thresholds.psi_mem_warn_pct ($psi_mem_warn_pct) must not exceed psi_mem_critical_pct ($psi_mem_critical_pct)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "skew")? is .Some(sk) {
+        if fleet_core.opt_bool_field(sk, "skew", "enabled")? is .Some(v) {
+            skew_enabled = v
+        }
+        if fleet_core.opt_str_field(sk, "skew", "severity")? is .Some(s) {
+            skew_severity = fleet_core.validate_severity("skew", "severity", s)?
+        }
+        if fleet_core.opt_str_field(sk, "skew", "compare")? is .Some(c) {
+            skew_compare = validate_skew_compare("skew", "compare", c)?
+        }
+        if fleet_core.opt_bool_field(sk, "skew", "group_by_os")? is .Some(g) {
+            skew_group_by_os = g
+        }
+        if fleet_core.opt_str_list_field(sk, "skew", "ignore_tools")? is .Some(list) {
+            skew_ignore_tools = list
+        }
+        if fleet_core.opt_str_list_field(sk, "skew", "require_tools")? is .Some(list) {
+            skew_require_tools = list
+        }
+        if fleet_core.opt_table_field(sk, "skew", "tools")? is .Some(tools_tbl) {
+            if tools_tbl is toml.Value.Table { entries } {
+                for i in 0..entries.len() {
+                    let tool_name = entries[i].key.clone()
+                    let entry_val = entries[i].value
+                    if !(entry_val is toml.Value.Table { .. }) {
+                        fail fleet_core.ConfigError { message: "config field 'skew.tools.$tool_name' must be a table" }
+                    }
+                    let t_ignore = false
+                    let t_compare = ""
+                    let t_has_group = false
+                    let t_group = false
+                    let t_pin = ""
+                    let t_sev = ""
+                    if fleet_core.opt_bool_field(entry_val, "skew.tools.$tool_name", "ignore")? is .Some(v) {
+                        t_ignore = v
+                    }
+                    if fleet_core.opt_str_field(entry_val, "skew.tools.$tool_name", "compare")? is .Some(c) {
+                        t_compare = validate_skew_compare("skew.tools.$tool_name", "compare", c)?
+                    }
+                    if fleet_core.opt_bool_field(entry_val, "skew.tools.$tool_name", "group_by_os")? is .Some(g) {
+                        t_has_group = true
+                        t_group = g
+                    }
+                    if fleet_core.opt_str_field(entry_val, "skew.tools.$tool_name", "pin")? is .Some(p) {
+                        let trimmed = p.trim()
+                        if trimmed.is_empty() {
+                            fail fleet_core.ConfigError { message: "config field 'skew.tools.$tool_name.pin' must not be empty" }
+                        }
+                        t_pin = trimmed
+                    }
+                    if fleet_core.opt_str_field(entry_val, "skew.tools.$tool_name", "severity")? is .Some(s) {
+                        t_sev = fleet_core.validate_severity("skew.tools.$tool_name", "severity", s)?
+                    }
+                    skew_tool_policies.push(fleet_core.ToolSkewPolicy {
+                        tool: tool_name,
+                        ignore: t_ignore,
+                        compare: t_compare,
+                        has_group_by_os: t_has_group,
+                        group_by_os: t_group,
+                        pin: t_pin,
+                        severity: t_sev,
+                    })
+                }
+            }
+        }
+        if fleet_core.opt_table_field(sk, "skew", "pins")? is .Some(pins_tbl) {
+            if pins_tbl is toml.Value.Table { entries } {
+                for i in 0..entries.len() {
+                    let tool_name = entries[i].key.clone()
+                    match entries[i].value {
+                        toml.Value.Str { v } => {
+                            let trimmed = v.trim()
+                            if trimmed.is_empty() {
+                                fail fleet_core.ConfigError { message: "config field 'skew.pins.$tool_name' must not be empty" }
+                            }
+                            upsert_skew_tool_pin(mut skew_tool_policies, tool_name, trimmed)
+                        },
+                        _ => fail fleet_core.ConfigError { message: "config field 'skew.pins.$tool_name' must be a version string" },
+                    }
+                }
+            }
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "mounts")? is .Some(mt) {
+        if fleet_core.opt_str_list_field(mt, "mounts", "ignore")? is .Some(list) {
+            ignore_mounts = list
+        }
+        if fleet_core.opt_table_field(mt, "mounts", "overrides")? is .Some(ov_tbl) {
+            if ov_tbl is toml.Value.Table { entries } {
+                for i in 0..entries.len() {
+                    let mount_path = entries[i].key.clone()
+                    let entry_val = entries[i].value
+                    if !(entry_val is toml.Value.Table { .. }) {
+                        fail fleet_core.ConfigError { message: "config field 'mounts.overrides.$mount_path' must be a table" }
+                    }
+                    let m_warn = disk_warn_pct
+                    let m_crit = disk_critical_pct
+                    let m_free_warn: i64 = -1
+                    let m_free_crit: i64 = -1
+                    let m_inode_warn: i64 = -1
+                    let m_inode_crit: i64 = -1
+                    if fleet_core.opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_warn_pct")? is .Some(v) {
+                        m_warn = fleet_core.validate_pct("mounts.overrides.$mount_path", "disk_warn_pct", v)?
+                    }
+                    if fleet_core.opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_critical_pct")? is .Some(v) {
+                        m_crit = fleet_core.validate_pct("mounts.overrides.$mount_path", "disk_critical_pct", v)?
+                    }
+                    if fleet_core.opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_free_warn_gib")? is .Some(v) {
+                        m_free_warn = fleet_core.validate_range("mounts.overrides.$mount_path", "disk_free_warn_gib", v, 0, 1_000_000)?
+                    }
+                    if fleet_core.opt_i64_field(entry_val, "mounts.overrides.$mount_path", "disk_free_critical_gib")? is .Some(v) {
+                        m_free_crit = fleet_core.validate_range("mounts.overrides.$mount_path", "disk_free_critical_gib", v, 0, 1_000_000)?
+                    }
+                    if fleet_core.opt_i64_field(entry_val, "mounts.overrides.$mount_path", "inode_warn_pct")? is .Some(v) {
+                        m_inode_warn = fleet_core.validate_pct("mounts.overrides.$mount_path", "inode_warn_pct", v)?
+                    }
+                    if fleet_core.opt_i64_field(entry_val, "mounts.overrides.$mount_path", "inode_critical_pct")? is .Some(v) {
+                        m_inode_crit = fleet_core.validate_pct("mounts.overrides.$mount_path", "inode_critical_pct", v)?
+                    }
+                    if m_warn > m_crit {
+                        fail fleet_core.ConfigError { message: "mounts.overrides.$mount_path disk_warn_pct ($m_warn) must not exceed disk_critical_pct ($m_crit)" }
+                    }
+                    let eff_free_warn = if m_free_warn >= 0 { m_free_warn } else { disk_free_warn_gib }
+                    let eff_free_crit = if m_free_crit >= 0 { m_free_crit } else { disk_free_critical_gib }
+                    if eff_free_warn > 0 && eff_free_crit > eff_free_warn {
+                        fail fleet_core.ConfigError { message: "mounts.overrides.$mount_path disk_free_critical_gib ($eff_free_crit) must not exceed disk_free_warn_gib ($eff_free_warn)" }
+                    }
+                    let eff_inode_warn = if m_inode_warn >= 0 { m_inode_warn } else { inode_warn_pct }
+                    let eff_inode_crit = if m_inode_crit >= 0 { m_inode_crit } else { inode_critical_pct }
+                    if eff_inode_warn > eff_inode_crit {
+                        fail fleet_core.ConfigError { message: "mounts.overrides.$mount_path inode_warn_pct ($eff_inode_warn) must not exceed inode_critical_pct ($eff_inode_crit)" }
+                    }
+                    mount_overrides.push(fleet_core.MountThresholdOverride {
+                        mount: mount_path,
+                        disk_warn_pct: m_warn,
+                        disk_critical_pct: m_crit,
+                        disk_free_warn_gib: m_free_warn,
+                        disk_free_critical_gib: m_free_crit,
+                        inode_warn_pct: m_inode_warn,
+                        inode_critical_pct: m_inode_crit,
+                    })
+                }
+            }
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "services")? is .Some(sv) {
+        if fleet_core.opt_str_list_field(sv, "services", "expected_stopped")? is .Some(list) {
+            expected_stopped_services = list
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "vm")? is .Some(vm_tbl) {
+        if fleet_core.opt_i64_field(vm_tbl, "vm", "max_running_secs")? is .Some(v) {
+            vm_max_running_secs = fleet_core.validate_range("vm", "max_running_secs", v, 0, 604_800)?
+        }
+        if fleet_core.opt_i64_field(vm_tbl, "vm", "eval_license_warn_days")? is .Some(v) {
+            vm_eval_license_warn_days = fleet_core.validate_range("vm", "eval_license_warn_days", v, 0, 365)?
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "thermal")? is .Some(thm) {
+        if fleet_core.opt_i64_field(thm, "thermal", "warn_c")? is .Some(v) {
+            thermal_warn_c = fleet_core.validate_range("thermal", "warn_c", v, 1, 150)?
+        }
+        if fleet_core.opt_i64_field(thm, "thermal", "critical_c")? is .Some(v) {
+            thermal_critical_c = fleet_core.validate_range("thermal", "critical_c", v, 1, 150)?
+        }
+        if fleet_core.opt_i64_field(thm, "thermal", "cpu_speed_limit_warn_pct")? is .Some(v) {
+            cpu_speed_limit_warn_pct = fleet_core.validate_pct("thermal", "cpu_speed_limit_warn_pct", v)?
+        }
+    }
+
+    if thermal_warn_c > thermal_critical_c {
+        fail fleet_core.ConfigError { message: "thermal.warn_c ($thermal_warn_c) must not exceed thermal.critical_c ($thermal_critical_c)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "power")? is .Some(pwr) {
+        if fleet_core.opt_i64_field(pwr, "power", "battery_wear_warn_pct")? is .Some(v) {
+            power_battery_wear_warn_pct = fleet_core.validate_range("power", "battery_wear_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(pwr, "power", "battery_wear_critical_pct")? is .Some(v) {
+            power_battery_wear_critical_pct = fleet_core.validate_range("power", "battery_wear_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(pwr, "power", "battery_cycles_warn")? is .Some(v) {
+            power_battery_cycles_warn = fleet_core.validate_range("power", "battery_cycles_warn", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(pwr, "power", "battery_cycles_critical")? is .Some(v) {
+            power_battery_cycles_critical = fleet_core.validate_range("power", "battery_cycles_critical", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(pwr, "power", "min_charger_watts")? is .Some(v) {
+            power_min_charger_watts = fleet_core.validate_range("power", "min_charger_watts", v, 0, 1000)?
+        }
+    }
+    if power_battery_wear_warn_pct > 0 && power_battery_wear_critical_pct > 0 && power_battery_wear_warn_pct > power_battery_wear_critical_pct {
+        fail fleet_core.ConfigError { message: "power.battery_wear_warn_pct ($power_battery_wear_warn_pct) must not exceed power.battery_wear_critical_pct ($power_battery_wear_critical_pct)" }
+    }
+    if power_battery_cycles_warn > 0 && power_battery_cycles_critical > 0 && power_battery_cycles_warn > power_battery_cycles_critical {
+        fail fleet_core.ConfigError { message: "power.battery_cycles_warn ($power_battery_cycles_warn) must not exceed power.battery_cycles_critical ($power_battery_cycles_critical)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "hardware")? is .Some(hw) {
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_wear_warn_pct")? is .Some(v) {
+            smart_wear_warn_pct = fleet_core.validate_range("hardware", "smart_wear_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_wear_critical_pct")? is .Some(v) {
+            smart_wear_critical_pct = fleet_core.validate_range("hardware", "smart_wear_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_spare_warn_pct")? is .Some(v) {
+            smart_spare_warn_pct = fleet_core.validate_range("hardware", "smart_spare_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_spare_critical_pct")? is .Some(v) {
+            smart_spare_critical_pct = fleet_core.validate_range("hardware", "smart_spare_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_temp_warn_c")? is .Some(v) {
+            smart_temp_warn_c = fleet_core.validate_range("hardware", "smart_temp_warn_c", v, 0, 150)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_temp_critical_c")? is .Some(v) {
+            smart_temp_critical_c = fleet_core.validate_range("hardware", "smart_temp_critical_c", v, 0, 150)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_unsafe_shutdowns_warn")? is .Some(v) {
+            smart_unsafe_shutdowns_warn = fleet_core.validate_range("hardware", "smart_unsafe_shutdowns_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "smart_unsafe_shutdowns_critical")? is .Some(v) {
+            smart_unsafe_shutdowns_critical = fleet_core.validate_range("hardware", "smart_unsafe_shutdowns_critical", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "snapper_snapshots_warn")? is .Some(v) {
+            snapper_snapshots_warn = fleet_core.validate_range("hardware", "snapper_snapshots_warn", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "snapper_snapshots_critical")? is .Some(v) {
+            snapper_snapshots_critical = fleet_core.validate_range("hardware", "snapper_snapshots_critical", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "snapper_used_warn_gib")? is .Some(v) {
+            snapper_used_warn_gib = fleet_core.validate_range("hardware", "snapper_used_warn_gib", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "snapper_used_critical_gib")? is .Some(v) {
+            snapper_used_critical_gib = fleet_core.validate_range("hardware", "snapper_used_critical_gib", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "ntp_offset_warn_ms")? is .Some(v) {
+            ntp_offset_warn_ms = fleet_core.validate_range("hardware", "ntp_offset_warn_ms", v, 0, 3_600_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "ntp_offset_critical_ms")? is .Some(v) {
+            ntp_offset_critical_ms = fleet_core.validate_range("hardware", "ntp_offset_critical_ms", v, 0, 3_600_000)?
+        }
+        if fleet_core.opt_str_field(hw, "hardware", "kernel_reboot_required_severity")? is .Some(s) {
+            kernel_reboot_required_severity = fleet_core.validate_severity("hardware", "kernel_reboot_required_severity", s)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "kernel_error_burst_warn")? is .Some(v) {
+            kernel_error_burst_warn = fleet_core.validate_range("hardware", "kernel_error_burst_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(hw, "hardware", "kernel_error_burst_critical")? is .Some(v) {
+            kernel_error_burst_critical = fleet_core.validate_range("hardware", "kernel_error_burst_critical", v, 0, 1_000_000)?
+        }
+    }
+    if smart_wear_warn_pct > 0 && smart_wear_critical_pct > 0 && smart_wear_warn_pct > smart_wear_critical_pct {
+        fail fleet_core.ConfigError { message: "hardware.smart_wear_warn_pct ($smart_wear_warn_pct) must not exceed hardware.smart_wear_critical_pct ($smart_wear_critical_pct)" }
+    }
+    if smart_spare_warn_pct > 0 && smart_spare_critical_pct > 0 && smart_spare_critical_pct > smart_spare_warn_pct {
+        fail fleet_core.ConfigError { message: "hardware.smart_spare_critical_pct ($smart_spare_critical_pct) must not exceed hardware.smart_spare_warn_pct ($smart_spare_warn_pct)" }
+    }
+    if smart_temp_warn_c > 0 && smart_temp_critical_c > 0 && smart_temp_warn_c > smart_temp_critical_c {
+        fail fleet_core.ConfigError { message: "hardware.smart_temp_warn_c ($smart_temp_warn_c) must not exceed hardware.smart_temp_critical_c ($smart_temp_critical_c)" }
+    }
+    if smart_unsafe_shutdowns_warn > 0 && smart_unsafe_shutdowns_critical > 0 && smart_unsafe_shutdowns_warn > smart_unsafe_shutdowns_critical {
+        fail fleet_core.ConfigError { message: "hardware.smart_unsafe_shutdowns_warn ($smart_unsafe_shutdowns_warn) must not exceed hardware.smart_unsafe_shutdowns_critical ($smart_unsafe_shutdowns_critical)" }
+    }
+    if snapper_snapshots_warn > 0 && snapper_snapshots_critical > 0 && snapper_snapshots_warn > snapper_snapshots_critical {
+        fail fleet_core.ConfigError { message: "hardware.snapper_snapshots_warn ($snapper_snapshots_warn) must not exceed hardware.snapper_snapshots_critical ($snapper_snapshots_critical)" }
+    }
+    if snapper_used_warn_gib > 0 && snapper_used_critical_gib > 0 && snapper_used_warn_gib > snapper_used_critical_gib {
+        fail fleet_core.ConfigError { message: "hardware.snapper_used_warn_gib ($snapper_used_warn_gib) must not exceed hardware.snapper_used_critical_gib ($snapper_used_critical_gib)" }
+    }
+    if ntp_offset_warn_ms > 0 && ntp_offset_critical_ms > 0 && ntp_offset_warn_ms > ntp_offset_critical_ms {
+        fail fleet_core.ConfigError { message: "hardware.ntp_offset_warn_ms ($ntp_offset_warn_ms) must not exceed hardware.ntp_offset_critical_ms ($ntp_offset_critical_ms)" }
+    }
+    if kernel_error_burst_warn > 0 && kernel_error_burst_critical > 0 && kernel_error_burst_warn > kernel_error_burst_critical {
+        fail fleet_core.ConfigError { message: "hardware.kernel_error_burst_warn ($kernel_error_burst_warn) must not exceed hardware.kernel_error_burst_critical ($kernel_error_burst_critical)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "stability")? is .Some(stb) {
+        if fleet_core.opt_bool_field(stb, "stability", "unexpected_reboot_enabled")? is .Some(v) {
+            stability_unexpected_reboot_enabled = v
+        }
+        if fleet_core.opt_str_field(stb, "stability", "unexpected_reboot_severity")? is .Some(s) {
+            stability_unexpected_reboot_severity = fleet_core.validate_severity("stability", "unexpected_reboot_severity", s)?
+        }
+        if fleet_core.opt_i64_field(stb, "stability", "panic_burst_warn")? is .Some(v) {
+            stability_panic_burst_warn = fleet_core.validate_range("stability", "panic_burst_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(stb, "stability", "panic_burst_critical")? is .Some(v) {
+            stability_panic_burst_critical = fleet_core.validate_range("stability", "panic_burst_critical", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(stb, "stability", "crash_burst_warn")? is .Some(v) {
+            stability_crash_burst_warn = fleet_core.validate_range("stability", "crash_burst_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(stb, "stability", "crash_burst_critical")? is .Some(v) {
+            stability_crash_burst_critical = fleet_core.validate_range("stability", "crash_burst_critical", v, 0, 1_000_000)?
+        }
+    }
+    if stability_panic_burst_warn > 0 && stability_panic_burst_critical > 0 && stability_panic_burst_warn > stability_panic_burst_critical {
+        fail fleet_core.ConfigError { message: "stability.panic_burst_warn ($stability_panic_burst_warn) must not exceed stability.panic_burst_critical ($stability_panic_burst_critical)" }
+    }
+    if stability_crash_burst_warn > 0 && stability_crash_burst_critical > 0 && stability_crash_burst_warn > stability_crash_burst_critical {
+        fail fleet_core.ConfigError { message: "stability.crash_burst_warn ($stability_crash_burst_warn) must not exceed stability.crash_burst_critical ($stability_crash_burst_critical)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "security")? is .Some(sec) {
+        if fleet_core.opt_i64_field(sec, "security", "sshd_warn")? is .Some(v) {
+            security_sshd_warn = fleet_core.validate_range("security", "sshd_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "sshd_critical")? is .Some(v) {
+            security_sshd_critical = fleet_core.validate_range("security", "sshd_critical", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "vault_denials_warn")? is .Some(v) {
+            security_vault_denials_warn = fleet_core.validate_range("security", "vault_denials_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "vault_denials_critical")? is .Some(v) {
+            security_vault_denials_critical = fleet_core.validate_range("security", "vault_denials_critical", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "ci_guard_refusals_warn")? is .Some(v) {
+            security_ci_guard_refusals_warn = fleet_core.validate_range("security", "ci_guard_refusals_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "ci_guard_refusals_critical")? is .Some(v) {
+            security_ci_guard_refusals_critical = fleet_core.validate_range("security", "ci_guard_refusals_critical", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "hub_auth_errors_warn")? is .Some(v) {
+            security_hub_auth_errors_warn = fleet_core.validate_range("security", "hub_auth_errors_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "hub_auth_errors_critical")? is .Some(v) {
+            security_hub_auth_errors_critical = fleet_core.validate_range("security", "hub_auth_errors_critical", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "firewall_drop_warn")? is .Some(v) {
+            security_firewall_drop_warn = fleet_core.validate_range("security", "firewall_drop_warn", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(sec, "security", "firewall_drop_critical")? is .Some(v) {
+            security_firewall_drop_critical = fleet_core.validate_range("security", "firewall_drop_critical", v, 0, 1_000_000)?
+        }
+    }
+
+    if security_sshd_warn > 0 && security_sshd_critical > 0 && security_sshd_warn > security_sshd_critical {
+        fail fleet_core.ConfigError { message: "security.sshd_warn ($security_sshd_warn) must not exceed security.sshd_critical ($security_sshd_critical)" }
+    }
+    if security_vault_denials_warn > 0 && security_vault_denials_critical > 0 && security_vault_denials_warn > security_vault_denials_critical {
+        fail fleet_core.ConfigError { message: "security.vault_denials_warn ($security_vault_denials_warn) must not exceed security.vault_denials_critical ($security_vault_denials_critical)" }
+    }
+    if security_ci_guard_refusals_warn > 0 && security_ci_guard_refusals_critical > 0 && security_ci_guard_refusals_warn > security_ci_guard_refusals_critical {
+        fail fleet_core.ConfigError { message: "security.ci_guard_refusals_warn ($security_ci_guard_refusals_warn) must not exceed security.ci_guard_refusals_critical ($security_ci_guard_refusals_critical)" }
+    }
+    if security_hub_auth_errors_warn > 0 && security_hub_auth_errors_critical > 0 && security_hub_auth_errors_warn > security_hub_auth_errors_critical {
+        fail fleet_core.ConfigError { message: "security.hub_auth_errors_warn ($security_hub_auth_errors_warn) must not exceed security.hub_auth_errors_critical ($security_hub_auth_errors_critical)" }
+    }
+    if security_firewall_drop_warn > 0 && security_firewall_drop_critical > 0 && security_firewall_drop_warn > security_firewall_drop_critical {
+        fail fleet_core.ConfigError { message: "security.firewall_drop_warn ($security_firewall_drop_warn) must not exceed security.firewall_drop_critical ($security_firewall_drop_critical)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "security_audit")? is .Some(sa_tbl) {
+        if fleet_core.opt_str_field(sa_tbl, "security_audit", "min_severity")? is .Some(s) {
+            security_audit_min_severity = fleet_core.validate_severity("security_audit", "min_severity", s)?
+        }
+        if fleet_core.opt_bool_field(sa_tbl, "security_audit", "kev_always_critical")? is .Some(v) {
+            security_audit_kev_always_critical = v
+        }
+        if fleet_core.opt_bool_field(sa_tbl, "security_audit", "malware_always_critical")? is .Some(v) {
+            security_audit_malware_always_critical = v
+        }
+        if fleet_core.opt_str_list_field(sa_tbl, "security_audit", "ignore_advisories")? is .Some(list) {
+            security_audit_ignore_advisories = list
+        }
+        if fleet_core.opt_i64_field(sa_tbl, "security_audit", "homebrew_warn_count")? is .Some(v) {
+            security_audit_homebrew_warn_count = fleet_core.validate_range("security_audit", "homebrew_warn_count", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(sa_tbl, "security_audit", "homebrew_critical_count")? is .Some(v) {
+            security_audit_homebrew_critical_count = fleet_core.validate_range("security_audit", "homebrew_critical_count", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(sa_tbl, "security_audit", "xprotect_max_age_days")? is .Some(v) {
+            security_audit_xprotect_max_age_days = fleet_core.validate_range("security_audit", "xprotect_max_age_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(sa_tbl, "security_audit", "xprotect_critical_age_days")? is .Some(v) {
+            security_audit_xprotect_critical_age_days = fleet_core.validate_range("security_audit", "xprotect_critical_age_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_str_field(sa_tbl, "security_audit", "config_integrity_severity")? is .Some(s) {
+            security_audit_config_integrity_severity = fleet_core.validate_severity("security_audit", "config_integrity_severity", s)?
+        }
+        if fleet_core.opt_str_field(sa_tbl, "security_audit", "github_dependabot_min_severity")? is .Some(s) {
+            security_audit_github_dependabot_min_severity = validate_dependabot_severity("security_audit", "github_dependabot_min_severity", s)?
+        }
+    }
+    if security_audit_homebrew_warn_count > 0 && security_audit_homebrew_critical_count > 0 && security_audit_homebrew_warn_count > security_audit_homebrew_critical_count {
+        fail fleet_core.ConfigError { message: "security_audit.homebrew_warn_count ($security_audit_homebrew_warn_count) must not exceed security_audit.homebrew_critical_count ($security_audit_homebrew_critical_count)" }
+    }
+    if security_audit_xprotect_max_age_days > 0 && security_audit_xprotect_critical_age_days > 0 && security_audit_xprotect_max_age_days > security_audit_xprotect_critical_age_days {
+        fail fleet_core.ConfigError { message: "security_audit.xprotect_max_age_days ($security_audit_xprotect_max_age_days) must not exceed security_audit.xprotect_critical_age_days ($security_audit_xprotect_critical_age_days)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "mesh")? is .Some(msh) {
+        if fleet_core.opt_i64_field(msh, "mesh", "key_expiry_warn_days")? is .Some(v) {
+            mesh_key_expiry_warn_days = fleet_core.validate_range("mesh", "key_expiry_warn_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(msh, "mesh", "key_expiry_critical_days")? is .Some(v) {
+            mesh_key_expiry_critical_days = fleet_core.validate_range("mesh", "key_expiry_critical_days", v, 0, 3650)?
+        }
+    }
+    if mesh_key_expiry_warn_days > 0 && mesh_key_expiry_critical_days > mesh_key_expiry_warn_days {
+        fail fleet_core.ConfigError { message: "mesh.key_expiry_critical_days ($mesh_key_expiry_critical_days) must not exceed mesh.key_expiry_warn_days ($mesh_key_expiry_warn_days)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "link")? is .Some(lnk) {
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_rssi_warn_dbm")? is .Some(v) {
+            link_wifi_rssi_warn_dbm = fleet_core.validate_range("link", "wifi_rssi_warn_dbm", v, -120, 0)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_rssi_critical_dbm")? is .Some(v) {
+            link_wifi_rssi_critical_dbm = fleet_core.validate_range("link", "wifi_rssi_critical_dbm", v, -120, 0)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_signal_warn_pct")? is .Some(v) {
+            link_wifi_signal_warn_pct = fleet_core.validate_range("link", "wifi_signal_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_signal_critical_pct")? is .Some(v) {
+            link_wifi_signal_critical_pct = fleet_core.validate_range("link", "wifi_signal_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_disconnects_warn")? is .Some(v) {
+            link_wifi_disconnects_warn = fleet_core.validate_range("link", "wifi_disconnects_warn", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_disconnects_critical")? is .Some(v) {
+            link_wifi_disconnects_critical = fleet_core.validate_range("link", "wifi_disconnects_critical", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_loss_warn_pct")? is .Some(v) {
+            link_gateway_loss_warn_pct = fleet_core.validate_range("link", "gateway_loss_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_loss_critical_pct")? is .Some(v) {
+            link_gateway_loss_critical_pct = fleet_core.validate_range("link", "gateway_loss_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_rtt_warn_ms")? is .Some(v) {
+            link_gateway_rtt_warn_ms = fleet_core.validate_range("link", "gateway_rtt_warn_ms", v, 0, 60_000)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_rtt_critical_ms")? is .Some(v) {
+            link_gateway_rtt_critical_ms = fleet_core.validate_range("link", "gateway_rtt_critical_ms", v, 0, 60_000)?
+        }
+    }
+    if link_wifi_rssi_warn_dbm < 0 && link_wifi_rssi_critical_dbm < 0 && link_wifi_rssi_critical_dbm > link_wifi_rssi_warn_dbm {
+        fail fleet_core.ConfigError { message: "link.wifi_rssi_critical_dbm ($link_wifi_rssi_critical_dbm) must be <= link.wifi_rssi_warn_dbm ($link_wifi_rssi_warn_dbm)" }
+    }
+    if link_wifi_signal_warn_pct > 0 && link_wifi_signal_critical_pct > link_wifi_signal_warn_pct {
+        fail fleet_core.ConfigError { message: "link.wifi_signal_critical_pct ($link_wifi_signal_critical_pct) must not exceed link.wifi_signal_warn_pct ($link_wifi_signal_warn_pct)" }
+    }
+    if link_wifi_disconnects_warn > 0 && link_wifi_disconnects_critical > 0 && link_wifi_disconnects_warn > link_wifi_disconnects_critical {
+        fail fleet_core.ConfigError { message: "link.wifi_disconnects_warn ($link_wifi_disconnects_warn) must not exceed link.wifi_disconnects_critical ($link_wifi_disconnects_critical)" }
+    }
+    if link_gateway_loss_warn_pct > 0 && link_gateway_loss_critical_pct > 0 && link_gateway_loss_warn_pct > link_gateway_loss_critical_pct {
+        fail fleet_core.ConfigError { message: "link.gateway_loss_warn_pct ($link_gateway_loss_warn_pct) must not exceed link.gateway_loss_critical_pct ($link_gateway_loss_critical_pct)" }
+    }
+    if link_gateway_rtt_warn_ms > 0 && link_gateway_rtt_critical_ms > 0 && link_gateway_rtt_warn_ms > link_gateway_rtt_critical_ms {
+        fail fleet_core.ConfigError { message: "link.gateway_rtt_warn_ms ($link_gateway_rtt_warn_ms) must not exceed link.gateway_rtt_critical_ms ($link_gateway_rtt_critical_ms)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "storage")? is .Some(stg) {
+        if fleet_core.opt_i64_field(stg, "storage", "backup_max_age_secs")? is .Some(v) {
+            backup_max_age_secs = fleet_core.validate_range("storage", "backup_max_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(stg, "storage", "backup_critical_age_secs")? is .Some(v) {
+            backup_critical_age_secs = fleet_core.validate_range("storage", "backup_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(stg, "storage", "backup_integrity_max_age_secs")? is .Some(v) {
+            backup_integrity_max_age_secs = fleet_core.validate_range("storage", "backup_integrity_max_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(stg, "storage", "backup_integrity_critical_age_secs")? is .Some(v) {
+            backup_integrity_critical_age_secs = fleet_core.validate_range("storage", "backup_integrity_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(stg, "storage", "pool_warn_pct")? is .Some(v) {
+            storage_pool_warn_pct = fleet_core.validate_pct("storage", "pool_warn_pct", v)?
+        }
+        if fleet_core.opt_i64_field(stg, "storage", "pool_critical_pct")? is .Some(v) {
+            storage_pool_critical_pct = fleet_core.validate_pct("storage", "pool_critical_pct", v)?
+        }
+        if fleet_core.opt_i64_field(stg, "storage", "pool_max_age_secs")? is .Some(v) {
+            storage_pool_max_age_secs = fleet_core.validate_range("storage", "pool_max_age_secs", v, 0, 31_536_000)?
+        }
+    }
+    if backup_max_age_secs > 0 && backup_critical_age_secs > 0 && backup_critical_age_secs < backup_max_age_secs {
+        fail fleet_core.ConfigError { message: "storage.backup_critical_age_secs ($backup_critical_age_secs) must not be less than storage.backup_max_age_secs ($backup_max_age_secs)" }
+    }
+    if backup_integrity_max_age_secs > 0 && backup_integrity_critical_age_secs > 0 && backup_integrity_critical_age_secs < backup_integrity_max_age_secs {
+        fail fleet_core.ConfigError { message: "storage.backup_integrity_critical_age_secs ($backup_integrity_critical_age_secs) must not be less than storage.backup_integrity_max_age_secs ($backup_integrity_max_age_secs)" }
+    }
+    if storage_pool_warn_pct > storage_pool_critical_pct {
+        fail fleet_core.ConfigError { message: "storage.pool_warn_pct ($storage_pool_warn_pct) must not exceed storage.pool_critical_pct ($storage_pool_critical_pct)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "drift")? is .Some(drf) {
+        if fleet_core.opt_i64_field(drf, "drift", "sqlite_db_warn_mb")? is .Some(v) {
+            sqlite_db_warn_mb = fleet_core.validate_range("drift", "sqlite_db_warn_mb", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "sqlite_db_critical_mb")? is .Some(v) {
+            sqlite_db_critical_mb = fleet_core.validate_range("drift", "sqlite_db_critical_mb", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "sqlite_wal_warn_mb")? is .Some(v) {
+            sqlite_wal_warn_mb = fleet_core.validate_range("drift", "sqlite_wal_warn_mb", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "sqlite_wal_critical_mb")? is .Some(v) {
+            sqlite_wal_critical_mb = fleet_core.validate_range("drift", "sqlite_wal_critical_mb", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "state_dir_entries_warn")? is .Some(v) {
+            state_dir_entries_warn = fleet_core.validate_range("drift", "state_dir_entries_warn", v, 0, 10_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "state_dir_entries_critical")? is .Some(v) {
+            state_dir_entries_critical = fleet_core.validate_range("drift", "state_dir_entries_critical", v, 0, 10_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "state_dir_size_warn_mb")? is .Some(v) {
+            state_dir_size_warn_mb = fleet_core.validate_range("drift", "state_dir_size_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "state_dir_size_critical_mb")? is .Some(v) {
+            state_dir_size_critical_mb = fleet_core.validate_range("drift", "state_dir_size_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "config_sync_max_age_secs")? is .Some(v) {
+            config_sync_max_age_secs = fleet_core.validate_range("drift", "config_sync_max_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "config_sync_critical_age_secs")? is .Some(v) {
+            config_sync_critical_age_secs = fleet_core.validate_range("drift", "config_sync_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "terraform_max_age_secs")? is .Some(v) {
+            terraform_max_age_secs = fleet_core.validate_range("drift", "terraform_max_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(drf, "drift", "terraform_critical_age_secs")? is .Some(v) {
+            terraform_critical_age_secs = fleet_core.validate_range("drift", "terraform_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_str_field(drf, "drift", "terraform_drift_severity")? is .Some(s) {
+            terraform_drift_severity = fleet_core.validate_severity("drift", "terraform_drift_severity", s)?
+        }
+    }
+    if sqlite_db_warn_mb > 0 && sqlite_db_critical_mb > 0 && sqlite_db_warn_mb > sqlite_db_critical_mb {
+        fail fleet_core.ConfigError { message: "drift.sqlite_db_warn_mb ($sqlite_db_warn_mb) must not exceed drift.sqlite_db_critical_mb ($sqlite_db_critical_mb)" }
+    }
+    if sqlite_wal_warn_mb > 0 && sqlite_wal_critical_mb > 0 && sqlite_wal_warn_mb > sqlite_wal_critical_mb {
+        fail fleet_core.ConfigError { message: "drift.sqlite_wal_warn_mb ($sqlite_wal_warn_mb) must not exceed drift.sqlite_wal_critical_mb ($sqlite_wal_critical_mb)" }
+    }
+    if state_dir_entries_warn > 0 && state_dir_entries_critical > 0 && state_dir_entries_warn > state_dir_entries_critical {
+        fail fleet_core.ConfigError { message: "drift.state_dir_entries_warn ($state_dir_entries_warn) must not exceed drift.state_dir_entries_critical ($state_dir_entries_critical)" }
+    }
+    if state_dir_size_warn_mb > 0 && state_dir_size_critical_mb > 0 && state_dir_size_warn_mb > state_dir_size_critical_mb {
+        fail fleet_core.ConfigError { message: "drift.state_dir_size_warn_mb ($state_dir_size_warn_mb) must not exceed drift.state_dir_size_critical_mb ($state_dir_size_critical_mb)" }
+    }
+    if config_sync_max_age_secs > 0 && config_sync_critical_age_secs > 0 && config_sync_critical_age_secs < config_sync_max_age_secs {
+        fail fleet_core.ConfigError { message: "drift.config_sync_critical_age_secs ($config_sync_critical_age_secs) must not be less than drift.config_sync_max_age_secs ($config_sync_max_age_secs)" }
+    }
+    if terraform_max_age_secs > 0 && terraform_critical_age_secs > 0 && terraform_critical_age_secs < terraform_max_age_secs {
+        fail fleet_core.ConfigError { message: "drift.terraform_critical_age_secs ($terraform_critical_age_secs) must not be less than drift.terraform_max_age_secs ($terraform_max_age_secs)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "probe")? is .Some(prb) {
+        if fleet_core.opt_i64_field(prb, "probe", "cert_warn_days")? is .Some(v) {
+            probe_cert_warn_days = fleet_core.validate_range("probe", "cert_warn_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "cert_critical_days")? is .Some(v) {
+            probe_cert_critical_days = fleet_core.validate_range("probe", "cert_critical_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "http_latency_warn_ms")? is .Some(v) {
+            probe_http_latency_warn_ms = fleet_core.validate_range("probe", "http_latency_warn_ms", v, 0, 600_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "auth_warn_days")? is .Some(v) {
+            probe_auth_warn_days = fleet_core.validate_range("probe", "auth_warn_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "auth_critical_days")? is .Some(v) {
+            probe_auth_critical_days = fleet_core.validate_range("probe", "auth_critical_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "secret_template_max_age_secs")? is .Some(v) {
+            probe_secret_template_max_age_secs = fleet_core.validate_range("probe", "secret_template_max_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "secret_template_critical_age_secs")? is .Some(v) {
+            probe_secret_template_critical_age_secs = fleet_core.validate_range("probe", "secret_template_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_conn_warn_pct")? is .Some(v) {
+            probe_postgres_conn_warn_pct = fleet_core.validate_range("probe", "postgres_conn_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_conn_critical_pct")? is .Some(v) {
+            probe_postgres_conn_critical_pct = fleet_core.validate_range("probe", "postgres_conn_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_db_size_warn_mb")? is .Some(v) {
+            probe_postgres_db_size_warn_mb = fleet_core.validate_range("probe", "postgres_db_size_warn_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_db_size_critical_mb")? is .Some(v) {
+            probe_postgres_db_size_critical_mb = fleet_core.validate_range("probe", "postgres_db_size_critical_mb", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_dead_tuple_warn_pct")? is .Some(v) {
+            probe_postgres_dead_tuple_warn_pct = fleet_core.validate_range("probe", "postgres_dead_tuple_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_dead_tuple_critical_pct")? is .Some(v) {
+            probe_postgres_dead_tuple_critical_pct = fleet_core.validate_range("probe", "postgres_dead_tuple_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_autovacuum_max_age_secs")? is .Some(v) {
+            probe_postgres_autovacuum_max_age_secs = fleet_core.validate_range("probe", "postgres_autovacuum_max_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_autovacuum_critical_age_secs")? is .Some(v) {
+            probe_postgres_autovacuum_critical_age_secs = fleet_core.validate_range("probe", "postgres_autovacuum_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_restore_drill_max_age_secs")? is .Some(v) {
+            probe_postgres_restore_drill_max_age_secs = fleet_core.validate_range("probe", "postgres_restore_drill_max_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "postgres_restore_drill_critical_age_secs")? is .Some(v) {
+            probe_postgres_restore_drill_critical_age_secs = fleet_core.validate_range("probe", "postgres_restore_drill_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "expiry_warn_days")? is .Some(v) {
+            probe_expiry_warn_days = fleet_core.validate_range("probe", "expiry_warn_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "expiry_critical_days")? is .Some(v) {
+            probe_expiry_critical_days = fleet_core.validate_range("probe", "expiry_critical_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "expiry_usage_warn_pct")? is .Some(v) {
+            probe_expiry_usage_warn_pct = fleet_core.validate_range("probe", "expiry_usage_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "expiry_usage_critical_pct")? is .Some(v) {
+            probe_expiry_usage_critical_pct = fleet_core.validate_range("probe", "expiry_usage_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "domain_warn_days")? is .Some(v) {
+            probe_domain_warn_days = fleet_core.validate_range("probe", "domain_warn_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "domain_critical_days")? is .Some(v) {
+            probe_domain_critical_days = fleet_core.validate_range("probe", "domain_critical_days", v, 0, 3650)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "cloudflared_min_ha_connections")? is .Some(v) {
+            probe_cloudflared_min_ha_connections = fleet_core.validate_range("probe", "cloudflared_min_ha_connections", v, 0, 64)?
+        }
+        if fleet_core.opt_i64_field(prb, "probe", "proxy_latency_warn_ms")? is .Some(v) {
+            probe_proxy_latency_warn_ms = fleet_core.validate_range("probe", "proxy_latency_warn_ms", v, 0, 600_000)?
+        }
+    }
+    if probe_cert_warn_days > 0 && probe_cert_critical_days > probe_cert_warn_days {
+        fail fleet_core.ConfigError { message: "probe.cert_critical_days ($probe_cert_critical_days) must not exceed probe.cert_warn_days ($probe_cert_warn_days)" }
+    }
+    if probe_auth_warn_days > 0 && probe_auth_critical_days > probe_auth_warn_days {
+        fail fleet_core.ConfigError { message: "probe.auth_critical_days ($probe_auth_critical_days) must not exceed probe.auth_warn_days ($probe_auth_warn_days)" }
+    }
+    if probe_secret_template_max_age_secs > 0 && probe_secret_template_critical_age_secs > 0 && probe_secret_template_critical_age_secs < probe_secret_template_max_age_secs {
+        fail fleet_core.ConfigError { message: "probe.secret_template_critical_age_secs ($probe_secret_template_critical_age_secs) must not be less than probe.secret_template_max_age_secs ($probe_secret_template_max_age_secs)" }
+    }
+    if probe_postgres_conn_warn_pct > 0 && probe_postgres_conn_critical_pct > 0 && probe_postgres_conn_warn_pct > probe_postgres_conn_critical_pct {
+        fail fleet_core.ConfigError { message: "probe.postgres_conn_warn_pct ($probe_postgres_conn_warn_pct) must not exceed probe.postgres_conn_critical_pct ($probe_postgres_conn_critical_pct)" }
+    }
+    if probe_postgres_db_size_warn_mb > 0 && probe_postgres_db_size_critical_mb > 0 && probe_postgres_db_size_warn_mb > probe_postgres_db_size_critical_mb {
+        fail fleet_core.ConfigError { message: "probe.postgres_db_size_warn_mb ($probe_postgres_db_size_warn_mb) must not exceed probe.postgres_db_size_critical_mb ($probe_postgres_db_size_critical_mb)" }
+    }
+    if probe_postgres_dead_tuple_warn_pct > 0 && probe_postgres_dead_tuple_critical_pct > 0 && probe_postgres_dead_tuple_warn_pct > probe_postgres_dead_tuple_critical_pct {
+        fail fleet_core.ConfigError { message: "probe.postgres_dead_tuple_warn_pct ($probe_postgres_dead_tuple_warn_pct) must not exceed probe.postgres_dead_tuple_critical_pct ($probe_postgres_dead_tuple_critical_pct)" }
+    }
+    if probe_postgres_autovacuum_max_age_secs > 0 && probe_postgres_autovacuum_critical_age_secs > 0 && probe_postgres_autovacuum_critical_age_secs < probe_postgres_autovacuum_max_age_secs {
+        fail fleet_core.ConfigError { message: "probe.postgres_autovacuum_critical_age_secs ($probe_postgres_autovacuum_critical_age_secs) must not be less than probe.postgres_autovacuum_max_age_secs ($probe_postgres_autovacuum_max_age_secs)" }
+    }
+    if probe_postgres_restore_drill_max_age_secs > 0 && probe_postgres_restore_drill_critical_age_secs > 0 && probe_postgres_restore_drill_critical_age_secs < probe_postgres_restore_drill_max_age_secs {
+        fail fleet_core.ConfigError { message: "probe.postgres_restore_drill_critical_age_secs ($probe_postgres_restore_drill_critical_age_secs) must not be less than probe.postgres_restore_drill_max_age_secs ($probe_postgres_restore_drill_max_age_secs)" }
+    }
+    if probe_expiry_warn_days > 0 && probe_expiry_critical_days > probe_expiry_warn_days {
+        fail fleet_core.ConfigError { message: "probe.expiry_critical_days ($probe_expiry_critical_days) must not exceed probe.expiry_warn_days ($probe_expiry_warn_days)" }
+    }
+    if probe_expiry_usage_warn_pct > 0 && probe_expiry_usage_critical_pct > 0 && probe_expiry_usage_warn_pct > probe_expiry_usage_critical_pct {
+        fail fleet_core.ConfigError { message: "probe.expiry_usage_warn_pct ($probe_expiry_usage_warn_pct) must not exceed probe.expiry_usage_critical_pct ($probe_expiry_usage_critical_pct)" }
+    }
+    if probe_domain_warn_days > 0 && probe_domain_critical_days > probe_domain_warn_days {
+        fail fleet_core.ConfigError { message: "probe.domain_critical_days ($probe_domain_critical_days) must not exceed probe.domain_warn_days ($probe_domain_warn_days)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "meta_process")? is .Some(mp) {
+        if fleet_core.opt_str_field(mp, "meta_process", "mode")? is .Some(v) {
+            meta_process_mode = validate_meta_process_mode("meta_process", "mode", v)?
+        }
+        if fleet_core.opt_str_field(mp, "meta_process", "warn_only_severity")? is .Some(v) {
+            meta_process_warn_only_severity = fleet_core.validate_severity("meta_process", "warn_only_severity", v)?
+        }
+        if fleet_core.opt_str_field(mp, "meta_process", "enforce_severity")? is .Some(v) {
+            meta_process_enforce_severity = fleet_core.validate_severity("meta_process", "enforce_severity", v)?
+        }
+        if fleet_core.opt_str_list_field(mp, "meta_process", "exclude_boards")? is .Some(list) {
+            meta_process_exclude_boards = list
+        }
+        if fleet_core.opt_str_list_field(mp, "meta_process", "exclude_repos")? is .Some(list) {
+            meta_process_exclude_repos = list
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "budget")? is .Some(bdg) {
+        if fleet_core.opt_i64_field(bdg, "budget", "token_spike_warn_pct")? is .Some(v) {
+            budget_token_spike_warn_pct = fleet_core.validate_range("budget", "token_spike_warn_pct", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "token_spike_critical_pct")? is .Some(v) {
+            budget_token_spike_critical_pct = fleet_core.validate_range("budget", "token_spike_critical_pct", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "token_spike_min_tokens")? is .Some(v) {
+            budget_token_spike_min_tokens = fleet_core.validate_range("budget", "token_spike_min_tokens", v, 0, 100_000_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cost_spike_min_cents")? is .Some(v) {
+            budget_cost_spike_min_cents = fleet_core.validate_range("budget", "cost_spike_min_cents", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "daily_tokens_warn")? is .Some(v) {
+            budget_daily_tokens_warn = fleet_core.validate_range("budget", "daily_tokens_warn", v, 0, 100_000_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "daily_tokens_critical")? is .Some(v) {
+            budget_daily_tokens_critical = fleet_core.validate_range("budget", "daily_tokens_critical", v, 0, 100_000_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "daily_cost_warn_cents")? is .Some(v) {
+            budget_daily_cost_warn_cents = fleet_core.validate_range("budget", "daily_cost_warn_cents", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "daily_cost_critical_cents")? is .Some(v) {
+            budget_daily_cost_critical_cents = fleet_core.validate_range("budget", "daily_cost_critical_cents", v, 0, 100_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ai_429_warn_count")? is .Some(v) {
+            budget_ai_429_warn_count = fleet_core.validate_range("budget", "ai_429_warn_count", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ai_429_critical_count")? is .Some(v) {
+            budget_ai_429_critical_count = fleet_core.validate_range("budget", "ai_429_critical_count", v, 0, 1_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ai_quota_warn_pct")? is .Some(v) {
+            budget_ai_quota_warn_pct = fleet_core.validate_range("budget", "ai_quota_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ai_quota_critical_pct")? is .Some(v) {
+            budget_ai_quota_critical_pct = fleet_core.validate_range("budget", "ai_quota_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_remaining_warn_pct")? is .Some(v) {
+            budget_ci_remaining_warn_pct = fleet_core.validate_range("budget", "ci_remaining_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_remaining_critical_pct")? is .Some(v) {
+            budget_ci_remaining_critical_pct = fleet_core.validate_range("budget", "ci_remaining_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_warn_pct")? is .Some(v) {
+            budget_cloud_warn_pct = fleet_core.validate_range("budget", "cloud_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_critical_pct")? is .Some(v) {
+            budget_cloud_critical_pct = fleet_core.validate_range("budget", "cloud_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_noncurrent_warn_pct")? is .Some(v) {
+            budget_cloud_noncurrent_warn_pct = fleet_core.validate_range("budget", "cloud_noncurrent_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_noncurrent_critical_pct")? is .Some(v) {
+            budget_cloud_noncurrent_critical_pct = fleet_core.validate_range("budget", "cloud_noncurrent_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_warn_pct")? is .Some(v) {
+            budget_cloud_spend_warn_pct = fleet_core.validate_range("budget", "cloud_spend_warn_pct", v, 0, 1000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_critical_pct")? is .Some(v) {
+            budget_cloud_spend_critical_pct = fleet_core.validate_range("budget", "cloud_spend_critical_pct", v, 0, 1000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_spike_warn_pct")? is .Some(v) {
+            budget_cloud_spend_spike_warn_pct = fleet_core.validate_range("budget", "cloud_spend_spike_warn_pct", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_spike_critical_pct")? is .Some(v) {
+            budget_cloud_spend_spike_critical_pct = fleet_core.validate_range("budget", "cloud_spend_spike_critical_pct", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_min_cents")? is .Some(v) {
+            budget_cloud_spend_min_cents = fleet_core.validate_range("budget", "cloud_spend_min_cents", v, 0, 1_000_000_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "telemetry_max_age_secs")? is .Some(v) {
+            budget_telemetry_max_age_secs = fleet_core.validate_range("budget", "telemetry_max_age_secs", v, 0, 2_592_000)?
+        }
+    }
+
+    if budget_cloud_spend_warn_pct > 0 && budget_cloud_spend_critical_pct > 0 && budget_cloud_spend_warn_pct > budget_cloud_spend_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.cloud_spend_warn_pct ($budget_cloud_spend_warn_pct) must not exceed budget.cloud_spend_critical_pct ($budget_cloud_spend_critical_pct)" }
+    }
+    if budget_cloud_spend_spike_warn_pct > 0 && budget_cloud_spend_spike_critical_pct > 0 && budget_cloud_spend_spike_warn_pct > budget_cloud_spend_spike_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.cloud_spend_spike_warn_pct ($budget_cloud_spend_spike_warn_pct) must not exceed budget.cloud_spend_spike_critical_pct ($budget_cloud_spend_spike_critical_pct)" }
+    }
+
+    if budget_token_spike_warn_pct > 0 && budget_token_spike_critical_pct > 0 && budget_token_spike_warn_pct > budget_token_spike_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.token_spike_warn_pct ($budget_token_spike_warn_pct) must not exceed budget.token_spike_critical_pct ($budget_token_spike_critical_pct)" }
+    }
+    if budget_daily_tokens_warn > 0 && budget_daily_tokens_critical > 0 && budget_daily_tokens_warn > budget_daily_tokens_critical {
+        fail fleet_core.ConfigError { message: "budget.daily_tokens_warn ($budget_daily_tokens_warn) must not exceed budget.daily_tokens_critical ($budget_daily_tokens_critical)" }
+    }
+    if budget_daily_cost_warn_cents > 0 && budget_daily_cost_critical_cents > 0 && budget_daily_cost_warn_cents > budget_daily_cost_critical_cents {
+        fail fleet_core.ConfigError { message: "budget.daily_cost_warn_cents ($budget_daily_cost_warn_cents) must not exceed budget.daily_cost_critical_cents ($budget_daily_cost_critical_cents)" }
+    }
+    if budget_ai_429_warn_count > 0 && budget_ai_429_critical_count > 0 && budget_ai_429_warn_count > budget_ai_429_critical_count {
+        fail fleet_core.ConfigError { message: "budget.ai_429_warn_count ($budget_ai_429_warn_count) must not exceed budget.ai_429_critical_count ($budget_ai_429_critical_count)" }
+    }
+    if budget_ai_quota_warn_pct > 0 && budget_ai_quota_critical_pct > 0 && budget_ai_quota_warn_pct > budget_ai_quota_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.ai_quota_warn_pct ($budget_ai_quota_warn_pct) must not exceed budget.ai_quota_critical_pct ($budget_ai_quota_critical_pct)" }
+    }
+    if budget_ci_remaining_warn_pct > 0 && budget_ci_remaining_critical_pct > budget_ci_remaining_warn_pct {
+        fail fleet_core.ConfigError { message: "budget.ci_remaining_critical_pct ($budget_ci_remaining_critical_pct) must not exceed budget.ci_remaining_warn_pct ($budget_ci_remaining_warn_pct)" }
+    }
+    if budget_cloud_warn_pct > 0 && budget_cloud_critical_pct > 0 && budget_cloud_warn_pct > budget_cloud_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.cloud_warn_pct ($budget_cloud_warn_pct) must not exceed budget.cloud_critical_pct ($budget_cloud_critical_pct)" }
+    }
+    if budget_cloud_noncurrent_warn_pct > 0 && budget_cloud_noncurrent_critical_pct > 0 && budget_cloud_noncurrent_warn_pct > budget_cloud_noncurrent_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.cloud_noncurrent_warn_pct ($budget_cloud_noncurrent_warn_pct) must not exceed budget.cloud_noncurrent_critical_pct ($budget_cloud_noncurrent_critical_pct)" }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "flapping")? is .Some(flp) {
+        if fleet_core.opt_bool_field(flp, "flapping", "enabled")? is .Some(v) {
+            flapping.enabled = v
+        }
+        if fleet_core.opt_i64_field(flp, "flapping", "window_secs")? is .Some(v) {
+            flapping.window_secs = fleet_core.validate_range("flapping", "window_secs", v, 10, 86_400)?
+        }
+        if fleet_core.opt_i64_field(flp, "flapping", "flap_threshold")? is .Some(v) {
+            flapping.flap_threshold = fleet_core.validate_range("flapping", "flap_threshold", v, 2, 100)?
+        }
+        if fleet_core.opt_i64_field(flp, "flapping", "cooldown_secs")? is .Some(v) {
+            flapping.cooldown_secs = fleet_core.validate_range("flapping", "cooldown_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(flp, "flapping", "hold_resolve_secs")? is .Some(v) {
+            flapping.hold_resolve_secs = fleet_core.validate_range("flapping", "hold_resolve_secs", v, 0, 86_400)?
+        }
+    }
+
+    if doc.get("maintenance_windows") is .Some(mw_val) {
+        match mw_val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    let sec = "maintenance_windows[$i]"
+                    let entry = items[i]
+                    if !(entry is toml.Value.Table { .. }) {
+                        fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                    }
+                    let w_name = match fleet_core.opt_str_field(entry, sec, "name")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    if w_name.is_empty() {
+                        fail fleet_core.ConfigError { message: "config field '${sec}.name' is required and must not be empty" }
+                    }
+                    let w_reason = match fleet_core.opt_str_field(entry, sec, "reason")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let w_enabled = match fleet_core.opt_bool_field(entry, sec, "enabled")? {
+                        .Some(b) => b,
+                        .None => true,
+                    }
+                    let start_ts: i64 = 0
+                    let end_ts: i64 = 0
+                    let has_start = false
+                    let has_end = false
+                    if fleet_core.opt_str_field(entry, sec, "start")? is .Some(s) {
+                        start_ts = parse_window_rfc3339_secs(sec, "start", s)?
+                        has_start = true
+                    }
+                    if fleet_core.opt_i64_field(entry, sec, "start_at")? is .Some(v) {
+                        if has_start {
+                            fail fleet_core.ConfigError { message: "config section '$sec' cannot specify both 'start' and 'start_at'" }
+                        }
+                        if v <= 0 {
+                            fail fleet_core.ConfigError { message: "config field '${sec}.start_at' must be positive Unix epoch seconds" }
+                        }
+                        start_ts = v
+                        has_start = true
+                    }
+                    if fleet_core.opt_str_field(entry, sec, "end")? is .Some(s) {
+                        end_ts = parse_window_rfc3339_secs(sec, "end", s)?
+                        has_end = true
+                    }
+                    if fleet_core.opt_i64_field(entry, sec, "end_at")? is .Some(v) {
+                        if has_end {
+                            fail fleet_core.ConfigError { message: "config section '$sec' cannot specify both 'end' and 'end_at'" }
+                        }
+                        if v <= 0 {
+                            fail fleet_core.ConfigError { message: "config field '${sec}.end_at' must be positive Unix epoch seconds" }
+                        }
+                        end_ts = v
+                        has_end = true
+                    }
+                    if has_start != has_end {
+                        fail fleet_core.ConfigError { message: "config section '$sec' must specify both start/start_at and end/end_at" }
+                    }
+                    if has_start && end_ts <= start_ts {
+                        fail fleet_core.ConfigError { message: "config section '$sec' end ($end_ts) must be greater than start ($start_ts)" }
+                    }
+
+                    let start_minute: i64 = -1
+                    let end_minute: i64 = -1
+                    if fleet_core.opt_str_field(entry, sec, "start_time")? is .Some(st) {
+                        start_minute = parse_hhmm_minutes(sec, "start_time", st, false)?
+                    }
+                    if fleet_core.opt_str_field(entry, sec, "end_time")? is .Some(et) {
+                        end_minute = parse_hhmm_minutes(sec, "end_time", et, true)?
+                    }
+                    if (start_minute >= 0) != (end_minute >= 0) {
+                        fail fleet_core.ConfigError { message: "config section '$sec' must specify both start_time and end_time" }
+                    }
+                    if start_minute >= 0 && start_minute == end_minute {
+                        fail fleet_core.ConfigError { message: "config section '$sec' start_time and end_time must differ" }
+                    }
+                    if !has_start && start_minute < 0 {
+                        fail fleet_core.ConfigError { message: "config section '$sec' must define either start/end or start_time/end_time" }
+                    }
+
+                    let w_days = Vec.new<str>()
+                    if fleet_core.opt_str_list_field(entry, sec, "days")? is .Some(raw_days) {
+                        for d_idx in 0..raw_days.len() {
+                            let low_d = std.text.ascii_lower_str(raw_days[d_idx].trim())
+                            if low_d == "daily" || low_d == "*" {
+                                w_days.clear()
+                                break
+                            }
+                            let norm = normalize_weekday_name(sec, raw_days[d_idx])?
+                            if !str_list_contains(w_days.view_of(), norm) {
+                                w_days.push(norm)
+                            }
+                        }
+                    }
+
+                    let tz_offset_mins: i64 = 0
+                    if fleet_core.opt_i64_field(entry, sec, "tz_offset_mins")? is .Some(v) {
+                        tz_offset_mins = fleet_core.validate_range(sec, "tz_offset_mins", v, -720, 840)?
+                    }
+
+                    let w_hosts = match fleet_core.opt_str_list_field(entry, sec, "hosts")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+                    let w_categories = match fleet_core.opt_str_list_field(entry, sec, "categories")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+                    let w_severities = Vec.new<str>()
+                    if fleet_core.opt_str_list_field(entry, sec, "severities")? is .Some(raw_sevs) {
+                        for s_idx in 0..raw_sevs.len() {
+                            w_severities.push(fleet_core.validate_severity(sec, "severities", raw_sevs[s_idx])?)
+                        }
+                    }
+                    let w_entity_keys = match fleet_core.opt_str_list_field(entry, sec, "entity_keys")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+                    let w_dedup_keys = match fleet_core.opt_str_list_field(entry, sec, "dedup_keys")? {
+                        .Some(l) => l,
+                        .None => Vec.new<str>(),
+                    }
+
+                    maintenance_windows.push(fleet_core.MaintenanceWindowConfig {
+                        name: w_name,
+                        reason: w_reason,
+                        enabled: w_enabled,
+                        start_ts,
+                        end_ts,
+                        days: w_days,
+                        start_minute,
+                        end_minute,
+                        tz_offset_mins,
+                        hosts: w_hosts,
+                        categories: w_categories,
+                        severities: w_severities,
+                        entity_keys: w_entity_keys,
+                        dedup_keys: w_dedup_keys,
+                    })
+                }
+            },
+            _ => fail fleet_core.ConfigError { message: "config field 'maintenance_windows' must be an array of tables" },
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "notifications")? is .Some(ntf) {
+        if fleet_core.opt_i64_field(ntf, "notifications", "digest_interval_secs")? is .Some(v) {
+            notifications.digest_interval_secs = fleet_core.validate_range("notifications", "digest_interval_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(ntf, "notifications", "max_items")? is .Some(v) {
+            notifications.max_items = fleet_core.validate_range("notifications", "max_items", v, 1, 500)?
+        }
+        if fleet_core.opt_str_field(ntf, "notifications", "min_severity")? is .Some(v) {
+            notifications.min_severity = fleet_core.validate_severity("notifications", "min_severity", v)?
+        }
+        if fleet_core.opt_i64_field(ntf, "notifications", "failure_warn_count")? is .Some(v) {
+            notification_failure_warn_count = fleet_core.validate_range("notifications", "failure_warn_count", v, 0, 1000)?
+            notifications.failure_warn_count = notification_failure_warn_count
+        }
+        if fleet_core.opt_i64_field(ntf, "notifications", "failure_critical_count")? is .Some(v) {
+            notification_failure_critical_count = fleet_core.validate_range("notifications", "failure_critical_count", v, 0, 1000)?
+            notifications.failure_critical_count = notification_failure_critical_count
+        }
+        if notification_failure_warn_count > 0 && notification_failure_critical_count > 0 && notification_failure_warn_count > notification_failure_critical_count {
+            fail fleet_core.ConfigError { message: "notifications.failure_warn_count ($notification_failure_warn_count) must not exceed notifications.failure_critical_count ($notification_failure_critical_count)" }
+        }
+        if fleet_core.opt_table_field(ntf, "notifications", "webhook")? is .Some(wh) {
+            if fleet_core.opt_bool_field(wh, "notifications.webhook", "enabled")? is .Some(v) {
+                notifications.webhook.enabled = v
+            }
+            if fleet_core.opt_str_field(wh, "notifications.webhook", "url")? is .Some(v) {
+                let trimmed = v.trim()
+                if trimmed.contains("\r") || trimmed.contains("\n") {
+                    fail fleet_core.ConfigError { message: "config field 'notifications.webhook.url' must not contain newlines" }
+                }
+                notifications.webhook.url = trimmed
+            }
+            if fleet_core.opt_str_field(wh, "notifications.webhook", "bearer_token_env")? is .Some(v) {
+                notifications.webhook.bearer_token_env = v.trim()
+            }
+            if fleet_core.opt_i64_field(wh, "notifications.webhook", "timeout_secs")? is .Some(v) {
+                notifications.webhook.timeout_secs = fleet_core.validate_range("notifications.webhook", "timeout_secs", v, 1, 60)?
+            }
+            if notifications.webhook.enabled {
+                if !notifications.webhook.url.starts_with("http://") && !notifications.webhook.url.starts_with("https://") {
+                    fail fleet_core.ConfigError { message: "config field 'notifications.webhook.url' must start with http:// or https:// when enabled" }
+                }
+            }
+        }
+        if fleet_core.opt_table_field(ntf, "notifications", "email")? is .Some(em) {
+            if fleet_core.opt_bool_field(em, "notifications.email", "enabled")? is .Some(v) {
+                notifications.email.enabled = v
+            }
+            if fleet_core.opt_str_list_field(em, "notifications.email", "to")? is .Some(list) {
+                let cleaned = Vec.with_capacity<str>(list.len())
+                for i in 0..list.len() {
+                    let addr = list[i].trim()
+                    if addr.is_empty() || addr.contains("\r") || addr.contains("\n") {
+                        fail fleet_core.ConfigError { message: "config field 'notifications.email.to[$i]' must be a non-empty single-line address" }
+                    }
+                    cleaned.push(addr)
+                }
+                notifications.email.to = cleaned
+            }
+            if fleet_core.opt_str_field(em, "notifications.email", "from")? is .Some(v) {
+                let addr = v.trim()
+                if addr.is_empty() || addr.contains("\r") || addr.contains("\n") {
+                    fail fleet_core.ConfigError { message: "config field 'notifications.email.from' must be a non-empty single-line address" }
+                }
+                notifications.email.from = addr
+            }
+            if fleet_core.opt_str_field(em, "notifications.email", "subject_prefix")? is .Some(v) {
+                let pref = v.trim()
+                if pref.contains("\r") || pref.contains("\n") {
+                    fail fleet_core.ConfigError { message: "config field 'notifications.email.subject_prefix' must not contain newlines" }
+                }
+                notifications.email.subject_prefix = pref
+            }
+            if fleet_core.opt_str_field(em, "notifications.email", "sendmail_path")? is .Some(v) {
+                let path = v.trim()
+                if path.is_empty() {
+                    fail fleet_core.ConfigError { message: "config field 'notifications.email.sendmail_path' must not be empty" }
+                }
+                notifications.email.sendmail_path = path
+            }
+            if fleet_core.opt_str_list_field(em, "notifications.email", "sendmail_args")? is .Some(args) {
+                notifications.email.sendmail_args = args
+            }
+            if notifications.email.enabled && notifications.email.to.is_empty() {
+                fail fleet_core.ConfigError { message: "config field 'notifications.email.to' must contain at least one recipient when enabled" }
+            }
+        }
+    }
+
+    HubFileConfig {
+        config_path: "",
+        bind,
+        port,
+        db_path,
+        ui_dir,
+        ingest_token_env,
+        ingest_token_envs,
+        tick_interval_secs,
+        auth_require_read,
+        auth_protect_healthz,
+        auth_protect_metrics,
+        auth_tokens_file,
+        auth_token_specs,
+        thresholds: fleet_core.ThresholdsConfig {
+            disk_warn_pct,
+            disk_critical_pct,
+            disk_free_warn_gib,
+            disk_free_critical_gib,
+            inode_warn_pct,
+            inode_critical_pct,
+            btrfs_metadata_warn_pct,
+            btrfs_metadata_critical_pct,
+            btrfs_unallocated_warn_gib,
+            btrfs_unallocated_critical_gib,
+            docker_reclaimable_warn_mb,
+            docker_reclaimable_critical_mb,
+            docker_images_reclaimable_warn_mb,
+            docker_images_reclaimable_critical_mb,
+            docker_containers_reclaimable_warn_mb,
+            docker_containers_reclaimable_critical_mb,
+            docker_volumes_reclaimable_warn_mb,
+            docker_volumes_reclaimable_critical_mb,
+            docker_build_cache_reclaimable_warn_mb,
+            docker_build_cache_reclaimable_critical_mb,
+            journald_warn_mb,
+            journald_critical_mb,
+            memory_warn_pct,
+            memory_critical_pct,
+            swap_warn_pct,
+            swap_critical_pct,
+            load_warn_per_cpu_pct,
+            load_critical_per_cpu_pct,
+            psi_io_warn_pct,
+            psi_io_critical_pct,
+            psi_mem_warn_pct,
+            psi_mem_critical_pct,
+            stale_grace_secs,
+            pr_stalled_hours,
+            transition_retention_days,
+            resolved_anomaly_retention_days,
+            retention_prune_batch_size,
+            wal_autocheckpoint_pages,
+            compaction_interval_secs,
+            vacuum_freelist_pages,
+            vacuum_max_pages,
+            skew_enabled,
+            skew_severity,
+            skew_compare,
+            skew_group_by_os,
+            skew_ignore_tools,
+            skew_require_tools,
+            skew_tool_policies,
+            ignore_mounts,
+            mount_overrides,
+            expected_stopped_services,
+            vm_max_running_secs,
+            vm_eval_license_warn_days,
+            thermal_warn_c,
+            thermal_critical_c,
+            cpu_speed_limit_warn_pct,
+            power_battery_wear_warn_pct,
+            power_battery_wear_critical_pct,
+            power_battery_cycles_warn,
+            power_battery_cycles_critical,
+            power_min_charger_watts,
+            smart_wear_warn_pct,
+            smart_wear_critical_pct,
+            smart_spare_warn_pct,
+            smart_spare_critical_pct,
+            smart_temp_warn_c,
+            smart_temp_critical_c,
+            smart_unsafe_shutdowns_warn,
+            smart_unsafe_shutdowns_critical,
+            snapper_snapshots_warn,
+            snapper_snapshots_critical,
+            snapper_used_warn_gib,
+            snapper_used_critical_gib,
+            ntp_offset_warn_ms,
+            ntp_offset_critical_ms,
+            kernel_reboot_required_severity,
+            kernel_error_burst_warn,
+            kernel_error_burst_critical,
+            stability_unexpected_reboot_enabled,
+            stability_unexpected_reboot_severity,
+            stability_panic_burst_warn,
+            stability_panic_burst_critical,
+            stability_crash_burst_warn,
+            stability_crash_burst_critical,
+            security_sshd_warn,
+            security_sshd_critical,
+            security_vault_denials_warn,
+            security_vault_denials_critical,
+            security_ci_guard_refusals_warn,
+            security_ci_guard_refusals_critical,
+            security_hub_auth_errors_warn,
+            security_hub_auth_errors_critical,
+            security_firewall_drop_warn,
+            security_firewall_drop_critical,
+            security_audit_min_severity,
+            security_audit_kev_always_critical,
+            security_audit_malware_always_critical,
+            security_audit_ignore_advisories,
+            security_audit_homebrew_warn_count,
+            security_audit_homebrew_critical_count,
+            security_audit_xprotect_max_age_days,
+            security_audit_xprotect_critical_age_days,
+            security_audit_config_integrity_severity,
+            security_audit_github_dependabot_min_severity,
+            budget_token_spike_warn_pct,
+            budget_token_spike_critical_pct,
+            budget_token_spike_min_tokens,
+            budget_cost_spike_min_cents,
+            budget_daily_tokens_warn,
+            budget_daily_tokens_critical,
+            budget_daily_cost_warn_cents,
+            budget_daily_cost_critical_cents,
+            budget_ai_429_warn_count,
+            budget_ai_429_critical_count,
+            budget_ai_quota_warn_pct,
+            budget_ai_quota_critical_pct,
+            budget_ci_remaining_warn_pct,
+            budget_ci_remaining_critical_pct,
+            budget_cloud_warn_pct,
+            budget_cloud_critical_pct,
+            budget_cloud_noncurrent_warn_pct,
+            budget_cloud_noncurrent_critical_pct,
+            budget_cloud_spend_warn_pct,
+            budget_cloud_spend_critical_pct,
+            budget_cloud_spend_spike_warn_pct,
+            budget_cloud_spend_spike_critical_pct,
+            budget_cloud_spend_min_cents,
+            budget_telemetry_max_age_secs,
+            mesh_key_expiry_warn_days,
+            mesh_key_expiry_critical_days,
+            link_wifi_rssi_warn_dbm,
+            link_wifi_rssi_critical_dbm,
+            link_wifi_signal_warn_pct,
+            link_wifi_signal_critical_pct,
+            link_wifi_disconnects_warn,
+            link_wifi_disconnects_critical,
+            link_gateway_loss_warn_pct,
+            link_gateway_loss_critical_pct,
+            link_gateway_rtt_warn_ms,
+            link_gateway_rtt_critical_ms,
+            notification_failure_warn_count,
+            notification_failure_critical_count,
+            backup_max_age_secs,
+            backup_critical_age_secs,
+            backup_integrity_max_age_secs,
+            backup_integrity_critical_age_secs,
+            storage_pool_warn_pct,
+            storage_pool_critical_pct,
+            storage_pool_max_age_secs,
+            sqlite_db_warn_mb,
+            sqlite_db_critical_mb,
+            sqlite_wal_warn_mb,
+            sqlite_wal_critical_mb,
+            state_dir_entries_warn,
+            state_dir_entries_critical,
+            state_dir_size_warn_mb,
+            state_dir_size_critical_mb,
+            config_sync_max_age_secs,
+            config_sync_critical_age_secs,
+            terraform_max_age_secs,
+            terraform_critical_age_secs,
+            terraform_drift_severity,
+            probe_cert_warn_days,
+            probe_cert_critical_days,
+            probe_http_latency_warn_ms,
+            probe_auth_warn_days,
+            probe_auth_critical_days,
+            probe_secret_template_max_age_secs,
+            probe_secret_template_critical_age_secs,
+            probe_postgres_conn_warn_pct,
+            probe_postgres_conn_critical_pct,
+            probe_postgres_db_size_warn_mb,
+            probe_postgres_db_size_critical_mb,
+            probe_postgres_dead_tuple_warn_pct,
+            probe_postgres_dead_tuple_critical_pct,
+            probe_postgres_autovacuum_max_age_secs,
+            probe_postgres_autovacuum_critical_age_secs,
+            probe_postgres_restore_drill_max_age_secs,
+            probe_postgres_restore_drill_critical_age_secs,
+            probe_expiry_warn_days,
+            probe_expiry_critical_days,
+            probe_expiry_usage_warn_pct,
+            probe_expiry_usage_critical_pct,
+            probe_domain_warn_days,
+            probe_domain_critical_days,
+            probe_cloudflared_min_ha_connections,
+            probe_proxy_latency_warn_ms,
+            meta_process_mode,
+            meta_process_warn_only_severity,
+            meta_process_enforce_severity,
+            meta_process_exclude_boards,
+            meta_process_exclude_repos,
+            flapping,
+            maintenance_windows,
+        },
+        notifications,
+    }
+}
+
+/// Read and parse a TOML configuration file from disk.
+pub fn load_config_file(path: str) -> HubFileConfig needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail fleet_core.ConfigError { message: "unable to read config file '$path'" },
+        std.Malformed { .. } => fail fleet_core.ConfigError { message: "config file '$path' is not valid UTF-8" },
+    }
+    let cfg = parse_config_toml(text)?
+    cfg.config_path = path.clone()
+    cfg
+}
+
+/// Merge parsed file config with explicit CLI flag overrides, env-var token lookup, and auth token files.
+pub fn resolve_server_config(
+    move file_cfg: HubFileConfig,
+    cli_bind: Option<str>,
+    cli_port: Option<u16>,
+    cli_db: Option<str>,
+    cli_tick_secs: Option<i64>,
+    cli_ui_dir: Option<str> = .None,
+) -> ServerConfig needs { std.sys.Env, std.sys.Fs } fails { fleet_core.ConfigError } {
+    let bind_str = if cli_bind is .Some(b) { b.clone() } else { file_cfg.bind.clone() }
+    let bind_addr = parse_ipv4(bind_str) catch {
+        std.Malformed { .. } => fail fleet_core.ConfigError { message: "invalid --bind IPv4 address '$bind_str'" },
+    }
+    let port = if cli_port is .Some(p) { p } else { file_cfg.port }
+    let db_path = if cli_db is .Some(p) { p.clone() } else { file_cfg.db_path.clone() }
+    let ui_dir = if cli_ui_dir is .Some(p) { p.trim() } else { file_cfg.ui_dir.clone() }
+    let tick_interval_secs = if cli_tick_secs is .Some(t) {
+        fleet_core.validate_range("cli", "tick-secs", t, 1, 3600)?
+    } else {
+        file_cfg.tick_interval_secs
+    }
+
+    let env_names = Vec.new<str>()
+    if !file_cfg.ingest_token_envs.is_empty() {
+        for i in 0..file_cfg.ingest_token_envs.len() {
+            env_names.push(file_cfg.ingest_token_envs[i].clone())
+        }
+    } else if !file_cfg.ingest_token_env.is_empty() {
+        env_names.push(file_cfg.ingest_token_env.clone())
+    }
+
+    let legacy_secrets = resolve_legacy_env_tokens(env_names.view_of())
+    let ingest_token = if legacy_secrets.is_empty() { "" } else { legacy_secrets[0].clone() }
+    let tokens_file = resolve_tokens_file_path(file_cfg.config_path, file_cfg.auth_tokens_file)
+
+    let policy = build_auth_policy_from_sources(
+        AuthEndpointFlags {
+            require_read_auth: file_cfg.auth_require_read,
+            protect_healthz: file_cfg.auth_protect_healthz,
+            protect_metrics: file_cfg.auth_protect_metrics,
+        },
+        env_names.view_of(),
+        "",
+        file_cfg.auth_token_specs.view_of(),
+        tokens_file,
+    )?
+
+    ServerConfig {
+        db_path,
+        ui_dir,
+        bind_addr,
+        port,
+        ingest_token,
+        tick_interval_secs,
+        thresholds: file_cfg.thresholds,
+        notifications: file_cfg.notifications,
+        auth: AuthConfig {
+            require_read_auth: file_cfg.auth_require_read,
+            protect_healthz: file_cfg.auth_protect_healthz,
+            protect_metrics: file_cfg.auth_protect_metrics,
+            tokens_file,
+            config_path: file_cfg.config_path,
+            ingest_token_envs: env_names,
+            inline_specs: file_cfg.auth_token_specs,
+            tokens: policy.tokens,
+        },
+    }
+}

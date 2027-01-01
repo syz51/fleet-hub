@@ -1,0 +1,52 @@
+namespace fleet_agent
+
+test "fleet-agent banner and usage format cleanly" {
+    assert format_banner() == "fleet-agent 0.3.0\n"
+    let u = usage_text()
+    assert u.contains("fleet-agent collect --help")
+    assert u.contains("fleet-agent query")
+    assert u.contains("fleet-agent mcp")
+    assert u.contains("fleet-agent source retire")
+}
+
+test "build_remote_source_retire_config accepts --hub and rejects --db/--config" {
+    let cfg = build_remote_source_retire_config([
+        "--host", "node-a",
+        "--source-id", "host@node-a",
+        "--hub", "http://127.0.0.1:9490",
+        "--token-env", "CUSTOM_TOKEN",
+    ])?
+    assert cfg.host == "node-a"
+    assert cfg.source_id == "host@node-a"
+    assert cfg.hub_url == "http://127.0.0.1:9490"
+    assert cfg.token_env == "CUSTOM_TOKEN"
+
+    assert (try build_remote_source_retire_config([
+        "--host", "node-a",
+        "--source-id", "host@node-a",
+        "--db", "/tmp/hub.db",
+    ])).is_err()
+    assert (try build_remote_source_retire_config([
+        "--host", "node-a",
+        "--source-id", "host@node-a",
+    ])).is_err()
+}
+
+test "fleet-agent remote MCP catalog and CLI parsing work without SQLite" {
+    provide { std.sys.Host } {
+        let session = create_remote_mcp_session()?
+        let _ = session
+
+        let cfg = parse_remote_mcp_cli([
+            "--hub", "http://127.0.0.1:9490",
+            "--token-env", "READ_TOK",
+            "--max-bytes", "8192",
+        ])?
+        assert cfg.target.hub_url == "http://127.0.0.1:9490"
+        assert cfg.target.token_env == "READ_TOK"
+        assert cfg.default_max_bytes == 8192
+
+        assert (try parse_remote_mcp_cli(["--db", "/tmp/hub.db"])).is_err()
+        assert (try parse_remote_mcp_cli(["--max-bytes", "100"])).is_err()
+    }
+}

@@ -1,0 +1,169 @@
+namespace fleet_hub
+
+priv fn ui_test_resp_body(move resp: http.Response) -> str fails { std.Malformed } {
+    let tx = std.bytes.Bytes.new()
+    let date = std.bytes.of_str("Wed, 30 Dec 2026 00:00:00 GMT")
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    tx.to_str()?
+}
+
+test "is_ui_route separates SPA/assets from API and metrics paths" {
+    assert is_ui_route("/")
+    assert is_ui_route("/fleet")
+    assert is_ui_route("/entities/node-a/cpu")
+    assert is_ui_route("/diffs")
+    assert is_ui_route("/sources")
+    assert is_ui_route("/assets/index-abc123.js")
+    assert !is_ui_route("/v1")
+    assert !is_ui_route("/v1/anomalies")
+    assert !is_ui_route("/v1/events")
+    assert !is_ui_route("/metrics")
+    assert !is_ui_route("/metrics/custom")
+}
+
+test "serve_ui_request serves embedded HTML with CSP, ETag 304, SPA fallback, and 404 on missing assets" {
+    provide { std.sys.Host } {
+        let root_resp = serve_ui_request("", http.Method.Get, "/", .None, .None)
+        let root_etag = root_resp.header("ETag") ?? ""
+        assert !root_etag.is_empty()
+        let root_wire = ui_test_resp_body(move root_resp)?
+        assert root_wire.starts_with("HTTP/1.1 200 ")
+        assert root_wire.contains("Content-Type: text/html; charset=utf-8")
+        assert root_wire.contains("Content-Security-Policy:")
+        assert root_wire.contains("X-Content-Type-Options: nosniff")
+        assert root_wire.contains("Referrer-Policy: no-referrer")
+        assert root_wire.contains("fleet-hub")
+
+        // Matching ETag returns 304 Not Modified without body.
+        let not_mod = serve_ui_request("", http.Method.Get, "/", .Some("gzip"), .Some(root_etag))
+        let not_mod_wire = ui_test_resp_body(move not_mod)?
+        assert not_mod_wire.starts_with("HTTP/1.1 304 ")
+
+        // Extensionless SPA routes fall back to index.html.
+        let spa_resp = serve_ui_request("", http.Method.Get, "/fleet", .None, .None)
+        let spa_wire = ui_test_resp_body(move spa_resp)?
+        assert spa_wire.starts_with("HTTP/1.1 200 ")
+        assert spa_wire.contains("Content-Type: text/html; charset=utf-8")
+
+        // Missing static asset paths return JSON 404 instead of index.html.
+        let miss_resp = serve_ui_request("", http.Method.Get, "/assets/does-not-exist.js", .None, .None)
+        let miss_wire = ui_test_resp_body(move miss_resp)?
+        assert miss_wire.starts_with("HTTP/1.1 404 ")
+
+        // Path traversal and leading double-slash absolute paths are rejected with 400.
+        let bad_resp = serve_ui_request("", http.Method.Get, "/../etc/passwd", .None, .None)
+        let bad_wire = ui_test_resp_body(move bad_resp)?
+        assert bad_wire.starts_with("HTTP/1.1 400 ")
+
+        let dbl_resp = serve_ui_request("", http.Method.Get, "//etc/passwd", .None, .None)
+        let dbl_wire = ui_test_resp_body(move dbl_resp)?
+        assert dbl_wire.starts_with("HTTP/1.1 400 ")
+    }
+}
+
+test "serve_ui_request supports --ui-dir disk override and blocks // absolute escape" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-dir-")?
+        defer {
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-dir test cleanup failed"),
+            }
+        }
+
+        let idx_path = std.path.join(dir.path(), "index.html")
+        std.sys.write_text(idx_path, "<!doctype html><title>disk-ui-override</title>")?
+
+        let resp = serve_ui_request(dir.path(), http.Method.Get, "/sources", .None, .None)
+        let wire = ui_test_resp_body(move resp)?
+        assert wire.starts_with("HTTP/1.1 200 ")
+        assert wire.contains("disk-ui-override")
+        assert wire.contains("Content-Security-Policy:")
+
+        let escape_resp = serve_ui_request(dir.path(), http.Method.Get, "//etc/passwd", .None, .None)
+        let escape_wire = ui_test_resp_body(move escape_resp)?
+        assert escape_wire.starts_with("HTTP/1.1 400 ")
+    }
+}
+
+test "SSE live event hub enforces read auth, sends hello, and publishes deltas on ingest and mutations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-sse-")?
+        defer {
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: sse test cleanup failed"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "sse.db")
+
+        let init_db = init_store(db_path) catch {
+            _ => {
+                assert false
+                return ()
+            },
+        }
+        close_store(move init_db)
+
+        let cfg = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            ingest_token: "sse-secret",
+            thresholds: fleet_core.default_thresholds(),
+            auth: AuthConfig {
+                require_read_auth: true,
+                tokens: [
+                    AuthTokenRule {
+                        id: "admin",
+                        role: "admin",
+                        secrets: ["sse-secret"].to_vec(),
+                    },
+                ].to_vec(),
+            },
+        }
+        let policy = effective_auth_policy(cfg)
+        let sse_rt = std.sync.Shared.new_mutex(SseRuntimeState {})
+        defer { std.sync.Shared.release_mutex(move sse_rt) }
+
+        let key = std.crypto.SipKey.from_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        provide { http.SseHub.MemoryWithKey(key, http.SseHubConfig {}) } {
+            let meta = http.RequestMeta {
+                conn_id: http.ConnId { slot: 7u32, gen: 1u32 },
+            }
+            // Unauthenticated SSE stream is rejected with 401.
+            let denied = handle_sse_request(cfg, policy, meta, .None, sse_rt)
+            assert denied is http.Outcome.Reply(_)
+
+            // Authenticated SSE stream subscribes and queues an immediate hello frame.
+            let ok_out = handle_sse_request(cfg, policy, meta, .Some("Bearer sse-secret"), sse_rt)
+            assert ok_out is http.Outcome.Sse { .. }
+            assert http.SseHub.subscriber_count(SSE_TOPIC_FLEET) == 1u64
+
+            let initial = http.SseHub.drain_pending()
+            assert initial.len() == 1u64
+            assert initial[0].frame.event == "hello"
+            assert initial[0].frame.data.contains("\"version\":\"${fleet_core.version()}\"")
+
+            // Publishing a fleet delta reaches the subscribed connection.
+            publish_sse_delta_event(sse_rt, SseDeltaEvent {
+                seq: 0u64,
+                kind: "ingest",
+                host: "node-a",
+                source_id: "host@node-a",
+                transitions: 1u64,
+                active_anomalies: 2u64,
+                critical_anomalies: 1u64,
+                sources_count: 1u64,
+                entities_count: 3u64,
+                ts: 1700000000,
+            })
+            let deltas = http.SseHub.drain_pending()
+            assert deltas.len() == 1u64
+            assert deltas[0].frame.event == "fleet_delta"
+            assert deltas[0].frame.data.contains("\"host\":\"node-a\"")
+            assert deltas[0].frame.data.contains("\"active_anomalies\":2")
+
+            // Closing connection unsubscribes cleanly.
+            http.SseHub.unsubscribe_all(meta.conn_id)
+            assert http.SseHub.subscriber_count(SSE_TOPIC_FLEET) == 0u64
+        }
+    }
+}

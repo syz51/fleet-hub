@@ -1,0 +1,1908 @@
+namespace fleet_hub
+
+test "systemd --user failed units, timers, and watched unit states parse cleanly" {
+    let failed_out = """
+        ● sync-agent.service loaded failed failed User Sync Agent
+          desktop-proxy.service loaded failed failed Local Desktop Proxy
+    """
+    let ffacts = fleet_collectors.parse_systemd_user_failed_facts(failed_out)
+    assert ffacts.len() == 2
+    assert ffacts[0].entity_key == "service/systemd-user:sync-agent.service"
+    assert ffacts[0].payload_json.contains("\"manager\":\"systemd-user\"")
+    assert ffacts[0].payload_json.contains("\"status\":\"failed\"")
+    assert ffacts[0].payload_json.contains("\"healthy\":false")
+    assert ffacts[1].entity_key == "service/systemd-user:desktop-proxy.service"
+
+    let timers_out = """
+        backup-user.timer   loaded active   waiting Daily user backup timer
+        broken-sync.timer   loaded failed   failed  Broken user sync timer
+        idle-check.timer    loaded inactive dead    Stopped user timer
+    """
+    let tfacts = fleet_collectors.parse_systemd_user_timers_facts(timers_out)
+    assert tfacts.len() == 3
+    assert tfacts[0].entity_key == "service/systemd-user:backup-user.timer"
+    assert tfacts[0].payload_json.contains("\"healthy\":true")
+    assert tfacts[0].payload_json.contains("\"status\":\"active\"")
+    assert tfacts[1].entity_key == "service/systemd-user:broken-sync.timer"
+    assert tfacts[1].payload_json.contains("\"healthy\":false")
+    assert tfacts[1].payload_json.contains("\"status\":\"failed\"")
+    assert tfacts[2].entity_key == "service/systemd-user:idle-check.timer"
+    assert tfacts[2].payload_json.contains("\"healthy\":false")
+    assert tfacts[2].payload_json.contains("\"status\":\"inactive\"")
+
+    let ok_u = fleet_collectors.parse_systemd_user_unit_state("desktop-bridge.service", "active\n", 0)
+    assert ok_u.entity_key == "service/systemd-user:desktop-bridge.service"
+    assert ok_u.payload_json.contains("\"healthy\":true")
+
+    let bad_u = fleet_collectors.parse_systemd_user_unit_state("desktop-bridge.service", "inactive\n", 3)
+    assert bad_u.payload_json.contains("\"healthy\":false")
+    assert bad_u.payload_json.contains("\"status\":\"inactive\"")
+
+    assert fleet_collectors.is_systemd_user_bus_unavailable("Failed to connect to bus: No medium found")
+    assert fleet_collectors.is_systemd_user_bus_unavailable("Failed to connect to user scope bus via local transport")
+    assert !fleet_collectors.is_systemd_user_bus_unavailable("Unit foo.service not found")
+}
+
+test "Arch pacman/checkupdates and arch-audit parsers classify security and critical updates" {
+    let pacman_out = """
+        linux 6.12.6.arch1-1 -> 6.12.7.arch1-1
+        openssl 3.4.0-1 -> 3.4.1-1
+        ripgrep 14.1.0-1 -> 14.1.1-1
+        mesa 1:24.3.1-1 -> 1:24.3.2-1 [ignored]
+    """
+    let fact = fleet_collectors.parse_pacman_updates(pacman_out, "")
+    assert fact.entity_key == "os/updates"
+    assert fact.kind == "os_updates"
+    assert fact.payload_json.contains("\"manager\":\"pacman\"")
+    assert fact.payload_json.contains("\"security_count\":2")
+    assert fact.payload_json.contains("\"critical_count\":0")
+    assert fact.payload_json.contains("\"total_count\":3")
+    assert fact.payload_json.contains("\"restart_required\":true")
+    assert fact.payload_json.contains("openssl")
+    assert fact.payload_json.contains("linux")
+
+    let audit_out = """
+        Package openssl is affected by CVE-2026-1001. Critical risk! Update to 3.4.1-1!
+        Package curl is affected by CVE-2026-1002. High risk! Update to 8.12.0-1!
+    """
+    let audited = fleet_collectors.parse_pacman_updates(pacman_out, audit_out)
+    assert audited.payload_json.contains("\"critical_count\":1")
+    assert audited.payload_json.contains("\"security_count\":3")
+    assert audited.payload_json.contains("curl")
+
+    let clean = fleet_collectors.parse_pacman_updates("", "")
+    assert clean.payload_json.contains("\"security_count\":0")
+    assert clean.payload_json.contains("\"total_count\":0")
+}
+
+test "macOS softwareupdate -l parser handles modern, legacy, RSR, and up-to-date outputs" {
+    let modern = "Software Update Tool\n\nFinding available software\nSoftware Update found the following new or updated software:\n* Label: Command Line Tools for Xcode-16.2\n\tTitle: Command Line Tools for Xcode, Version: 16.2, Size: 750000KiB, Recommended: YES,\n* Label: macOS 15.3.1-24D70\n\tTitle: macOS 15.3.1, Version: 15.3.1, Size: 1850000KiB, Recommended: YES, Action: restart,\n* Label: macOS Rapid Security Response 15.3 (a)\n\tTitle: macOS Rapid Security Response 15.3 (a), Version: 15.3 (a), Size: 85000KiB, Recommended: YES, Action: restart,\n"
+    let f = fleet_collectors.parse_macos_softwareupdate(modern)
+    assert f.entity_key == "os/updates"
+    assert f.kind == "os_updates"
+    assert f.payload_json.contains("\"manager\":\"softwareupdate\"")
+    assert f.payload_json.contains("\"total_count\":3")
+    assert f.payload_json.contains("\"security_count\":3")
+    assert f.payload_json.contains("\"critical_count\":1")
+    assert f.payload_json.contains("\"restart_required\":true")
+
+    let legacy = "Software Update Tool\n   * Security Update 2025-001\n\tSecurity Update (2025-001), 450000K [recommended] [restart]\n"
+    let fl = fleet_collectors.parse_macos_softwareupdate(legacy)
+    assert fl.payload_json.contains("\"security_count\":1")
+    assert fl.payload_json.contains("\"restart_required\":true")
+
+    let clean = """
+        Software Update Tool
+
+        Finding available software
+        No new software available.
+    """
+    let fc = fleet_collectors.parse_macos_softwareupdate(clean)
+    assert fc.payload_json.contains("\"total_count\":0")
+    assert fc.payload_json.contains("\"security_count\":0")
+    assert fc.payload_json.contains("\"restart_required\":false")
+}
+
+test "expected-stopped Docker allowlist suppresses exited VM containers while catching restarting/unhealthy" {
+    let docker_out = "win-vm\texited\tExited (0) 3 hours ago\texample/kvm-vm:1\napi\texited\tExited (1) 2 minutes ago\texample/api:1\nwin-vm-bad\trestarting\tRestarting (1) 5 seconds ago\texample/kvm-vm:1\n"
+    let allow = ["win-vm", "win-vm-bad"]
+    let dfacts = fleet_collectors.parse_docker_ps_facts_with_allowlist(docker_out, allow)
+    assert dfacts.len() == 3
+    assert dfacts[0].entity_key == "service/docker:win-vm"
+    assert dfacts[0].payload_json.contains("\"expected_stopped\":true")
+    assert dfacts[0].payload_json.contains("\"healthy\":true")
+    assert dfacts[1].entity_key == "service/docker:api"
+    assert dfacts[1].payload_json.contains("\"healthy\":false")
+    assert dfacts[2].entity_key == "service/docker:win-vm-bad"
+    assert dfacts[2].payload_json.contains("\"healthy\":false")
+}
+
+test "VM inspect, virsh, qemu ps, lsattr NoCoW, and eval-license parsers handle fixtures" {
+    let now_secs: i64 = 1798632000 // 2026-12-30T12:00:00Z
+    let (running, status, secs) = fleet_collectors.parse_docker_vm_inspect("true\trunning\t2026-12-30T06:00:00.123456789Z\n", now_secs)
+    assert running == true
+    assert status == "running"
+    assert secs == 21_600
+
+    assert fleet_collectors.parse_docker_uptime_secs("Up 5 hours") == 18_000
+    assert fleet_collectors.parse_docker_uptime_secs("Up About an hour") == 3_600
+    assert fleet_collectors.parse_docker_uptime_secs("Up 2 days (healthy)") == 172_800
+    assert fleet_collectors.parse_docker_uptime_secs("Exited (0) 3 hours ago") == 0
+
+    let virsh_out = """
+         Id   Name         State
+        -----------------------------
+         4    win11-dev    running
+         -    ubuntu-lab   shut off
+    """
+    let doms = fleet_collectors.parse_virsh_list(virsh_out)
+    assert doms.len() == 2
+    assert doms[0].name == "win11-dev"
+    assert doms[0].running == true
+    assert doms[1].name == "ubuntu-lab"
+    assert doms[1].state == "shut off"
+    assert doms[1].running == false
+
+    let ps_out = """
+        19200 /usr/bin/qemu-system-x86_64 -name guest=win11-dev,debug-threads=on -m 8192
+         300 /usr/bin/python3 -m http.server
+         7200 /usr/bin/qemu-system-x86_64 -name sandbox-vm -enable-kvm
+    """
+    let procs = fleet_collectors.parse_qemu_running_etimes(ps_out)
+    assert procs.len() == 2
+    assert procs[0].name == "win11-dev"
+    assert procs[0].running_secs == 19_200
+    assert procs[1].name == "sandbox-vm"
+    assert procs[1].running_secs == 7_200
+
+    let (ok_c, flags_c) = fleet_collectors.parse_lsattr_nocow("---------------C------ /var/lib/vm-images\n")
+    assert ok_c == true
+    assert flags_c.contains("C")
+    let (bad_c, _) = fleet_collectors.parse_lsattr_nocow("--------------e------- /var/lib/vm-images\n")
+    assert bad_c == false
+
+    assert fleet_collectors.parse_eval_license_days("2027-01-10", now_secs) is .Some(10)
+    assert fleet_collectors.parse_eval_license_days("2026-12-28", now_secs) is .Some(-3)
+    assert fleet_collectors.parse_eval_license_days("days_left=5\n", now_secs) is .Some(5)
+    assert fleet_collectors.parse_eval_license_days("0", now_secs) is .Some(0)
+}
+
+test "thermal sysfs, macOS pmset, UFW, and desktop/TCC health hooks parse structured payloads" {
+    let ok_therm = fleet_collectors.parse_linux_thermal_sysfs(fleet_collectors.LinuxThermalSysfsInput {
+        temp_millic: "64000\n",
+        pkg_throttle: "0\n",
+        core_throttle: "0\n",
+        rapl_limit_uw: "28000000\n",
+        rapl_max_uw: "28000000\n",
+        rapl_min_power_uw: 0,
+    })
+    assert ok_therm.temp_c == 64
+    assert ok_therm.throttled == false
+    assert ok_therm.rapl_throttled == false
+
+    let bad_therm = fleet_collectors.parse_linux_thermal_sysfs(fleet_collectors.LinuxThermalSysfsInput {
+        temp_millic: "92500\n",
+        pkg_throttle: "4\n",
+        core_throttle: "12\n",
+        rapl_limit_uw: "12000000\n",
+        rapl_max_uw: "28000000\n",
+        rapl_min_power_uw: 0,
+    })
+    assert bad_therm.temp_c == 92
+    assert bad_therm.package_throttle_count == 4
+    assert bad_therm.core_throttle_count == 12
+    assert bad_therm.throttled == true
+    assert bad_therm.rapl_throttled == true
+
+    let mac_ok = fleet_collectors.parse_macos_pmset_therm("Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded\n")
+    assert mac_ok.throttled == false
+    assert mac_ok.cpu_speed_limit_pct == 100
+
+    let mac_mild = fleet_collectors.parse_macos_pmset_therm("2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 100\n\tCPU_Available_CPUs = 10\n\tCPU_Speed_Limit = 98\n")
+    assert mac_mild.throttled == false
+    assert mac_mild.cpu_speed_limit_pct == 98
+    assert mac_mild.cpu_scheduler_limit_pct == 100
+
+    let mac_hot = fleet_collectors.parse_macos_pmset_therm("2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 85\n\tCPU_Available_CPUs = 10\n\tCPU_Speed_Limit = 65\n")
+    assert mac_hot.throttled == false
+    assert mac_hot.cpu_speed_limit_pct == 65
+    assert mac_hot.cpu_scheduler_limit_pct == 85
+
+    let mac_warn = fleet_collectors.parse_macos_pmset_therm("Thermal warning level: 2\n\tCPU_Speed_Limit = 100\n\tCPU_Scheduler_Limit = 100\n")
+    assert mac_warn.throttled == true
+    assert mac_warn.cpu_speed_limit_pct == 100
+    assert mac_warn.detail.contains("Thermal warning level: 2")
+
+    let ufw_ok = fleet_collectors.parse_ufw_status("Status: active\nLogging: on (low)\n")
+    assert ufw_ok.entity_key == "hook/ufw"
+    assert ufw_ok.payload_json.contains("\"healthy\":true")
+
+    let ufw_bad = fleet_collectors.parse_ufw_status("Status: inactive\n")
+    assert ufw_bad.payload_json.contains("\"healthy\":false")
+    assert ufw_bad.payload_json.contains("\"severity\":\"critical\"")
+
+    let tcc_spec = fleet_collectors.HealthHookSpec {
+        name: "tcc-accessibility",
+        category: "desktop",
+        severity: "critical",
+        program: "/usr/local/bin/check-tcc",
+    }
+    let tcc_fail = fleet_collectors.parse_health_hook_output(
+        tcc_spec,
+        1,
+        "{\"healthy\":false,\"status\":\"tcc_denied\",\"severity\":\"critical\",\"summary\":\"Screen Recording permission revoked\"}",
+        "",
+    )
+    assert tcc_fail.entity_key == "hook/tcc-accessibility"
+    assert tcc_fail.payload_json.contains("\"healthy\":false")
+    assert tcc_fail.payload_json.contains("\"status\":\"tcc_denied\"")
+    assert tcc_fail.payload_json.contains("Screen Recording permission revoked")
+
+    let vnc_spec = fleet_collectors.HealthHookSpec {
+        name: "vnc-daemon",
+        category: "desktop",
+        severity: "warn",
+        program: "/usr/local/bin/check-vnc",
+        expect_contains: "RFB 003",
+    }
+    let vnc_miss = fleet_collectors.parse_health_hook_output(vnc_spec, 0, "connection refused", "")
+    assert vnc_miss.payload_json.contains("\"healthy\":false")
+    let vnc_ok = fleet_collectors.parse_health_hook_output(vnc_spec, 0, "RFB 003.008", "")
+    assert vnc_ok.payload_json.contains("\"healthy\":true")
+}
+
+test "parse_workstation_collector_toml parses full collector config and rejects invalid entries" {
+    let raw = """
+        [collector]
+        host = "workstation-a"
+        hub_url = "http://127.0.0.1:9490"
+        interval_secs = 180
+        tools = ["blood", "docker"]
+        systemd_user = true
+        watch_user_units = ["desktop-bridge.service", "sync.timer"]
+        expected_stopped_containers = ["win-vm"]
+        check_ufw = true
+        check_thermal = true
+        rapl_min_power_uw = 15000000
+        state_file = "/var/lib/fleet-hub/ws-state.json"
+        runaway_cpu_pct = 120
+        runaway_min_secs = 600
+
+        [[vms]]
+        name = "win-vm"
+        runtime = "docker"
+        max_running_secs = 7200
+        storage_path = "/var/lib/vm-images/win-vm"
+        require_nocow = true
+        eval_license_expires = "2027-02-01"
+        eval_license_warn_days = 21
+
+        [[hooks]]
+        name = "tcc-check"
+        category = "desktop"
+        severity = "critical"
+        program = "/usr/local/bin/check-tcc"
+        args = ["--json"]
+        expect_contains = ""
+    """
+    let cfg = fleet_collectors.parse_workstation_collector_toml(raw)?
+    assert cfg.host == "workstation-a"
+    assert cfg.interval_secs == 180
+    assert cfg.tools.len() == 2
+    assert cfg.watch_user_units.len() == 2
+    assert cfg.expected_stopped_containers.len() == 1
+    assert cfg.check_ufw == true
+    assert cfg.rapl_min_power_uw == 15_000_000
+    assert cfg.state_file == "/var/lib/fleet-hub/ws-state.json"
+    assert cfg.runaway_cpu_pct == 120
+    assert cfg.runaway_min_secs == 600
+    assert cfg.vms.len() == 1
+    assert cfg.vms[0].name == "win-vm"
+    assert cfg.vms[0].require_nocow == true
+    assert cfg.vms[0].max_running_secs == 7200
+    assert cfg.hooks.len() == 1
+    assert cfg.hooks[0].name == "tcc-check"
+    assert cfg.hooks[0].severity == "critical"
+
+    assert (try fleet_collectors.parse_workstation_collector_toml("[[vms]]\nname = \"x\"\nruntime = \"xen\"\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[[hooks]]\nname = \"x\"\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[collector]\ninterval_secs = 2\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[collector]\nrunaway_cpu_pct = 0\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[collector]\nrunaway_min_secs = -1\n")).is_err()
+}
+
+test "workstation facts end-to-end ingest raises expected anomalies and clears resolved ones" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.default_thresholds(),
+        }
+
+        let facts = Vec.new<fleet_core.FactInput>()
+        // 1. Expected-stopped VM container -> must NOT trigger service_unhealthy
+        let dfacts = fleet_collectors.parse_docker_ps_facts_with_allowlist(
+            "win-vm\texited\tExited (0) 4 hours ago\texample/kvm-vm:1\n",
+            ["win-vm"],
+        )
+        facts.push(fleet_core.FactInput {
+            entity_key: dfacts[0].entity_key.clone(),
+            kind: dfacts[0].kind.clone(),
+            payload_json: dfacts[0].payload_json.clone(),
+        })
+        // 2. Failed systemd --user timer -> service_unhealthy
+        let tfacts = fleet_collectors.parse_systemd_user_timers_facts("sync.timer loaded failed failed User sync\n")
+        facts.push(fleet_core.FactInput {
+            entity_key: tfacts[0].entity_key.clone(),
+            kind: tfacts[0].kind.clone(),
+            payload_json: tfacts[0].payload_json.clone(),
+        })
+        // 3. Pending Arch pacman security update -> security_updates
+        facts.push(fleet_collectors.parse_pacman_updates("openssl 3.4.0-1 -> 3.4.1-1\n", ""))
+        // 4. Stuck on-demand VM + missing NoCoW + expiring eval license -> 3 vm anomalies
+        facts.push(fleet_collectors.build_vm_state_fact(fleet_collectors.VmStatePayload {
+            name: "win-vm",
+            runtime: "docker",
+            running: true,
+            status: "running",
+            running_secs: 20_000,
+            max_running_secs: 14_400,
+            storage_path: "/var/lib/vm-images/win-vm",
+            nocow_checked: true,
+            nocow_ok: false,
+            nocow_detail: "--------------e-------",
+            eval_license_checked: true,
+            eval_license_days_left: 5,
+            eval_license_expires_at: "2027-01-04",
+            eval_license_warn_days: 14,
+        }))
+        // 5. Thermal/RAPL throttling -> thermal_throttle
+        facts.push(fleet_collectors.build_thermal_health_fact(fleet_collectors.parse_linux_thermal_sysfs(fleet_collectors.LinuxThermalSysfsInput {
+            temp_millic: "91000",
+            pkg_throttle: "3",
+            core_throttle: "0",
+            rapl_limit_uw: "10000000",
+            rapl_max_uw: "28000000",
+            rapl_min_power_uw: 0,
+        })))
+        // 6. Desktop TCC probe failure -> health_hook
+        facts.push(fleet_collectors.parse_health_hook_output(
+            fleet_collectors.HealthHookSpec {
+                name: "tcc-screen",
+                category: "desktop",
+                severity: "critical",
+                program: "/usr/local/bin/check-tcc",
+            },
+            1,
+            "{\"healthy\":false,\"status\":\"denied\",\"severity\":\"critical\",\"summary\":\"TCC Screen Recording denied\"}",
+            "",
+        ))
+
+        let env = fleet_core.build_ingest_json("host-workstation@workstation-a", "workstation-a", 300, 4000, true, facts.view_of())
+        let resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env, 4000))?
+        assert resp.starts_with("HTTP/1.1 200 ")
+        // 7 anomalies: systemd-user timer(1) + pacman updates(1) + vm leak/nocow/license(3) + thermal(1) + tcc hook(1).
+        // Zero false-positive service_unhealthy for expected-stopped docker:win-vm!
+        assert resp.contains("\"active_anomalies\":7")
+
+        let list_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "", .None, "", 4001))?
+        assert !list_resp.contains("service_unhealthy:workstation-a:service/docker:win-vm")
+        assert list_resp.contains("service_unhealthy:workstation-a:service/systemd-user:sync.timer")
+        assert list_resp.contains("security_updates:workstation-a")
+        assert list_resp.contains("vm_leak:workstation-a:win-vm")
+        assert list_resp.contains("vm_nocow:workstation-a:win-vm")
+        assert list_resp.contains("vm_license:workstation-a:win-vm")
+        assert list_resp.contains("thermal_throttle:workstation-a")
+        assert list_resp.contains("health_hook:workstation-a:tcc-screen")
+    }
+}
+
+test "live workstation probes execute cleanly on current host (OS updates, thermal, systemd --user, and real health hooks)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-live-ws-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let ok_hook_path = tmp.join("ok_tcc.sh")?
+        std.sys.write_text(
+            ok_hook_path,
+            "#!/bin/sh\necho '{\"healthy\":true,\"status\":\"granted\",\"summary\":\"TCC ok\"}'\n",
+        )?
+        let bad_hook_path = tmp.join("bad_tcc.sh")?
+        std.sys.write_text(
+            bad_hook_path,
+            "#!/bin/sh\necho '{\"healthy\":false,\"status\":\"tcc_denied\",\"severity\":\"critical\",\"summary\":\"Accessibility revoked\"}'\nexit 1\n",
+        )?
+
+        let cfg = fleet_collectors.WorkstationCollectConfig {
+            host: "live-workstation",
+            systemd_user: true,
+            check_thermal: true,
+            check_ufw: false,
+            softwareupdate_full_scan: false,
+            hooks: [
+                fleet_collectors.HealthHookSpec {
+                    name: "tcc-ok",
+                    category: "desktop",
+                    severity: "critical",
+                    program: "/bin/sh",
+                    args: [ok_hook_path].to_vec(),
+                },
+                fleet_collectors.HealthHookSpec {
+                    name: "tcc-denied",
+                    category: "desktop",
+                    severity: "critical",
+                    program: "/bin/sh",
+                    args: [bad_hook_path].to_vec(),
+                },
+            ].to_vec(),
+        }
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+        let (facts, _next_state, _failed) = fleet_collectors.collect_workstation_facts(cfg, now_secs)
+
+        let saw_resources = false
+        let saw_updates = false
+        let saw_thermal = false
+        let saw_tcc_ok = false
+        let saw_tcc_denied = false
+        for i in 0..facts.len() {
+            let f = facts[i]
+            if f.entity_key == "host/resources" { saw_resources = true }
+            if f.entity_key == "os/updates" { saw_updates = true }
+            if f.entity_key == "host/thermal" { saw_thermal = true }
+            if f.entity_key == "hook/tcc-ok" {
+                assert f.payload_json.contains("\"healthy\":true")
+                saw_tcc_ok = true
+            }
+            if f.entity_key == "hook/tcc-denied" {
+                assert f.payload_json.contains("\"healthy\":false")
+                assert f.payload_json.contains("\"status\":\"tcc_denied\"")
+                saw_tcc_denied = true
+            }
+        }
+        assert saw_resources == true
+        assert saw_tcc_ok == true
+        assert saw_tcc_denied == true
+        // On macOS or Linux with apt/pacman/softwareupdate and thermal sysfs/pmset, updates + thermal are captured live.
+        if fleet_collectors.run_cmd_exec("softwareupdate", ["-h"]) is fleet_collectors.CmdExecResult.Ok { .. } {
+            assert saw_updates == true
+        }
+        if fleet_collectors.run_cmd_exec("pmset", ["-g", "therm"]) is fleet_collectors.CmdExecResult.Ok { .. } {
+            assert saw_thermal == true
+        }
+    }
+}
+
+priv fn fake_cmd_ok(stdout: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: stdout.clone(), stderr: "" }
+}
+
+priv fn fake_cmd_fail(code: u8, stderr: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code }, stdout: "", stderr: stderr.clone() }
+}
+
+priv layer FakeMacosWorkstationProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        let a1 = if cmd.args.len() > 1 { cmd.args[1] } else { "" }
+        if prog == "uname" && a0 == "-s" {
+            return fake_cmd_ok("Darwin\n")
+        }
+        if prog == "uname" && a0 == "-r" {
+            return fake_cmd_ok("24.3.0\n")
+        }
+        if prog == "df" && a0 == "-kP" && a1 == "/System/Volumes/Data" {
+            return fake_cmd_ok("Filesystem   1024-blocks      Used Available Capacity  Mounted on\n/dev/disk3s5   239362496 137471548  32505856    85%    /System/Volumes/Data\n")
+        }
+        if prog == "df" && a0 == "-i" && a1 == "/System/Volumes/Data" {
+            return fake_cmd_ok("Filesystem   512-blocks      Used Available Capacity iused     ifree %iused  Mounted on\n/dev/disk3s5  478724992 274943096 152539432    65% 2053301 762697160    4%   /System/Volumes/Data\n")
+        }
+        if prog == "vm_stat" {
+            return fake_cmd_ok("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                   190622.\nPages active:                                 275486.\nPages wired down:                             115502.\nPages purgeable:                                2414.\nAnonymous pages:                              321671.\nPages occupied by compressor:                 155408.\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "hw.memsize" {
+            return fake_cmd_ok("17179869184\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "vm.swapusage" {
+            return fake_cmd_ok("total = 1024.00M  used = 380.88M  free = 643.12M  (encrypted)\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "hw.ncpu" {
+            return fake_cmd_ok("10\n")
+        }
+        if prog == "sysctl" && a0 == "-n" && a1 == "vm.loadavg" {
+            return fake_cmd_ok("{ 4.63 3.15 4.56 }\n")
+        }
+        if prog == "ps" && a0 == "-eo" {
+            return fake_cmd_ok("  202 185.4 00:15:30 /opt/app/bin/worker-loop\n")
+        }
+        if prog == "restic" && a0 == "--version" {
+            return fake_cmd_fail(1, "unknown flag: --version")
+        }
+        if prog == "restic" && a0 == "version" {
+            return fake_cmd_ok("restic 0.20.0 compiled with go1.27.4 on darwin/arm64\n")
+        }
+        if prog == "broken-tool" && a0 == "--version" {
+            return fake_cmd_fail(2, "flag --version rejected")
+        }
+        if prog == "broken-tool" && a0 == "version" {
+            return fake_cmd_fail(2, "subcommand version rejected")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv layer FakeLinuxWorkstationProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        let a1 = if cmd.args.len() > 1 { cmd.args[1] } else { "" }
+        if prog == "uname" && a0 == "-s" {
+            return fake_cmd_ok("Linux\n")
+        }
+        if prog == "uname" && a0 == "-r" {
+            return fake_cmd_ok("6.12.20-arch1-1\n")
+        }
+        if prog == "df" && a0 == "-kP" && a1 == "/" {
+            return fake_cmd_ok("Filesystem     1024-blocks     Used Available Capacity Mounted on\n/dev/nvme0n1p2    60917248 28114944  32802304      47% /\n")
+        }
+        if prog == "df" && a0 == "-Pi" && a1 == "/" {
+            return fake_cmd_ok("Filesystem     Inodes IUsed IFree IUse% Mounted on\n/dev/nvme0n1p2      0     0     0     - /\n")
+        }
+        if prog == "btrfs" && a0 == "filesystem" && a1 == "usage" {
+            return fake_cmd_ok("Overall:\n    Device unallocated:             3221225472\nMetadata,DUP: Size:4294967296, Used:3865470566 (90.00%)\n")
+        }
+        if prog == "ps" && a0 == "-eo" {
+            return fake_cmd_ok("  404   4.1 05-00:00:00 /sbin/init\n")
+        }
+        if prog == "restic" && a0 == "--version" {
+            return fake_cmd_fail(1, "unknown flag: --version")
+        }
+        if prog == "restic" && a0 == "version" {
+            return fake_cmd_ok("restic 0.20.0 compiled with go1.27.4 on linux/amd64\n")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "collect workstation reports macOS /System/Volumes/Data, real RAM/OOM/load, restic fallback, and tool alerts" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeMacosWorkstationProcess } {
+            std.sys.Fs.make_dir_all("/System/Volumes/Data")?
+            std.sys.Fs.make_dir_all("/Library/Logs/DiagnosticReports")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-28.ips", "{}")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-29.ips", "{}")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-30.ips", "{}")?
+            std.sys.Fs.make_dir_all("/tmp/ws-state")?
+            std.sys.write_text("/tmp/ws-state/mac.json", "{\"has_oom\":true,\"oom_total\":1,\"cgroup_counters\":[]}")?
+
+            // 1. Default state paths for host and workstation collectors stay distinct.
+            let host_state_p = fleet_collectors.default_collector_state_path("host-state", "mac-ws")
+            let ws_state_p = fleet_collectors.default_collector_state_path("workstation-state", "mac-ws")
+            assert host_state_p != ws_state_p
+            assert ws_state_p.ends_with("workstation-state-mac-ws.json")
+
+            // 2. Healthy run with restic fallback -> no probe failures, replace_source=true.
+            let ok_cfg = fleet_collectors.WorkstationCollectConfig {
+                host: "mac-ws",
+                tools: ["restic"].to_vec(),
+                systemd_user: false,
+                check_thermal: false,
+                state_file: "/tmp/ws-state/mac.json",
+            }
+            let (ok_facts, ok_next_state, ok_failed) = fleet_collectors.collect_workstation_facts(ok_cfg, 1798632000)
+            assert ok_failed == false
+            assert ok_next_state.has_oom == true
+            assert ok_next_state.oom_total == 3
+            assert ok_next_state.has_jetsam_reports == true
+            assert ok_next_state.jetsam_reports.len() == 3
+            let saw_res = false
+            let saw_restic = false
+            for i in 0..ok_facts.len() {
+                let f = ok_facts[i]
+                if f.entity_key == "host/resources" {
+                    saw_res = true
+                    assert f.payload_json.contains("\"kernel\":\"24.3.0\"")
+                    assert f.payload_json.contains("\"os_family\":\"macos\"")
+                    assert f.payload_json.contains("\"mount\":\"/System/Volumes/Data\"")
+                    assert f.payload_json.contains("\"fstype\":\"apfs\"")
+                    assert f.payload_json.contains("\"disk_used_pct\":85")
+                    assert f.payload_json.contains("\"disk_free_gib\":31")
+                    assert f.payload_json.contains("\"disk_total_gib\":228")
+                    assert f.payload_json.contains("\"inode_used_pct\":4")
+                    assert f.payload_json.contains("\"mem_used_pct\":56")
+                    assert f.payload_json.contains("\"swap_used_pct\":37")
+                    assert f.payload_json.contains("\"oom_kills_delta\":2")
+                    assert f.payload_json.contains("\"cpu_count\":10")
+                    assert f.payload_json.contains("\"load_5m_x100\":315")
+                    assert f.payload_json.contains("\"load_15m_x100\":456")
+                    assert f.payload_json.contains("\"runaway_cpu_count\":1")
+                    assert f.payload_json.contains("worker-loop(pid=202,185%,15m)")
+                }
+                if f.entity_key == "tool/restic" {
+                    saw_restic = true
+                    assert f.payload_json.contains("\"version\":\"0.20.0\"")
+                    assert f.payload_json.contains("\"os_family\":\"macos\"")
+                }
+            }
+            assert saw_res == true
+            assert saw_restic == true
+
+            // 2b. Rotating/deleting an older JetsamEvent report yields oom_kills_delta == 0,
+            // while simultaneous rotation + adding a new report yields exact positive delta 1.
+            fleet_collectors.save_host_state("/tmp/ws-state/mac.json", ok_next_state)
+            std.sys.Fs.remove("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-28.ips")?
+            let (rot_facts, rot_next_state, rot_failed) = fleet_collectors.collect_workstation_facts(ok_cfg, 1798632060)
+            assert rot_failed == false
+            assert rot_next_state.has_jetsam_reports == true
+            assert rot_next_state.jetsam_reports.len() == 2
+            let saw_rot_res = false
+            for i in 0..rot_facts.len() {
+                if rot_facts[i].entity_key == "host/resources" {
+                    saw_rot_res = true
+                    assert rot_facts[i].payload_json.contains("\"oom_kills_delta\":0")
+                }
+            }
+            assert saw_rot_res == true
+
+            fleet_collectors.save_host_state("/tmp/ws-state/mac.json", rot_next_state)
+            std.sys.Fs.remove("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-29.ips")?
+            std.sys.write_text("/Library/Logs/DiagnosticReports/JetsamEvent-2026-12-31.ips", "{}")?
+            let (add_facts, add_next_state, add_failed) = fleet_collectors.collect_workstation_facts(ok_cfg, 1798632120)
+            assert add_failed == false
+            assert add_next_state.has_jetsam_reports == true
+            assert add_next_state.jetsam_reports.len() == 2
+            let saw_add_res = false
+            for i in 0..add_facts.len() {
+                if add_facts[i].entity_key == "host/resources" {
+                    saw_add_res = true
+                    assert add_facts[i].payload_json.contains("\"oom_kills_delta\":1")
+                }
+            }
+            assert saw_add_res == true
+
+            // 2. Dry-run envelope with broken + missing tools emits probe/tool alerts and disables replace_source.
+            let bad_cfg = fleet_collectors.WorkstationCollectConfig {
+                host: "mac-ws",
+                tools: ["restic", "broken-tool", "missing-tool"].to_vec(),
+                systemd_user: false,
+                check_thermal: false,
+                state_file: "/tmp/ws-state/mac.json",
+            }
+            let rc = provide { std.sys.Stdio.Capture } {
+                let code = fleet_collectors.run_collect_workstation(bad_cfg, "", true)
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert code == 0
+                assert out.contains("\"source_id\":\"host-workstation@mac-ws\"")
+                assert out.contains("\"replace_source\":false")
+                assert out.contains("\"mount\":\"/System/Volumes/Data\"")
+                assert out.contains("\"entity_key\":\"tool/restic\"")
+                assert out.contains("\"entity_key\":\"probe/tool:broken-tool\"")
+                assert out.contains("flag --version rejected")
+                assert out.contains("subcommand version rejected")
+                assert out.contains("\"entity_key\":\"probe/tool:missing-tool\"")
+                assert out.contains("tool 'missing-tool' not found in PATH")
+                code
+            }
+            assert rc == 0
+        }
+    }
+}
+
+test "collect workstation reports Linux Btrfs, real /proc RAM/OOM/load/PSI, and restic fallback" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeLinuxWorkstationProcess } {
+            std.sys.Fs.make_dir_all("/proc/pressure")?
+            std.sys.write_text("/proc/mounts", "/dev/nvme0n1p2 / btrfs rw,relatime,ssd 0 0\n")?
+            std.sys.write_text("/proc/meminfo", "MemTotal: 16384000 kB\nMemAvailable: 2457600 kB\nSwapTotal: 4194304 kB\nSwapFree: 838860 kB\n")?
+            std.sys.write_text("/proc/vmstat", "nr_free_pages 12345\noom_kill 10\n")?
+            std.sys.write_text("/proc/cpuinfo", "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n")?
+            std.sys.write_text("/proc/loadavg", "1.25 4.50 3.05 2/412 12345\n")?
+            std.sys.write_text("/proc/pressure/io", "some avg10=1.00 avg60=24.60 avg300=10.00 total=12345\nfull avg10=0.50 avg60=18.40 avg300=5.00 total=6789\n")?
+            std.sys.write_text("/proc/pressure/memory", "some avg10=1.00 avg60=12.10 avg300=5.00 total=100\nfull avg10=0.50 avg60=4.20 avg300=2.00 total=50\n")?
+            std.sys.Fs.make_dir_all("/tmp/ws-state")?
+            std.sys.write_text("/tmp/ws-state/linux.json", "{\"has_oom\":true,\"oom_total\":7,\"cgroup_counters\":[]}")?
+
+            let cfg = fleet_collectors.WorkstationCollectConfig {
+                host: "linux-ws",
+                tools: ["restic"].to_vec(),
+                systemd_user: false,
+                check_thermal: false,
+                state_file: "/tmp/ws-state/linux.json",
+            }
+            let (facts, next_state, failed) = fleet_collectors.collect_workstation_facts(cfg, 1798632000)
+            assert failed == false
+            assert next_state.has_oom == true
+            assert next_state.oom_total == 10
+            let saw_res = false
+            let saw_restic = false
+            for i in 0..facts.len() {
+                let f = facts[i]
+                if f.entity_key == "host/resources" {
+                    saw_res = true
+                    assert f.payload_json.contains("\"kernel\":\"6.12.20-arch1-1\"")
+                    assert f.payload_json.contains("\"os_family\":\"linux\"")
+                    assert f.payload_json.contains("\"mount\":\"/\"")
+                    assert f.payload_json.contains("\"fstype\":\"btrfs\"")
+                    assert f.payload_json.contains("\"disk_used_pct\":47")
+                    assert f.payload_json.contains("\"disk_free_gib\":31")
+                    assert f.payload_json.contains("\"disk_total_gib\":58")
+                    assert f.payload_json.contains("\"inode_used_pct\":-1")
+                    assert f.payload_json.contains("\"btrfs_metadata_used_pct\":90")
+                    assert f.payload_json.contains("\"btrfs_unallocated_gib\":3")
+                    assert f.payload_json.contains("\"mem_used_pct\":85")
+                    assert f.payload_json.contains("\"swap_used_pct\":80")
+                    assert f.payload_json.contains("\"oom_kills_delta\":3")
+                    assert f.payload_json.contains("\"cpu_count\":4")
+                    assert f.payload_json.contains("\"load_5m_x100\":450")
+                    assert f.payload_json.contains("\"load_15m_x100\":305")
+                    assert f.payload_json.contains("\"psi_io_some_pct\":25")
+                    assert f.payload_json.contains("\"psi_io_full_pct\":18")
+                    assert f.payload_json.contains("\"psi_mem_some_pct\":12")
+                    assert f.payload_json.contains("\"psi_mem_full_pct\":4")
+                }
+                if f.entity_key == "tool/restic" {
+                    saw_restic = true
+                    assert f.payload_json.contains("\"version\":\"0.20.0\"")
+                    assert f.payload_json.contains("\"os_family\":\"linux\"")
+                }
+            }
+            assert saw_res == true
+            assert saw_restic == true
+        }
+    }
+}
+
+test "run_collect_workstation live host probe handles version fallback, real CPU/memory, and missing tool alert" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ws-tool-probe-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let fake_restic = tmp.join("fake-restic.sh")?
+        std.sys.write_text(fake_restic, "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"restic 0.20.0 compiled with go1.27.4 on linux/amd64\"; exit 0; fi\necho \"unknown flag: $1\" >&2\nexit 1\n")?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_restic)
+        let _ = std.sys.Process.run(chmod_cmd)?
+
+        let state_file = tmp.join("ws-state.json")?
+        let rc = provide { std.sys.Stdio.Capture } {
+            let code = fleet_collectors.run_collect_workstation(
+                fleet_collectors.WorkstationCollectConfig {
+                    host: "ws-live-test",
+                    tools: [fake_restic.clone(), "nonexistent-ws-tool-xyz-999"].to_vec(),
+                    systemd_user: false,
+                    check_thermal: false,
+                    state_file: state_file.clone(),
+                },
+                "",
+                true,
+            )
+            let captured = std.sys.Stdio.Capture.stdout_text()?
+            assert code == 0
+            assert captured.contains("\"entity_key\":\"host/resources\"")
+            assert captured.contains("\"replace_source\":false")
+            assert captured.contains("\"version\":\"0.20.0\"")
+            assert captured.contains("\"entity_key\":\"probe/tool:nonexistent-ws-tool-xyz-999\"")
+            assert !captured.contains("\"cpu_count\":0")
+            assert !captured.contains("\"disk_total_gib\":0")
+            code
+        }
+        assert rc == 0
+    }
+}
+
+priv layer FakeVirshMissingProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        if prog == "ps" {
+            return fake_cmd_ok("")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv layer FakeVirshFailingProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        if prog == "virsh" {
+            return fake_cmd_fail(1, "error: failed to connect to the hypervisor\n")
+        }
+        if prog == "ps" {
+            return fake_cmd_ok("")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv layer FakeVirshOkProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        if prog == "virsh" {
+            return fake_cmd_ok(" Id   Name         State\n-----------------------------\n 4    win11-dev    running\n -    ubuntu-lab   shut off\n")
+        }
+        if prog == "ps" {
+            return fake_cmd_ok(" 1800 /usr/bin/qemu-system-x86_64 -name guest=win11-dev,debug-threads=on\n")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "probe_vm_watch_facts surfaces virsh missing and failure instead of silent stopped status" {
+    let vms = [
+        fleet_collectors.VmWatchSpec {
+            name: "win11-dev",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+        fleet_collectors.VmWatchSpec {
+            name: "ubuntu-lab",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+    ]
+
+    // 1. Missing virsh binary -> any_failed=true, status=virsh_missing, probe/virsh alert emitted.
+    provide { std.sys.MemFs(), FakeVirshMissingProcess } {
+        let facts = Vec.new<fleet_core.FactInput>()
+        let failed = fleet_collectors.probe_vm_watch_facts("kvm-node", vms, 1_798_632_000, mut facts)
+        assert failed == true
+        assert facts.len() == 3
+        assert facts[0].entity_key == "probe/virsh"
+        assert facts[0].kind == "alert"
+        assert facts[0].payload_json.contains("virsh binary not found")
+        assert facts[1].entity_key == "vm/win11-dev"
+        assert facts[1].payload_json.contains("\"status\":\"virsh_missing\"")
+        assert !facts[1].payload_json.contains("\"status\":\"stopped\"")
+        assert facts[2].entity_key == "vm/ubuntu-lab"
+        assert facts[2].payload_json.contains("\"status\":\"virsh_missing\"")
+    }
+
+    // 2. Failing virsh command -> any_failed=true, status=virsh_failed, probe/virsh alert with stderr.
+    provide { std.sys.MemFs(), FakeVirshFailingProcess } {
+        let facts = Vec.new<fleet_core.FactInput>()
+        let failed = fleet_collectors.probe_vm_watch_facts("kvm-node", vms, 1_798_632_000, mut facts)
+        assert failed == true
+        assert facts.len() == 3
+        assert facts[0].entity_key == "probe/virsh"
+        assert facts[0].kind == "alert"
+        assert facts[0].payload_json.contains("failed to connect to the hypervisor")
+        assert facts[1].entity_key == "vm/win11-dev"
+        assert facts[1].payload_json.contains("\"status\":\"virsh_failed\"")
+        assert !facts[1].payload_json.contains("\"status\":\"stopped\"")
+        assert facts[2].entity_key == "vm/ubuntu-lab"
+        assert facts[2].payload_json.contains("\"status\":\"virsh_failed\"")
+
+        // Verify ingesting these facts raises an active probe failure anomaly in the hub.
+        provide { std.sys.Host } {
+            let store = open_memory_store()?
+            defer { close_store(move store) }
+            let cfg = ServerConfig {
+                db_path: ":memory:",
+                port: 9490,
+                ingest_token: "",
+                thresholds: fleet_core.default_thresholds(),
+            }
+            let env = fleet_core.build_ingest_json("host-workstation@kvm-node", "kvm-node", 300, 5000, !failed, facts.view_of())
+            let resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, env, 5000))?
+            assert resp.starts_with("HTTP/1.1 200 ")
+            assert resp.contains("\"active_anomalies\":1")
+            let list_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "", .None, "", 5001))?
+            assert list_resp.contains("external_alert:kvm-node:probe/virsh")
+            assert list_resp.contains("failed to connect to the hypervisor")
+        }
+    }
+
+    // 3. Working virsh -> any_failed=false, real domain states reported, missing domain marked not_found.
+    let vms_with_missing = [
+        fleet_collectors.VmWatchSpec {
+            name: "win11-dev",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+        fleet_collectors.VmWatchSpec {
+            name: "ubuntu-lab",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+        fleet_collectors.VmWatchSpec {
+            name: "ghost-vm",
+            runtime: "libvirt",
+            max_running_secs: 7200,
+        },
+    ]
+    provide { std.sys.MemFs(), FakeVirshOkProcess } {
+        let facts = Vec.new<fleet_core.FactInput>()
+        let failed = fleet_collectors.probe_vm_watch_facts("kvm-node", vms_with_missing, 1_798_632_000, mut facts)
+        assert failed == false
+        assert facts.len() == 3
+        assert facts[0].entity_key == "vm/win11-dev"
+        assert facts[0].payload_json.contains("\"running\":true")
+        assert facts[0].payload_json.contains("\"status\":\"running\"")
+        assert facts[0].payload_json.contains("\"running_secs\":1800")
+        assert facts[1].entity_key == "vm/ubuntu-lab"
+        assert facts[1].payload_json.contains("\"running\":false")
+        assert facts[1].payload_json.contains("\"status\":\"shut off\"")
+        assert facts[2].entity_key == "vm/ghost-vm"
+        assert facts[2].payload_json.contains("\"running\":false")
+        assert facts[2].payload_json.contains("\"status\":\"not_found\"")
+    }
+}
+
+test "macOS pmset thermal parsing honors cpu_speed_limit_warn_pct end-to-end without Linux pkg/core text" {
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let cfg = fleet_core.default_thresholds()
+    assert cfg.cpu_speed_limit_warn_pct == 95
+
+    let mild_fact = fleet_collectors.build_thermal_health_fact(fleet_collectors.parse_macos_pmset_therm(
+        "2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 100\n\tCPU_Speed_Limit = 98\n",
+    ))
+    let mild_entities = [
+        fleet_core.EntityRecord {
+            host: "mac-a",
+            source_id: "host-workstation@mac-a",
+            entity_key: mild_fact.entity_key.clone(),
+            kind: mild_fact.kind.clone(),
+            payload_json: mild_fact.payload_json.clone(),
+            payload_hash: "0000",
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+            updated_at: 2000,
+        },
+    ]
+    assert evaluate_anomalies(sources.view_of(), mild_entities, 2000, cfg).len() == 0
+
+    let warn_fact = fleet_collectors.build_thermal_health_fact(fleet_collectors.parse_macos_pmset_therm(
+        "2026-12-30 17:50:00 +0900 CPU Power notify\n\tCPU_Scheduler_Limit = 100\n\tCPU_Speed_Limit = 85\n",
+    ))
+    let warn_entities = [
+        fleet_core.EntityRecord {
+            host: "mac-a",
+            source_id: "host-workstation@mac-a",
+            entity_key: warn_fact.entity_key.clone(),
+            kind: warn_fact.kind.clone(),
+            payload_json: warn_fact.payload_json.clone(),
+            payload_hash: "0000",
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+            updated_at: 2000,
+        },
+    ]
+    let warn_findings = evaluate_anomalies(sources.view_of(), warn_entities, 2000, cfg)
+    assert warn_findings.len() == 1
+    assert warn_findings[0].dedup_key == "thermal_throttle:mac-a"
+    assert warn_findings[0].severity == "warn"
+    assert warn_findings[0].summary.contains("cpu_speed_limit=85%")
+    assert !warn_findings[0].summary.contains("pkg=")
+    assert !warn_findings[0].summary.contains("core=")
+
+    let explicit_warn_fact = fleet_collectors.build_thermal_health_fact(fleet_collectors.parse_macos_pmset_therm(
+        "Thermal warning level: 2\n\tCPU_Speed_Limit = 100\n\tCPU_Scheduler_Limit = 100\n",
+    ))
+    let explicit_entities = [
+        fleet_core.EntityRecord {
+            host: "mac-a",
+            source_id: "host-workstation@mac-a",
+            entity_key: explicit_warn_fact.entity_key.clone(),
+            kind: explicit_warn_fact.kind.clone(),
+            payload_json: explicit_warn_fact.payload_json.clone(),
+            payload_hash: "0000",
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+            updated_at: 2000,
+        },
+    ]
+    let explicit_findings = evaluate_anomalies(sources.view_of(), explicit_entities, 2000, cfg)
+    assert explicit_findings.len() == 1
+    assert explicit_findings[0].severity == "warn"
+    assert explicit_findings[0].summary.contains("thermal_throttle")
+    assert !explicit_findings[0].summary.contains("pkg=")
+    assert !explicit_findings[0].summary.contains("core=")
+}
+
+test "workstation collector skips transient systemd-user units and ephemeral probe containers" {
+    let user_failed = """
+        run-u16061.service loaded failed failed /bin/sh -c test
+        ● run-p606322-i606622.service loaded failed failed /usr/bin/env bash -c probe
+        run-probe.service loaded failed failed Transient user probe
+        ● sync-agent.service loaded failed failed User Sync Agent
+    """
+    let ufacts = fleet_collectors.parse_systemd_user_failed_facts(user_failed)
+    assert ufacts.len() == 1
+    assert ufacts[0].entity_key == "service/systemd-user:sync-agent.service"
+
+    let docker_out = "win-vm\texited\tExited (0) 3 hours ago\texample/kvm-vm:1\t\n"
+    docker_out.push("audit-acceptance-debian13-99\texited\tExited (1) 1 hour ago\texample/debian:13\t\n")
+    docker_out.push("ephemeral-check\texited\tExited (2) 10 minutes ago\texample/probe:1\tfleet.probe=true\n")
+    docker_out.push("api\texited\tExited (1) 2 minutes ago\texample/api:1\tcom.docker.compose.oneoff=False\n")
+    let allow = ["win-vm"]
+    let dfacts = fleet_collectors.parse_docker_ps_facts_with_allowlist(docker_out, allow)
+    assert dfacts.len() == 2
+    assert dfacts[0].entity_key == "service/docker:win-vm"
+    assert dfacts[0].payload_json.contains("\"expected_stopped\":true")
+    assert dfacts[1].entity_key == "service/docker:api"
+    assert dfacts[1].payload_json.contains("\"healthy\":false")
+}
+
+test "evaluate_linux_power_supplies parses macsmc/AC+BAT, filters peripheral devices, computes wear, and handles multi-battery" {
+    let policy = fleet_collectors.LinuxPowerPolicy {
+        require_ac_power: true,
+        battery_warn_pct: 50,
+        battery_critical_pct: 20,
+    }
+
+    // 1. Empty / peripheral-only supplies return None (no false alerts on desktops/servers).
+    let no_sys = [
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "hidpp_battery_0",
+            supply_type: "Battery",
+            scope: "Device",
+            present: 1,
+            capacity: 5,
+            status: "Discharging",
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "hid-aa:bb:cc-battery",
+            supply_type: "Battery",
+            scope: "",
+            present: 1,
+            capacity: 10,
+            status: "Discharging",
+        },
+    ]
+    assert fleet_collectors.evaluate_linux_power_supplies(no_sys, policy).is_none()
+
+    // 2. macsmc-ac + macsmc-battery (charge_full + energy_full) alongside peripheral mouse battery.
+    let macsmc = [
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "macsmc-ac",
+            supply_type: "Mains",
+            online: 1,
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "macsmc-battery",
+            supply_type: "Battery",
+            scope: "System",
+            present: 1,
+            status: "Not charging",
+            capacity: 80,
+            cycle_count: 204,
+            health: "Good",
+            energy_now: 52_159_027,
+            energy_full: 65_198_784,
+            energy_full_design: 85_655_136,
+            charge_full: 5_584_000,
+            charge_full_design: 7_336_000,
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "hidpp_battery_0",
+            supply_type: "Battery",
+            scope: "Device",
+            present: 1,
+            capacity: 3,
+            status: "Discharging",
+        },
+    ]
+    let .Some(p1) = fleet_collectors.evaluate_linux_power_supplies(macsmc, policy) else {
+        assert false
+        return
+    }
+    assert p1.ac_power == true
+    assert p1.power_source == "ac"
+    assert p1.has_battery == true
+    assert p1.battery_pct == 80
+    assert p1.battery_state == "not_charging"
+    assert p1.battery_cycle_count == 204
+    assert p1.battery_health == "good"
+    assert p1.battery_health_pct == 76
+    assert p1.battery_wear_pct == 24
+    assert p1.ac_supplies.len() == 1
+    assert p1.ac_supplies[0] == "macsmc-ac"
+    assert p1.battery_supplies.len() == 1
+    assert p1.battery_supplies[0] == "macsmc-battery"
+
+    // 3. Unplugged AC0 + BAT0 using charge_full fallback (when energy_full is absent) and capacity fallback.
+    let charge_only = [
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "AC0",
+            supply_type: "Mains",
+            online: 0,
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "BAT0",
+            supply_type: "Battery",
+            present: 1,
+            status: "Discharging",
+            capacity: -1,
+            cycle_count: 512,
+            charge_now: 900_000,
+            charge_full: 3_000_000,
+            charge_full_design: 5_000_000,
+        },
+    ]
+    let .Some(p2) = fleet_collectors.evaluate_linux_power_supplies(charge_only, policy) else {
+        assert false
+        return
+    }
+    assert p2.ac_power == false
+    assert p2.power_source == "battery"
+    assert p2.battery_pct == 30
+    assert p2.battery_state == "discharging"
+    assert p2.battery_health_pct == 60
+    assert p2.battery_wear_pct == 40
+    assert p2.battery_cycle_count == 512
+
+    // 4. Brand-new battery with full > design clamps to 100% health / 0% wear.
+    let brand_new = [
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "ACAD",
+            supply_type: "Mains",
+            online: 1,
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "BAT1",
+            supply_type: "Battery",
+            present: 1,
+            status: "Full",
+            capacity: 100,
+            cycle_count: 0,
+            energy_full: 52_000_000,
+            energy_full_design: 50_000_000,
+        },
+    ]
+    let .Some(p3) = fleet_collectors.evaluate_linux_power_supplies(brand_new, policy) else {
+        assert false
+        return
+    }
+    assert p3.battery_state == "charged"
+    assert p3.battery_health_pct == 100
+    assert p3.battery_wear_pct == 0
+    assert p3.battery_cycle_count == 0
+
+    // 5. Dual-battery laptop aggregates weighted capacity, worst wear, max cycles, and skips absent battery slot.
+    let dual = [
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "AC",
+            supply_type: "Mains",
+            online: 1,
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "BAT1",
+            supply_type: "Battery",
+            present: 1,
+            status: "Charging",
+            capacity: 40,
+            cycle_count: 450,
+            energy_now: 20_000_000,
+            energy_full: 50_000_000,
+            energy_full_design: 80_000_000,
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "BAT0",
+            supply_type: "Battery",
+            present: 1,
+            status: "Full",
+            capacity: 100,
+            cycle_count: 120,
+            energy_now: 50_000_000,
+            energy_full: 50_000_000,
+            energy_full_design: 50_000_000,
+        },
+        fleet_collectors.LinuxPowerSupplyEntry {
+            name: "BAT2",
+            supply_type: "Battery",
+            present: 0,
+            capacity: 0,
+        },
+    ]
+    let .Some(p4) = fleet_collectors.evaluate_linux_power_supplies(dual, policy) else {
+        assert false
+        return
+    }
+    assert p4.battery_supplies.len() == 2
+    assert p4.battery_supplies[0] == "BAT0"
+    assert p4.battery_supplies[1] == "BAT1"
+    assert p4.battery_pct == 70
+    assert p4.battery_state == "charging"
+    assert p4.battery_cycle_count == 450
+    // Worst wear comes from BAT1: 50/80 = 63% health -> 37% wear.
+    assert p4.battery_health_pct == 63
+    assert p4.battery_wear_pct == 37
+}
+
+test "collect workstation probes Linux /sys/class/power_supply via MemFs and keeps steady-state payload hash stable" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeLinuxWorkstationProcess } {
+            std.sys.Fs.make_dir_all("/proc/pressure")?
+            std.sys.write_text("/proc/mounts", "/dev/nvme0n1p2 / btrfs rw,relatime,ssd 0 0\n")?
+            std.sys.write_text("/proc/meminfo", "MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\nSwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n")?
+            std.sys.write_text("/proc/vmstat", "nr_free_pages 12345\noom_kill 0\n")?
+            std.sys.write_text("/proc/cpuinfo", "processor\t: 0\nprocessor\t: 1\n")?
+            std.sys.write_text("/proc/loadavg", "0.25 0.30 0.20 1/200 1234\n")?
+            std.sys.Fs.make_dir_all("/sys/class/power_supply/macsmc-ac")?
+            std.sys.Fs.make_dir_all("/sys/class/power_supply/macsmc-battery")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-ac/type", "Mains\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-ac/online", "0\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-ac/voltage_now", "19776973\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/type", "Battery\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/scope", "System\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/present", "1\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/status", "Discharging\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/capacity", "38\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/cycle_count", "310\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/health", "Good\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/energy_full", "55000000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/energy_full_design", "85000000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/voltage_now", "11676000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/power_now", "20981771\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/temp", "325\n")?
+
+            let cfg = fleet_collectors.WorkstationCollectConfig {
+                host: "linux-runner-a",
+                systemd_user: false,
+                check_thermal: false,
+                check_power: true,
+                require_ac_power: true,
+                battery_warn_pct: 50,
+                battery_critical_pct: 20,
+                state_file: "/tmp/ws-state/linux-pwr.json",
+            }
+            let (facts1, _, failed1) = fleet_collectors.collect_workstation_facts(cfg, 1798632000)
+            assert failed1 == false
+
+            let pwr_payload1 = ""
+            for i in 0..facts1.len() {
+                if facts1[i].entity_key == "host/power-supply" {
+                    assert facts1[i].kind == "host_resources"
+                    pwr_payload1 = facts1[i].payload_json.clone()
+                }
+            }
+            assert !pwr_payload1.is_empty()
+            assert pwr_payload1.contains("\"ac_power\":false")
+            assert pwr_payload1.contains("\"require_ac_power\":true")
+            assert pwr_payload1.contains("\"battery_pct\":38")
+            assert pwr_payload1.contains("\"battery_state\":\"discharging\"")
+            assert pwr_payload1.contains("\"battery_cycle_count\":310")
+            assert pwr_payload1.contains("\"battery_health_pct\":65")
+            assert pwr_payload1.contains("\"battery_wear_pct\":35")
+
+            // Mutate volatile instantaneous sysfs values -> payload hash must remain identical!
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/voltage_now", "11400000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/power_now", "14000000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/temp", "380\n")?
+            let (facts2, _, _) = fleet_collectors.collect_workstation_facts(cfg, 1798632300)
+            let pwr_payload2 = ""
+            for i in 0..facts2.len() {
+                if facts2[i].entity_key == "host/power-supply" {
+                    pwr_payload2 = facts2[i].payload_json.clone()
+                }
+            }
+            assert fleet_core.hash_payload(pwr_payload1) == fleet_core.hash_payload(pwr_payload2)
+
+            // Evaluate the emitted fact through the pure anomaly engine -> both runner_power + battery_wear fire.
+            let entities = [
+                fleet_core.EntityRecord {
+                    host: "linux-runner-a",
+                    source_id: "host-workstation@linux-runner-a",
+                    entity_key: "host/power-supply",
+                    kind: "host_resources",
+                    payload_json: pwr_payload1,
+                    payload_hash: "0000",
+                    first_seen_at: 1798632000,
+                    last_seen_at: 1798632000,
+                    updated_at: 1798632000,
+                },
+            ]
+            let no_sources: Vec<fleet_core.SourceRecord> = []
+            let anoms = evaluate_anomalies(no_sources.view_of(), entities, 1798632000, fleet_core.default_thresholds())
+            assert anoms.len() == 2
+            assert anoms[0].dedup_key == "runner_power:linux-runner-a"
+            assert anoms[0].severity == "warn"
+            assert anoms[1].dedup_key == "battery_wear:linux-runner-a"
+            assert anoms[1].severity == "warn"
+
+            // When require_ac_power=true and power_supply_dir has no system supplies, emit probe alert and mark failed.
+            let missing_cfg = fleet_collectors.WorkstationCollectConfig {
+                host: "linux-runner-missing",
+                systemd_user: false,
+                check_thermal: false,
+                check_power: true,
+                power_supply_dir: "/sys/class/power_supply_empty",
+                require_ac_power: true,
+                state_file: "/tmp/ws-state/linux-pwr-missing.json",
+            }
+            let (m_facts, _, m_failed) = fleet_collectors.collect_workstation_facts(missing_cfg, 1798632300)
+            assert m_failed == true
+            let saw_alert = false
+            for i in 0..m_facts.len() {
+                if m_facts[i].entity_key == "probe/linux-power-supply" {
+                    saw_alert = true
+                }
+            }
+            assert saw_alert
+        }
+    }
+}
+
+test "parse_workstation_collector_toml parses [power] section and rejects inverted bounds" {
+    let raw = """
+        [collector]
+        host = "linux-laptop-a"
+        interval_secs = 120
+
+        [power]
+        enabled = true
+        power_supply_dir = "/sys/class/power_supply"
+        require_ac_power = true
+        battery_warn_pct = 45
+        battery_critical_pct = 15
+        battery_wear_warn_pct = 25
+        battery_wear_critical_pct = 45
+        battery_cycles_warn = 600
+        battery_cycles_critical = 1000
+    """
+    let cfg = fleet_collectors.parse_workstation_collector_toml(raw)?
+    assert cfg.check_power == true
+    assert cfg.require_ac_power == true
+    assert cfg.battery_warn_pct == 45
+    assert cfg.battery_critical_pct == 15
+    assert cfg.battery_wear_warn_pct == 25
+    assert cfg.battery_wear_critical_pct == 45
+    assert cfg.battery_cycles_warn == 600
+    assert cfg.battery_cycles_critical == 1000
+
+    assert (try fleet_collectors.parse_workstation_collector_toml("[power]\nbattery_warn_pct = 20\nbattery_critical_pct = 40\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[power]\nbattery_wear_warn_pct = 60\nbattery_wear_critical_pct = 30\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[power]\nbattery_cycles_warn = 900\nbattery_cycles_critical = 500\n")).is_err()
+}
+
+test "Wi-Fi and LAN gateway parsers handle Linux iw/nmcli, macOS airport/wdutil/system_profiler, and ping" {
+    // 1. Linux `iw dev` + `iw dev wlan0 link`
+    let iw_devs = fleet_collectors.parse_iw_dev_interfaces("phy#0\n\tInterface wlan0\n\t\ttype managed\n")
+    assert iw_devs.len() == 1
+    assert iw_devs[0] == "wlan0"
+
+    let iw_ok = fleet_collectors.parse_iw_link_output(
+        "",
+        "Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n\tSSID: OfficeNet\n\tfreq: 5180\n\tsignal: -62 dBm\n\ttx bitrate: 433.3 MBit/s\n",
+    )
+    assert iw_ok.source == "iw"
+    assert iw_ok.interface == "wlan0"
+    assert iw_ok.connected == true
+    assert iw_ok.ssid == "OfficeNet"
+    assert iw_ok.has_rssi == true
+    assert iw_ok.rssi_dbm == -62
+
+    let iw_down = fleet_collectors.parse_iw_link_output("wlp2s0", "Not connected.\n")
+    assert iw_down.interface == "wlp2s0"
+    assert iw_down.connected == false
+
+    // 2. Linux `nmcli` terse output (connected with escaped colon in SSID + disconnected + UTF-8 SSIDs + `\\:`)
+    let nm_ok_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "wlan0:wifi:connected:Office\\:5G\nyes:wlan0:Office\\:5G:28\nno:wlan0:Guest:80\n",
+        "",
+    )
+    assert nm_ok_opt is .Some(_)
+    if nm_ok_opt is .Some(nm) {
+        assert nm.source == "nmcli"
+        assert nm.interface == "wlan0"
+        assert nm.connected == true
+        assert nm.ssid == "Office:5G"
+        assert nm.signal_pct == 28
+    }
+    let nm_utf8_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "no:wlan0:Alice’s Phone:40\nyes:wlan0:Café☕无线:72\nno:wlan0:Guest:80\n",
+        "",
+    )
+    assert nm_utf8_opt is .Some(_)
+    if nm_utf8_opt is .Some(nm) {
+        assert nm.source == "nmcli"
+        assert nm.interface == "wlan0"
+        assert nm.connected == true
+        assert nm.ssid == "Café☕无线"
+        assert nm.signal_pct == 72
+    }
+    let nm_bslash_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "no:wlan0:Alice’s Hotspot:35\nyes:wlan0:Lab\\\\:65\n",
+        "",
+    )
+    assert nm_bslash_opt is .Some(_)
+    if nm_bslash_opt is .Some(nm) {
+        assert nm.connected == true
+        assert nm.interface == "wlan0"
+        assert nm.ssid == "Lab\\"
+        assert nm.signal_pct == 65
+    }
+    let nm_bslash_colon_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "yes:wlan0:Lab\\\\\\:5G:54\n",
+        "",
+    )
+    assert nm_bslash_colon_opt is .Some(_)
+    if nm_bslash_colon_opt is .Some(nm) {
+        assert nm.connected == true
+        assert nm.ssid == "Lab\\:5G"
+        assert nm.signal_pct == 54
+    }
+    let nm_disc = fleet_collectors.parse_nmcli_wifi_output("wlan0:wifi:disconnected:\neth0:ethernet:connected:Wired\n", "")
+    assert nm_disc is .Some(_)
+    if nm_disc is .Some(nm) {
+        assert nm.connected == false
+        assert nm.interface == "wlan0"
+    }
+
+    // 3. macOS `airport -I`, `wdutil info`, and `system_profiler SPAirPortDataType`
+    let ap_ok_opt = fleet_collectors.parse_macos_wifi_output("en0", """
+             agrCtlRSSI: -58
+            agrCtlNoise: -92
+                  state: running
+                   SSID: StudioWiFi
+    """)
+    assert ap_ok_opt is .Some(_)
+    if ap_ok_opt is .Some(ap_ok) {
+        assert ap_ok.source == "macos-airport"
+        assert ap_ok.connected == true
+        assert ap_ok.rssi_dbm == -58
+        assert ap_ok.noise_dbm == -92
+        assert ap_ok.ssid == "StudioWiFi"
+    }
+
+    let ap_off_opt = fleet_collectors.parse_macos_wifi_output("en0", "AirPort: Off\n")
+    assert ap_off_opt is .Some(_)
+    if ap_off_opt is .Some(ap_off) {
+        assert ap_off.connected == false
+    }
+
+    // Unprivileged `wdutil info` usage text and deprecated `airport -I` warning return .None so live probing falls through.
+    let wd_usage = fleet_collectors.parse_macos_wifi_output("en0", """
+        usage: sudo wdutil diagnose [-q] [-f outputDirectoryPath]
+               sudo wdutil info
+               sudo wdutil log [{+|-} {wifi|airportd|eapol|dhcp|dns|...}]
+    """)
+    assert wd_usage.is_none()
+
+    let ap_dep = fleet_collectors.parse_macos_wifi_output(
+        "en0",
+        "WARNING: The airport command line tool is deprecated and will be removed in a future release.\n",
+    )
+    assert ap_dep.is_none()
+
+    let wd_ok_opt = fleet_collectors.parse_macos_wifi_output("", """
+        WIFI
+        --------------------------------------------------------------------
+            Interface Name       : en0
+            Power                : On [On]
+            SSID                 : <redacted>
+            RSSI                 : -81 dBm
+            Noise                : -90 dBm
+        BLUETOOTH
+        --------------------------------------------------------------------
+            Power                : Off
+    """)
+    assert wd_ok_opt is .Some(_)
+    if wd_ok_opt is .Some(wd_ok) {
+        assert wd_ok.source == "macos-wdutil"
+        assert wd_ok.interface == "en0"
+        assert wd_ok.connected == true
+        assert wd_ok.has_rssi == true
+        assert wd_ok.rssi_dbm == -81
+    }
+
+    // system_profiler with BOTH Current Network Information and Other Local Wi-Fi Networks:
+    // neighbor AP Signal / Noise must NOT overwrite connected RSSI/noise.
+    let sp_ok_opt = fleet_collectors.parse_macos_wifi_output("en0", """
+        en0:
+          Status: Connected
+          Current Network Information:
+            LabNet:
+              PHY Mode: 802.11ax
+              Signal / Noise: -67 dBm / -90 dBm
+          Other Local Wi-Fi Networks:
+            NeighborAP1:
+              PHY Mode: 802.11ax
+              Signal / Noise: -42 dBm / -91 dBm
+            NeighborAP2:
+              PHY Mode: 802.11ac
+              Signal / Noise: -88 dBm / -94 dBm
+    """)
+    assert sp_ok_opt is .Some(_)
+    if sp_ok_opt is .Some(sp_ok) {
+        assert sp_ok.source == "macos-system-profiler"
+        assert sp_ok.connected == true
+        assert sp_ok.ssid == "LabNet"
+        assert sp_ok.rssi_dbm == -67
+        assert sp_ok.noise_dbm == -90
+    }
+
+    // Disconnected system_profiler output with neighbor APs must stay disconnected with has_rssi=false.
+    let sp_disc_opt = fleet_collectors.parse_macos_wifi_output("en0", """
+        en0:
+          Card Type: Wi-Fi
+          Status: Not Associated
+          Other Local Wi-Fi Networks:
+            NeighborAP1:
+              PHY Mode: 802.11ax
+              Signal / Noise: -45 dBm / -90 dBm
+    """)
+    assert sp_disc_opt is .Some(_)
+    if sp_disc_opt is .Some(sp_disc) {
+        assert sp_disc.source == "macos-system-profiler"
+        assert sp_disc.connected == false
+        assert sp_disc.has_rssi == false
+    }
+
+    // OS-specific gateway ping args: macOS/FreeBSD uses milliseconds for -W; Linux uses seconds.
+    let mac_ping_args = fleet_collectors.build_gateway_ping_args("macos", "198.51.100.1", 3, 2)
+    assert mac_ping_args.len() == 5
+    assert mac_ping_args[0] == "-c"
+    assert mac_ping_args[1] == "3"
+    assert mac_ping_args[2] == "-W"
+    assert mac_ping_args[3] == "2000"
+    assert mac_ping_args[4] == "198.51.100.1"
+
+    let linux_ping_args = fleet_collectors.build_gateway_ping_args("linux", "192.0.2.1", 3, 2)
+    assert linux_ping_args.len() == 5
+    assert linux_ping_args[2] == "-W"
+    assert linux_ping_args[3] == "2"
+    assert linux_ping_args[4] == "192.0.2.1"
+
+    // 4. Wi-Fi disconnect log counting
+    let disc_cnt = fleet_collectors.parse_wifi_disconnect_count("""
+        Jan 01 10:00:01 node-a wpa_supplicant: wlan0: CTRL-EVENT-DISCONNECTED reason=3
+        Jan 01 10:01:00 node-a kernel: wlan0: deauthenticated from aa:bb:cc:dd:ee:ff
+        Jan 01 10:02:00 node-a kernel: wlan0: associated successfully
+        Jan 01 10:03:00 node-a NetworkManager: wlan0: link down
+    """)
+    assert disc_cnt == 3
+
+    // 5. Default gateway discovery (Linux + macOS) and ping summary parsing (Linux + macOS)
+    assert fleet_collectors.parse_default_gateway_ip("default via 192.0.2.1 dev eth0 proto dhcp\n") == .Some("192.0.2.1")
+    assert fleet_collectors.parse_default_gateway_ip("   route to: default\n    gateway: 198.51.100.1\n  interface: en0\n") == .Some("198.51.100.1")
+
+    let ping_linux_ok = fleet_collectors.parse_ping_summary("192.0.2.1", """
+        3 packets transmitted, 3 received, 0% packet loss, time 2002ms
+        rtt min/avg/max/mdev = 1.100/2.600/3.900/0.800 ms
+    """, 0)
+    assert ping_linux_ok.reachable == true
+    assert ping_linux_ok.loss_pct == 0
+    assert ping_linux_ok.rtt_ms == 3
+
+    let ping_mac_deg = fleet_collectors.parse_ping_summary("198.51.100.1", """
+        3 packets transmitted, 2 packets received, 33.3% packet loss
+        round-trip min/avg/max/stddev = 20.0/75.4/110.2/12.1 ms
+    """, 0)
+    assert ping_mac_deg.reachable == true
+    assert ping_mac_deg.loss_pct == 33
+    assert ping_mac_deg.rtt_ms == 75
+
+    let ping_down = fleet_collectors.parse_ping_summary("192.0.2.1", "3 packets transmitted, 0 received, 100% packet loss\n", 1)
+    assert ping_down.reachable == false
+    assert ping_down.loss_pct == 100
+    assert ping_down.rtt_ms == -1
+}
+
+test "probe_link_quality_facts and eval_link_quality detect weak Wi-Fi, disconnects, and LAN gateway issues" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-link-probe-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let wifi_file = tmp.join("iw-link.txt")?
+        let disc_file = tmp.join("wifi-disc.log")?
+        let route_file = tmp.join("route.txt")?
+        let ping_file = tmp.join("ping.txt")?
+
+        std.sys.write_text(wifi_file, "Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n\tSSID: LabWiFi\n\tsignal: -87 dBm\n")?
+        std.sys.write_text(disc_file, "wlan0: CTRL-EVENT-DISCONNECTED\nwlan0: deauthenticated\nwlan0: disassociated\nwlan0: lost carrier\n")?
+        std.sys.write_text(route_file, "default via 192.0.2.1 dev wlan0\n")?
+        std.sys.write_text(ping_file, "3 packets transmitted, 0 received, 100% packet loss\n")?
+
+        let lcfg = fleet_collectors.LinkProbeConfig {
+            check_wifi: true,
+            wifi_file: wifi_file.clone(),
+            wifi_disconnect_log_file: disc_file,
+            expect_wifi_connected: true,
+            check_gateway: true,
+            gateway_route_file: route_file,
+            gateway_ping_file: ping_file.clone(),
+        }
+        let facts = Vec.new<fleet_core.FactInput>()
+        let failed = fleet_collectors.probe_link_quality_facts("laptop-a", lcfg, mut facts)
+        assert failed == false
+        assert facts.len() == 1
+        assert facts[0].kind == "link_quality"
+        assert facts[0].entity_key == "net/link:wlan0"
+
+        let ents = [
+            fleet_core.EntityRecord {
+                host: "laptop-a",
+                source_id: "host-workstation@laptop-a",
+                entity_key: facts[0].entity_key.clone(),
+                kind: facts[0].kind.clone(),
+                payload_json: facts[0].payload_json.clone(),
+                payload_hash: "lh1",
+                first_seen_at: 1000,
+                last_seen_at: 1000,
+                updated_at: 1000,
+            },
+        ]
+        let no_srcs = Vec.new<fleet_core.SourceRecord>()
+        let anoms = evaluate_anomalies(no_srcs.view_of(), ents, 1000, fleet_core.default_thresholds())
+        assert anoms.len() == 3
+        assert anoms[0].dedup_key == "wifi_signal:laptop-a:wlan0"
+        assert anoms[0].severity == "critical"
+        assert anoms[1].dedup_key == "wifi_disconnects:laptop-a:wlan0"
+        assert anoms[1].severity == "warn"
+        assert anoms[2].dedup_key == "lan_gateway:laptop-a:192.0.2.1"
+        assert anoms[2].severity == "critical"
+
+        // Disconnected Wi-Fi triggers wifi_disconnected when expected, and stays quiet when allow_disconnected.
+        let disc_fact = fleet_collectors.build_link_quality_fact(.Some(fleet_collectors.parse_iw_link_output("wlan0", "Not connected.\n")), .None, true)
+        let disc_anoms = evaluate_anomalies(no_srcs.view_of(), [
+            fleet_core.EntityRecord {
+                host: "laptop-a",
+                source_id: "host-workstation@laptop-a",
+                entity_key: disc_fact.entity_key.clone(),
+                kind: disc_fact.kind.clone(),
+                payload_json: disc_fact.payload_json.clone(),
+                payload_hash: "lh2",
+                first_seen_at: 1000,
+                last_seen_at: 1000,
+                updated_at: 1000,
+            },
+        ], 1000, fleet_core.default_thresholds())
+        assert disc_anoms.len() == 1
+        assert disc_anoms[0].dedup_key == "wifi_disconnected:laptop-a:wlan0"
+
+        let opt_disc_fact = fleet_collectors.build_link_quality_fact(.Some(fleet_collectors.parse_iw_link_output("wlan0", "Not connected.\n")), .None, false)
+        let opt_anoms = evaluate_anomalies(no_srcs.view_of(), [
+            fleet_core.EntityRecord {
+                host: "laptop-a",
+                source_id: "host-workstation@laptop-a",
+                entity_key: opt_disc_fact.entity_key.clone(),
+                kind: opt_disc_fact.kind.clone(),
+                payload_json: opt_disc_fact.payload_json.clone(),
+                payload_hash: "lh3",
+                first_seen_at: 1000,
+                last_seen_at: 1000,
+                updated_at: 1000,
+            },
+        ], 1000, fleet_core.default_thresholds())
+        assert opt_anoms.len() == 0
+
+        // Hub [link] and collector [link] TOML config validation.
+        let ws_cfg = fleet_collectors.parse_workstation_collector_toml("""
+            [collector]
+            host = "laptop-a"
+
+            [link]
+            check_wifi = true
+            wifi_interface = "wlan0"
+            expect_wifi_connected = true
+            check_gateway = true
+            gateway_ip = "192.0.2.1"
+            gateway_ping_count = 4
+            gateway_timeout_secs = 3
+        """)?
+        assert ws_cfg.link.check_wifi == true
+        assert ws_cfg.link.wifi_interface == "wlan0"
+        assert ws_cfg.link.check_gateway == true
+        assert ws_cfg.link.gateway_ip == "192.0.2.1"
+        assert ws_cfg.link.gateway_ping_count == 4
+
+        let hub_cfg = parse_config_toml("""
+            [link]
+            wifi_rssi_warn_dbm = -72
+            wifi_rssi_critical_dbm = -82
+            wifi_signal_warn_pct = 40
+            wifi_signal_critical_pct = 15
+            wifi_disconnects_warn = 2
+            wifi_disconnects_critical = 8
+            gateway_loss_warn_pct = 10
+            gateway_loss_critical_pct = 40
+            gateway_rtt_warn_ms = 30
+            gateway_rtt_critical_ms = 120
+        """)?
+        assert hub_cfg.thresholds.link_wifi_rssi_warn_dbm == -72
+        assert hub_cfg.thresholds.link_wifi_rssi_critical_dbm == -82
+        assert (try parse_config_toml("[link]\nwifi_rssi_warn_dbm = -85\nwifi_rssi_critical_dbm = -70\n")).is_err()
+        assert (try parse_config_toml("[link]\ngateway_loss_warn_pct = 60\ngateway_loss_critical_pct = 30\n")).is_err()
+    }
+}
+
+priv layer FakeMacosLinkProbeProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        if prog == "uname" && a0 == "-s" {
+            return fake_cmd_ok("Darwin\n")
+        }
+        if prog == "wdutil" && a0 == "info" {
+            // Unprivileged macOS `wdutil info` prints usage text and exits 0.
+            return fake_cmd_ok("usage: sudo wdutil diagnose [-q]\n       sudo wdutil info\n")
+        }
+        if prog.ends_with("/airport") && a0 == "-I" {
+            return fake_cmd_ok("WARNING: The airport command line tool is deprecated.\n")
+        }
+        if prog == "system_profiler" && a0 == "SPAirPortDataType" {
+            return fake_cmd_ok("""
+                Wi-Fi:
+                  Interfaces:
+                    en0:
+                      Status: Connected
+                      Current Network Information:
+                        OfficeWiFi:
+                          PHY Mode: 802.11ax
+                          Signal / Noise: -64 dBm / -91 dBm
+                      Other Local Wi-Fi Networks:
+                        NeighborNet:
+                          PHY Mode: 802.11ac
+                          Signal / Noise: -35 dBm / -90 dBm
+            """)
+        }
+        if prog == "route" && a0 == "-n" {
+            return fake_cmd_ok("   route to: default\n    gateway: 198.51.100.1\n  interface: en0\n")
+        }
+        if prog == "ping" {
+            // Verify macOS BSD ping receives -W in milliseconds (2000), not seconds (2).
+            if cmd.args.len() == 5 && cmd.args[0] == "-c" && cmd.args[1] == "3" &&
+                cmd.args[2] == "-W" && cmd.args[3] == "2000" && cmd.args[4] == "198.51.100.1" {
+                return fake_cmd_ok("3 packets transmitted, 3 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 3.1/4.6/6.2/1.1 ms\n")
+            }
+            return fake_cmd_fail(2, "unexpected macOS ping args")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "probe_link_quality_facts falls through unprivileged macOS wdutil to system_profiler and uses ms -W for macOS ping" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeMacosLinkProbeProcess } {
+            let lcfg = fleet_collectors.LinkProbeConfig {
+                check_wifi: true,
+                expect_wifi_connected: true,
+                check_gateway: true,
+                gateway_ping_count: 3,
+                gateway_timeout_secs: 2,
+            }
+            let facts = Vec.new<fleet_core.FactInput>()
+            let failed = fleet_collectors.probe_link_quality_facts("mac-laptop", lcfg, mut facts)
+            assert failed == false
+            assert facts.len() == 1
+            assert facts[0].kind == "link_quality"
+            assert facts[0].entity_key == "net/link:en0"
+            assert facts[0].payload_json.contains("\"source\":\"macos-system-profiler\"")
+            assert facts[0].payload_json.contains("\"connected\":true")
+            assert facts[0].payload_json.contains("\"ssid\":\"OfficeWiFi\"")
+            assert facts[0].payload_json.contains("\"rssi_dbm\":-64")
+            assert facts[0].payload_json.contains("\"noise_dbm\":-91")
+            assert facts[0].payload_json.contains("\"gateway_ip\":\"198.51.100.1\"")
+            assert facts[0].payload_json.contains("\"gateway_reachable\":true")
+            assert facts[0].payload_json.contains("\"gateway_loss_pct\":0")
+            assert facts[0].payload_json.contains("\"gateway_rtt_ms\":5")
+        }
+    }
+}

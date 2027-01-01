@@ -1,0 +1,836 @@
+namespace fleet_hub
+
+test "version comparators handle SemVer/PEP440, dpkg epochs/tildes, and Arch vercmp" {
+    // SemVer & PEP 440
+    assert fleet_collectors.compare_semver_versions("1.2.3", "1.2.4") < 0
+    assert fleet_collectors.compare_semver_versions("v1.2.0", "1.2") == 0
+    assert fleet_collectors.compare_semver_versions("1.2.3-rc.1", "1.2.3") < 0
+    assert fleet_collectors.compare_semver_versions("1.2.3-alpha.2", "1.2.3-alpha.10") < 0
+    assert fleet_collectors.compare_semver_versions("2.0.0rc1", "2.0.0") < 0
+    assert fleet_collectors.compare_semver_versions("1.10.0", "1.2.9") > 0
+
+    // Debian / Ubuntu dpkg ordering (epochs & ~ sorting before empty)
+    assert fleet_collectors.compare_dpkg_versions("1:1.0-1", "2.0-1") > 0
+    assert fleet_collectors.compare_dpkg_versions("3.0.13-0ubuntu3.3", "3.0.13-0ubuntu3.4") < 0
+    assert fleet_collectors.compare_dpkg_versions("3.0.13-0ubuntu3.4~22.04.1", "3.0.13-0ubuntu3.4") < 0
+    assert fleet_collectors.compare_dpkg_versions("1.0~rc1", "1.0") < 0
+    assert fleet_collectors.compare_dpkg_versions("1.1.1w-0+deb11u2", "1.1.1w-0+deb11u1") > 0
+    assert fleet_collectors.compare_dpkg_versions("3.0.13-0ubuntu3.4", "3.0.13-0ubuntu3.4") == 0
+
+    // Arch Linux pacman vercmp
+    assert fleet_collectors.compare_arch_versions("3.2.1-1", "3.2.1-2") < 0
+    assert fleet_collectors.compare_arch_versions("3.2.1-2", "3.2.2-1") < 0
+    assert fleet_collectors.compare_arch_versions("1:1.0.0-1", "9.9.9-1") > 0
+    assert fleet_collectors.compare_arch_versions("1.14.10-1", "1.14.10-1") == 0
+
+    // Range expressions (AND, OR, caret, tilde, !=)
+    assert fleet_collectors.version_matches_range("cargo", "1.2.4", ">= 1.0.0, < 1.2.5") == true
+    assert fleet_collectors.version_matches_range("cargo", "1.2.5", ">= 1.0.0, < 1.2.5") == false
+    assert fleet_collectors.version_matches_range("npm", "2.1.2", "< 1.2.3 || >= 2.0.0, < 2.1.3") == true
+    assert fleet_collectors.version_matches_range("npm", "1.5.0", "< 1.2.3 || >= 2.0.0, < 2.1.3") == false
+    assert fleet_collectors.version_matches_range("npm", "1.4.0", "^1.2.3") == true
+    assert fleet_collectors.version_matches_range("npm", "2.0.0", "^1.2.3") == false
+    assert fleet_collectors.version_matches_range("npm", "1.2.9", "~1.2.3") == true
+    assert fleet_collectors.version_matches_range("npm", "1.3.0", "~1.2.3") == false
+}
+
+test "version gate filters patched and out-of-range lockfile and OS versions" {
+    let pkgs = [
+        // Vulnerable cargo crate (0.10.55 < 0.10.64)
+        fleet_collectors.InstalledPackage { target: "svc-a", ecosystem: "cargo", name: "openssl", version: "0.10.55", exposure: "public" },
+        // Patched cargo crate (0.10.64 >= 0.10.64) -> MUST be filtered out
+        fleet_collectors.InstalledPackage { target: "svc-b", ecosystem: "cargo", name: "openssl", version: "0.10.64", exposure: "public" },
+        // Below introduced range (0.9.0 < 0.10.0) -> MUST be filtered out
+        fleet_collectors.InstalledPackage { target: "svc-c", ecosystem: "cargo", name: "openssl", version: "0.9.0", exposure: "public" },
+        // Ubuntu noble vulnerable (3.0.13-0ubuntu3.3 < 3.0.13-0ubuntu3.4)
+        fleet_collectors.InstalledPackage { target: "node-ubuntu", ecosystem: "ubuntu", name: "openssl", version: "3.0.13-0ubuntu3.3", exposure: "internal", distro_codename: "noble" },
+        // Ubuntu noble patched (3.0.13-0ubuntu3.4 >= fixed) -> filtered out
+        fleet_collectors.InstalledPackage { target: "node-ubuntu-patched", ecosystem: "ubuntu", name: "openssl", version: "3.0.13-0ubuntu3.4", exposure: "internal", distro_codename: "noble" },
+        // Ubuntu jammy host should NOT match a noble-only USN
+        fleet_collectors.InstalledPackage { target: "node-jammy", ecosystem: "ubuntu", name: "openssl", version: "3.0.2-0ubuntu1.10", exposure: "internal", distro_codename: "jammy" },
+    ]
+    let advs = [
+        fleet_collectors.AdvisorySpec {
+            advisory_id: "RUSTSEC-2024-0336",
+            aliases: ["CVE-2024-32650"],
+            source: "ghsa",
+            ecosystem: "cargo",
+            package: "openssl",
+            affected_range: ">= 0.10.0, < 0.10.64",
+            fixed_version: "0.10.64",
+            raw_severity: "high",
+            title: "OpenSSL crate memory safety issue",
+        },
+        fleet_collectors.AdvisorySpec {
+            advisory_id: "USN-6789-1",
+            aliases: ["CVE-2024-4741"],
+            source: "ubuntu-usn",
+            ecosystem: "ubuntu",
+            distro_codename: "noble",
+            package: "openssl",
+            fixed_version: "3.0.13-0ubuntu3.4",
+            raw_severity: "high",
+            title: "OpenSSL vulnerability on noble",
+        },
+    ]
+
+    let cfg = fleet_collectors.default_security_audit_config()
+    let empty_kev = Map.new<str, fleet_collectors.KevEntry>()
+    let res = fleet_collectors.correlate_and_gate_findings(pkgs, advs, [], empty_kev, cfg)
+
+    assert res.filtered_version_gate == 3
+    assert res.advisories.len() == 2
+
+    // svc-a (public + high -> critical) and node-ubuntu (internal + high -> warn)
+    assert res.advisories[0].target == "svc-a"
+    assert res.advisories[0].advisory_id == "CVE-2024-32650"
+    assert res.advisories[0].severity == "critical"
+    assert res.advisories[0].installed_version == "0.10.55"
+
+    assert res.advisories[1].target == "node-ubuntu"
+    assert res.advisories[1].advisory_id == "CVE-2024-4741"
+    assert res.advisories[1].severity == "warn"
+    assert res.advisories[1].aliases.contains("USN-6789-1")
+}
+
+test "deduplication collapses overlapping CVE, GHSA, and RUSTSEC IDs across feeds and preserves per-target scope" {
+    let kev_json = """
+        {
+          "vulnerabilities": [
+            {
+              "cveID": "CVE-2024-32650",
+              "vendorProject": "OpenSSL",
+              "product": "openssl",
+              "vulnerabilityName": "OpenSSL Active Exploit",
+              "knownRansomwareCampaignUse": "Known",
+              "dueDate": "2025-02-01"
+            }
+          ]
+        }
+    """
+    let kev_map = fleet_collectors.parse_cisa_kev_json(kev_json)?
+
+    let pkgs = [
+        fleet_collectors.InstalledPackage { target: "repo-a", ecosystem: "cargo", name: "openssl", version: "0.10.55", exposure: "internal" },
+        fleet_collectors.InstalledPackage { target: "repo-b", ecosystem: "cargo", name: "openssl", version: "0.10.55", exposure: "internal" },
+        fleet_collectors.InstalledPackage { target: "repo-a", ecosystem: "npm", name: "tar-fs", version: "2.1.1", exposure: "internal" },
+    ]
+
+    let advs = [
+        // GHSA feed for openssl sharing CVE-2024-32650
+        fleet_collectors.AdvisorySpec {
+            advisory_id: "GHSA-aaaa-bbbb-cccc",
+            aliases: ["CVE-2024-32650"],
+            source: "ghsa",
+            ecosystem: "cargo",
+            package: "openssl",
+            affected_range: "< 0.10.64",
+            fixed_version: "0.10.64",
+            raw_severity: "medium",
+            title: "GHSA OpenSSL advisory",
+        },
+        // OSV feed for tar-fs with GHSA only (no CVE) -> should dedup with bun-audit by GHSA ID
+        fleet_collectors.AdvisorySpec {
+            advisory_id: "GHSA-pq67-2wwv-3xjx",
+            source: "osv",
+            ecosystem: "npm",
+            package: "tar-fs",
+            affected_range: "< 2.1.2",
+            fixed_version: "2.1.2",
+            raw_severity: "high",
+            title: "tar-fs path traversal",
+        },
+    ]
+
+    let direct = [
+        // cargo-audit reports RUSTSEC-2024-0336 with alias CVE-2024-32650 for repo-a -> merges with GHSA + KEV
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "RUSTSEC-2024-0336",
+            aliases: ["CVE-2024-32650"],
+            source: "cargo-audit",
+            target: "repo-a",
+            ecosystem: "cargo",
+            package: "openssl",
+            installed_version: "0.10.55",
+            fixed_version: "0.10.64",
+            raw_severity: "high",
+            exposure: "internal",
+            title: "cargo-audit openssl",
+        },
+        // Duplicate RUSTSEC-only finding (no CVE) -> collapses by RUSTSEC ID
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "RUSTSEC-2024-9999",
+            source: "cargo-audit",
+            target: "repo-a",
+            ecosystem: "cargo",
+            package: "smallvec",
+            installed_version: "1.10.0",
+            fixed_version: "1.11.2",
+            raw_severity: "high",
+            exposure: "internal",
+            title: "smallvec soundness bug",
+        },
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "rustsec-2024-9999",
+            source: "osv",
+            target: "repo-a",
+            ecosystem: "cargo",
+            package: "smallvec",
+            installed_version: "1.10.0",
+            fixed_version: "1.11.2",
+            raw_severity: "medium",
+            exposure: "internal",
+            title: "smallvec duplicate",
+        },
+        // bun-audit reporting the same GHSA for tar-fs -> collapses by GHSA ID
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "GHSA-pq67-2wwv-3xjx",
+            source: "bun-audit",
+            target: "repo-a",
+            ecosystem: "npm",
+            package: "tar-fs",
+            installed_version: "2.1.1",
+            affected_range: "< 2.1.2",
+            fixed_version: "2.1.2",
+            raw_severity: "high",
+            exposure: "internal",
+            title: "tar-fs via bun",
+        },
+    ]
+
+    let cfg = fleet_collectors.default_security_audit_config()
+    let res = fleet_collectors.correlate_and_gate_findings(pkgs, advs, direct, kev_map, cfg)
+
+    // Expect 4 unique findings:
+    // 1) CVE-2024-32650 in repo-a (merged cargo-audit + ghsa + cisa-kev -> critical)
+    // 2) CVE-2024-32650 in repo-b (ghsa + cisa-kev -> critical; separate target preserved)
+    // 3) GHSA-pq67-2wwv-3xjx in repo-a (merged bun-audit + osv -> warn)
+    // 4) RUSTSEC-2024-9999 in repo-a (merged cargo-audit + osv -> warn)
+    assert res.advisories.len() == 4
+    assert res.deduplicated_count == 3
+    assert res.kev_count == 2
+
+    assert res.advisories[0].advisory_id == "CVE-2024-32650"
+    assert res.advisories[0].target == "repo-a"
+    assert res.advisories[0].severity == "critical"
+    assert res.advisories[0].in_kev == true
+    assert res.advisories[0].kev_ransomware == "Known"
+    assert res.advisories[0].aliases.len() == 2
+    assert res.advisories[0].aliases.contains("GHSA-aaaa-bbbb-cccc")
+    assert res.advisories[0].aliases.contains("RUSTSEC-2024-0336")
+    assert res.advisories[0].sources.contains("cargo-audit")
+    assert res.advisories[0].sources.contains("ghsa")
+    assert res.advisories[0].sources.contains("cisa-kev")
+
+    assert res.advisories[1].advisory_id == "CVE-2024-32650"
+    assert res.advisories[1].target == "repo-b"
+    assert res.advisories[1].severity == "critical"
+
+    assert res.advisories[2].advisory_id == "GHSA-pq67-2wwv-3xjx"
+    assert res.advisories[2].sources.contains("bun-audit")
+    assert res.advisories[2].sources.contains("osv")
+
+    assert res.advisories[3].advisory_id == "RUSTSEC-2024-9999"
+    assert res.advisories[3].raw_severity == "high"
+    assert res.advisories[3].sources.contains("cargo-audit")
+    assert res.advisories[3].sources.contains("osv")
+}
+
+test "exposure gating suppresses low/medium fatigue on dev/internal while escalating malware and KEV to critical" {
+    let kev_map = fleet_collectors.parse_cisa_kev_json("""
+        {"vulnerabilities":[{"cveID":"CVE-2024-7777","knownRansomwareCampaignUse":"Unknown","dueDate":"2025-05-01"}]}
+    """)?
+
+    let direct = [
+        // Internal low -> gated out
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "CVE-2024-0001", source: "ghsa", target: "internal-app", ecosystem: "npm",
+            package: "pkg-low", installed_version: "1.0.0", raw_severity: "low", exposure: "internal",
+        },
+        // Dev medium -> gated out
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "CVE-2024-0002", source: "ghsa", target: "dev-tool", ecosystem: "pypi",
+            package: "pkg-med", installed_version: "1.0.0", raw_severity: "medium", exposure: "dev",
+        },
+        // Dev malware -> NEVER gated, ALWAYS critical
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "GHSA-mal1-2222-3333", source: "ghsa-malware", target: "dev-tool", ecosystem: "npm",
+            package: "evil-pkg", installed_version: "1.0.0", raw_severity: "low", exposure: "dev", is_malware: true,
+        },
+        // Dev medium that is in CISA KEV -> NEVER gated, ALWAYS critical
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "CVE-2024-7777", source: "ghsa", target: "dev-tool", ecosystem: "cargo",
+            package: "kev-crate", installed_version: "0.2.0", raw_severity: "medium", exposure: "dev",
+        },
+        // Public high -> elevated to critical
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "CVE-2024-8888", source: "ghsa", target: "edge-api", ecosystem: "cargo",
+            package: "http-lib", installed_version: "0.5.0", raw_severity: "high", exposure: "public",
+        },
+        // Waived via alias -> gated out
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "CVE-2024-9999", aliases: ["RUSTSEC-2024-0100"], source: "cargo-audit", target: "edge-api",
+            ecosystem: "cargo", package: "waived-crate", installed_version: "1.0.0", raw_severity: "high", exposure: "public",
+        },
+    ]
+
+    let cfg = fleet_collectors.default_security_audit_config()
+    cfg.ignore_advisories = ["RUSTSEC-2024-0100"]
+    let res = fleet_collectors.correlate_and_gate_findings([], [], direct, kev_map, cfg)
+
+    assert res.filtered_exposure_gate == 3
+    assert res.advisories.len() == 3
+    assert res.critical_count == 3
+    assert res.malware_count == 1
+    assert res.kev_count == 1
+    assert res.advisories[0].advisory_id == "CVE-2024-7777"
+    assert res.advisories[0].in_kev == true
+    assert res.advisories[1].advisory_id == "CVE-2024-8888"
+    assert res.advisories[1].severity == "critical"
+    assert res.advisories[2].advisory_id == "GHSA-mal1-2222-3333"
+    assert res.advisories[2].is_malware == true
+    assert res.advisories[2].severity == "critical"
+}
+
+test "parsers extract exact versions from Cargo.lock, bun.lock, uv.lock, Blood package.lock, dpkg, pacman, and softwareupdate" {
+    let cargo_pkgs = fleet_collectors.parse_cargo_lock("app", "public", """
+        version = 3
+        [[package]]
+        name = "serde"
+        version = "1.0.210"
+        [[package]]
+        name = "openssl"
+        version = "0.10.55"
+    """)?
+    assert cargo_pkgs.len() == 2
+    assert cargo_pkgs[1].name == "openssl"
+    assert cargo_pkgs[1].version == "0.10.55"
+
+    let bun_pkgs = fleet_collectors.parse_bun_lock("web", "public", """
+        {
+          // Bun text lockfile with trailing commas
+          "lockfileVersion": 1,
+          "packages": {
+            "lodash": ["lodash@4.17.20", "", {}, "sha512-abc"],
+            "@scope/ui": ["@scope/ui@1.2.3", "", {}, "sha512-def"],
+            "local-pkg": ["local-pkg@workspace:packages/local", {}],
+          },
+        }
+    """)?
+    assert bun_pkgs.len() == 2
+    assert bun_pkgs[0].name == "lodash"
+    assert bun_pkgs[0].version == "4.17.20"
+    assert bun_pkgs[1].name == "@scope/ui"
+    assert bun_pkgs[1].version == "1.2.3"
+
+    let uv_pkgs = fleet_collectors.parse_uv_lock("py-svc", "internal", """
+        version = 1
+        [[package]]
+        name = "urllib3"
+        version = "2.2.1"
+        [[package]]
+        name = "PyYAML"
+        version = "6.0.1"
+    """)?
+    assert uv_pkgs.len() == 2
+    assert uv_pkgs[0].ecosystem == "pypi"
+    assert uv_pkgs[0].name == "urllib3"
+    assert uv_pkgs[0].version == "2.2.1"
+
+    let blood_pkgs = fleet_collectors.parse_blood_package_lock("fleet-hub", "internal", """
+        Lock {
+          deps: [
+            LockedDep {
+              name: "http"
+              url: "https://github.com/example/blood.git"
+              version: "0.1.0"
+              ref: "refs/tags/v0.0.27"
+              commit: "635fdfc3b31d20361847ba01d5da6d3fd8193937"
+            }
+            LockedDep {
+              name: "bsqlite"
+              version: "0.1.0"
+            }
+          ]
+        }
+    """)
+    assert blood_pkgs.len() == 2
+    assert blood_pkgs[0].ecosystem == "blood"
+    assert blood_pkgs[0].name == "http"
+    assert blood_pkgs[0].version == "0.1.0"
+
+    let (distro, codename) = fleet_collectors.parse_os_release("ID=ubuntu\nVERSION_CODENAME=noble\nVERSION_ID=\"24.04\"\n")
+    assert distro == "ubuntu"
+    assert codename == "noble"
+
+    let dpkg_pkgs = fleet_collectors.parse_dpkg_packages(fleet_collectors.HostPackageContext {
+        host: "node-a",
+        ecosystem: "debian",
+        codename: "bookworm",
+        exposure: "internal",
+    }, """
+        ii  openssl:amd64  3.0.11-1~deb12u2  amd64  Secure Sockets Layer toolkit
+        rc  removed-pkg    1.0-1             amd64  Removed package config
+        curl\t7.88.1-10+deb12u5\tinstall ok installed
+        purged\t1.0\tdeinstall ok config-files
+    """)
+    assert dpkg_pkgs.len() == 2
+    assert dpkg_pkgs[0].name == "openssl"
+    assert dpkg_pkgs[0].version == "3.0.11-1~deb12u2"
+    assert dpkg_pkgs[1].name == "curl"
+
+    let arch_pkgs = fleet_collectors.parse_pacman_packages("ws-arch", "local", "openssl 3.2.1-1\nlinux 6.8.7.arch1-1\n")
+    assert arch_pkgs.len() == 2
+    assert arch_pkgs[0].name == "openssl"
+    assert arch_pkgs[0].version == "3.2.1-1"
+
+    let sw_findings = fleet_collectors.parse_softwareupdate_findings(fleet_collectors.HostPackageContext {
+        host: "mac-runner",
+        exposure: "internal",
+        os_version: "15.3.1",
+    }, """
+        Software Update found the following new or updated software:
+        * Label: macOS Sequoia 15.3.2-24D81
+            Title: macOS Sequoia 15.3.2, Version: 15.3.2, Size: 1400000KiB, Recommended: YES, Action: restart,
+        * Label: Safari18.3.1SequoiaAuto-18.3.1
+            Title: Safari Security Update, Version: 18.3.1, Size: 120000KiB, Recommended: YES,
+    """)
+    assert sw_findings.len() == 2
+    assert sw_findings[0].ecosystem == "macos"
+    assert sw_findings[0].raw_severity == "high"
+    assert sw_findings[0].installed_version == "15.3.1"
+    assert sw_findings[0].fixed_version == "15.3.2"
+}
+
+test "feed parsers handle cargo-audit, bun-audit, USN, DSA, Arch, GHSA malware, and Docker image drift" {
+    let cargo_findings = fleet_collectors.parse_cargo_audit_json("app", "public", """
+        {
+          "vulnerabilities": {
+            "list": [
+              {
+                "advisory": {
+                  "id": "RUSTSEC-2024-0336",
+                  "title": "Rustls / OpenSSL vuln",
+                  "aliases": ["CVE-2024-32650"],
+                  "cvss": "7.5",
+                  "url": "https://rustsec.org/advisories/RUSTSEC-2024-0336"
+                },
+                "versions": { "patched": [">=0.10.64"] },
+                "package": { "name": "openssl", "version": "0.10.55" }
+              }
+            ]
+          }
+        }
+    """)?
+    assert cargo_findings.len() == 1
+    assert cargo_findings[0].advisory_id == "RUSTSEC-2024-0336"
+    assert cargo_findings[0].fixed_version == "0.10.64"
+    assert cargo_findings[0].raw_severity == "high"
+
+    let npm_locked = Map.new<str, str>()
+    npm_locked.insert("lodash", "4.17.20")
+    let bun_findings = fleet_collectors.parse_bun_audit_json("web", "public", """
+        {
+          "lodash": [
+            {
+              "id": 1096,
+              "url": "https://github.com/advisories/GHSA-35jh-r3h4-6jhm",
+              "title": "Command Injection in lodash",
+              "severity": "high",
+              "vulnerable_versions": "<4.17.21",
+              "cves": ["CVE-2021-23337"]
+            }
+          ]
+        }
+    """, npm_locked)?
+    assert bun_findings.len() == 1
+    assert bun_findings[0].advisory_id == "GHSA-35jh-r3h4-6jhm"
+    assert bun_findings[0].installed_version == "4.17.20"
+    assert bun_findings[0].aliases.contains("CVE-2021-23337")
+
+    let usn_advs = fleet_collectors.parse_ubuntu_usn_json("""
+        {
+          "USN-6789-1": {
+            "title": "OpenSSL vulnerability",
+            "cves": ["CVE-2024-4741"],
+            "severity": "high",
+            "releases": {
+              "noble": {
+                "binaries": {
+                  "openssl": { "version": "3.0.13-0ubuntu3.4" }
+                }
+              }
+            }
+          }
+        }
+    """)?
+    assert usn_advs.len() == 1
+    assert usn_advs[0].distro_codename == "noble"
+    assert usn_advs[0].fixed_version == "3.0.13-0ubuntu3.4"
+
+    let dsa_advs = fleet_collectors.parse_debian_dsa_json("""
+        {
+          "curl": {
+            "CVE-2024-2398": {
+              "description": "HTTP/2 push headers memory leak",
+              "releases": {
+                "bookworm": {
+                  "status": "resolved",
+                  "fixed_version": "7.88.1-10+deb12u6",
+                  "urgency": "high"
+                }
+              }
+            },
+            "CVE-2024-9991": {
+              "description": "Unfixed issue",
+              "releases": {
+                "bookworm": {
+                  "status": "open",
+                  "urgency": "medium"
+                }
+              }
+            }
+          }
+        }
+    """)?
+    assert dsa_advs.len() == 2
+
+    let arch_advs = fleet_collectors.parse_arch_security_json("""
+        [
+          {
+            "name": "AVG-2800",
+            "packages": ["openssl"],
+            "status": "Fixed",
+            "severity": "High",
+            "type": "arbitrary code execution",
+            "affected": "3.2.1-1",
+            "fixed": "3.2.1-2",
+            "issues": ["CVE-2024-4741"]
+          }
+        ]
+    """)?
+    assert arch_advs.len() == 1
+    assert arch_advs[0].fixed_version == "3.2.1-2"
+
+    let mal_advs = fleet_collectors.parse_ghsa_or_osv_json("""
+        [
+          {
+            "ghsa_id": "GHSA-9999-xxxx-yyyy",
+            "type": "malware",
+            "severity": "critical",
+            "summary": "Malicious package exfiltrating environment variables",
+            "vulnerabilities": [
+              {
+                "package": { "ecosystem": "npm", "name": "stealer-lib" },
+                "vulnerable_version_range": ">= 0"
+              }
+            ]
+          }
+        ]
+    """, "ghsa-malware")?
+    assert mal_advs.len() == 1
+    assert mal_advs[0].is_malware == true
+    assert mal_advs[0].ecosystem == "npm"
+
+    let (drifts, c_pkgs) = fleet_collectors.parse_docker_images_json("""
+        [
+          {
+            "container": "edge-proxy",
+            "image": "example/proxy:1.2",
+            "live_digest": "sha256:old111",
+            "base_os": "debian",
+            "base_os_version": "10",
+            "base_os_codename": "buster",
+            "exposure": "public",
+            "packages": [
+              { "name": "curl", "version": "7.88.1-10+deb12u5", "ecosystem": "debian" }
+            ]
+          },
+          {
+            "container": "worker-ok",
+            "image": "example/worker:2.0",
+            "live_digest": "sha256:fresh222",
+            "base_os": "debian",
+            "base_os_version": "12"
+          }
+        ]
+    """, """
+        [
+          { "image": "example/proxy:1.2", "expected_digest": "sha256:new999", "latest_base_os_version": "12" },
+          { "image": "example/worker:2.0", "expected_digest": "sha256:fresh222", "latest_base_os_version": "12" }
+        ]
+    """, "internal")?
+    assert drifts.len() == 2
+    assert drifts[0].digest_drifted == true
+    assert drifts[0].base_os_eol == true
+    assert drifts[0].severity == "critical"
+    assert drifts[1].digest_drifted == false
+    assert drifts[1].base_os_eol == false
+    assert c_pkgs.len() == 1
+    assert c_pkgs[0].target == "docker:edge-proxy"
+}
+
+test "collect_security_audit_facts end-to-end correlates repo lockfiles, host snapshots, feeds, and Docker drift" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sa-e2e-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let repo_dir = tmp.join("my-service")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.write_text(std.path.join(repo_dir, "Cargo.lock"), "[[package]]\nname = \"openssl\"\nversion = \"0.10.55\"\n")?
+        std.sys.write_text(std.path.join(repo_dir, "uv.lock"), "[[package]]\nname = \"urllib3\"\nversion = \"2.2.1\"\n")?
+        std.sys.write_text(std.path.join(repo_dir, "package.lock"), "Lock {\n  deps: [\n    LockedDep {\n      name: \"http\"\n      version: \"0.1.0\"\n    }\n  ]\n}\n")?
+
+        let pacman_file = tmp.join("pacman.txt")?
+        std.sys.write_text(pacman_file, "openssl 3.2.1-1\n")?
+        let arch_file = tmp.join("arch.json")?
+        std.sys.write_text(arch_file, """
+            [{"name":"AVG-2800","packages":["openssl"],"status":"Fixed","severity":"High","fixed":"3.2.1-2","issues":["CVE-2024-4741"]}]
+        """)?
+        let adv_file = tmp.join("advisories.json")?
+        std.sys.write_text(adv_file, """
+            [
+              {"id":"GHSA-py11-2222-3333","cve_id":"CVE-2024-37891","severity":"high","vulnerabilities":[{"package":{"ecosystem":"pypi","name":"urllib3"},"vulnerable_version_range":"< 2.2.2","first_patched_version":"2.2.2"}]},
+              {"id":"GHSA-bld1-2222-3333","severity":"high","vulnerabilities":[{"package":{"ecosystem":"blood","name":"http"},"vulnerable_version_range":"< 0.2.0","first_patched_version":"0.2.0"}]}
+            ]
+        """)?
+        let docker_file = tmp.join("docker.json")?
+        std.sys.write_text(docker_file, """
+            [{"container":"api","image":"example/api:1","live_digest":"sha256:aaa","expected_digest":"sha256:bbb","base_os":"ubuntu","base_os_version":"20.04","exposure":"public"}]
+        """)?
+
+        let cfg = fleet_collectors.default_security_audit_config()
+        cfg.host = "node-a"
+        cfg.repos = [fleet_collectors.RepoAuditTarget { name: "my-service", path: repo_dir, exposure: "public" }]
+        cfg.pacman_file = pacman_file
+        cfg.arch_file = arch_file
+        cfg.advisory_files = [adv_file]
+        cfg.docker_images_file = docker_file
+
+        let (facts, failed) = fleet_collectors.collect_security_audit_facts(cfg, 1_760_000_000)
+        assert failed == false
+
+        // Expect 3 advisories (Arch CVE-2024-4741, PyPI CVE-2024-37891, Blood GHSA-bld1-2222-3333)
+        // + 1 container_image_drift + 1 security_audit_summary = 5 facts
+        assert facts.len() == 5
+        let adv_count: i64 = 0
+        let drift_count: i64 = 0
+        let summary_count: i64 = 0
+        for i in 0..facts.len() {
+            match facts[i].kind {
+                "security_advisory" => adv_count += 1,
+                "container_image_drift" => drift_count += 1,
+                "security_audit_summary" => {
+                    assert facts[i].entity_key == "security_audit/summary/security-audit-node-a"
+                    summary_count += 1
+                },
+                _ => (),
+            }
+        }
+        assert adv_count == 3
+        assert drift_count == 1
+        assert summary_count == 1
+    }
+}
+
+test "multi-branch cargo-audit patched array selects branch fix and transitive alias merge preserves KEV metadata" {
+    // Multi-branch patched array: `[">=0.9.25", ">=0.10.64"]` for installed `0.10.55` must pick `0.10.64`
+    // (NOT `0.9.25`, which would wrongly pass version gate as patched).
+    let cargo_findings = fleet_collectors.parse_cargo_audit_json("edge", "public", """
+        {
+          "vulnerabilities": {
+            "list": [
+              {
+                "advisory": {
+                  "id": "RUSTSEC-2024-0336",
+                  "title": "OpenSSL multi-branch fix",
+                  "aliases": ["GHSA-aaaa-bbbb-cccc"],
+                  "cvss": "7.5"
+                },
+                "versions": { "patched": [">=0.9.25", ">=0.10.64"] },
+                "package": { "name": "openssl", "version": "0.10.55" }
+              }
+            ]
+          }
+        }
+    """)?
+    assert cargo_findings.len() == 1
+    assert cargo_findings[0].fixed_version == "0.10.64"
+
+    let kev_map = fleet_collectors.parse_cisa_kev_json("""
+        {"vulnerabilities":[{"cveID":"CVE-2024-32650","knownRansomwareCampaignUse":"Known","dueDate":"2025-03-01"}]}
+    """)?
+
+    // Transitive merge:
+    // 1) cluster A has RUSTSEC-2024-0336 + GHSA-aaaa-bbbb-cccc (from cargo-audit)
+    // 2) cluster B has CVE-2024-32650 (from OSV, enriched with KEV)
+    // 3) bridge finding has GHSA-aaaa-bbbb-cccc + CVE-2024-32650 -> folds B into A!
+    let f0 = cargo_findings.pop()?
+    let direct = [
+        move f0,
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "CVE-2024-32650",
+            source: "osv",
+            target: "edge",
+            ecosystem: "cargo",
+            package: "openssl",
+            installed_version: "0.10.55",
+            raw_severity: "high",
+            exposure: "public",
+            url: "https://osv.dev/CVE-2024-32650",
+        },
+        fleet_collectors.RawAuditFinding {
+            advisory_id: "GHSA-aaaa-bbbb-cccc",
+            aliases: ["CVE-2024-32650"],
+            source: "ghsa",
+            target: "edge",
+            ecosystem: "cargo",
+            package: "openssl",
+            installed_version: "0.10.55",
+            raw_severity: "medium",
+            exposure: "public",
+        },
+    ]
+
+    let res = fleet_collectors.correlate_and_gate_findings([], [], direct, kev_map, fleet_collectors.default_security_audit_config())
+    assert res.advisories.len() == 1
+    assert res.deduplicated_count == 2
+    assert res.advisories[0].advisory_id == "CVE-2024-32650"
+    assert res.advisories[0].in_kev == true
+    assert res.advisories[0].kev_ransomware == "Known"
+    assert res.advisories[0].kev_due_date == "2025-03-01"
+    assert res.advisories[0].fixed_version == "0.10.64"
+    assert res.advisories[0].aliases.contains("GHSA-aaaa-bbbb-cccc")
+    assert res.advisories[0].aliases.contains("RUSTSEC-2024-0336")
+    assert res.advisories[0].sources.contains("cargo-audit")
+    assert res.advisories[0].sources.contains("cisa-kev")
+    assert res.advisories[0].sources.contains("ghsa")
+    assert res.advisories[0].sources.contains("osv")
+}
+
+test "security_audit_summary entity_key is scoped by source_id so security-audit and github-security-alerts coexist in query entity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sa-summary-scope-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+
+        // Default and explicit default source_id produce the identical summary key.
+        let default_cfg = fleet_collectors.default_security_audit_config()
+        default_cfg.host = "node-a"
+        let explicit_default_cfg = fleet_collectors.default_security_audit_config()
+        explicit_default_cfg.host = "node-a"
+        explicit_default_cfg.source_id = "security-audit@node-a"
+        assert fleet_collectors.security_audit_source_id(default_cfg) == "security-audit@node-a"
+        assert fleet_collectors.security_audit_summary_entity_key(default_cfg) == "security_audit/summary/security-audit-node-a"
+        assert fleet_collectors.security_audit_summary_entity_key(explicit_default_cfg) == "security_audit/summary/security-audit-node-a"
+
+        // Long (>64B) source_ids with identical 64-byte prefixes stay distinct via hash suffix.
+        let long_a = fleet_collectors.default_security_audit_config()
+        long_a.host = "node-a"
+        long_a.source_id = "security-audit@very-long-hostname-for-collision-check.example.internal:scope-a"
+        let long_b = fleet_collectors.default_security_audit_config()
+        long_b.host = "node-a"
+        long_b.source_id = "security-audit@very-long-hostname-for-collision-check.example.internal:scope-b"
+        assert fleet_collectors.security_audit_summary_entity_key(long_a) != fleet_collectors.security_audit_summary_entity_key(long_b)
+        assert fleet_collectors.security_audit_summary_entity_key(long_a).starts_with("security_audit/summary/")
+        assert fleet_collectors.security_audit_summary_entity_key(long_b).starts_with("security_audit/summary/")
+
+        // Collector 1: lockfile security-audit@node-a
+        let repo_dir = tmp.join("app-repo")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.write_text(
+            std.path.join(repo_dir, "Cargo.lock"),
+            "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n",
+        )?
+        let sa_cfg = fleet_collectors.default_security_audit_config()
+        sa_cfg.host = "node-a"
+        sa_cfg.repos = [fleet_collectors.RepoAuditTarget { name: "app-repo", path: repo_dir, exposure: "internal" }]
+        let (sa_facts, sa_failed) = fleet_collectors.collect_security_audit_facts(sa_cfg, 1_760_000_100)
+        assert !sa_failed
+        let sa_source_id = fleet_collectors.security_audit_source_id(sa_cfg)
+        let sa_summary_key = fleet_collectors.security_audit_summary_entity_key(sa_cfg)
+        assert sa_source_id == "security-audit@node-a"
+        assert sa_summary_key == "security_audit/summary/security-audit-node-a"
+
+        // Collector 2: github-security-alerts@node-a on the same host
+        let dep_file = tmp.join("dependabot.json")?
+        std.sys.write_text(dep_file, "[]")?
+        let ss_file = tmp.join("secret_scanning.json")?
+        std.sys.write_text(ss_file, "[]")?
+        let gh_cfg = fleet_collectors.default_security_audit_config()
+        gh_cfg.host = "node-a"
+        gh_cfg.source_id = "github-security-alerts@node-a"
+        gh_cfg.github_repos = [fleet_collectors.GithubRepoSecurityTarget {
+            repo: "example/app",
+            exposure: "public",
+            probe_live: false,
+            secret_scanning_file: ss_file,
+            dependabot_file: dep_file,
+        }]
+        let (gh_facts, gh_failed) = fleet_collectors.collect_security_audit_facts(gh_cfg, 1_760_000_200)
+        assert !gh_failed
+        let gh_source_id = fleet_collectors.security_audit_source_id(gh_cfg)
+        let gh_summary_key = fleet_collectors.security_audit_summary_entity_key(gh_cfg)
+        assert gh_source_id == "github-security-alerts@node-a"
+        assert gh_summary_key == "security_audit/summary/github-security-alerts-node-a"
+
+        // Ingest both collectors into a real SQLite HubStore sequentially (github-security-alerts later).
+        let db_path = tmp.join("hub.db")?
+        let store = init_store(db_path)?
+        defer { close_store(move store) }
+        let srv_cfg = ServerConfig { db_path: db_path.clone() }
+
+        let sa_body = fleet_core.build_ingest_json(sa_source_id, "node-a", 3600, 1_760_000_100, true, sa_facts.view_of())
+        let sa_resp = dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, sa_body, 1_760_000_100)
+        assert sa_resp.status == 200
+
+        let gh_body = fleet_core.build_ingest_json(gh_source_id, "node-a", 3600, 1_760_000_200, true, gh_facts.view_of())
+        let gh_resp = dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, gh_body, 1_760_000_200)
+        assert gh_resp.status == 200
+
+        // List mode: both summaries coexist under kind=security_audit_summary and q=security_audit/summary.
+        let by_kind = query_entity_store(mut store, fleet_core.EntityQueryOptions {
+            host: "node-a",
+            kind: "security_audit_summary",
+        })?
+        assert by_kind.count == 2
+        let by_query = query_entity_store(mut store, fleet_core.EntityQueryOptions {
+            host: "node-a",
+            query: "security_audit/summary",
+        })?
+        assert by_query.count == 2
+
+        // Detail mode without --source-id: each summary and its transitions remain completely isolated.
+        let sa_detail = query_entity_store(mut store, fleet_core.EntityQueryOptions {
+            host: "node-a",
+            key: sa_summary_key,
+        })?
+        assert sa_detail.found
+        assert sa_detail.items.len() == 1
+        assert sa_detail.items[0].source_id == "security-audit@node-a"
+        assert sa_detail.items[0].payload.contains("\"repos_scanned\":1")
+        assert sa_detail.items[0].payload.contains("\"packages_scanned\":1")
+        assert sa_detail.items[0].payload.contains("\"github_alert_repos\":0")
+        assert sa_detail.transitions.len() == 1
+        assert sa_detail.transitions[0].source_id == "security-audit@node-a"
+
+        let gh_detail = query_entity_store(mut store, fleet_core.EntityQueryOptions {
+            host: "node-a",
+            key: gh_summary_key,
+        })?
+        assert gh_detail.found
+        assert gh_detail.items.len() == 1
+        assert gh_detail.items[0].source_id == "github-security-alerts@node-a"
+        assert gh_detail.items[0].payload.contains("\"repos_scanned\":0")
+        assert gh_detail.items[0].payload.contains("\"packages_scanned\":0")
+        assert gh_detail.items[0].payload.contains("\"github_alert_repos\":1")
+        assert gh_detail.transitions.len() == 1
+        assert gh_detail.transitions[0].source_id == "github-security-alerts@node-a"
+    }
+}

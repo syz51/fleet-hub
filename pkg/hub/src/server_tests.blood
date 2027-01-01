@@ -1,0 +1,649 @@
+namespace fleet_hub
+
+priv fn resp_body_str(move resp: http.Response) -> str fails { std.Malformed } {
+    let tx = std.bytes.Bytes.new()
+    let date = std.bytes.of_str("Wed, 30 Dec 2026 00:00:00 GMT")
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    tx.to_str()?
+}
+
+test "HTTP ingest, auth check, anomaly lifecycle, entity inspector, healthz, and metrics" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "secret-test-token",
+            thresholds: fleet_core.default_thresholds(),
+        }
+
+        // Unauthenticated ingest is rejected with 401.
+        let unauth = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, "{}", 1000)
+        assert resp_body_str(move unauth)?.starts_with("HTTP/1.1 401 ")
+
+        // Wrong token is rejected with 401.
+        let bad_auth = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer wrong"), "{}", 1000)
+        assert resp_body_str(move bad_auth)?.starts_with("HTTP/1.1 401 ")
+
+        // Authenticated ingest with one unhealthy service creates an active anomaly.
+        let payload = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 300,
+                "observed_at": 1000,
+                "facts": [
+                    {
+                        "entity_key": "service/docker:api",
+                        "kind": "service",
+                        "payload": {"name": "api", "manager": "docker", "status": "restarting", "healthy": false}
+                    },
+                    {
+                        "entity_key": "host/resources",
+                        "kind": "host_resources",
+                        "payload": {"disk_used_pct": 42, "mem_used_pct": 50, "oom_kills_delta": 0}
+                    }
+                ]
+            }
+        """
+        let ing = dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer secret-test-token"), payload, 1000)
+        let ing_wire = resp_body_str(move ing)?
+        assert ing_wire.starts_with("HTTP/1.1 200 ")
+        assert ing_wire.contains("\"facts_processed\":2")
+        assert ing_wire.contains("\"active_anomalies\":1")
+
+        // GET /v1/anomalies lists the active anomaly.
+        let anom_resp = dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 1010)
+        let anom_wire = resp_body_str(move anom_resp)?
+        assert anom_wire.starts_with("HTTP/1.1 200 ")
+        assert anom_wire.contains("service_unhealthy:node-a:service/docker:api")
+
+        // Ack the anomaly via POST /v1/anomalies/1/ack.
+        let ack_resp = dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/ack", "", .Some("Bearer secret-test-token"), "{}", 1020)
+        assert resp_body_str(move ack_resp)?.starts_with("HTTP/1.1 200 ")
+
+        let active_after_ack = dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 1030)
+        assert resp_body_str(move active_after_ack)?.contains("\r\n\r\n[]")
+
+        // Snooze anomaly via POST /v1/anomalies/1/snooze.
+        let snz_resp = dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/snooze", "", .Some("Bearer secret-test-token"), "{\"duration_secs\":600}", 1040)
+        assert resp_body_str(move snz_resp)?.starts_with("HTTP/1.1 200 ")
+
+        // Entity detail endpoint returns entity + transitions.
+        let det_resp = dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities/node-a/service%2Fdocker%3Aapi", "", .None, "", 1050)
+        let det_wire = resp_body_str(move det_resp)?
+        assert det_wire.starts_with("HTTP/1.1 200 ")
+        assert det_wire.contains("\"transitions\":[")
+
+        // Healthz, metrics, sources, and HTML UI all return 200 cleanly.
+        let hz = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/healthz", "", .None, "", 1050))?
+        assert hz.starts_with("HTTP/1.1 200 ")
+        assert hz.contains("\"sources_count\":1")
+        assert hz.contains("\"entities_count\":2")
+
+        let met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/metrics", "", .None, "", 1050))?
+        assert met.starts_with("HTTP/1.1 200 ")
+        assert met.contains("\r\n\r\n# HELP fleet_hub_up ")
+        assert met.contains("fleet_hub_entities_total 2\n")
+        assert met.ends_with("\n")
+
+        let head_met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Head, "/metrics", "", .None, "", 1050))?
+        assert head_met.starts_with("HTTP/1.1 200 ")
+        assert head_met.contains("text/plain; version=0.0.4; charset=utf-8")
+
+        let ui = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/", "", .None, "", 1050))?
+        assert ui.starts_with("HTTP/1.1 200 ")
+        assert ui.contains("text/html")
+        assert ui.contains("fleet-hub")
+
+        // Healing the service auto-resolves the anomaly.
+        let heal = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 300,
+                "observed_at": 1100,
+                "facts": [
+                    {
+                        "entity_key": "service/docker:api",
+                        "kind": "service",
+                        "payload": {"name": "api", "manager": "docker", "status": "running", "healthy": true}
+                    }
+                ]
+            }
+        """
+        let heal_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer secret-test-token"), heal, 1100))?
+        assert heal_resp.starts_with("HTTP/1.1 200 ")
+        assert heal_resp.contains("\"active_anomalies\":0")
+    }
+}
+
+test "HubApp router compiles without conflicts and dispatches live routes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-app-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("app.db")?
+        {
+            let init_db = init_store(db_path)?
+            close_store(move init_db)
+        }
+        let cfg = ServerConfig {
+            db_path,
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.default_thresholds(),
+        }
+        provide { HubApp(cfg) } {
+            let router = http.compile_app()?
+            assert router.len() == 18
+            let get_metrics_hit = http.Hit { index: 0, params: [], query: "" }
+            assert router.resolve(http.Method.Get, "/metrics", "", mut get_metrics_hit) is http.Found.Some { index: 5 }
+            let head_metrics_hit = http.Hit { index: 0, params: [], query: "" }
+            assert router.resolve(http.Method.Head, "/metrics", "", mut head_metrics_hit) is http.Found.Some { index: 15 }
+            assert router.route_pattern(15) == .Some("/metrics")
+            let hz = http.call(http.Method.Get, "/v1/healthz")
+            let wire = resp_body_str(move hz)?
+            assert wire.starts_with("HTTP/1.1 200 ")
+            assert wire.contains("\"ok\":true")
+            let head_met = http.call(http.Method.Head, "/metrics")
+            let head_met_wire = resp_body_str(move head_met)?
+            assert head_met_wire.starts_with("HTTP/1.1 200 ")
+            assert head_met_wire.contains("text/plain; version=0.0.4; charset=utf-8")
+            // Slash-containing keys work through /v1/entity?host=...&key=... under strict path encoding.
+            let body = "{\"source_id\":\"s1\",\"host\":\"node-a\",\"expected_interval_secs\":300,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"service/docker:api\",\"kind\":\"service\",\"payload\":{\"name\":\"api\",\"status\":\"running\",\"healthy\":true}}]}"
+            let ing = http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", body)
+            assert resp_body_str(move ing)?.starts_with("HTTP/1.1 200 ")
+            let det = http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fdocker%3Aapi")
+            let det_wire = resp_body_str(move det)?
+            assert det_wire.starts_with("HTTP/1.1 200 ")
+            assert det_wire.contains("service/docker:api")
+            let diffs = http.call(http.Method.Get, "/v1/diffs?host=node-a&limit=5")
+            let diffs_wire = resp_body_str(move diffs)?
+            assert diffs_wire.starts_with("HTTP/1.1 200 ")
+            assert diffs_wire.contains("service/docker:api")
+        }
+    }
+}
+
+test "parse_ipv4 handles loopback, wildcard, and rejects invalid addresses" {
+    assert parse_ipv4("127.0.0.1")? == http.LOOPBACK
+    assert parse_ipv4("0.0.0.0")? == 0
+    assert parse_ipv4("10.0.0.1")? == 167772161
+    assert (try parse_ipv4("999.0.0.1")).is_err()
+    assert (try parse_ipv4("not-an-ip")).is_err()
+}
+
+test "ingest bounds timestamps, rejects overflow intervals, stays atomic on bad facts, and honors manual resolve" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.default_thresholds(),
+        }
+
+        // Seed one valid entity + transition at t=10000.
+        let seed = "{\"source_id\":\"s1\",\"host\":\"node-a\",\"expected_interval_secs\":300,\"observed_at\":10000,\"facts\":[{\"entity_key\":\"service/api\",\"kind\":\"service\",\"payload\":{\"name\":\"api\",\"status\":\"restarting\",\"healthy\":false}}]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, seed, 10000))?.starts_with("HTTP/1.1 200 ")
+
+        // Huge millisecond observed_at from a buggy collector must NOT wipe transitions or poison staleness.
+        let ms_bug = "{\"source_id\":\"s2\",\"host\":\"node-b\",\"expected_interval_secs\":300,\"observed_at\":1767000000000,\"facts\":[]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, ms_bug, 10050))?.starts_with("HTTP/1.1 200 ")
+        assert list_transitions(mut store, "node-a", "service/api", 10)?.len() == 1
+
+        // Overflowing expected_interval_secs is rejected with 400 (never traps).
+        let huge_int = "{\"source_id\":\"s3\",\"host\":\"node-c\",\"expected_interval_secs\":9000000000000000000,\"facts\":[]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, huge_int, 10050))?.starts_with("HTTP/1.1 400 ")
+
+        // Malformed second fact rolls back / commits nothing (atomic validation).
+        let bad_batch = "{\"source_id\":\"s4\",\"host\":\"node-d\",\"expected_interval_secs\":300,\"facts\":[{\"entity_key\":\"ok\",\"kind\":\"service\",\"payload\":{}},{\"entity_key\":\"\",\"kind\":\"service\",\"payload\":{}}]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, bad_batch, 10050))?.starts_with("HTTP/1.1 400 ")
+        assert get_entity(mut store, "node-d", "ok")?.is_none()
+
+        // Huge snooze duration is clamped cleanly (never overflows i64).
+        let huge_snz = dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/snooze", "", .None, "{\"duration_secs\":9000000000000000000}", 10060)
+        assert resp_body_str(move huge_snz)?.starts_with("HTTP/1.1 200 ")
+
+        // Manual resolve stays resolved across subsequent GET /v1/anomalies while evidence is unchanged.
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/resolve", "", .None, "{}", 10070))?.starts_with("HTTP/1.1 200 ")
+        let after_res = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 10080))?
+        assert after_res.contains("\r\n\r\n[]")
+    }
+}
+
+test "GET endpoints perform zero SQLite writes and background tick updates staleness" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.default_thresholds(),
+        }
+
+        let seed = "{\"source_id\":\"host@node-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"host/resources\",\"kind\":\"host_resources\",\"payload\":{\"disk_used_pct\":40}}]}"
+        assert resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, seed, 1000))?.starts_with("HTTP/1.1 200 ")
+
+        let writes_before = store_total_changes(store)
+        // Even well past staleness deadline (t=5000), GET endpoints must perform ZERO SQLite writes.
+        let hz = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/healthz", "", .None, "", 5000))?
+        assert hz.starts_with("HTTP/1.1 200 ")
+        let met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/metrics", "", .None, "", 5000))?
+        assert met.starts_with("HTTP/1.1 200 ")
+        let head_met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Head, "/metrics", "", .None, "", 5000))?
+        assert head_met.starts_with("HTTP/1.1 200 ")
+        let anoms = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 5000))?
+        assert anoms.starts_with("HTTP/1.1 200 ")
+        assert anoms.contains("\r\n\r\n[]")
+        let ents = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "", .None, "", 5000))?
+        assert ents.starts_with("HTTP/1.1 200 ")
+        let srcs = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/sources", "", .None, "", 5000))?
+        assert srcs.starts_with("HTTP/1.1 200 ")
+        assert store_total_changes(store) == writes_before
+
+        // Running the background maintenance tick records the stale anomaly atomically.
+        let tick = run_maintenance_tick(mut store, 5000, cfg.thresholds)?
+        assert tick.stale_findings == 1
+        let writes_after_tick = store_total_changes(store)
+        assert writes_after_tick > writes_before
+
+        // Subsequent GETs see the stale anomaly with zero additional writes.
+        let anoms2 = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=active", .None, "", 5010))?
+        assert anoms2.contains("source_stale:host@node-a")
+        assert store_total_changes(store) == writes_after_tick
+    }
+}
+
+test "two sources on same host with replace_source=true stay isolated over HTTP and support pagination" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-iso-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("iso.db")?
+        {
+            let init_db = init_store(db_path)?
+            close_store(move init_db)
+        }
+        let cfg = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.default_thresholds(),
+        }
+
+        provide { HubApp(cfg) } {
+            let body_a = "{\"source_id\":\"src-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"replace_source\":true,\"facts\":[{\"entity_key\":\"service/app\",\"kind\":\"service\",\"payload\":{\"name\":\"app\",\"status\":\"failed\",\"healthy\":false}},{\"entity_key\":\"service/only-a\",\"kind\":\"service\",\"payload\":{\"name\":\"only-a\",\"status\":\"running\",\"healthy\":true}}]}"
+            let body_b = "{\"source_id\":\"src-b\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"replace_source\":true,\"facts\":[{\"entity_key\":\"service/app\",\"kind\":\"service\",\"payload\":{\"name\":\"app\",\"status\":\"running\",\"healthy\":true}},{\"entity_key\":\"service/only-b\",\"kind\":\"service\",\"payload\":{\"name\":\"only-b\",\"status\":\"running\",\"healthy\":true}}]}"
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", body_a))?.starts_with("HTTP/1.1 200 ")
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", body_b))?.starts_with("HTTP/1.1 200 ")
+
+            // Query by source_id returns strictly that source's entities.
+            let ent_a = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-a"))?
+            assert ent_a.starts_with("HTTP/1.1 200 ")
+            assert ent_a.contains("failed")
+            assert !ent_a.contains("running")
+            let ent_b = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-b"))?
+            assert ent_b.starts_with("HTTP/1.1 200 ")
+            assert ent_b.contains("running")
+            assert !ent_b.contains("failed")
+
+            // Pagination via limit & offset works on /v1/entities.
+            let paged = resp_body_str(move http.call(http.Method.Get, "/v1/entities?host=node-a&limit=2&offset=1"))?
+            assert paged.starts_with("HTTP/1.1 200 ")
+
+            // src-b replacing with an empty fact list prunes ONLY src-b's entities; src-a's entities and outage stay.
+            let clear_b = "{\"source_id\":\"src-b\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1010,\"replace_source\":true,\"facts\":[]}"
+            let clear_wire = resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n", clear_b))?
+            assert clear_wire.starts_with("HTTP/1.1 200 ")
+            assert clear_wire.contains("\"active_anomalies\":1")
+
+            let ent_a_after = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-a"))?
+            assert ent_a_after.starts_with("HTTP/1.1 200 ")
+            assert ent_a_after.contains("failed")
+            let ent_b_after = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Fapp&source_id=src-b"))?
+            assert ent_b_after.starts_with("HTTP/1.1 404 ")
+
+            // Background tick helper works against file-backed WAL DB and surfaces stale anomalies to read-only GETs.
+            assert run_background_tick_for_config(cfg, 9_000_000_000) == true
+            let stale_resp = resp_body_str(move http.call(http.Method.Get, "/v1/anomalies?state=active&category=stale&limit=5"))?
+            assert stale_resp.starts_with("HTTP/1.1 200 ")
+            assert stale_resp.contains("source_stale:src-a")
+            assert stale_resp.contains("source_stale:src-b")
+        }
+    }
+}
+
+test "DELETE /v1/sources enforces bearer auth, validates params, and atomically retires source over HTTP" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-retire-http-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("retire.db")?
+        {
+            let init_db = init_store(db_path)?
+            close_store(move init_db)
+        }
+        let cfg = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            ingest_token: "retire-secret-token",
+            thresholds: fleet_core.default_thresholds(),
+        }
+        let auth_hdr = "Authorization: Bearer retire-secret-token\r\n"
+
+        provide { HubApp(cfg) } {
+            // Seed two sources on node-a: one to retire (with special chars) and one to keep.
+            let body_retire = "{\"source_id\":\"repo:example/app@node-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"service/legacy\",\"kind\":\"service\",\"payload\":{\"name\":\"legacy\",\"status\":\"failed\",\"healthy\":false}}]}"
+            let body_keep = "{\"source_id\":\"host@node-a\",\"host\":\"node-a\",\"expected_interval_secs\":60,\"observed_at\":1000,\"facts\":[{\"entity_key\":\"service/core\",\"kind\":\"service\",\"payload\":{\"name\":\"core\",\"status\":\"failed\",\"healthy\":false}}]}"
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n$auth_hdr", body_retire))?.starts_with("HTTP/1.1 200 ")
+            assert resp_body_str(move http.call(http.Method.Post, "/v1/ingest", "Content-Type: application/json\r\n$auth_hdr", body_keep))?.starts_with("HTTP/1.1 200 ")
+
+            // Backdate repo:example/app@node-a so it is genuinely stale at current wall clock while host@node-a stays fresh.
+            {
+                let rw = open_rw_store(db_path)?
+                defer { close_store(move rw) }
+                upsert_source(mut rw, "repo:example/app@node-a", "node-a", 60, 1000, "ok", "{}")?
+            }
+            let now_wall = std.sys.Clock.wall().ns / 1_000_000_000
+            assert run_background_tick_for_config(cfg, now_wall) == true
+
+            // Unauthenticated and wrong-token DELETE requests are rejected with 401.
+            let no_auth = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a"))?
+            assert no_auth.starts_with("HTTP/1.1 401 ")
+            let bad_auth = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a", "Authorization: Bearer wrong\r\n", ""))?
+            assert bad_auth.starts_with("HTTP/1.1 401 ")
+
+            // Missing query parameters return 400.
+            let missing_q = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a", auth_hdr, ""))?
+            assert missing_q.starts_with("HTTP/1.1 400 ")
+
+            // Host mismatch returns 404 without touching the source on node-a.
+            let wrong_host = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-z&source_id=repo%3Aexample%2Fapp%40node-a", auth_hdr, ""))?
+            assert wrong_host.starts_with("HTTP/1.1 404 ")
+
+            // Authenticated DELETE atomically retires repo:example/app@node-a, pruning its entity and resolving its anomalies.
+            let del_resp = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a", auth_hdr, ""))?
+            assert del_resp.starts_with("HTTP/1.1 200 ")
+            assert del_resp.contains("\"ok\":true")
+            assert del_resp.contains("\"source_removed\":true")
+            assert del_resp.contains("\"entities_pruned\":1")
+            assert del_resp.contains("\"anomalies_resolved\":2")
+
+            // Retired source and its entity are gone; peer source and its entity remain.
+            let srcs = resp_body_str(move http.call(http.Method.Get, "/v1/sources"))?
+            assert !srcs.contains("repo:example/app@node-a")
+            assert srcs.contains("host@node-a")
+
+            let ent_gone = resp_body_str(move http.call(http.Method.Get, "/v1/entity?host=node-a&key=service%2Flegacy&source_id=repo%3Aexample%2Fapp%40node-a"))?
+            assert ent_gone.starts_with("HTTP/1.1 404 ")
+
+            let active = resp_body_str(move http.call(http.Method.Get, "/v1/anomalies?state=active"))?
+            assert !active.contains("repo:example/app@node-a")
+            assert !active.contains("service/legacy")
+            assert active.contains("service_unhealthy:node-a:service/core")
+
+            // Second DELETE for the same source returns 404.
+            let del_again = resp_body_str(move http.call(http.Method.Delete, "/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a", auth_hdr, ""))?
+            assert del_again.starts_with("HTTP/1.1 404 ")
+        }
+    }
+}
+
+test "POST /v1/anomalies ack and snooze reject maintenance-suppressed anomalies cleanly" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let thresholds = fleet_core.ThresholdsConfig {
+            maintenance_windows: [
+                fleet_core.MaintenanceWindowConfig {
+                    name: "node-a-window",
+                    hosts: ["node-a"],
+                    start_ts: 1000,
+                    end_ts: 5000,
+                },
+            ],
+        }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "admin-token",
+            thresholds,
+        }
+
+        let unhealthy = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 300,
+                "observed_at": 900,
+                "facts": [
+                    {
+                        "entity_key": "service/api",
+                        "kind": "service",
+                        "payload": {"name": "api", "status": "restarting", "healthy": false}
+                    }
+                ]
+            }
+        """
+        // Ingest before maintenance window opens active anomaly id=1.
+        let pre = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer admin-token"), unhealthy, 900))?
+        assert pre.starts_with("HTTP/1.1 200 ")
+        assert pre.contains("\"active_anomalies\":1")
+
+        // Ingest during maintenance window moves anomaly id=1 to suppressed.
+        let during = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .Some("Bearer admin-token"), unhealthy, 1500))?
+        assert during.starts_with("HTTP/1.1 200 ")
+        assert during.contains("\"active_anomalies\":0")
+
+        let sup_list = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=suppressed", .None, "", 1505))?
+        assert sup_list.starts_with("HTTP/1.1 200 ")
+        assert sup_list.contains("\"state\":\"suppressed\"")
+        assert sup_list.contains("\"suppressed_by\":\"node-a-window\"")
+
+        // Ack and snooze reject the suppressed anomaly cleanly with 404.
+        let ack_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/ack", "", .Some("Bearer admin-token"), "{}", 1510))?
+        assert ack_resp.starts_with("HTTP/1.1 404 ")
+        assert ack_resp.contains("suppressed")
+
+        let snz_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/snooze", "", .Some("Bearer admin-token"), "{\"duration_secs\":600}", 1520))?
+        assert snz_resp.starts_with("HTTP/1.1 404 ")
+        assert snz_resp.contains("suppressed")
+
+        // Anomaly remains suppressed and absent from open anomalies.
+        let open_after = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=open", .None, "", 1525))?
+        assert open_after.contains("\r\n\r\n[]")
+        let sup_after = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=suppressed", .None, "", 1525))?
+        assert sup_after.contains("\"suppressed_by\":\"node-a-window\"")
+
+        // Resolve remains permitted on suppressed anomalies.
+        let res_resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/anomalies/1/resolve", "", .Some("Bearer admin-token"), "{}", 1530))?
+        assert res_resp.starts_with("HTTP/1.1 200 ")
+    }
+}
+
+test "GET /v1/entities?limit=1000 returns entities beyond default 200 cap" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let now: i64 = 10_000
+        begin_tx(mut store)?
+        upsert_source(mut store, "src-bulk@node-a", "node-a", 300, now, "ok", "{}")?
+        for i in 0i64..210i64 {
+            let pad = if i < 10 {
+                "00$i"
+            } else if i < 100 {
+                "0$i"
+            } else {
+                "$i"
+            }
+            let _ = upsert_entity(mut store, "node-a", "src-bulk@node-a", fleet_core.FactInput {
+                entity_key: "item/$pad",
+                kind: "service",
+                payload_json: "{\"idx\":$i}",
+            }, now)?
+        }
+        commit_tx(mut store)?
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.default_thresholds(),
+        }
+
+        let default_wire = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "", .None, "", now + 10))?
+        assert default_wire.starts_with("HTTP/1.1 200 ")
+        assert default_wire.contains("\"item/000\"")
+        assert default_wire.contains("\"item/199\"")
+        assert !default_wire.contains("\"item/200\"")
+        assert !default_wire.contains("\"item/209\"")
+
+        let full_wire = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000", .None, "", now + 10))?
+        assert full_wire.starts_with("HTTP/1.1 200 ")
+        assert full_wire.contains("\"item/000\"")
+        assert full_wire.contains("\"item/200\"")
+        assert full_wire.contains("\"item/209\"")
+    }
+}
+
+priv fn resp_wire_bytes(move resp: http.Response) -> Vec<u8> {
+    let tx = std.bytes.Bytes.new()
+    let date = std.bytes.of_str("Wed, 30 Dec 2026 00:00:00 GMT")
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    std.bytes.Bytes.into_vec(move tx)
+}
+
+priv fn split_http_wire(wire: [u8]) -> (str, Vec<u8>) fails { std.Malformed } {
+    let sep_idx: u64 = 0u64
+    let found = false
+    if wire.len() >= 4u64 {
+        for i in 0u64..(wire.len() - 3u64) {
+            if wire[i] == 13u8 && wire[i + 1u64] == 10u8 && wire[i + 2u64] == 13u8 && wire[i + 3u64] == 10u8 {
+                sep_idx = i
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        fail std.Malformed { at: 0 }
+    }
+    let headers = std.text.from_utf8_slice(wire[0u64..sep_idx])?
+    let body = Vec.new()
+    for i in (sep_idx + 4u64)..wire.len() {
+        body.push(wire[i])
+    }
+    (headers, body)
+}
+
+test "GET /v1/* JSON endpoints negotiate gzip compression with Vary: Accept-Encoding" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let now: i64 = 20_000
+        begin_tx(mut store)?
+        for s in 0i64..20i64 {
+            upsert_source(mut store, "src-$s@node-a", "node-a", 300, now, "ok", "{}")?
+        }
+        let findings: Vec<fleet_core.AnomalyFinding> = Vec.new()
+        for i in 0i64..25i64 {
+            let _ = upsert_entity(mut store, "node-a", "src-0@node-a", fleet_core.FactInput {
+                entity_key: "service/worker-$i",
+                kind: "service",
+                payload_json: "{\"name\":\"worker-$i\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false,\"detail\":\"repeated diagnostic payload for gzip compression check\"}",
+            }, now)?
+            findings.push(fleet_core.AnomalyFinding {
+                dedup_key: "svc:node-a:worker-$i",
+                severity: "warn",
+                category: "outage",
+                host: "node-a",
+                entity_key: "service/worker-$i",
+                title: "Service worker-$i failed on node-a",
+                summary: "Repeated diagnostic summary text to exceed 1 KiB gzip threshold cleanly",
+                evidence_json: "{\"status\":\"failed\",\"worker\":$i}",
+            })
+        }
+        let _ = reconcile_anomalies_with_config(mut store, findings.view_of(), now, fleet_core.default_thresholds())?
+        commit_tx(mut store)?
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.default_thresholds(),
+        }
+        let policy = effective_auth_policy(cfg)
+
+        // Check /v1/entities, /v1/diffs, /v1/anomalies, and /v1/sources with Accept-Encoding: gzip.
+        let cases: [(str, str, str)] = [
+            ("/v1/entities", "limit=100", "service/worker-24"),
+            ("/v1/diffs", "limit=100", "service/worker-24"),
+            ("/v1/anomalies", "state=active&limit=100", "svc:node-a:worker-24"),
+            ("/v1/sources", "", "src-19@node-a"),
+        ]
+        for idx in 0..cases.len() {
+            let (ep_path, ep_query, marker) = cases[idx]
+            let (plain_resp, _ev0) = dispatch_request_with_event(
+                mut store, cfg, policy, http.Method.Get, ep_path, ep_query, .None, .None, .None, "", now + 5,
+            )
+            let plain_wire = resp_wire_bytes(move plain_resp)
+            let (plain_hdrs, plain_body) = split_http_wire(plain_wire.view_of())?
+            assert plain_hdrs.starts_with("HTTP/1.1 200 ")
+            assert plain_hdrs.contains("Vary: Accept-Encoding")
+            assert !plain_hdrs.contains("Content-Encoding: gzip")
+
+            let (gz_resp, _ev1) = dispatch_request_with_event(
+                mut store, cfg, policy, http.Method.Get, ep_path, ep_query, .None, .Some("gzip, deflate, br"), .None, "", now + 5,
+            )
+            let gz_wire = resp_wire_bytes(move gz_resp)
+            let (gz_hdrs, gz_body) = split_http_wire(gz_wire.view_of())?
+            assert gz_hdrs.starts_with("HTTP/1.1 200 ")
+            assert gz_hdrs.contains("Content-Encoding: gzip")
+            assert gz_hdrs.contains("Vary: Accept-Encoding")
+            assert gz_body.len() < plain_body.len()
+            let inflated = std.compress.gzip.decompress(gz_body.view_of(), 4_194_304u64)?
+            let inflated_str = std.text.from_utf8(inflated)?
+            assert inflated_str.contains(marker)
+        }
+
+        // Explicit RFC 9110 q=0.0 rejection must not return gzip.
+        let (rej_resp, _ev_rej) = dispatch_request_with_event(
+            mut store, cfg, policy, http.Method.Get, "/v1/entities", "limit=100", .None, .Some("gzip;q=0.0, identity;q=1.0"), .None, "", now + 5,
+        )
+        let rej_wire = resp_wire_bytes(move rej_resp)
+        let (rej_hdrs, rej_body) = split_http_wire(rej_wire.view_of())?
+        assert rej_hdrs.starts_with("HTTP/1.1 200 ")
+        assert !rej_hdrs.contains("Content-Encoding: gzip")
+        assert rej_hdrs.contains("Vary: Accept-Encoding")
+        assert std.text.from_utf8(rej_body)?.contains("service/worker-24")
+
+        // Small JSON bodies (< 1 KiB) remain uncompressed even when gzip is accepted.
+        let (small_resp, _ev2) = dispatch_request_with_event(
+            mut store, cfg, policy, http.Method.Get, "/v1/anomalies", "state=resolved&limit=10", .None, .Some("gzip"), .None, "", now + 5,
+        )
+        let small_wire = resp_wire_bytes(move small_resp)
+        let (small_hdrs, small_body) = split_http_wire(small_wire.view_of())?
+        assert small_hdrs.starts_with("HTTP/1.1 200 ")
+        assert !small_hdrs.contains("Content-Encoding: gzip")
+        assert small_hdrs.contains("Vary: Accept-Encoding")
+        assert std.text.from_utf8(small_body)? == "[]"
+    }
+}

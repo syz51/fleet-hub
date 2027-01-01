@@ -9,7 +9,7 @@ RUN bun install --cwd /src/web --frozen-lockfile
 COPY web ./web
 COPY scripts/embed_ui.ts ./scripts/embed_ui.ts
 
-RUN mkdir -p /src/src && \
+RUN mkdir -p /src/pkg/hub/src && \
     bun run --cwd /src/web typecheck && \
     bun run --cwd /src/web lint && \
     bun run --cwd /src/web test && \
@@ -29,17 +29,43 @@ RUN apt-get update && \
 ENV PATH="/root/.blood/bin:${PATH}"
 
 WORKDIR /src
-COPY package.blood package.lock config.example.toml ./
+COPY workspace.blood package.lock config.example.toml ./
 COPY deploy ./deploy
-COPY src ./src
-COPY --from=ui-builder /src/src/ui_assets.blood ./src/ui_assets.blood
+COPY pkg ./pkg
+COPY --from=ui-builder /src/pkg/hub/src/ui_assets.blood ./pkg/hub/src/ui_assets.blood
 
 RUN blood check && \
     blood lint && \
     blood test && \
-    blood build -o /usr/local/bin/fleet-hub
+    blood build fleet_hub.main -o /usr/local/bin/fleet-hub && \
+    blood build fleet_agent.main -o /usr/local/bin/fleet-agent
 
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim AS runtime-agent
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --gid 11095 fleethub && \
+    useradd --uid 11095 --gid 11095 --home-dir /var/lib/fleet-agent --shell /usr/sbin/nologin fleethub && \
+    mkdir -p /usr/local/bin /var/lib/fleet-agent && \
+    chown 11095:11095 /var/lib/fleet-agent && \
+    chmod 0750 /var/lib/fleet-agent
+
+COPY --from=builder --chmod=0755 /usr/local/bin/fleet-agent /usr/local/bin/fleet-agent
+
+LABEL org.opencontainers.image.title="fleet-agent" \
+      org.opencontainers.image.description="Lightweight fleet-hub collector and remote query CLI" \
+      org.opencontainers.image.source="https://github.com/syz51/fleet-hub"
+
+USER 11095:11095
+WORKDIR /var/lib/fleet-agent
+
+ENTRYPOINT ["/usr/local/bin/fleet-agent"]
+CMD ["--help"]
+
+FROM debian:trixie-slim AS runtime-hub
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -67,3 +93,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 
 ENTRYPOINT ["/usr/local/bin/fleet-hub"]
 CMD ["serve", "--bind", "0.0.0.0", "--port", "9490", "--db", "/var/lib/fleet-hub/fleet-hub.db"]
+
+# Default final stage preserves backward-compatible `docker build .` behavior.
+FROM runtime-hub AS runtime
