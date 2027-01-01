@@ -1990,8 +1990,9 @@ priv fn normalize_arch_kernel_version(raw: str, pkg_name: str) -> str {
         v = v[(colon_idx + 1)..v.len()].clone()
     }
     // Strip trailing `-<flavor>` suffix from `uname -r` when package is `linux-<flavor>` (e.g. `-lts`, `-zen`, `-hardened`).
-    if pkg_name.starts_with("linux-") {
-        let flavor = pkg_name[6..pkg_name.len()].clone()
+    let low_pkg = std.text.ascii_lower_str(pkg_name)
+    if low_pkg.starts_with("linux-") && low_pkg.len() > 6 {
+        let flavor = low_pkg[6..low_pkg.len()].clone()
         let suffix = "-$flavor"
         if v.ends_with(suffix) && v.len() > suffix.len() {
             v = v[0..(v.len() - suffix.len())].clone()
@@ -2034,30 +2035,52 @@ pub fn compare_arch_running_vs_installed_kernel(uname_r: str, pacman_q_out: str)
 
     let chosen_pkg = ""
     let chosen_ver = ""
-    if !preferred.is_empty() {
+    let low_run = std.text.ascii_lower_str(running)
+
+    // 1. Prefer an installed `linux-<flavor>` package whose `-<flavor>` suffix matches `uname -r`
+    //    (choosing the longest matching flavor so e.g. `linux-t2` beats stock `linux` for
+    //    `7.3.6-arch1-5-t2`, and `linux-cachyos-lts` beats `linux-lts` for `...-cachyos-lts`).
+    let best_suffix_len: u64 = 0
+    for i in 0..installed_pkgs.len() {
+        let low_p = std.text.ascii_lower_str(installed_pkgs[i].0)
+        if low_p.starts_with("linux-") && low_p.len() > 6 {
+            let fl = low_p[6..low_p.len()].clone()
+            if low_run.ends_with("-$fl") && fl.len() > best_suffix_len {
+                best_suffix_len = fl.len()
+                chosen_pkg = installed_pkgs[i].0.clone()
+                chosen_ver = installed_pkgs[i].1.clone()
+            }
+        }
+    }
+
+    // 2. Otherwise match the preferred package (e.g. stock `linux` for `-arch*` releases).
+    if chosen_pkg.is_empty() && !preferred.is_empty() {
         for i in 0..installed_pkgs.len() {
-            if installed_pkgs[i].0 == preferred {
+            if std.text.ascii_lower_str(installed_pkgs[i].0) == preferred {
                 chosen_pkg = installed_pkgs[i].0.clone()
                 chosen_ver = installed_pkgs[i].1.clone()
                 break
             }
         }
     }
-    // Fallback if preferred flavor wasn't found or unknown custom flavor: match by suffix or pick sole installed kernel.
+
+    // 3. Fallback for custom flavors embedded mid-release: choose the longest `-$fl` substring match.
     if chosen_pkg.is_empty() {
-        let low_run = std.text.ascii_lower_str(running)
+        let best_sub_len: u64 = 0
         for i in 0..installed_pkgs.len() {
-            let p = installed_pkgs[i].0
-            if p.starts_with("linux-") {
-                let fl = p[6..p.len()].clone()
-                if low_run.ends_with("-$fl") || low_run.contains("-$fl") {
-                    chosen_pkg = p.clone()
+            let low_p = std.text.ascii_lower_str(installed_pkgs[i].0)
+            if low_p.starts_with("linux-") && low_p.len() > 6 {
+                let fl = low_p[6..low_p.len()].clone()
+                if low_run.contains("-$fl") && fl.len() > best_sub_len {
+                    best_sub_len = fl.len()
+                    chosen_pkg = installed_pkgs[i].0.clone()
                     chosen_ver = installed_pkgs[i].1.clone()
-                    break
                 }
             }
         }
     }
+
+    // 4. Final fallback: sole installed Arch kernel package.
     if chosen_pkg.is_empty() && installed_pkgs.len() == 1 {
         chosen_pkg = installed_pkgs[0].0.clone()
         chosen_ver = installed_pkgs[0].1.clone()

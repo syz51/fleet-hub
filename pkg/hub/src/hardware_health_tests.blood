@@ -703,6 +703,64 @@ test "compare_arch_running_vs_installed_kernel strips pacman epoch prefix" {
     assert c6.mismatch
 }
 
+test "compare_arch_running_vs_installed_kernel prefers custom linux-<flavor> over co-installed stock linux" {
+    let coinstalled = """
+linux 6.12.7.arch1-1
+linux-headers 6.12.7.arch1-1
+linux-t2 1:7.3.6.arch1-5
+linux-t2-headers 1:7.3.6.arch1-5
+linux-surface 6.12.6.arch1-1
+linux-g14 6.12.6.arch1-1
+linux-lts 6.6.67-1
+linux-cachyos 6.12.6-2
+linux-cachyos-lts 6.12.6-2
+"""
+
+    // Running linux-t2 with stock linux also installed must match linux-t2 without false mismatch.
+    let c_t2 = fleet_collectors.compare_arch_running_vs_installed_kernel("7.3.6-arch1-5-t2", coinstalled)
+    assert c_t2.matched_package_found
+    assert c_t2.kernel_package == "linux-t2"
+    assert c_t2.installed_kernel == "1:7.3.6.arch1-5"
+    assert !c_t2.mismatch
+
+    // Upgraded linux-t2 with stock linux co-installed still reports a genuine mismatch against linux-t2.
+    let coinstalled_t2_upgraded = "linux 6.12.7.arch1-1\nlinux-t2 1:7.3.7.arch1-1\n"
+    let c_t2_up = fleet_collectors.compare_arch_running_vs_installed_kernel("7.3.6-arch1-5-t2", coinstalled_t2_upgraded)
+    assert c_t2_up.matched_package_found
+    assert c_t2_up.kernel_package == "linux-t2"
+    assert c_t2_up.installed_kernel == "1:7.3.7.arch1-1"
+    assert c_t2_up.mismatch
+
+    // Other Arch-based custom flavors (surface, g14) also beat co-installed stock linux.
+    let c_surface = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-arch1-1-surface", coinstalled)
+    assert c_surface.matched_package_found
+    assert c_surface.kernel_package == "linux-surface"
+    assert !c_surface.mismatch
+
+    let c_g14 = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-arch1-1-g14", coinstalled)
+    assert c_g14.matched_package_found
+    assert c_g14.kernel_package == "linux-g14"
+    assert !c_g14.mismatch
+
+    // Longest matching suffix wins when one flavor is a suffix of another (linux-cachyos-lts vs linux-lts).
+    let c_cachyos_lts = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-2-cachyos-lts", coinstalled)
+    assert c_cachyos_lts.matched_package_found
+    assert c_cachyos_lts.kernel_package == "linux-cachyos-lts"
+    assert !c_cachyos_lts.mismatch
+
+    // Running stock linux with custom flavors co-installed still selects stock linux.
+    let c_stock = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.7-arch1-1", coinstalled)
+    assert c_stock.matched_package_found
+    assert c_stock.kernel_package == "linux"
+    assert c_stock.installed_kernel == "6.12.7.arch1-1"
+    assert !c_stock.mismatch
+
+    let c_stock_old = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-arch1-1", coinstalled)
+    assert c_stock_old.matched_package_found
+    assert c_stock_old.kernel_package == "linux"
+    assert c_stock_old.mismatch
+}
+
 test "parse_kernel_error_entries and compute_kernel_error_burst_delta baseline and count deltas" {
     let run1_log = """
 -- Boot 11223344 --
