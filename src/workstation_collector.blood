@@ -2044,21 +2044,41 @@ pub fn parse_iw_link_output(iface: str, raw: str) -> WifiLinkSample {
 priv fn split_nmcli_terse_fields(line: str) -> Vec<str> {
     let out = Vec.new<str>()
     let cur = ""
+    let start: u64 = 0
     let i: u64 = 0
     let n = line.len()
     while i < n {
         let b = line.byte(i)
-        if b == '\\' && i + 1 < n && line.byte(i + 1) == ':' {
-            cur.push(":")
-            i += 2
-        } else if b == ':' {
+        if b == '\\' && i + 1 < n {
+            let next = line.byte(i + 1)
+            if next == ':' || next == '\\' {
+                if start < i {
+                    cur.push(line[start..i])
+                }
+                if next == ':' {
+                    cur.push(":")
+                } else {
+                    cur.push("\\")
+                }
+                i += 2
+                start = i
+                continue
+            }
+        }
+        if b == ':' {
+            if start < i {
+                cur.push(line[start..i])
+            }
             out.push(cur)
             cur = ""
             i += 1
+            start = i
         } else {
-            cur.push(line[i..(i + 1)])
             i += 1
         }
+    }
+    if start < n {
+        cur.push(line[start..n])
     }
     out.push(cur)
     out

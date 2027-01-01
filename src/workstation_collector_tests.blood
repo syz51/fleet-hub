@@ -1480,7 +1480,7 @@ test "Wi-Fi and LAN gateway parsers handle Linux iw/nmcli, macOS airport/wdutil/
     assert iw_down.interface == "wlp2s0"
     assert iw_down.connected == false
 
-    // 2. Linux `nmcli` terse output (connected with escaped colon in SSID + disconnected)
+    // 2. Linux `nmcli` terse output (connected with escaped colon in SSID + disconnected + UTF-8 SSIDs + `\\:`)
     let nm_ok_opt = parse_nmcli_wifi_output(
         "wlan0:wifi:connected:Office\\:5G\nyes:wlan0:Office\\:5G:28\nno:wlan0:Guest:80\n",
         "",
@@ -1492,6 +1492,39 @@ test "Wi-Fi and LAN gateway parsers handle Linux iw/nmcli, macOS airport/wdutil/
         assert nm.connected == true
         assert nm.ssid == "Office:5G"
         assert nm.signal_pct == 28
+    }
+    let nm_utf8_opt = parse_nmcli_wifi_output(
+        "no:wlan0:Alice’s Phone:40\nyes:wlan0:Café☕无线:72\nno:wlan0:Guest:80\n",
+        "",
+    )
+    assert nm_utf8_opt is .Some(_)
+    if nm_utf8_opt is .Some(nm) {
+        assert nm.source == "nmcli"
+        assert nm.interface == "wlan0"
+        assert nm.connected == true
+        assert nm.ssid == "Café☕无线"
+        assert nm.signal_pct == 72
+    }
+    let nm_bslash_opt = parse_nmcli_wifi_output(
+        "no:wlan0:Alice’s Hotspot:35\nyes:wlan0:Lab\\\\:65\n",
+        "",
+    )
+    assert nm_bslash_opt is .Some(_)
+    if nm_bslash_opt is .Some(nm) {
+        assert nm.connected == true
+        assert nm.interface == "wlan0"
+        assert nm.ssid == "Lab\\"
+        assert nm.signal_pct == 65
+    }
+    let nm_bslash_colon_opt = parse_nmcli_wifi_output(
+        "yes:wlan0:Lab\\\\\\:5G:54\n",
+        "",
+    )
+    assert nm_bslash_colon_opt is .Some(_)
+    if nm_bslash_colon_opt is .Some(nm) {
+        assert nm.connected == true
+        assert nm.ssid == "Lab\\:5G"
+        assert nm.signal_pct == 54
     }
     let nm_disc = parse_nmcli_wifi_output("wlan0:wifi:disconnected:\neth0:ethernet:connected:Wired\n", "")
     assert nm_disc is .Some(_)
