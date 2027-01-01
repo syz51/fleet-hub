@@ -16,6 +16,29 @@ pub struct ServerConfig {
 pub const SSE_TOPIC_FLEET: str = "fleet"
 
 priv const SSE_PING_INTERVAL_SECS: i64 = 25
+priv const API_GZIP_MIN_BYTES: u64 = 1024u64
+
+priv fn json_response_encoded<T: std.Json>(
+    status: u16,
+    value: T,
+    accept_encoding: Option<str>,
+) -> http.Response {
+    let encoded = std.json.encode(value)
+    let raw = std.bytes.of_str(encoded)
+    let raw_len = raw.len()
+    if raw_len >= API_GZIP_MIN_BYTES && accepts_gzip(accept_encoding) {
+        let gz = std.compress.gzip.compress_level(raw.view_of(), 4u8)
+        if gz.len() < raw_len {
+            return http.Response.bytes(status, move gz)
+                .with_content_type("application/json; charset=utf-8")
+                .with_header("Content-Encoding", "gzip")
+                .with_header("Vary", "Accept-Encoding")
+        }
+    }
+    http.Response.bytes(status, move raw)
+        .with_content_type("application/json; charset=utf-8")
+        .with_header("Vary", "Accept-Encoding")
+}
 
 @derive(std.Json)
 pub struct SseHelloEvent {
@@ -466,6 +489,7 @@ priv fn handle_entity_detail(
     source_id: str,
     key: str,
     limit: i64,
+    accept_encoding: Option<str>,
 ) -> http.Response needs { std.sys.Fs } {
     let ent = if !source_id.is_empty() {
         get_source_entity(mut store, host, source_id, key) catch {
@@ -486,7 +510,7 @@ priv fn handle_entity_detail(
                 e => return http.Response.error_json(500, "store_error", e.message),
             }
         }
-        return http.Response.json(200, EntityDetailResponse { entity, transitions })
+        return json_response_encoded(200, EntityDetailResponse { entity, transitions }, accept_encoding)
     }
     http.Response.error_json(404, "not_found", "entity not found")
 }
@@ -618,7 +642,7 @@ priv fn dispatch_request_with_event(
         let rows = list_anomalies(mut store, filter) catch {
             e => return (http.Response.error_json(500, "store_error", e.message), .None),
         }
-        return (http.Response.json(200, rows), .None)
+        return (json_response_encoded(200, rows, accept_encoding), .None)
     }
 
     if method == http.Method.Post && path.starts_with("/v1/anomalies/") {
@@ -730,7 +754,7 @@ priv fn dispatch_request_with_event(
         let rows = list_sources(mut store) catch {
             e => return (http.Response.error_json(500, "store_error", e.message), .None),
         }
-        return (http.Response.json(200, rows), .None)
+        return (json_response_encoded(200, rows, accept_encoding), .None)
     }
 
     if method == http.Method.Delete && path == "/v1/sources" {
@@ -791,7 +815,7 @@ priv fn dispatch_request_with_event(
         let rows = list_entities(mut store, filter) catch {
             e => return (http.Response.error_json(500, "store_error", e.message), .None),
         }
-        return (http.Response.json(200, rows), .None)
+        return (json_response_encoded(200, rows, accept_encoding), .None)
     }
 
     if method == http.Method.Get && path == "/v1/entity" {
@@ -806,7 +830,7 @@ priv fn dispatch_request_with_event(
         }
         let source_id = query_param(query, "source_id")
         let limit = query_i64(query, "limit", 50)
-        return (handle_entity_detail(mut store, host, source_id, key, limit), .None)
+        return (handle_entity_detail(mut store, host, source_id, key, limit, accept_encoding), .None)
     }
 
     if method == http.Method.Get && path.starts_with("/v1/entities/") {
@@ -822,7 +846,7 @@ priv fn dispatch_request_with_event(
         let key = pct_decode(rest[(slash + 1)..rest.len()])
         let source_id = query_param(query, "source_id")
         let limit = query_i64(query, "limit", 50)
-        return (handle_entity_detail(mut store, host, source_id, key, limit), .None)
+        return (handle_entity_detail(mut store, host, source_id, key, limit, accept_encoding), .None)
     }
 
     if method == http.Method.Get && path == "/v1/diffs" {
@@ -842,7 +866,7 @@ priv fn dispatch_request_with_event(
         let rows = list_recent_transitions(mut store, filter) catch {
             e => return (http.Response.error_json(500, "store_error", e.message), .None),
         }
-        return (http.Response.json(200, rows), .None)
+        return (json_response_encoded(200, rows, accept_encoding), .None)
     }
 
     (http.Response.error_json(404, "not_found", "route not found"), .None)

@@ -1,10 +1,11 @@
-import { For, Show, createEffect, createMemo } from "solid-js";
+import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
 import { useNavigate } from "@tanstack/solid-router";
 import {
   anomaliesCollection,
   ensureEntitiesLoaded,
   entitiesCollection,
   fleetStore,
+  registerViewConsumer,
   sourcesCollection,
 } from "../db/fleetStore";
 import { useCollectionRows } from "../db/useLiveQuery";
@@ -23,6 +24,8 @@ export function FleetPage() {
   const anomalies = useCollectionRows(anomaliesCollection);
   const sources = useCollectionRows(sourcesCollection);
   const entities = useCollectionRows(entitiesCollection);
+
+  onCleanup(registerViewConsumer("entities"));
 
   createEffect(
     () => true,

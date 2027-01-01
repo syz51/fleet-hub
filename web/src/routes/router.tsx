@@ -69,6 +69,33 @@ export const router = createRouter({
   defaultPreload: "intent",
 });
 
+/**
+ * Softly preload lazy secondary views and dialogs during browser idle time after
+ * initial `/` paints so first clicks on tabs/dialogs avoid high-RTT chunk stalls
+ * without inflating the initial `/` bundle.
+ */
+export function scheduleIdleChunkPreload(): void {
+  if (typeof window === "undefined") return;
+  const warm = () => {
+    const swallow = () => {};
+    void import("./FleetPage").catch(swallow);
+    void import("./EntitiesPage").catch(swallow);
+    void import("./DiffsPage").catch(swallow);
+    void import("./SourcesPage").catch(swallow);
+    void import("../components/AuthDialog").catch(swallow);
+    void import("../components/InspectorDrawer").catch(swallow);
+    void import("../components/CommandPalette").catch(swallow);
+  };
+  const win = window as Window & {
+    requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+  };
+  if (typeof win.requestIdleCallback === "function") {
+    win.requestIdleCallback(warm, { timeout: 2500 });
+  } else {
+    window.setTimeout(warm, 1200);
+  }
+}
+
 declare module "@tanstack/solid-router" {
   interface Register {
     router: typeof router;

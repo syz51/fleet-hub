@@ -107,8 +107,9 @@ export function AuthDialog() {
                   Clear token
                 </button>
                 <div class="flex items-center gap-2">
-                  <Dialog.CloseButton
+                  <button
                     type="button"
+                    onClick={() => fleetStore.setAuthDialogOpen(false)}
                     class="rounded-lg border px-3 py-1.5 text-xs font-medium"
                     style={{
                       background: "var(--surface-elevated)",
@@ -117,7 +118,7 @@ export function AuthDialog() {
                     }}
                   >
                     Cancel
-                  </Dialog.CloseButton>
+                  </button>
                   <button
                     type="submit"
                     class="rounded-lg border px-3.5 py-1.5 text-xs font-semibold"
