@@ -665,6 +665,44 @@ linux-firmware 20261210.1-1
     assert !c5.mismatch
 }
 
+test "compare_arch_running_vs_installed_kernel strips pacman epoch prefix" {
+    let t2_match = "linux-t2 1:7.3.6.arch1-5\nlinux-t2-headers 1:7.3.6.arch1-5\n"
+    let c1 = fleet_collectors.compare_arch_running_vs_installed_kernel("7.3.6-arch1-5-t2", t2_match)
+    assert c1.matched_package_found
+    assert c1.kernel_package == "linux-t2"
+    assert c1.installed_kernel == "1:7.3.6.arch1-5"
+    assert !c1.mismatch
+
+    let t2_upgraded = "linux-t2 1:7.3.7.arch1-1\n"
+    let c2 = fleet_collectors.compare_arch_running_vs_installed_kernel("7.3.6-arch1-5-t2", t2_upgraded)
+    assert c2.matched_package_found
+    assert c2.kernel_package == "linux-t2"
+    assert c2.installed_kernel == "1:7.3.7.arch1-1"
+    assert c2.mismatch
+
+    let multi_digit_epoch = "linux 12:6.12.6.arch1-1\n"
+    let c3 = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-arch1-1", multi_digit_epoch)
+    assert c3.matched_package_found
+    assert c3.kernel_package == "linux"
+    assert !c3.mismatch
+
+    let multi_digit_mismatch = "linux 12:6.12.7.arch1-1\n"
+    let c4 = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-arch1-1", multi_digit_mismatch)
+    assert c4.matched_package_found
+    assert c4.mismatch
+
+    // Non-numeric or empty epoch prefixes before `:` must not be stripped.
+    let bad_colon = "linux :6.12.6.arch1-1\n"
+    let c5 = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-arch1-1", bad_colon)
+    assert c5.matched_package_found
+    assert c5.mismatch
+
+    let alpha_colon = "linux foo:6.12.6.arch1-1\n"
+    let c6 = fleet_collectors.compare_arch_running_vs_installed_kernel("6.12.6-arch1-1", alpha_colon)
+    assert c6.matched_package_found
+    assert c6.mismatch
+}
+
 test "parse_kernel_error_entries and compute_kernel_error_burst_delta baseline and count deltas" {
     let run1_log = """
 -- Boot 11223344 --

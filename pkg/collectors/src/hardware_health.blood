@@ -1973,6 +1973,14 @@ priv fn preferred_arch_kernel_pkg(uname_r: str) -> str {
 
 priv fn normalize_arch_kernel_version(raw: str, pkg_name: str) -> str {
     let v = std.text.ascii_lower_str(raw.trim())
+    // Strip leading Arch pacman epoch prefix (`<digits>:`, e.g. `1:7.3.6.arch1-5`).
+    let colon_idx: u64 = 0
+    while colon_idx < v.len() && v.byte(colon_idx) >= '0' && v.byte(colon_idx) <= '9' {
+        colon_idx += 1
+    }
+    if colon_idx > 0 && colon_idx + 1 < v.len() && v.byte(colon_idx) == ':' {
+        v = v[(colon_idx + 1)..v.len()].clone()
+    }
     // Strip trailing `-<flavor>` suffix from `uname -r` when package is `linux-<flavor>` (e.g. `-lts`, `-zen`, `-hardened`).
     if pkg_name.starts_with("linux-") {
         let flavor = pkg_name[6..pkg_name.len()].clone()
