@@ -1262,3 +1262,182 @@ test "macOS DiagnosticReports and Linux coredumpctl/pstore track crash and kerne
         assert list_linux_pstore_entries_in(tmp.join("no-such-pstore")?) is .None
     }
 }
+
+priv layer FakeDiskBloatProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        let a1 = if cmd.args.len() > 1 { cmd.args[1] } else { "" }
+        if prog == "docker" && a0 == "system" && a1 == "df" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0 },
+                stdout: "Images\t10\t2\t8.50GB\t6.20GB (72%)\nContainers\t4\t2\t512MB\t256MB (50%)\nLocal Volumes\t3\t1\t4.0GB\t2.5GB (62%)\nBuild Cache\t22\t0\t3.2GB\t3.2GB\n",
+                stderr: "",
+            }
+        }
+        if prog == "journalctl" && a0 == "--disk-usage" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 0 },
+                stdout: "Archived and active journals take up 2.5G in the file system.\n",
+                stderr: "",
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+priv layer FakeDockerDfFailProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "docker" {
+            return std.sys.Output {
+                status: std.sys.Exit.Code { code: 1 },
+                stdout: "",
+                stderr: "permission denied while trying to connect to the Docker daemon socket\n",
+            }
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "not found")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "parse_human_size_bytes, parse_docker_system_df, and parse_journald_disk_usage_bytes handle real formats" {
+    // Human byte size parsing (SI decimal for Docker, IEC binary for systemd/GiB)
+    assert parse_human_size_bytes("0B") == .Some(0)
+    assert parse_human_size_bytes("4.096kB") == .Some(4_096)
+    assert parse_human_size_bytes("38.79MB") == .Some(38_790_000)
+    assert parse_human_size_bytes("3.035GB") == .Some(3_035_000_000)
+    assert parse_human_size_bytes("1.5TB") == .Some(1_500_000_000_000)
+    assert parse_human_size_bytes("512.0K") == .Some(524_288)
+    assert parse_human_size_bytes("94.8M") == .Some(99_405_005)
+    assert parse_human_size_bytes("1.5G") == .Some(1_610_612_736)
+    assert parse_human_size_bytes("2.5GiB.") == .Some(2_684_354_560)
+    assert parse_human_size_bytes("") is .None
+    assert parse_human_size_bytes("-5MB") is .None
+    assert parse_human_size_bytes("12XB") is .None
+    assert parse_human_size_bytes("99999PB") is .None
+
+    // 1. Standard tabular `docker system df` output
+    let table_df = """
+        TYPE            TOTAL     ACTIVE    SIZE      RECLAIMABLE
+        Images          4         1         3.035GB   2.478GB (81%)
+        Containers      1         1         4.096kB   0B (0%)
+        Local Volumes   1         1         107.6MB   50.5MB (46%)
+        Build Cache     14        0         321.8MB   38.79MB
+    """
+    let parsed_tbl = parse_docker_system_df(table_df)
+    assert parsed_tbl is .Some(_)
+    if parsed_tbl is .Some(u) {
+        assert u.images_size_bytes == 3_035_000_000
+        assert u.images_reclaimable_bytes == 2_478_000_000
+        assert u.containers_size_bytes == 4_096
+        assert u.containers_reclaimable_bytes == 0
+        assert u.volumes_size_bytes == 107_600_000
+        assert u.volumes_reclaimable_bytes == 50_500_000
+        assert u.build_cache_size_bytes == 321_800_000
+        assert u.build_cache_reclaimable_bytes == 38_790_000
+        assert u.total_size_bytes == 3_464_404_096
+        assert u.total_reclaimable_bytes == 2_567_290_000
+        assert u.total_reclaimable_mb == 2_567_290_000 / 1_048_576
+    }
+
+    // 2. Tab-delimited `--format '{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}'`
+    let tsv_df = "Images\t4\t1\t3.035GB\t2.478GB (81%)\nContainers\t2\t1\t128MB\t64MB (50%)\nLocal Volumes\t1\t0\t2.1GB\t1.5GB (71%)\nBuild Cache\t14\t0\t321.8MB\t38.79MB\n"
+    let parsed_tsv = parse_docker_system_df(tsv_df)
+    assert parsed_tsv is .Some(_)
+    if parsed_tsv is .Some(u) {
+        assert u.images_reclaimable_bytes == 2_478_000_000
+        assert u.containers_reclaimable_bytes == 64_000_000
+        assert u.volumes_reclaimable_bytes == 1_500_000_000
+        assert u.build_cache_reclaimable_bytes == 38_790_000
+        assert u.total_reclaimable_bytes == 4_080_790_000
+    }
+
+    // 3. NDJSON `--format '{{json .}}'`
+    let json_df = "{\"Type\":\"Images\",\"Size\":\"5.0GB\",\"Reclaimable\":\"4.0GB (80%)\"}\n{\"Type\":\"Build Cache\",\"Size\":\"1.2GB\",\"Reclaimable\":\"1.2GB\"}\n"
+    let parsed_json = parse_docker_system_df(json_df)
+    assert parsed_json is .Some(_)
+    if parsed_json is .Some(u) {
+        assert u.images_reclaimable_bytes == 4_000_000_000
+        assert u.build_cache_reclaimable_bytes == 1_200_000_000
+        assert u.total_reclaimable_bytes == 5_200_000_000
+    }
+
+    assert parse_docker_system_df("") is .None
+    assert parse_docker_system_df("Cannot connect to the Docker daemon\n") is .None
+
+    // 4. `journalctl --disk-usage` outputs
+    assert parse_journald_disk_usage_bytes("Archived and active journals take up 94.8M in the file system.\n") == .Some(99_405_005)
+    assert parse_journald_disk_usage_bytes("Archived and active journals take up 1.5G in the file system.\n") == .Some(1_610_612_736)
+    assert parse_journald_disk_usage_bytes("Archived and active journals take up 0B in the file system.\n") == .Some(0)
+    assert parse_journald_disk_usage_bytes("Journals take up 512.0K on disk.\n") == .Some(524_288)
+    assert parse_journald_disk_usage_bytes("Warning: rotating\nArchived and active journals take up 4.0G in the file system.\n") == .Some(4_294_967_296)
+    assert parse_journald_disk_usage_bytes("2.5GiB\n") == .Some(2_684_354_560)
+    assert parse_journald_disk_usage_bytes("") is .None
+    assert parse_journald_disk_usage_bytes("Failed to get journal disk usage: Permission denied\n") is .None
+
+    // 5. Probe helpers with mocked Process effect
+    provide { FakeDiskBloatProcess } {
+        let facts = Vec.new<FactInput>()
+        let failed = probe_docker_disk_usage_fact("node-a", mut facts)
+        assert !failed
+        probe_journald_usage_fact(mut facts)
+        assert facts.len() == 2
+        assert facts[0].entity_key == "host/docker_df"
+        assert facts[0].kind == "docker_disk_usage"
+        assert facts[0].payload_json.contains("\"images_reclaimable_bytes\":6200000000")
+        assert facts[0].payload_json.contains("\"containers_reclaimable_bytes\":256000000")
+        assert facts[0].payload_json.contains("\"volumes_reclaimable_bytes\":2500000000")
+        assert facts[0].payload_json.contains("\"build_cache_reclaimable_bytes\":3200000000")
+        assert facts[0].payload_json.contains("\"total_reclaimable_bytes\":12156000000")
+        assert facts[1].entity_key == "host/journald"
+        assert facts[1].kind == "journald_usage"
+        assert facts[1].payload_json.contains("\"used_bytes\":2684354560")
+        assert facts[1].payload_json.contains("\"used_mb\":2560")
+    }
+
+    provide { FakeDockerDfFailProcess } {
+        let facts = Vec.new<FactInput>()
+        let failed = probe_docker_disk_usage_fact("node-a", mut facts)
+        assert failed
+        assert facts.len() == 1
+        assert facts[0].entity_key == "probe/docker-df"
+        assert facts[0].kind == "alert"
+    }
+}

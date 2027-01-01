@@ -184,6 +184,18 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let btrfs_metadata_critical_pct: i64 = 95
     let btrfs_unallocated_warn_gib: i64 = 5
     let btrfs_unallocated_critical_gib: i64 = 2
+    let docker_reclaimable_warn_mb: i64 = 5120
+    let docker_reclaimable_critical_mb: i64 = 20480
+    let docker_images_reclaimable_warn_mb: i64 = 0
+    let docker_images_reclaimable_critical_mb: i64 = 0
+    let docker_containers_reclaimable_warn_mb: i64 = 0
+    let docker_containers_reclaimable_critical_mb: i64 = 0
+    let docker_volumes_reclaimable_warn_mb: i64 = 0
+    let docker_volumes_reclaimable_critical_mb: i64 = 0
+    let docker_build_cache_reclaimable_warn_mb: i64 = 0
+    let docker_build_cache_reclaimable_critical_mb: i64 = 0
+    let journald_warn_mb: i64 = 1024
+    let journald_critical_mb: i64 = 4096
     let memory_warn_pct: i64 = 90
     let memory_critical_pct: i64 = 96
     let swap_warn_pct: i64 = 80
@@ -284,6 +296,8 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let sqlite_wal_critical_mb: i64 = 256
     let state_dir_entries_warn: i64 = 500
     let state_dir_entries_critical: i64 = 2000
+    let state_dir_size_warn_mb: i64 = 0
+    let state_dir_size_critical_mb: i64 = 0
     let config_sync_max_age_secs: i64 = 86_400
     let config_sync_critical_age_secs: i64 = 172_800
     let terraform_max_age_secs: i64 = 86_400
@@ -411,6 +425,42 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_i64_field(th, "thresholds", "btrfs_unallocated_critical_gib")? is .Some(v) {
             btrfs_unallocated_critical_gib = validate_range("thresholds", "btrfs_unallocated_critical_gib", v, 0, 1_000_000)?
         }
+        if opt_i64_field(th, "thresholds", "docker_reclaimable_warn_mb")? is .Some(v) {
+            docker_reclaimable_warn_mb = validate_range("thresholds", "docker_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_reclaimable_critical_mb")? is .Some(v) {
+            docker_reclaimable_critical_mb = validate_range("thresholds", "docker_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_images_reclaimable_warn_mb")? is .Some(v) {
+            docker_images_reclaimable_warn_mb = validate_range("thresholds", "docker_images_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_images_reclaimable_critical_mb")? is .Some(v) {
+            docker_images_reclaimable_critical_mb = validate_range("thresholds", "docker_images_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_containers_reclaimable_warn_mb")? is .Some(v) {
+            docker_containers_reclaimable_warn_mb = validate_range("thresholds", "docker_containers_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_containers_reclaimable_critical_mb")? is .Some(v) {
+            docker_containers_reclaimable_critical_mb = validate_range("thresholds", "docker_containers_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_volumes_reclaimable_warn_mb")? is .Some(v) {
+            docker_volumes_reclaimable_warn_mb = validate_range("thresholds", "docker_volumes_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_volumes_reclaimable_critical_mb")? is .Some(v) {
+            docker_volumes_reclaimable_critical_mb = validate_range("thresholds", "docker_volumes_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_build_cache_reclaimable_warn_mb")? is .Some(v) {
+            docker_build_cache_reclaimable_warn_mb = validate_range("thresholds", "docker_build_cache_reclaimable_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "docker_build_cache_reclaimable_critical_mb")? is .Some(v) {
+            docker_build_cache_reclaimable_critical_mb = validate_range("thresholds", "docker_build_cache_reclaimable_critical_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "journald_warn_mb")? is .Some(v) {
+            journald_warn_mb = validate_range("thresholds", "journald_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(th, "thresholds", "journald_critical_mb")? is .Some(v) {
+            journald_critical_mb = validate_range("thresholds", "journald_critical_mb", v, 0, 100_000_000)?
+        }
         if opt_i64_field(th, "thresholds", "memory_warn_pct")? is .Some(v) {
             memory_warn_pct = validate_pct("thresholds", "memory_warn_pct", v)?
         }
@@ -508,6 +558,24 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     }
     if btrfs_unallocated_warn_gib > 0 && btrfs_unallocated_critical_gib > btrfs_unallocated_warn_gib {
         fail ConfigError { message: "thresholds.btrfs_unallocated_critical_gib ($btrfs_unallocated_critical_gib) must not exceed btrfs_unallocated_warn_gib ($btrfs_unallocated_warn_gib)" }
+    }
+    if docker_reclaimable_warn_mb > 0 && docker_reclaimable_critical_mb > 0 && docker_reclaimable_warn_mb > docker_reclaimable_critical_mb {
+        fail ConfigError { message: "thresholds.docker_reclaimable_warn_mb ($docker_reclaimable_warn_mb) must not exceed docker_reclaimable_critical_mb ($docker_reclaimable_critical_mb)" }
+    }
+    if docker_images_reclaimable_warn_mb > 0 && docker_images_reclaimable_critical_mb > 0 && docker_images_reclaimable_warn_mb > docker_images_reclaimable_critical_mb {
+        fail ConfigError { message: "thresholds.docker_images_reclaimable_warn_mb ($docker_images_reclaimable_warn_mb) must not exceed docker_images_reclaimable_critical_mb ($docker_images_reclaimable_critical_mb)" }
+    }
+    if docker_containers_reclaimable_warn_mb > 0 && docker_containers_reclaimable_critical_mb > 0 && docker_containers_reclaimable_warn_mb > docker_containers_reclaimable_critical_mb {
+        fail ConfigError { message: "thresholds.docker_containers_reclaimable_warn_mb ($docker_containers_reclaimable_warn_mb) must not exceed docker_containers_reclaimable_critical_mb ($docker_containers_reclaimable_critical_mb)" }
+    }
+    if docker_volumes_reclaimable_warn_mb > 0 && docker_volumes_reclaimable_critical_mb > 0 && docker_volumes_reclaimable_warn_mb > docker_volumes_reclaimable_critical_mb {
+        fail ConfigError { message: "thresholds.docker_volumes_reclaimable_warn_mb ($docker_volumes_reclaimable_warn_mb) must not exceed docker_volumes_reclaimable_critical_mb ($docker_volumes_reclaimable_critical_mb)" }
+    }
+    if docker_build_cache_reclaimable_warn_mb > 0 && docker_build_cache_reclaimable_critical_mb > 0 && docker_build_cache_reclaimable_warn_mb > docker_build_cache_reclaimable_critical_mb {
+        fail ConfigError { message: "thresholds.docker_build_cache_reclaimable_warn_mb ($docker_build_cache_reclaimable_warn_mb) must not exceed docker_build_cache_reclaimable_critical_mb ($docker_build_cache_reclaimable_critical_mb)" }
+    }
+    if journald_warn_mb > 0 && journald_critical_mb > 0 && journald_warn_mb > journald_critical_mb {
+        fail ConfigError { message: "thresholds.journald_warn_mb ($journald_warn_mb) must not exceed journald_critical_mb ($journald_critical_mb)" }
     }
     if memory_warn_pct > memory_critical_pct {
         fail ConfigError { message: "thresholds.memory_warn_pct ($memory_warn_pct) must not exceed memory_critical_pct ($memory_critical_pct)" }
@@ -903,6 +971,12 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_i64_field(drf, "drift", "state_dir_entries_critical")? is .Some(v) {
             state_dir_entries_critical = validate_range("drift", "state_dir_entries_critical", v, 0, 10_000_000)?
         }
+        if opt_i64_field(drf, "drift", "state_dir_size_warn_mb")? is .Some(v) {
+            state_dir_size_warn_mb = validate_range("drift", "state_dir_size_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(drf, "drift", "state_dir_size_critical_mb")? is .Some(v) {
+            state_dir_size_critical_mb = validate_range("drift", "state_dir_size_critical_mb", v, 0, 100_000_000)?
+        }
         if opt_i64_field(drf, "drift", "config_sync_max_age_secs")? is .Some(v) {
             config_sync_max_age_secs = validate_range("drift", "config_sync_max_age_secs", v, 0, 31_536_000)?
         }
@@ -927,6 +1001,9 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     }
     if state_dir_entries_warn > 0 && state_dir_entries_critical > 0 && state_dir_entries_warn > state_dir_entries_critical {
         fail ConfigError { message: "drift.state_dir_entries_warn ($state_dir_entries_warn) must not exceed drift.state_dir_entries_critical ($state_dir_entries_critical)" }
+    }
+    if state_dir_size_warn_mb > 0 && state_dir_size_critical_mb > 0 && state_dir_size_warn_mb > state_dir_size_critical_mb {
+        fail ConfigError { message: "drift.state_dir_size_warn_mb ($state_dir_size_warn_mb) must not exceed drift.state_dir_size_critical_mb ($state_dir_size_critical_mb)" }
     }
     if config_sync_max_age_secs > 0 && config_sync_critical_age_secs > 0 && config_sync_critical_age_secs < config_sync_max_age_secs {
         fail ConfigError { message: "drift.config_sync_critical_age_secs ($config_sync_critical_age_secs) must not be less than drift.config_sync_max_age_secs ($config_sync_max_age_secs)" }
@@ -1416,6 +1493,18 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             btrfs_metadata_critical_pct,
             btrfs_unallocated_warn_gib,
             btrfs_unallocated_critical_gib,
+            docker_reclaimable_warn_mb,
+            docker_reclaimable_critical_mb,
+            docker_images_reclaimable_warn_mb,
+            docker_images_reclaimable_critical_mb,
+            docker_containers_reclaimable_warn_mb,
+            docker_containers_reclaimable_critical_mb,
+            docker_volumes_reclaimable_warn_mb,
+            docker_volumes_reclaimable_critical_mb,
+            docker_build_cache_reclaimable_warn_mb,
+            docker_build_cache_reclaimable_critical_mb,
+            journald_warn_mb,
+            journald_critical_mb,
             memory_warn_pct,
             memory_critical_pct,
             swap_warn_pct,
@@ -1514,6 +1603,8 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             sqlite_wal_critical_mb,
             state_dir_entries_warn,
             state_dir_entries_critical,
+            state_dir_size_warn_mb,
+            state_dir_size_critical_mb,
             config_sync_max_age_secs,
             config_sync_critical_age_secs,
             terraform_max_age_secs,

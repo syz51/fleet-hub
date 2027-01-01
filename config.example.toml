@@ -58,6 +58,21 @@ btrfs_metadata_warn_pct = 85
 btrfs_metadata_critical_pct = 95
 btrfs_unallocated_warn_gib = 5
 btrfs_unallocated_critical_gib = 2
+# Docker `docker system df` reclaimable storage thresholds (MiB; 0 disables).
+docker_reclaimable_warn_mb = 5120
+docker_reclaimable_critical_mb = 20480
+# Optional per-category Docker reclaimable thresholds (MiB; 0 disables).
+docker_images_reclaimable_warn_mb = 0
+docker_images_reclaimable_critical_mb = 0
+docker_containers_reclaimable_warn_mb = 0
+docker_containers_reclaimable_critical_mb = 0
+docker_volumes_reclaimable_warn_mb = 0
+docker_volumes_reclaimable_critical_mb = 0
+docker_build_cache_reclaimable_warn_mb = 0
+docker_build_cache_reclaimable_critical_mb = 0
+# Linux `journalctl --disk-usage` thresholds (MiB; 0 disables).
+journald_warn_mb = 1024
+journald_critical_mb = 4096
 memory_warn_pct = 90
 memory_critical_pct = 96
 swap_warn_pct = 80
@@ -258,6 +273,18 @@ sqlite_wal_critical_mb = 256
 # Temp/state directory entry/inode bloat thresholds (0 disables).
 state_dir_entries_warn = 500
 state_dir_entries_critical = 2000
+# Optional global state directory recursive size thresholds (MiB; 0 disables unless set per target).
+state_dir_size_warn_mb = 0
+state_dir_size_critical_mb = 0
+# Collector-side drift state directory example (`fleet-hub collect drift --config <path>`):
+# [[state_bloat.dirs]]
+# name = "agent-worktrees"
+# path = "/var/lib/agent-board/worktrees"
+# entries_warn = 50
+# entries_critical = 200
+# size_warn_mb = 4096
+# size_critical_mb = 10240
+# max_depth = 8
 # Managed dotfiles / config-sync freshness thresholds (seconds; 0 disables).
 config_sync_max_age_secs = 86400
 config_sync_critical_age_secs = 172800

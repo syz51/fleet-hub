@@ -912,3 +912,168 @@ test "deploy_versions_match in version mode does not treat numeric calendar vers
         assert findings[0].dedup_key == "deploy_drift:node-a:calver-svc"
     }
 }
+
+test "probe_state_dir_target performs bounded recursive stat-only walk for size_warn_mb/size_critical_mb alongside top-level counts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-dir-size-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let sources: Vec<SourceRecord> = []
+
+        // Build a nested state tree with only 2 top-level subdirs (`runs`, `blobs`) and a
+        // symlink cycle back to root, plus a `chmod 000` nested file proving lstat-only (no reads).
+        let tree = tmp.join("state-tree")?
+        let runs_sub = std.path.join(tree, "runs/r1/deep")
+        let blobs_sub = std.path.join(tree, "blobs/v1")
+        std.sys.Fs.make_dir_all(runs_sub)?
+        std.sys.Fs.make_dir_all(blobs_sub)?
+
+        let f1 = std.path.join(runs_sub, "unreadable.bin")
+        let f2 = std.path.join(blobs_sub, "pack.bin")
+        dt_create_sized_file(f1, 6 * 1_048_576)?
+        dt_create_sized_file(f2, 10 * 1_048_576)?
+        dt_run_ok("chmod", ["000", f1.clone()])
+        defer {
+            let _ = run_cmd_exec("chmod", ["600", f1.clone()])
+        }
+        // Add several small nested files so total nested entries exceed top-level entry threshold.
+        for i in 0..8 {
+            std.sys.write_text(std.path.join(blobs_sub, "meta-$i.json"), "{}")?
+        }
+        // Symlink cycle back to `tree` must NEVER be followed or cause infinite recursion.
+        dt_run_ok("ln", ["-s", tree.clone(), std.path.join(tree, "loop-link")])
+
+        // 1. Default max_depth=0 auto-enables recursive walk when size_warn_mb/size_critical_mb is set.
+        // Top-level entry_count is 3 (`runs`, `blobs`, `loop-link`), NOT 14+, so entries_warn=5 does NOT trip.
+        // Total recursive size = 16 MiB -> below warn 20 MiB -> healthy!
+        let ok_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "agent-tree",
+                path: tree.clone(),
+                entries_warn: 5,
+                entries_critical: 10,
+                size_warn_mb: 20,
+                size_critical_mb: 50,
+            },
+            500,
+            2000,
+            now,
+        )
+        assert ok_fact.payload_json.contains("\"entry_count\":3")
+        assert ok_fact.payload_json.contains("\"total_mb\":16")
+        assert ok_fact.payload_json.contains("\"truncated\":false")
+        assert evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", ok_fact)], now, default_thresholds()).len() == 0
+
+        // 2. Warn threshold (16 MiB >= warn 12 MiB, < critical 32 MiB) -> warn anomaly, top-level count clean.
+        let warn_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "agent-tree",
+                path: tree.clone(),
+                entries_warn: 5,
+                entries_critical: 10,
+                size_warn_mb: 12,
+                size_critical_mb: 32,
+            },
+            500,
+            2000,
+            now,
+        )
+        let wf = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", warn_fact)], now, default_thresholds())
+        assert wf.len() == 1
+        assert wf[0].dedup_key == "state_bloat:node-a:dir:agent-tree"
+        assert wf[0].severity == "warn"
+        assert wf[0].summary.contains("size=16 MiB >= warn 12 MiB")
+        assert !wf[0].summary.contains("entries=")
+
+        // 3. Critical threshold (16 MiB >= critical 16 MiB) -> critical anomaly.
+        let crit_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "agent-tree",
+                path: tree.clone(),
+                entries_warn: 5,
+                entries_critical: 10,
+                size_warn_mb: 8,
+                size_critical_mb: 16,
+            },
+            500,
+            2000,
+            now,
+        )
+        let cf = evaluate_anomalies(sources.view_of(), [dt_mk_entity("node-a", crit_fact)], now, default_thresholds())
+        assert cf.len() == 1
+        assert cf[0].severity == "critical"
+        assert cf[0].summary.contains("size=16 MiB >= critical 16 MiB")
+
+        // 4. Explicit `max_depth = 1` stays top-level only (0 MiB nested files counted).
+        let shallow_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "agent-tree",
+                path: tree.clone(),
+                max_depth: 1,
+                size_warn_mb: 8,
+                size_critical_mb: 16,
+            },
+            500,
+            2000,
+            now,
+        )
+        assert shallow_fact.payload_json.contains("\"entry_count\":3")
+        assert shallow_fact.payload_json.contains("\"total_mb\":0")
+
+        // 5. Bounded scan cap (`max_scan_entries = 6`) halts walk cleanly with `truncated: true`
+        // while still keeping exact top-level `entry_count: 3`.
+        let trunc_fact = probe_state_dir_target(
+            StateDirTargetSpec {
+                name: "agent-tree",
+                path: tree.clone(),
+                size_warn_mb: 8,
+                size_critical_mb: 16,
+            },
+            500,
+            2000,
+            now,
+            0,
+            0,
+            6,
+        )
+        assert trunc_fact.payload_json.contains("\"entry_count\":3")
+        assert trunc_fact.payload_json.contains("\"truncated\":true")
+        assert trunc_fact.payload_json.contains("\"scanned_entries\":6")
+
+        // 6. TOML parsing for `[[state_bloat.dirs]]` size thresholds & validation.
+        let parsed_cfg = parse_drift_collector_toml("""
+            [state_bloat]
+            state_dir_size_warn_mb = 2048
+            state_dir_size_critical_mb = 8192
+
+            [[state_bloat.dirs]]
+            name = "worktrees"
+            path = "$tree"
+            size_warn_mb = 12
+            size_critical_mb = 32
+        """)?
+        assert parsed_cfg.state_dir_size_warn_mb == 2048
+        assert parsed_cfg.state_dir_size_critical_mb == 8192
+        assert parsed_cfg.state_dir_targets.len() == 1
+        assert parsed_cfg.state_dir_targets[0].max_depth == 0
+        assert parsed_cfg.state_dir_targets[0].size_warn_mb == 12
+        assert parsed_cfg.state_dir_targets[0].size_critical_mb == 32
+
+        assert (try parse_drift_collector_toml("""
+            [[state_bloat.dirs]]
+            name = "bad"
+            path = "/tmp/bad"
+            size_warn_mb = 500
+            size_critical_mb = 100
+        """)).is_err()
+        assert (try parse_drift_collector_toml("""
+            [state_bloat]
+            state_dir_size_warn_mb = 500
+            state_dir_size_critical_mb = 100
+        """)).is_err()
+    }
+}
