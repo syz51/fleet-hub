@@ -1,4 +1,4 @@
-import { For, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { Dialog } from "@kobalte/core/dialog";
 import {
   computeStaleSourceKey,
@@ -61,8 +61,10 @@ export function SourcesPage() {
             Every source declares an expected heartbeat interval; silence triggers <code class="font-mono">source_stale</code> automatically.
           </p>
         </div>
-        <span class="font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-          {sources().length} registered sources
+        <span class="min-h-[16px] font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
+          <Show when={fleetStore.coreLoaded()}>
+            {sources().length} registered sources
+          </Show>
         </span>
       </div>
 
@@ -146,7 +148,7 @@ export function SourcesPage() {
                           const current = src();
                           if (current) setRetireTarget(current);
                         }}
-                        class="inline-flex min-h-8 items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors hover:border-[var(--crit)]"
+                        class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors hover:border-[var(--crit)] sm:min-h-8 sm:min-w-0"
                         style={{
                           background: "var(--surface-elevated)",
                           "border-color": "var(--border)",

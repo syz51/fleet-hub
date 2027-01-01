@@ -89,7 +89,7 @@ export function Shell() {
           <div class="flex min-w-0 items-center gap-3">
             <Link
               to="/"
-              class="flex shrink-0 items-center gap-2 whitespace-nowrap text-sm font-semibold tracking-tight no-underline"
+              class="flex min-h-[40px] shrink-0 items-center gap-2 whitespace-nowrap text-sm font-semibold tracking-tight no-underline sm:min-h-0"
               style={{ color: "var(--text)" }}
             >
               <span
@@ -114,7 +114,7 @@ export function Shell() {
                 return (
                   <Link
                     to={item.to}
-                    class="inline-flex min-h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium no-underline transition-colors"
+                    class={`inline-flex min-h-[40px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium no-underline transition-colors sm:min-h-9${item.to === "/" ? " min-w-[96px]" : ""}`}
                     style={{
                       background: isActive() ? "var(--surface-elevated)" : "transparent",
                       color: isActive() ? "var(--text)" : "var(--text-secondary)",
@@ -148,7 +148,7 @@ export function Shell() {
 
           <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
             <span
-              class="hidden items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] sm:inline-flex"
+              class="hidden min-w-[96px] items-center justify-center gap-1.5 rounded-full border px-2.5 py-1 font-mono text-[11px] sm:inline-flex"
               style={{
                 background: "var(--surface)",
                 "border-color": "var(--border)",
@@ -164,7 +164,7 @@ export function Shell() {
               type="button"
               onClick={() => fleetStore.setCommandOpen(true)}
               aria-label="Open command palette"
-              class="inline-flex min-h-9 items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors hover:border-[var(--border-strong)]"
+              class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition-colors hover:border-[var(--border-strong)] sm:min-h-9 sm:min-w-0"
               style={{
                 background: "var(--surface)",
                 "border-color": "var(--border)",
@@ -185,7 +185,7 @@ export function Shell() {
               type="button"
               onClick={() => fleetStore.setAuthDialogOpen(true)}
               aria-label="Configure bearer token"
-              class="inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
+              class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors hover:border-[var(--border-strong)] sm:min-h-9 sm:min-w-0"
               style={{
                 background: fleetStore.authStatus() !== "ok" ? "var(--warn-soft)" : "var(--surface)",
                 "border-color": fleetStore.authStatus() !== "ok" ? "var(--warn)" : "var(--border)",
@@ -200,7 +200,7 @@ export function Shell() {
               type="button"
               onClick={toggleTheme}
               aria-label={`Switch to ${fleetStore.theme() === "light" ? "dark" : "light"} theme`}
-              class="inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors hover:border-[var(--border-strong)]"
+              class="inline-flex h-[40px] w-[40px] items-center justify-center rounded-lg border transition-colors hover:border-[var(--border-strong)] sm:h-9 sm:w-9"
               style={{
                 background: "var(--surface)",
                 "border-color": "var(--border)",
@@ -214,7 +214,7 @@ export function Shell() {
               type="button"
               onClick={() => void refreshCore()}
               aria-label="Refresh fleet telemetry"
-              class="inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-colors hover:border-[var(--border-strong)]"
+              class="inline-flex h-[40px] w-[40px] items-center justify-center rounded-lg border transition-colors hover:border-[var(--border-strong)] sm:h-9 sm:w-9"
               style={{
                 background: "var(--surface)",
                 "border-color": "var(--border)",

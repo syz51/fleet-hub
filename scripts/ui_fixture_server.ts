@@ -7,12 +7,78 @@
  * Usage:
  *   bun run scripts/ui_fixture_server.ts --port 9495 [--empty]
  */
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { createServer } from "node:net";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const BIN = join(REPO_ROOT, "fleet-hub");
+const BIN = process.env.FLEET_HUB_BIN ? resolve(process.env.FLEET_HUB_BIN) : join(REPO_ROOT, "fleet-hub");
+const UI_ASSETS_BLOOD = join(REPO_ROOT, "pkg", "hub", "src", "ui_assets.blood");
+
+function findBloodBin(): string {
+  const fromPath = Bun.which("blood");
+  if (fromPath) return fromPath;
+  const fallback = join(homedir(), ".blood", "bin", "blood");
+  if (existsSync(fallback)) return fallback;
+  return "blood";
+}
+
+function ensureFleetHubBinary(): void {
+  if (process.env.FLEET_HUB_BIN) {
+    if (!existsSync(BIN)) {
+      throw new Error(`FLEET_HUB_BIN does not exist: ${BIN}`);
+    }
+    return;
+  }
+  let needsBuild = !existsSync(BIN);
+  if (!needsBuild && existsSync(UI_ASSETS_BLOOD)) {
+    try {
+      needsBuild = statSync(UI_ASSETS_BLOOD).mtimeMs > statSync(BIN).mtimeMs;
+    } catch {
+      needsBuild = true;
+    }
+  }
+  if (!needsBuild) return;
+  const bloodBin = findBloodBin();
+  const res = Bun.spawnSync([bloodBin, "build", "fleet_hub.main", "-o", BIN], {
+    cwd: REPO_ROOT,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (res.exitCode !== 0) {
+    const out = `${res.stdout.toString()}\n${res.stderr.toString()}`.trim();
+    throw new Error(`failed to build fleet-hub binary with ${bloodBin}: ${out}`);
+  }
+}
+
+function getFreePort(): Promise<number> {
+  return new Promise((resolvePort, rejectPort) => {
+    const srv = createServer();
+    srv.once("error", rejectPort);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const free = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? rejectPort(err) : resolvePort(free)));
+    });
+  });
+}
+
+async function waitForHealthz(url: string, proc: Bun.Subprocess): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (proc.exitCode !== null) {
+      throw new Error(`fleet-hub exited early with code ${proc.exitCode}`);
+    }
+    try {
+      const r = await fetch(`${url}/v1/healthz`);
+      if (r.ok) return;
+    } catch {
+      // wait
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error(`fleet-hub did not answer ${url}/v1/healthz in time`);
+}
 
 const args = process.argv.slice(2);
 let port = 9495;
@@ -26,21 +92,20 @@ for (let i = 0; i < args.length; i++) {
   }
 }
 
+ensureFleetHubBinary();
+
 const workDir = mkdtempSync(join(tmpdir(), "fleet-hub-ui-fixture-"));
 const dbPath = join(workDir, "fixture.db");
-const baseUrl = `http://127.0.0.1:${port}`;
-
-const proc = Bun.spawn([BIN, "serve", "--bind", "127.0.0.1", "--port", String(port), "--db", dbPath], {
-  cwd: REPO_ROOT,
-  stdout: "ignore",
-  stderr: "pipe",
-});
+let activeProc: Bun.Subprocess | null = null;
 
 const cleanup = () => {
-  try {
-    proc.kill();
-  } catch {
-    // ignore
+  if (activeProc) {
+    try {
+      activeProc.kill();
+    } catch {
+      // ignore
+    }
+    activeProc = null;
   }
   try {
     rmSync(workDir, { recursive: true, force: true });
@@ -58,22 +123,24 @@ process.on("SIGTERM", () => {
   process.exit(0);
 });
 
-// Wait for healthz
-let ready = false;
-for (let i = 0; i < 60; i++) {
-  try {
-    const r = await fetch(`${baseUrl}/v1/healthz`);
-    if (r.ok) {
-      ready = true;
-      break;
-    }
-  } catch {
-    // wait
-  }
-  await Bun.sleep(100);
-}
-if (!ready) {
-  console.error("fleet-hub fixture server failed to start");
+// Seed the SQLite database on an ephemeral port first so the target `--port` only
+// starts answering `/v1/healthz` after every fixture snapshot and transition is committed.
+const seedPort = await getFreePort();
+const seedUrl = `http://127.0.0.1:${seedPort}`;
+const seeder = Bun.spawn(
+  [BIN, "serve", "--bind", "127.0.0.1", "--port", String(seedPort), "--db", dbPath],
+  {
+    cwd: REPO_ROOT,
+    stdout: "ignore",
+    stderr: "pipe",
+  },
+);
+activeProc = seeder;
+
+try {
+  await waitForHealthz(seedUrl, seeder);
+} catch (err) {
+  console.error("fleet-hub fixture seeder failed to start:", err);
   cleanup();
   process.exit(1);
 }
@@ -81,7 +148,7 @@ if (!ready) {
 const now = Math.floor(Date.now() / 1000);
 
 async function ingest(payload: Record<string, unknown>) {
-  const resp = await fetch(`${baseUrl}/v1/ingest`, {
+  const resp = await fetch(`${seedUrl}/v1/ingest`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -254,6 +321,29 @@ if (!emptyMode) {
       },
     ],
   });
+}
+
+seeder.kill();
+await seeder.exited;
+activeProc = null;
+
+const baseUrl = `http://127.0.0.1:${port}`;
+const proc = Bun.spawn(
+  [BIN, "serve", "--bind", "127.0.0.1", "--port", String(port), "--db", dbPath],
+  {
+    cwd: REPO_ROOT,
+    stdout: "ignore",
+    stderr: "pipe",
+  },
+);
+activeProc = proc;
+
+try {
+  await waitForHealthz(baseUrl, proc);
+} catch (err) {
+  console.error("fleet-hub fixture server failed to start:", err);
+  cleanup();
+  process.exit(1);
 }
 
 console.log(`fleet-hub fixture server ready at ${baseUrl} (empty=${emptyMode})`);

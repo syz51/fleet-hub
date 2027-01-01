@@ -1,10 +1,10 @@
 @import "tailwindcss";
 
-/* Self-hosted Latin variable fonts (87 KB total WOFF2, offline/tailnet-ready, font-display: swap) */
+/* Self-hosted Latin variable fonts (87 KB total WOFF2, offline/tailnet-ready, font-display: optional for CLS=0) */
 @font-face {
   font-family: "Inter Variable";
   font-style: normal;
-  font-display: swap;
+  font-display: optional;
   font-weight: 100 900;
   src: url("@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations");
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
@@ -13,7 +13,7 @@
 @font-face {
   font-family: "JetBrains Mono Variable";
   font-style: normal;
-  font-display: swap;
+  font-display: optional;
   font-weight: 100 800;
   src: url("@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2-variations");
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
@@ -69,9 +69,9 @@
   --text: oklch(0.205 0.018 255);
   --text-secondary: oklch(0.36 0.018 255);
   --text-muted: oklch(0.46 0.016 255);
-  --accent: oklch(0.51 0.175 245);
-  --accent-soft: oklch(0.51 0.175 245 / 0.1);
-  --accent-border: oklch(0.51 0.175 245 / 0.36);
+  --accent: oklch(0.45 0.175 245);
+  --accent-soft: oklch(0.45 0.175 245 / 0.1);
+  --accent-border: oklch(0.45 0.175 245 / 0.36);
   --ok: oklch(0.52 0.15 152);
   --ok-soft: oklch(0.52 0.15 152 / 0.1);
   --ok-text: oklch(0.38 0.125 152);
