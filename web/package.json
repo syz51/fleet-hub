@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vp dev",
     "build": "vp build",
+    "build:dist": "vp build && bun run ../scripts/embed_ui.ts --emit-gz",
     "build:embed": "vp build && bun run ../scripts/embed_ui.ts",
     "embed:check": "bun run ../scripts/embed_ui.ts --check",
     "typecheck": "tsc --noEmit",

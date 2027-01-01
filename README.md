@@ -84,19 +84,28 @@ docker run --rm -p 127.0.0.1:9490:9490 ghcr.io/syz51/fleet-hub@sha256:<digest>
 | `GET /v1/events` | Real-time Server-Sent Events (`hello`, `fleet_delta`, `ping`) backed by Blood `http.SseHub` (supports Bearer read auth) |
 | `GET /v1/healthz` | Liveness and store health check |
 | `GET /metrics` | Prometheus exposition metrics for self-monitoring |
-| `GET /` (and SPA routes `/fleet`, `/entities`, `/diffs`, `/sources`) | Anomaly-first web UI (Solid 2.0, TanStack DB/Router, Kobalte 2, Tailwind v4) served pre-gzipped from embedded binary assets with `ETag`/`304` and CSP (or live disk override via `--ui-dir`) |
+| `GET /` (and SPA routes `/fleet`, `/entities`, `/diffs`, `/sources`) | Anomaly-first web UI (Solid 2.0, TanStack DB/Router, Kobalte 2, Tailwind v4) served pre-gzipped from embedded binary assets or `--ui-dir` / `[server] ui_dir` static disk directory with `.gz` sidecars, `Vary: Accept-Encoding`, `ETag`/`304`, and CSP |
 
 ## Web UI Development & Packaging
 
-Production assets are pre-gzipped and embedded in `src/ui_assets.blood`, so `blood build -o ./fleet-hub` produces a self-contained single binary with zero runtime JS/Bun dependency. To develop or rebuild the UI under `web/`:
+Production assets are pre-gzipped and embedded in `src/ui_assets.blood`, so `blood build -o ./fleet-hub` produces a self-contained single binary with zero runtime JS/Bun dependency. To develop, rebuild embedded assets, or build a standalone `--ui-dir` static bundle under `web/`:
 
 ```sh
 bun install --cwd web --frozen-lockfile
 bun run --cwd web dev           # Vite+ HMR on :5173 proxying /v1/* to 127.0.0.1:9490
 bun run --cwd web check         # TypeScript 7 (tsgo) + Oxlint
 bun run --cwd web test          # Vitest unit tests
+bun run --cwd web build:dist    # Vite+ production build + deterministic .gz sidecars in web/dist/ for --ui-dir
 bun run --cwd web build:embed   # Vite+ (Rolldown) production build -> src/ui_assets.blood + bundle profile
 ```
+
+### Static `--ui-dir` deploys
+
+For fast frontend-only deploys without recompiling the Blood binary, build `web/dist/` with `bun run --cwd web build:dist` (or `bun run scripts/embed_ui.ts --emit-gz [--dist-dir PATH]`) and point `fleet-hub serve --ui-dir /path/to/dist` (or `[server] ui_dir = "/path/to/dist"`) at the directory. Disk-served assets match embedded asset delivery:
+
+- Pre-compressed `<file>.gz` sidecar negotiation when `Accept-Encoding: gzip` is sent (including SPA `index.html.gz` fallback for extensionless routes), falling back cleanly to uncompressed files when absent or rejected, with `Vary: Accept-Encoding`.
+- Deterministic SHA-256 content `ETag` and `304 Not Modified` responses preserving `ETag`, `Cache-Control`, `Vary`, and security/CSP headers.
+- Strict non-symlink `lstat` directory/file checks and `O_NOFOLLOW` bounded reads on both uncompressed files and `.gz` sidecars.
 
 ## Agent Query CLI & MCP
 

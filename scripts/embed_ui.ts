@@ -1,18 +1,21 @@
 #!/usr/bin/env bun
 /**
  * Deterministically packages `web/dist/` into `src/ui_assets.blood` as pre-gzipped,
- * SHA-256 ETag-keyed embedded assets for single-binary Blood deployment.
+ * SHA-256 ETag-keyed embedded assets for single-binary Blood deployment, or emits
+ * deterministic `.gz` sidecars alongside `web/dist/` for `--ui-dir` static deploys.
  *
  * Usage:
- *   bun run scripts/embed_ui.ts            # generate src/ui_assets.blood & print bundle profile
- *   bun run scripts/embed_ui.ts --check    # verify src/ui_assets.blood matches web/dist/
+ *   bun run scripts/embed_ui.ts                       # generate src/ui_assets.blood & print bundle profile
+ *   bun run scripts/embed_ui.ts --check               # verify src/ui_assets.blood matches web/dist/
+ *   bun run scripts/embed_ui.ts --emit-gz [--dist-dir DIR]
+ *                                                     # write deterministic .gz sidecars next to static dist assets
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, relative, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
-const DIST_DIR = join(REPO_ROOT, "web", "dist");
+const DEFAULT_DIST_DIR = join(REPO_ROOT, "web", "dist");
 const OUT_FILE = join(REPO_ROOT, "src", "ui_assets.blood");
 
 const MIME_MAP: Record<string, string> = {
@@ -30,19 +33,37 @@ const MIME_MAP: Record<string, string> = {
 };
 
 const ALREADY_COMPRESSED_EXTS = new Set([".woff2", ".png", ".webp", ".jpg", ".jpeg", ".gif"]);
+const MIN_GZIP_BYTES = 128;
 
-function walk(dir: string): string[] {
+function walk(dir: string, skipGzip = false): string[] {
   const results: string[] = [];
   for (const entry of readdirSync(dir).sort()) {
     const full = join(dir, entry);
     const st = statSync(full);
     if (st.isDirectory()) {
-      results.push(...walk(full));
-    } else if (st.isFile() && !entry.endsWith(".map")) {
+      results.push(...walk(full, skipGzip));
+    } else if (st.isFile() && !entry.endsWith(".map") && (!skipGzip || !entry.endsWith(".gz"))) {
       results.push(full);
     }
   }
   return results;
+}
+
+function compressDeterministicGzip(raw: Uint8Array, ext: string): Uint8Array | null {
+  if (ALREADY_COMPRESSED_EXTS.has(ext) || raw.byteLength < MIN_GZIP_BYTES) {
+    return null;
+  }
+  const gz = new Uint8Array(Bun.gzipSync(raw, { level: 9 }));
+  // Normalize RFC 1952 gzip header MTIME (bytes 4..7) and OS byte (byte 9 = 0x03 Unix)
+  // so output is 100% byte-for-byte identical across macOS and Linux CI.
+  if (gz.byteLength >= 10 && gz[0] === 0x1f && gz[1] === 0x8b) {
+    gz[4] = 0;
+    gz[5] = 0;
+    gz[6] = 0;
+    gz[7] = 0;
+    gz[9] = 0x03;
+  }
+  return gz.byteLength < raw.byteLength ? gz : null;
 }
 
 function escapeBloodStr(s: string): string {
@@ -53,10 +74,66 @@ function fmtKb(bytes: number): string {
   return `${(bytes / 1024).toFixed(2)} KiB`;
 }
 
-const files = walk(DIST_DIR);
-if (!files.some((f) => relative(DIST_DIR, f) === "index.html")) {
-  console.error("error: web/dist/index.html not found; run `bun run --cwd web build` first");
+const args = process.argv.slice(2);
+const checkOnly = args.includes("--check");
+const emitGz = args.includes("--emit-gz");
+if (checkOnly && emitGz) {
+  console.error("error: --check and --emit-gz cannot be combined");
   process.exit(1);
+}
+
+let distDir = DEFAULT_DIST_DIR;
+const distDirIdx = args.indexOf("--dist-dir");
+if (distDirIdx !== -1) {
+  const next = args[distDirIdx + 1];
+  if (!next || next.startsWith("--")) {
+    console.error("error: --dist-dir requires a directory path");
+    process.exit(1);
+  }
+  distDir = resolve(next);
+}
+
+const files = walk(distDir, true);
+if (!files.some((f) => relative(distDir, f) === "index.html")) {
+  console.error(`error: ${join(distDir, "index.html")} not found; run \`bun run --cwd web build\` first`);
+  process.exit(1);
+}
+
+if (emitGz) {
+  let totalRaw = 0;
+  let totalWire = 0;
+  let emittedCount = 0;
+  console.log(`\n=== Static UI Dist Gzip Sidecars (${distDir}) ===`);
+  for (const file of files) {
+    const rel = relative(distDir, file).split("\\").join("/");
+    const ext = extname(rel).toLowerCase();
+    const raw = readFileSync(file);
+    const gzPath = `${file}.gz`;
+    const gz = compressDeterministicGzip(raw, ext);
+    totalRaw += raw.byteLength;
+    if (gz) {
+      writeFileSync(gzPath, gz);
+      totalWire += gz.byteLength;
+      emittedCount += 1;
+      console.log(
+        `  /${rel.padEnd(45)} ${fmtKb(raw.byteLength).padStart(10)} -> ${fmtKb(gz.byteLength).padStart(10)} (.gz)`,
+      );
+    } else {
+      if (existsSync(gzPath)) {
+        unlinkSync(gzPath);
+      }
+      totalWire += raw.byteLength;
+      console.log(
+        `  /${rel.padEnd(45)} ${fmtKb(raw.byteLength).padStart(10)} -> ${fmtKb(raw.byteLength).padStart(10)} (raw )`,
+      );
+    }
+  }
+  console.log("------------------------------------------------------------------------");
+  console.log(
+    `  TOTAL (${files.length} files, ${emittedCount} .gz sidecars)`.padEnd(48) +
+      `${fmtKb(totalRaw).padStart(10)} -> ${fmtKb(totalWire).padStart(10)}`,
+  );
+  process.exit(0);
 }
 
 interface PackedAsset {
@@ -73,7 +150,7 @@ interface PackedAsset {
 const assets: PackedAsset[] = [];
 
 for (const file of files) {
-  const rel = relative(DIST_DIR, file).split("\\").join("/");
+  const rel = relative(distDir, file).split("\\").join("/");
   const urlPath = `/${rel}`;
   const ext = extname(rel).toLowerCase();
   const contentType = MIME_MAP[ext] ?? "application/octet-stream";
@@ -84,24 +161,9 @@ for (const file of files) {
     ? "public, max-age=31536000, immutable"
     : "no-cache";
 
-  let isGzipped = false;
-  let payload: Uint8Array = raw;
-  if (!ALREADY_COMPRESSED_EXTS.has(ext) && raw.byteLength >= 128) {
-    const gz = new Uint8Array(Bun.gzipSync(raw, { level: 9 }));
-    // Normalize RFC 1952 gzip header MTIME (bytes 4..7) and OS byte (byte 9 = 0x03 Unix)
-    // so output is 100% byte-for-byte identical across macOS and Linux CI.
-    if (gz.byteLength >= 10 && gz[0] === 0x1f && gz[1] === 0x8b) {
-      gz[4] = 0;
-      gz[5] = 0;
-      gz[6] = 0;
-      gz[7] = 0;
-      gz[9] = 0x03;
-    }
-    if (gz.byteLength < raw.byteLength) {
-      isGzipped = true;
-      payload = gz;
-    }
-  }
+  const gz = compressDeterministicGzip(raw, ext);
+  const isGzipped = gz !== null;
+  const payload: Uint8Array = gz ?? raw;
 
   assets.push({
     urlPath,
@@ -180,7 +242,6 @@ lines.push("}");
 lines.push("");
 
 const output = lines.join("\n");
-const checkOnly = process.argv.includes("--check");
 
 if (checkOnly) {
   const existing = readFileSync(OUT_FILE, "utf8");
