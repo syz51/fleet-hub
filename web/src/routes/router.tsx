@@ -77,13 +77,14 @@ export const router = createRouter({
 export function scheduleIdleChunkPreload(): void {
   if (typeof window === "undefined") return;
   const warm = () => {
-    void import("./FleetPage");
-    void import("./EntitiesPage");
-    void import("./DiffsPage");
-    void import("./SourcesPage");
-    void import("../components/AuthDialog");
-    void import("../components/InspectorDrawer");
-    void import("../components/CommandPalette");
+    const swallow = () => {};
+    void import("./FleetPage").catch(swallow);
+    void import("./EntitiesPage").catch(swallow);
+    void import("./DiffsPage").catch(swallow);
+    void import("./SourcesPage").catch(swallow);
+    void import("../components/AuthDialog").catch(swallow);
+    void import("../components/InspectorDrawer").catch(swallow);
+    void import("../components/CommandPalette").catch(swallow);
   };
   const win = window as Window & {
     requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;

@@ -152,6 +152,8 @@ const [entitiesLoaded, setEntitiesLoaded] = createSignal<boolean>(false);
 const [diffsLoaded, setDiffsLoaded] = createSignal<boolean>(false);
 const [suppressedLoaded, setSuppressedLoaded] = createSignal<boolean>(false);
 const [resolvedLoaded, setResolvedLoaded] = createSignal<boolean>(false);
+const [suppressedLoading, setSuppressedLoading] = createSignal<boolean>(false);
+const [resolvedLoading, setResolvedLoading] = createSignal<boolean>(false);
 const [theme, setThemeSignal] = createSignal<ThemePreference>(loadInitialTheme());
 
 export type ActiveViewResource = "entities" | "diffs" | "suppressed" | "resolved";
@@ -169,6 +171,25 @@ const staleResources: Record<ActiveViewResource, boolean> = {
   suppressed: false,
   resolved: false,
 };
+
+const resourceVersion: Record<ActiveViewResource, number> = {
+  entities: 0,
+  diffs: 0,
+  suppressed: 0,
+  resolved: 0,
+};
+
+const resourceReqSeq: Record<ActiveViewResource, number> = {
+  entities: 0,
+  diffs: 0,
+  suppressed: 0,
+  resolved: 0,
+};
+
+function markResourceStale(kind: ActiveViewResource): void {
+  resourceVersion[kind] += 1;
+  staleResources[kind] = true;
+}
 
 export function registerViewConsumer(kind: ActiveViewResource): () => void {
   activeViewCounts[kind] += 1;
@@ -192,6 +213,7 @@ let sseHandle: { stop: () => void; reconnectNow: () => void } | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let deltaDebounce: ReturnType<typeof setTimeout> | null = null;
+let pendingDeltaHasTransitions = false;
 let initialized = false;
 let authEpoch = 0;
 let coreRefreshSeq = 0;
@@ -205,10 +227,14 @@ function clearAllCachedFleetData(): void {
   setDiffsLoaded(false);
   setSuppressedLoaded(false);
   setResolvedLoaded(false);
-  staleResources.entities = false;
-  staleResources.diffs = false;
-  staleResources.suppressed = false;
-  staleResources.resolved = false;
+  setSuppressedLoading(false);
+  setResolvedLoading(false);
+  pendingDeltaHasTransitions = false;
+  for (const k of ["entities", "diffs", "suppressed", "resolved"] as const) {
+    staleResources[k] = false;
+    resourceVersion[k] += 1;
+    resourceReqSeq[k] += 1;
+  }
   setInspectorTarget(null);
   setHealth(null);
 }
@@ -244,25 +270,45 @@ export async function ensureAnomalyStateLoaded(
   const alreadyLoaded = state === "suppressed" ? suppressedLoaded() : resolvedLoaded();
   if (alreadyLoaded && !staleResources[state] && !force) return;
   const epoch = authEpoch;
+  const startCoreSeq = coreRefreshSeq;
+  const startVersion = resourceVersion[state];
+  const reqSeq = ++resourceReqSeq[state];
+  const setLoading = state === "suppressed" ? setSuppressedLoading : setResolvedLoading;
+  if (!alreadyLoaded) setLoading(true);
   try {
     const rows = await fleetApi.anomalies(state, 200);
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq[state]) return;
+    // If a newer core refresh ran while this lazy fetch was in flight, avoid overwriting
+    // re-opened anomalies with stale state; keep stale and re-fetch if still viewed.
+    if (coreRefreshSeq !== startCoreSeq) {
+      markResourceStale(state);
+      if (activeViewCounts[state] > 0) {
+        void ensureAnomalyStateLoaded(state, true);
+      }
+      return;
+    }
     syncCollection(
       anomaliesCollection,
       rows,
       (a) => a.id,
       (existing) => existing.state !== state,
     );
-    staleResources[state] = false;
+    if (resourceVersion[state] === startVersion) {
+      staleResources[state] = false;
+    }
     if (state === "suppressed") setSuppressedLoaded(true);
     else setResolvedLoaded(true);
   } catch (err) {
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq[state]) return;
     if (err instanceof ApiError && err.status === 401) {
       setAuthStatus("needs_token");
       clearAllCachedFleetData();
     }
     setErrorMessage(formatApiError(`Failed to load ${state} anomalies`, err));
+  } finally {
+    if (reqSeq === resourceReqSeq[state]) {
+      setLoading(false);
+    }
   }
 }
 
@@ -271,6 +317,8 @@ export async function refreshCore(): Promise<void> {
   const reqSeq = ++coreRefreshSeq;
   const fetchSuppressed = activeViewCounts.suppressed > 0;
   const fetchResolved = activeViewCounts.resolved > 0;
+  const startSupVer = resourceVersion.suppressed;
+  const startResVer = resourceVersion.resolved;
   setRefreshing(true);
   try {
     const [hz, openList, srcList, suppressedList, resolvedList] = await Promise.all([
@@ -292,18 +340,18 @@ export async function refreshCore(): Promise<void> {
     if (resolvedList !== null) {
       replacedStates.add("resolved");
       for (const a of resolvedList) byId.set(a.id, a);
-      staleResources.resolved = false;
+      if (resourceVersion.resolved === startResVer) staleResources.resolved = false;
       setResolvedLoaded(true);
-    } else if (resolvedLoaded()) {
-      staleResources.resolved = true;
+    } else {
+      markResourceStale("resolved");
     }
     if (suppressedList !== null) {
       replacedStates.add("suppressed");
       for (const a of suppressedList) byId.set(a.id, a);
-      staleResources.suppressed = false;
+      if (resourceVersion.suppressed === startSupVer) staleResources.suppressed = false;
       setSuppressedLoaded(true);
-    } else if (suppressedLoaded()) {
-      staleResources.suppressed = true;
+    } else {
+      markResourceStale("suppressed");
     }
     for (const a of openList) {
       byId.set(a.id, a);
@@ -343,18 +391,22 @@ export async function refreshCore(): Promise<void> {
 export async function ensureEntitiesLoaded(force = false): Promise<void> {
   if (entitiesLoaded() && !staleResources.entities && !force) return;
   const epoch = authEpoch;
+  const startVersion = resourceVersion.entities;
+  const reqSeq = ++resourceReqSeq.entities;
   try {
     const rows = await fleetApi.entities({ limit: 1500 });
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entities) return;
     syncCollection(
       entitiesCollection,
       rows.map((e) => ({ ...e, _pk: `${e.host}::${e.source_id}::${e.entity_key}` })),
       (e) => e._pk,
     );
-    staleResources.entities = false;
+    if (resourceVersion.entities === startVersion) {
+      staleResources.entities = false;
+    }
     setEntitiesLoaded(true);
   } catch (err) {
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entities) return;
     if (err instanceof ApiError && err.status === 401) {
       setAuthStatus("needs_token");
       clearAllCachedFleetData();
@@ -366,14 +418,18 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
 export async function ensureDiffsLoaded(force = false): Promise<void> {
   if (diffsLoaded() && !staleResources.diffs && !force) return;
   const epoch = authEpoch;
+  const startVersion = resourceVersion.diffs;
+  const reqSeq = ++resourceReqSeq.diffs;
   try {
     const rows = await fleetApi.diffs({ limit: 150 });
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.diffs) return;
     syncCollection(diffsCollection, rows, (t) => t.id);
-    staleResources.diffs = false;
+    if (resourceVersion.diffs === startVersion) {
+      staleResources.diffs = false;
+    }
     setDiffsLoaded(true);
   } catch (err) {
-    if (epoch !== authEpoch) return;
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.diffs) return;
     if (err instanceof ApiError && err.status === 401) {
       setAuthStatus("needs_token");
       clearAllCachedFleetData();
@@ -428,8 +484,8 @@ export async function retireSourceAction(host: string, sourceId: string): Promis
   try {
     await fleetApi.retireSource(host, sourceId);
     await refreshCore();
+    markResourceStale("entities");
     if (activeViewCounts.entities > 0) await ensureEntitiesLoaded(true);
-    else if (entitiesLoaded()) staleResources.entities = true;
     return true;
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
@@ -441,20 +497,21 @@ export async function retireSourceAction(host: string, sourceId: string): Promis
 }
 
 function scheduleDeltaRefresh(hasTransitions: boolean): void {
+  pendingDeltaHasTransitions = pendingDeltaHasTransitions || hasTransitions;
   if (deltaDebounce !== null) clearTimeout(deltaDebounce);
   deltaDebounce = setTimeout(() => {
+    const transitionsChanged = pendingDeltaHasTransitions;
+    pendingDeltaHasTransitions = false;
     deltaDebounce = null;
     void refreshCore();
+    markResourceStale("entities");
     if (activeViewCounts.entities > 0) {
       void ensureEntitiesLoaded(true);
-    } else if (entitiesLoaded()) {
-      staleResources.entities = true;
     }
-    if (hasTransitions) {
+    if (transitionsChanged) {
+      markResourceStale("diffs");
       if (activeViewCounts.diffs > 0) {
         void ensureDiffsLoaded(true);
-      } else if (diffsLoaded()) {
-        staleResources.diffs = true;
       }
     }
   }, 220);
@@ -527,6 +584,7 @@ export function disposeFleetStore(): void {
   if (pollTimer !== null) clearInterval(pollTimer);
   if (clockTimer !== null) clearInterval(clockTimer);
   if (deltaDebounce !== null) clearTimeout(deltaDebounce);
+  pendingDeltaHasTransitions = false;
   initialized = false;
 }
 
@@ -550,6 +608,8 @@ export const fleetStore = {
   diffsLoaded,
   suppressedLoaded,
   resolvedLoaded,
+  suppressedLoading,
+  resolvedLoading,
   theme,
   inspectorTarget,
   setInspectorTarget,

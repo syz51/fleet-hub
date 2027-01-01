@@ -624,6 +624,17 @@ test "GET /v1/* JSON endpoints negotiate gzip compression with Vary: Accept-Enco
             assert inflated_str.contains(marker)
         }
 
+        // Explicit RFC 9110 q=0.0 rejection must not return gzip.
+        let (rej_resp, _ev_rej) = dispatch_request_with_event(
+            mut store, cfg, policy, http.Method.Get, "/v1/entities", "limit=100", .None, .Some("gzip;q=0.0, identity;q=1.0"), .None, "", now + 5,
+        )
+        let rej_wire = resp_wire_bytes(move rej_resp)
+        let (rej_hdrs, rej_body) = split_http_wire(rej_wire.view_of())?
+        assert rej_hdrs.starts_with("HTTP/1.1 200 ")
+        assert !rej_hdrs.contains("Content-Encoding: gzip")
+        assert rej_hdrs.contains("Vary: Accept-Encoding")
+        assert std.text.from_utf8(rej_body)?.contains("service/worker-24")
+
         // Small JSON bodies (< 1 KiB) remain uncompressed even when gzip is accepted.
         let (small_resp, _ev2) = dispatch_request_with_event(
             mut store, cfg, policy, http.Method.Get, "/v1/anomalies", "state=resolved&limit=10", .None, .Some("gzip"), .None, "", now + 5,

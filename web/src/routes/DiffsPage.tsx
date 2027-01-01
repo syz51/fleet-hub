@@ -9,7 +9,7 @@ export function DiffsPage() {
   const diffs = useCollectionRows(diffsCollection);
   const [hostFilter, setHostFilter] = createSignal("");
   const [kindFilter, setKindFilter] = createSignal("");
-  const [visibleCount, setVisibleCount] = createSignal(DIFFS_PAGE_SIZE);
+  const [visibleCount, setVisibleCount] = createSignal<number | null>(DIFFS_PAGE_SIZE);
 
   onCleanup(registerViewConsumer("diffs"));
 
@@ -31,7 +31,11 @@ export function DiffsPage() {
       .sort((a, b) => b.changed_at - a.changed_at || b.id - a.id);
   });
 
-  const visibleRows = createMemo(() => filtered().slice(0, visibleCount()));
+  const visibleRows = createMemo(() => {
+    const limit = visibleCount();
+    const rows = filtered();
+    return limit === null ? rows : rows.slice(0, limit);
+  });
   const remainingCount = () => Math.max(0, filtered().length - visibleRows().length);
 
   return (
@@ -103,7 +107,7 @@ export function DiffsPage() {
             <div class="flex flex-wrap items-center justify-center gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setVisibleCount((n) => n + DIFFS_PAGE_SIZE)}
+                onClick={() => setVisibleCount((n) => (n === null ? null : n + DIFFS_PAGE_SIZE))}
                 class="rounded-lg border px-3.5 py-1.5 font-mono text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
                 style={{
                   background: "var(--surface)",
@@ -115,7 +119,7 @@ export function DiffsPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setVisibleCount(filtered().length)}
+                onClick={() => setVisibleCount(null)}
                 class="rounded-lg border px-3 py-1.5 font-mono text-xs transition-colors hover:border-[var(--border-strong)]"
                 style={{
                   background: "var(--surface-subtle)",
