@@ -567,3 +567,227 @@ test "end-to-end mesh-storage collector -> SQLite store has zero steady-state ch
         assert facts4[0].kind == "tailscale_status"
     }
 }
+
+test "mesh-storage backup integrity parses inline and standalone check JSON, catches corruption/staleness, and has zero churn" {
+    // 2026-12-30T12:00:00Z
+    let now_secs: i64 = 1_798_632_000
+
+    // 1. Standalone integrity JSON variants (restic check --read-data, rclone cryptcheck, restore-drill)
+    let int_ok = parse_backup_integrity_json("""
+    {
+      "integrity_ok": true,
+      "integrity_checked_at": "2026-12-30T08:00:00Z",
+      "integrity_tool": "restic check --read-data",
+      "integrity_detail": "no errors were found"
+    }
+    """)?
+    assert int_ok.has_result && int_ok.ok
+    assert int_ok.checked_ts == now_secs - 14_400
+    assert int_ok.tool == "restic check --read-data"
+
+    let int_rclone_fail = parse_backup_integrity_json("""
+    {
+      "checked_at": "2026-12-30T10:00:00Z",
+      "tool": "rclone cryptcheck",
+      "differences": 3,
+      "detail": "3 files differed in checksum"
+    }
+    """)?
+    assert int_rclone_fail.has_result && !int_rclone_fail.ok
+    assert int_rclone_fail.detail.contains("3 files differed")
+
+    let int_corrupt_status = parse_backup_integrity_json("""
+    {
+      "status": "corrupt",
+      "tested_at": "2026-12-30T11:00:00Z",
+      "method": "sample-restore-drill",
+      "error": "sha256 mismatch on restored dump"
+    }
+    """)?
+    assert int_corrupt_status.has_result && !int_corrupt_status.ok
+
+    // 2. Inline integrity fields in generic backup JSON
+    let inline_json = """
+    {
+      "backups": [
+        {
+          "name": "db-good",
+          "backend": "restic",
+          "status": "ok",
+          "last_success_at": "2026-12-30T11:00:00Z",
+          "integrity_ok": true,
+          "integrity_checked_at": "2026-12-29T12:00:00Z",
+          "integrity_max_age_secs": 604800,
+          "integrity_tool": "restic check --read-data"
+        },
+        {
+          "name": "db-corrupt",
+          "backend": "rclone",
+          "status": "ok",
+          "last_success_at": "2026-12-30T11:00:00Z",
+          "integrity_ok": false,
+          "integrity_checked_at": "2026-12-30T11:15:00Z",
+          "integrity_max_age_secs": 604800,
+          "integrity_tool": "rclone cryptcheck",
+          "integrity_detail": "hash mismatch on 2 objects"
+        },
+        {
+          "name": "db-stale-drill",
+          "backend": "pg_dump",
+          "status": "ok",
+          "last_success_at": "2026-12-30T11:00:00Z",
+          "integrity_ok": true,
+          "integrity_checked_at": "2026-12-18T12:00:00Z",
+          "integrity_max_age_secs": 604800,
+          "integrity_critical_age_secs": 1209600,
+          "integrity_tool": "restore-drill"
+        }
+      ]
+    }
+    """
+    let inline_facts = parse_backup_status_json("inline", "/var/lib/backups.json", inline_json, 86_400, 172_800)?
+    assert inline_facts.len() == 3
+    let inline_entities = ms_test_entities("node-a", inline_facts.view_of(), now_secs)
+    let empty_sources: Vec<SourceRecord> = []
+    let inline_findings = evaluate_anomalies(empty_sources.view_of(), inline_entities.view_of(), now_secs, default_thresholds())
+    assert inline_findings.len() == 2
+    assert ms_has_finding(inline_findings.view_of(), "backup_integrity_failed:node-a:db-corrupt", "critical")
+    assert ms_has_finding(inline_findings.view_of(), "backup_integrity_stale:node-a:db-stale-drill", "warn")
+
+    // 3. TOML & CLI config parsing for integrity_file and integrity_max_age_secs
+    let toml_cfg = parse_mesh_storage_collector_toml("""
+    [collector]
+    host = "node-a"
+
+    [tailscale]
+    enabled = false
+
+    [backups]
+    max_age_secs = 86400
+    integrity_max_age_secs = 604800
+    integrity_critical_age_secs = 1209600
+
+    [[backups.targets]]
+    name = "vault-restic"
+    backend = "restic"
+    path = "/var/lib/restic-snaps.json"
+    integrity_file = "/var/lib/restic-check.json"
+    integrity_max_age_secs = 259200
+    integrity_critical_age_secs = 604800
+    """)?
+    assert toml_cfg.backup_integrity_max_age_secs == 604_800
+    assert toml_cfg.backup_integrity_critical_age_secs == 1_209_600
+    assert toml_cfg.backup_targets.len() == 1
+    assert toml_cfg.backup_targets[0].integrity_file == "/var/lib/restic-check.json"
+    assert toml_cfg.backup_targets[0].integrity_max_age_secs == 259_200
+    assert toml_cfg.backup_targets[0].integrity_critical_age_secs == 604_800
+
+    assert (try parse_mesh_storage_collector_toml("[backups]\nintegrity_max_age_secs = 604800\nintegrity_critical_age_secs = 86400\n")).is_err()
+
+    // 4. End-to-end restic target + standalone integrity_file -> SQLite store (zero churn + maintenance tick escalation)
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-bkp-int-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let snaps_file = tmp.join("restic-snaps.json")?
+        let check_file = tmp.join("restic-check.json")?
+        let db_path = tmp.join("hub.db")?
+
+        std.sys.write_text(snaps_file, "[{\"time\":\"2026-12-30T11:00:00Z\",\"short_id\":\"aaaa1111\"}]")?
+        std.sys.write_text(check_file, "{\"integrity_ok\":true,\"integrity_checked_at\":\"2026-12-30T06:00:00Z\",\"integrity_tool\":\"restic check --read-data\"}")?
+
+        let cfg = MeshStorageCollectConfig {
+            host: "node-a",
+            tailscale_enabled: false,
+            backup_targets: [
+                BackupTargetSpec {
+                    name: "primary-restic",
+                    backend: "restic",
+                    path: snaps_file.clone(),
+                    max_age_secs: 86_400,
+                    integrity_file: check_file.clone(),
+                    integrity_max_age_secs: 604_800,
+                    integrity_critical_age_secs: 1_209_600,
+                },
+            ].to_vec(),
+        }
+
+        let store = init_store(db_path)?
+        defer { close_store(move store) }
+        let srv_cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        // Tick 1: healthy snapshot + healthy check -> 0 anomalies
+        let (f1, fail1) = collect_mesh_storage_facts(cfg, now_secs)
+        assert !fail1
+        let b1 = build_ingest_json("mesh-storage@node-a", "node-a", 300, now_secs, !fail1, f1.view_of())
+        assert resp_body_str(move dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, b1, now_secs))?.starts_with("HTTP/1.1 200 ")
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+        let t1 = list_recent_transitions(mut store, TransitionFilter { limit: 100 })?.len()
+
+        // Tick 2: same fixtures 300s later -> 0 new transitions (zero steady-state churn!)
+        let (f2, fail2) = collect_mesh_storage_facts(cfg, now_secs + 300)
+        assert !fail2
+        let b2 = build_ingest_json("mesh-storage@node-a", "node-a", 300, now_secs + 300, !fail2, f2.view_of())
+        assert resp_body_str(move dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, b2, now_secs + 300))?.starts_with("HTTP/1.1 200 ")
+        assert list_recent_transitions(mut store, TransitionFilter { limit: 100 })?.len() == t1
+
+        // Tick 3: fresh snapshot, but integrity check fails (corrupt pack) -> critical backup_integrity_failed
+        std.sys.write_text(check_file, "{\"integrity_ok\":false,\"integrity_checked_at\":\"2026-12-30T11:30:00Z\",\"integrity_tool\":\"restic check --read-data\",\"integrity_detail\":\"pack corrupt\"}")?
+        let (f3, fail3) = collect_mesh_storage_facts(cfg, now_secs + 600)
+        assert !fail3
+        let b3 = build_ingest_json("mesh-storage@node-a", "node-a", 300, now_secs + 600, !fail3, f3.view_of())
+        assert resp_body_str(move dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, b3, now_secs + 600))?.starts_with("HTTP/1.1 200 ")
+        let active3 = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        assert active3.len() == 1
+        assert active3[0].dedup_key == "backup_integrity_failed:node-a:primary-restic"
+        assert active3[0].severity == "critical"
+
+        // Tick 4: integrity check passes again -> resolves cleanly; advancing clock past 7d triggers stale integrity during maintenance tick!
+        std.sys.write_text(check_file, "{\"integrity_ok\":true,\"integrity_checked_at\":\"2026-12-30T11:45:00Z\",\"integrity_tool\":\"restic check --read-data\"}")?
+        let (f4, fail4) = collect_mesh_storage_facts(cfg, now_secs + 900)
+        assert !fail4
+        let b4 = build_ingest_json("mesh-storage@node-a", "node-a", 300, now_secs + 900, !fail4, f4.view_of())
+        assert resp_body_str(move dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, b4, now_secs + 900))?.starts_with("HTTP/1.1 200 ")
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.len() == 0
+
+        let tick_stale = run_maintenance_tick(mut store, now_secs + 650_000, default_thresholds())?
+        assert tick_stale.stale_findings >= 1
+        let active_tick = list_anomalies(mut store, AnomalyFilter { state: "active", category: "backup" })?
+        let saw_int_stale = false
+        for i in 0..active_tick.len() {
+            if active_tick[i].dedup_key == "backup_integrity_stale:node-a:primary-restic" {
+                saw_int_stale = true
+                assert active_tick[i].severity == "warn"
+            }
+        }
+        assert saw_int_stale
+
+        // Unreadable integrity_file marks any_probe_failed=true and surfaces backup_integrity_failed.
+        let missing_cfg = MeshStorageCollectConfig {
+            host: "node-a",
+            tailscale_enabled: false,
+            backup_targets: [
+                BackupTargetSpec {
+                    name: "primary-restic",
+                    backend: "restic",
+                    path: snaps_file,
+                    max_age_secs: 86_400,
+                    integrity_file: tmp.join("missing-check.json")?,
+                    integrity_max_age_secs: 604_800,
+                },
+            ].to_vec(),
+        }
+        let (f5, fail5) = collect_mesh_storage_facts(missing_cfg, now_secs + 1200)
+        assert fail5
+        assert f5.len() == 1
+        assert f5[0].payload_json.contains("\"integrity_ok\":false")
+    }
+}

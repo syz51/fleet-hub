@@ -18,8 +18,8 @@ priv fn usage_text() -> str {
       fleet-hub query <anomalies|entity|diff|sources> [--db PATH | --config PATH | --hub URL] [options]
       fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
       fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
-      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--dry-run]
-      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--check-homebrew] [--homebrew-file PATH] [--brew-watch PKG]... [--check-macos-posture] [--macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
+      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--dry-run]
+      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--check-homebrew] [--homebrew-file PATH] [--brew-watch PKG]... [--check-macos-posture] [--macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
       fleet-hub collect schedule [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--macos-runner] [--linux-power] [--power-supply-dir DIR] [--no-require-ac] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--container-vm NAME]... [--systemd-user] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--timer-max-age-secs N] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--check-security-alerts] [--dependabot-json PATH] [--secret-scanning-json PATH] [--hub URL] [--dry-run]
@@ -28,7 +28,7 @@ priv fn usage_text() -> str {
       fleet-hub collect prometheus --host NAME [--alertmanager-url URL] [--prometheus-url URL] [--watchdog-name NAME] [--no-require-watchdog] [--ignore-job JOB]... [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect agent-board --host NAME [--hub URL] [--interval SECS] [--board-bin PATH | --board-url URL] [--board-token-env ENV] [--runs-limit N] [--run-window-secs SECS] [--stuck-run-secs SECS] [--stale-lease-secs SECS] [--device-stale-secs SECS] [--schedule-json PATH]... [--no-local-schedules] [--watch-log [HOST=]PATH]... [--log-window-secs SECS] [--log-warn-threshold N] [--log-error-threshold N] [--deploy-train-json PATH] [--deploy-train-max-age-secs SECS] [--no-check-blockers] [--dry-run]
       fleet-hub collect budget [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]
-      fleet-hub collect mesh-storage [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--no-tailscale] [--tailscale-status-file PATH] [--always-on-peer NAME]... [--always-on-tag TAG]... [--allow-derp-peer NAME]... [--ignore-peer NAME]... [--key-expiry-warn-days N] [--key-expiry-critical-days N] [--backup-json [NAME=]PATH]... [--restic-json [NAME=]PATH]... [--backup-path NAME=PATH[:MAX_AGE_SECS]]... [--backup-max-age-secs N] [--pool-json [NAME=]PATH]... [--pool-path NAME=PATH[:WARN:CRIT]]... [--zpool-file PATH] [--probe-zpool] [--pool-warn-pct N] [--pool-critical-pct N] [--pool-max-age-secs N] [--dry-run]
+      fleet-hub collect mesh-storage [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--no-tailscale] [--tailscale-status-file PATH] [--always-on-peer NAME]... [--always-on-tag TAG]... [--allow-derp-peer NAME]... [--ignore-peer NAME]... [--key-expiry-warn-days N] [--key-expiry-critical-days N] [--backup-json [NAME=]PATH]... [--restic-json [NAME=]PATH]... [--backup-path NAME=PATH[:MAX_AGE_SECS]]... [--backup-max-age-secs N] [--backup-integrity-max-age-secs N] [--backup-integrity-critical-age-secs N] [--pool-json [NAME=]PATH]... [--pool-path NAME=PATH[:WARN:CRIT]]... [--zpool-file PATH] [--probe-zpool] [--pool-warn-pct N] [--pool-critical-pct N] [--pool-max-age-secs N] [--dry-run]
       fleet-hub collect drift [--config PATH] [--host NAME] [--role ROLE] [--source-id ID] [--hub URL] [--interval SECS] [--sqlite [NAME=]PATH]... [--state-dir [NAME=]PATH]... [--require-tool NAME]... [--path-override PATH] [--shell SH] [--skill-dir DIR]... [--require-skill NAME]... [--config-sync-path DIR] [--config-sync-status PATH] [--config-sync-expected-sha SHA] [--config-sync-max-age-secs N] [--runner-config PATH] [--active-boards-file PATH] [--active-board SLUG]... [--retired-board SLUG]... [--terraform-json [ROOT=]PATH]... [--terraform-max-age-secs N] [--dry-run]
       fleet-hub collect cockpit [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--since SPEC] [--session-limit N] [--source NAME]... [--worktree-root DIR]... [--schedule-config PATH] [--schedule-state-dir DIR] [--orca-query QUERY]... [--stuck-age-secs SECS] [--loop-threshold N] [--worktree-stale-secs SECS] [--no-session-search] [--no-orca] [--no-worktrees] [--no-schedule] [--dry-run]
       fleet-hub collect probe [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--http [NAME=]URL]... [--cert [NAME=]PATH]... [--gh-auth] [--auth-file [NAME=]PATH]... [--vault-addr URL] [--vault-health-file PATH] [--secret-agent-unit UNIT] [--secret-template [NAME=]PATH[:MAX_AGE_SECS]]... [--postgres [NAME=]DSN]... [--postgres-file [NAME=]PATH]... [--expiry NAME=DATE]... [--expiry-file PATH]... [--cert-warn-days N] [--cert-critical-days N] [--auth-warn-days N] [--auth-critical-days N] [--expiry-warn-days N] [--expiry-critical-days N] [--template-max-age-secs N] [--template-critical-age-secs N] [--dry-run]
@@ -142,6 +142,14 @@ pub fn build_workstation_collect_config(
     let cli_batt_wear_crit: Option<i64> = .None
     let cli_batt_cycles_warn: Option<i64> = .None
     let cli_batt_cycles_crit: Option<i64> = .None
+    let cli_detect_reboots: Option<bool> = .None
+    let cli_track_crashes: Option<bool> = .None
+    let cli_panic_warn: Option<i64> = .None
+    let cli_panic_crit: Option<i64> = .None
+    let cli_crash_warn: Option<i64> = .None
+    let cli_crash_crit: Option<i64> = .None
+    let cli_diag_dir: Option<str> = .None
+    let cli_pstore_dir: Option<str> = .None
     let cli_systemd_user: Option<bool> = .None
     let cli_sw_full: Option<bool> = .None
     let cli_check_homebrew: Option<bool> = .None
@@ -296,6 +304,72 @@ pub fn build_workstation_collect_config(
             }
             cli_batt_cycles_crit = .Some(n)
             i += 2
+        } else if a == "--detect-reboots" {
+            cli_detect_reboots = .Some(true)
+            i += 1
+        } else if a == "--track-crashes" {
+            cli_track_crashes = .Some(true)
+            i += 1
+        } else if a == "--panic-warn" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--panic-warn requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --panic-warn '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 1_000_000 {
+                fail ConfigError { message: "--panic-warn must be 0..1000000 (got $n)" }
+            }
+            cli_panic_warn = .Some(n)
+            i += 2
+        } else if a == "--panic-critical" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--panic-critical requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --panic-critical '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 1_000_000 {
+                fail ConfigError { message: "--panic-critical must be 0..1000000 (got $n)" }
+            }
+            cli_panic_crit = .Some(n)
+            i += 2
+        } else if a == "--crash-warn" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--crash-warn requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --crash-warn '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 1_000_000 {
+                fail ConfigError { message: "--crash-warn must be 0..1000000 (got $n)" }
+            }
+            cli_crash_warn = .Some(n)
+            i += 2
+        } else if a == "--crash-critical" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--crash-critical requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --crash-critical '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 1_000_000 {
+                fail ConfigError { message: "--crash-critical must be 0..1000000 (got $n)" }
+            }
+            cli_crash_crit = .Some(n)
+            i += 2
+        } else if a == "--diagnostic-reports-dir" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--diagnostic-reports-dir requires a directory path" }
+            }
+            cli_diag_dir = .Some(ws_args[i + 1].trim())
+            i += 2
+        } else if a == "--pstore-dir" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--pstore-dir requires a directory path" }
+            }
+            cli_pstore_dir = .Some(ws_args[i + 1].trim())
+            i += 2
         } else if a == "--no-systemd-user" {
             cli_systemd_user = .Some(false)
             i += 1
@@ -371,6 +445,14 @@ pub fn build_workstation_collect_config(
     if cli_batt_wear_crit is .Some(v) { cfg.battery_wear_critical_pct = v }
     if cli_batt_cycles_warn is .Some(v) { cfg.battery_cycles_warn = v }
     if cli_batt_cycles_crit is .Some(v) { cfg.battery_cycles_critical = v }
+    if cli_detect_reboots is .Some(b) { cfg.detect_reboots = b }
+    if cli_track_crashes is .Some(b) { cfg.track_crashes = b }
+    if cli_panic_warn is .Some(v) { cfg.panic_burst_warn = v }
+    if cli_panic_crit is .Some(v) { cfg.panic_burst_critical = v }
+    if cli_crash_warn is .Some(v) { cfg.crash_burst_warn = v }
+    if cli_crash_crit is .Some(v) { cfg.crash_burst_critical = v }
+    if cli_diag_dir is .Some(d) { cfg.diagnostic_reports_dir = d }
+    if cli_pstore_dir is .Some(d) { cfg.pstore_dir = d }
     if cli_systemd_user is .Some(b) { cfg.systemd_user = b }
     if cli_sw_full is .Some(b) { cfg.softwareupdate_full_scan = b }
     if cli_check_homebrew is .Some(b) { cfg.check_homebrew = b }
@@ -403,6 +485,12 @@ pub fn build_workstation_collect_config(
     }
     if cfg.battery_cycles_warn > 0 && cfg.battery_cycles_critical > 0 && cfg.battery_cycles_warn > cfg.battery_cycles_critical {
         fail ConfigError { message: "--battery-cycles-warn (${cfg.battery_cycles_warn}) must not exceed --battery-cycles-critical (${cfg.battery_cycles_critical})" }
+    }
+    if cfg.panic_burst_warn > 0 && cfg.panic_burst_critical > 0 && cfg.panic_burst_warn > cfg.panic_burst_critical {
+        fail ConfigError { message: "--panic-warn (${cfg.panic_burst_warn}) must not exceed --panic-critical (${cfg.panic_burst_critical})" }
+    }
+    if cfg.crash_burst_warn > 0 && cfg.crash_burst_critical > 0 && cfg.crash_burst_warn > cfg.crash_burst_critical {
+        fail ConfigError { message: "--crash-warn (${cfg.crash_burst_warn}) must not exceed --crash-critical (${cfg.crash_burst_critical})" }
     }
     (cfg, dry_run)
 }
@@ -954,6 +1042,14 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     let state_file = ""
     let runaway_cpu_pct: i64 = 90
     let runaway_min_secs: i64 = 300
+    let detect_reboots = false
+    let track_crashes = false
+    let panic_burst_warn: i64 = -1
+    let panic_burst_critical: i64 = -1
+    let crash_burst_warn: i64 = -1
+    let crash_burst_critical: i64 = -1
+    let diagnostic_reports_dir = ""
+    let pstore_dir = ""
 
     let i: u64 = 2
     while i < args.len {
@@ -1021,6 +1117,30 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
         } else if a == "--runaway-min-secs" && i + 1 < args.len {
             runaway_min_secs = parse_i64_or(args[i + 1], 300)
             i += 2
+        } else if a == "--detect-reboots" {
+            detect_reboots = true
+            i += 1
+        } else if a == "--track-crashes" {
+            track_crashes = true
+            i += 1
+        } else if a == "--panic-warn" && i + 1 < args.len {
+            panic_burst_warn = parse_i64_or(args[i + 1], -1)
+            i += 2
+        } else if a == "--panic-critical" && i + 1 < args.len {
+            panic_burst_critical = parse_i64_or(args[i + 1], -1)
+            i += 2
+        } else if a == "--crash-warn" && i + 1 < args.len {
+            crash_burst_warn = parse_i64_or(args[i + 1], -1)
+            i += 2
+        } else if a == "--crash-critical" && i + 1 < args.len {
+            crash_burst_critical = parse_i64_or(args[i + 1], -1)
+            i += 2
+        } else if a == "--diagnostic-reports-dir" && i + 1 < args.len {
+            diagnostic_reports_dir = args[i + 1].trim()
+            i += 2
+        } else if a == "--pstore-dir" && i + 1 < args.len {
+            pstore_dir = args[i + 1].trim()
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -1043,6 +1163,14 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             state_file,
             runaway_cpu_pct,
             runaway_min_secs,
+            detect_reboots,
+            track_crashes,
+            panic_burst_warn,
+            panic_burst_critical,
+            crash_burst_warn,
+            crash_burst_critical,
+            diagnostic_reports_dir,
+            pstore_dir,
             dry_run,
         }),
         "profiler" => {

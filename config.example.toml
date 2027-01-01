@@ -145,6 +145,18 @@ battery_wear_critical_pct = 50
 battery_cycles_warn = 0
 battery_cycles_critical = 0
 
+[stability]
+# Opt-in unexpected host reboot detection (requires host collector `--detect-reboots` or `detect_reboots = true`).
+unexpected_reboot_enabled = false
+# Severity emitted on unexpected reboot: "info", "warn" (default), or "critical".
+unexpected_reboot_severity = "warn"
+# Opt-in kernel panic / pstore burst delta thresholds per collection interval (macOS *.panic, Linux /sys/fs/pstore; 0 disables).
+panic_burst_warn = 0
+panic_burst_critical = 0
+# Opt-in userspace crash / coredump burst delta thresholds per collection interval (macOS *.ips, Linux coredumpctl; 0 disables).
+crash_burst_warn = 0
+crash_burst_critical = 0
+
 [security]
 # Host security log and firewall drop-delta thresholds (0 disables a signal threshold).
 sshd_warn = 5
@@ -216,10 +228,26 @@ key_expiry_critical_days = 3
 # Backup freshness defaults (seconds; 0 disables global default unless overridden per target).
 backup_max_age_secs = 86400
 backup_critical_age_secs = 172800
+# Optional backup integrity / restore-drill verification freshness defaults (seconds; 0 disables unless set per target).
+backup_integrity_max_age_secs = 0
+backup_integrity_critical_age_secs = 0
 # Storage pool quota utilization thresholds (%) and sync freshness default (seconds).
 pool_warn_pct = 80
 pool_critical_pct = 92
 pool_max_age_secs = 86400
+
+# Collector-side mesh-storage backup integrity example (`fleet-hub collect mesh-storage --config <path>`):
+# [backups]
+# max_age_secs = 86400
+# integrity_max_age_secs = 604800
+# integrity_critical_age_secs = 1209600
+#
+# [[backups.targets]]
+# name = "primary-restic"
+# backend = "restic"
+# path = "/var/lib/fleet-hub/restic-snapshots.json"
+# integrity_file = "/var/lib/fleet-hub/restic-check.json"
+# integrity_max_age_secs = 604800
 
 [drift]
 # SQLite database and -wal file bloat thresholds (MiB; measured via stat()/lstat() only; 0 disables).

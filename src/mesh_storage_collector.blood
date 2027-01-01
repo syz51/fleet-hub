@@ -13,6 +13,9 @@ pub struct BackupTargetSpec {
     pub path: str,
     pub max_age_secs: i64 = 0,
     pub critical_age_secs: i64 = 0,
+    pub integrity_file: str = "",
+    pub integrity_max_age_secs: i64 = 0,
+    pub integrity_critical_age_secs: i64 = 0,
 }
 
 /// One configured storage pool target (`[[storage.pools]]` or CLI flags).
@@ -47,9 +50,11 @@ pub struct MeshStorageCollectConfig {
     pub key_expiry_warn_days: i64 = 14,
     pub key_expiry_critical_days: i64 = 3,
 
-    // Backup freshness targets & defaults
+    // Backup freshness & optional integrity verification targets & defaults
     pub backup_max_age_secs: i64 = 86_400,
     pub backup_critical_age_secs: i64 = 172_800,
+    pub backup_integrity_max_age_secs: i64 = 0,
+    pub backup_integrity_critical_age_secs: i64 = 0,
     pub backup_targets: Vec<BackupTargetSpec> = [],
 
     // Storage pool targets & defaults
@@ -111,8 +116,8 @@ pub struct TailscalePeerPayload {
     pub tags: Vec<str> = [],
 }
 
-/// Structured backup freshness and health payload (`kind: "backup_status"`).
-/// Stores fixed `last_success_ts` rather than volatile `age_secs` to avoid transition churn.
+/// Structured backup freshness, integrity verification, and health payload (`kind: "backup_status"`).
+/// Stores fixed `last_success_ts` and `integrity_checked_ts` rather than volatile `age_secs` to avoid transition churn.
 @derive(std.Json)
 pub struct BackupStatusPayload {
     pub name: str,
@@ -126,7 +131,31 @@ pub struct BackupStatusPayload {
     pub snapshot_count: i64 = -1,
     pub max_age_secs: i64 = 0,
     pub critical_age_secs: i64 = 0,
+    pub integrity_tracked: bool = false,
+    pub integrity_has_result: bool = false,
+    pub integrity_ok: bool = true,
+    pub integrity_checked_at: str = "",
+    pub integrity_checked_ts: i64 = 0,
+    pub integrity_max_age_secs: i64 = 0,
+    pub integrity_critical_age_secs: i64 = 0,
+    @std.Json(omit_empty)
+    pub integrity_tool: str = "",
+    @std.Json(omit_empty)
+    pub integrity_detail: str = "",
     pub error: str = "",
+    pub detail: str = "",
+}
+
+/// Parsed backup integrity / restore-drill verification result (from inline backup JSON or standalone `integrity_file`).
+pub struct BackupIntegrityResult {
+    pub tracked: bool = false,
+    pub has_result: bool = false,
+    pub ok: bool = true,
+    pub checked_at: str = "",
+    pub checked_ts: i64 = 0,
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+    pub tool: str = "",
     pub detail: str = "",
 }
 
@@ -950,12 +979,138 @@ priv fn looks_like_restic_snapshot(obj: std.json.Cursor) -> bool {
     has_time && has_restic_marker && !has_generic_status
 }
 
+priv fn parse_integrity_status_bool(raw: str) -> Option<bool> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "ok" | "pass" | "passed" | "healthy" | "verified" | "success" | "succeeded" | "clean" => .Some(true),
+        "failed" | "fail" | "error" | "corrupt" | "corrupted" | "mismatch" | "invalid" | "unhealthy" => .Some(false),
+        _ => .None,
+    }
+}
+
+/// Parse standalone backup integrity / restore-drill verification JSON (e.g. wrapper output from
+/// `restic check --read-data`, `rclone cryptcheck`, or a sample restore-drill script).
+pub fn parse_backup_integrity_json(raw_json: str) -> BackupIntegrityResult fails { CollectorError } {
+    let trimmed = raw_json.trim()
+    let kind = ms_validate_json_doc(trimmed, "backup integrity JSON")?
+    if kind != std.json.Kind.Object {
+        fail CollectorError { message: "backup integrity JSON must be an object" }
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+
+    let ok_opt: Option<bool> = match ms_cur_opt_bool(cur, "integrity_ok") {
+        .Some(b) => .Some(b),
+        .None => match ms_cur_opt_bool(cur, "ok") {
+            .Some(b) => .Some(b),
+            .None => match ms_cur_opt_bool(cur, "passed") {
+                .Some(b) => .Some(b),
+                .None => match ms_cur_opt_bool(cur, "healthy") {
+                    .Some(b) => .Some(b),
+                    .None => match ms_cur_opt_bool(cur, "restore_ok") {
+                        .Some(b) => .Some(b),
+                        .None => {
+                            let st = ms_cur_first_str(cur, ["integrity_status", "status", "result"])
+                            if !st.is_empty() {
+                                parse_integrity_status_bool(st)
+                            } else {
+                                let errs = ms_cur_first_i64(cur, ["errors", "error_count", "differences", "mismatches"])
+                                match errs {
+                                    .Some(n) => .Some(n == 0),
+                                    .None => .None,
+                                }
+                            }
+                        },
+                    },
+                },
+            },
+        },
+    }
+    let (checked_ts, checked_at) = ms_cur_first_timestamp(
+        cur,
+        ["integrity_checked_at", "integrity_verified_at", "restore_tested_at", "checked_at", "verified_at", "tested_at", "completed_at", "timestamp", "time"],
+    )
+    let max_age_secs = ms_cur_first_i64(cur, ["integrity_max_age_secs", "max_age_secs"]) ?? 0
+    let critical_age_secs = ms_cur_first_i64(cur, ["integrity_critical_age_secs", "critical_age_secs"]) ?? 0
+    let tool = ms_cur_first_str(cur, ["integrity_tool", "tool", "method", "check"])
+    let detail = ms_cur_first_str(cur, ["integrity_detail", "integrity_error", "detail", "error", "message", "summary"])
+
+    let has_result = ok_opt.is_some()
+    let ok = ok_opt ?? true
+    BackupIntegrityResult {
+        tracked: true,
+        has_result,
+        ok,
+        checked_at,
+        checked_ts,
+        max_age_secs,
+        critical_age_secs,
+        tool,
+        detail,
+    }
+}
+
+priv fn apply_backup_integrity_to_fact(
+    fact: FactInput,
+    overlay_opt: Option<BackupIntegrityResult>,
+    default_int_max: i64,
+    default_int_crit: i64,
+) -> FactInput {
+    let payload = std.json.decode<BackupStatusPayload>(fact.payload_json) catch {
+        std.json.Bad { .. } => return FactInput {
+            entity_key: fact.entity_key.clone(),
+            kind: fact.kind.clone(),
+            payload_json: fact.payload_json.clone(),
+            host: fact.host.clone(),
+        },
+    }
+    if overlay_opt is .Some(ov) {
+        payload.integrity_tracked = true
+        if ov.has_result {
+            payload.integrity_has_result = true
+            payload.integrity_ok = ov.ok
+        }
+        if ov.checked_ts > 0 {
+            payload.integrity_checked_ts = ov.checked_ts
+            payload.integrity_checked_at = ov.checked_at.clone()
+        }
+        if ov.max_age_secs > 0 {
+            payload.integrity_max_age_secs = ov.max_age_secs
+        }
+        if ov.critical_age_secs > 0 {
+            payload.integrity_critical_age_secs = ov.critical_age_secs
+        }
+        if !ov.tool.is_empty() {
+            payload.integrity_tool = ov.tool.clone()
+        }
+        if !ov.detail.is_empty() {
+            payload.integrity_detail = ov.detail.clone()
+        }
+    }
+    if payload.integrity_max_age_secs <= 0 && default_int_max > 0 {
+        payload.integrity_max_age_secs = default_int_max
+        payload.integrity_tracked = true
+    }
+    if payload.integrity_critical_age_secs <= 0 && default_int_crit > 0 {
+        payload.integrity_critical_age_secs = default_int_crit
+        payload.integrity_tracked = true
+    }
+    FactInput {
+        entity_key: fact.entity_key.clone(),
+        kind: fact.kind.clone(),
+        payload_json: std.json.encode(payload),
+        host: fact.host.clone(),
+    }
+}
+
 priv fn parse_one_backup_obj(
     obj: std.json.Cursor,
     default_name: str,
     default_target: str,
     default_max_age: i64,
     default_crit_age: i64,
+    default_int_max_age: i64,
+    default_int_crit_age: i64,
 ) -> FactInput {
     let name_raw = ms_cur_first_str(obj, ["name", "id", "job", "repo"])
     let name = if name_raw.is_empty() { default_name.clone() } else { name_raw }
@@ -980,6 +1135,31 @@ priv fn parse_one_backup_obj(
     let error = ms_cur_first_str(obj, ["error", "last_error"])
     let detail = ms_cur_first_str(obj, ["detail", "summary"])
 
+    let int_ok_opt: Option<bool> = match ms_cur_opt_bool(obj, "integrity_ok") {
+        .Some(b) => .Some(b),
+        .None => match ms_cur_opt_bool(obj, "restore_ok") {
+            .Some(b) => .Some(b),
+            .None => match ms_cur_opt_bool(obj, "restore_test_ok") {
+                .Some(b) => .Some(b),
+                .None => {
+                    let st = ms_cur_first_str(obj, ["integrity_status", "restore_status"])
+                    if !st.is_empty() { parse_integrity_status_bool(st) } else { .None }
+                },
+            },
+        },
+    }
+    let (int_checked_ts, int_checked_at) = ms_cur_first_timestamp(
+        obj,
+        ["integrity_checked_at", "integrity_verified_at", "restore_tested_at", "last_integrity_check_at", "last_verify_at"],
+    )
+    let int_max_age_secs = ms_cur_first_i64(obj, ["integrity_max_age_secs", "integrity_warn_age_secs"]) ?? default_int_max_age
+    let int_crit_age_secs = ms_cur_opt_i64(obj, "integrity_critical_age_secs") ?? default_int_crit_age
+    let int_tool = ms_cur_first_str(obj, ["integrity_tool", "integrity_method", "verify_tool"])
+    let int_detail = ms_cur_first_str(obj, ["integrity_detail", "integrity_error", "verify_error", "restore_error"])
+    let int_has_result = int_ok_opt.is_some()
+    let int_ok = int_ok_opt ?? true
+    let int_tracked = int_has_result || int_checked_ts > 0 || int_max_age_secs > 0 || int_crit_age_secs > 0
+
     let eff_status = if last_ts <= 0 && status == "ok" && healthy {
         "missing"
     } else {
@@ -998,6 +1178,15 @@ priv fn parse_one_backup_obj(
         snapshot_count,
         max_age_secs,
         critical_age_secs,
+        integrity_tracked: int_tracked,
+        integrity_has_result: int_has_result,
+        integrity_ok: int_ok,
+        integrity_checked_at: int_checked_at,
+        integrity_checked_ts: int_checked_ts,
+        integrity_max_age_secs: int_max_age_secs,
+        integrity_critical_age_secs: int_crit_age_secs,
+        integrity_tool: int_tool,
+        integrity_detail: int_detail,
         error,
         detail,
     }
@@ -1042,6 +1231,8 @@ pub fn parse_backup_status_json(
                                 default_target,
                                 default_max_age,
                                 default_crit_age,
+                                0,
+                                0,
                             ))
                             idx += 1
                         }
@@ -1056,6 +1247,8 @@ pub fn parse_backup_status_json(
                 default_target,
                 default_max_age,
                 default_crit_age,
+                0,
+                0,
             ))
         },
         std.json.Kind.Array => {
@@ -1101,6 +1294,8 @@ pub fn parse_backup_status_json(
                         default_target,
                         default_max_age,
                         default_crit_age,
+                        0,
+                        0,
                     ))
                     idx += 1
                 }
@@ -1794,6 +1989,18 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
             }
             cfg.backup_critical_age_secs = v
         }
+        if ms_toml_opt_i64(bk, "backups", "integrity_max_age_secs")? is .Some(v) {
+            if v < 0 || v > 31_536_000 {
+                fail ConfigError { message: "config field 'backups.integrity_max_age_secs' must be between 0 and 31536000 (got $v)" }
+            }
+            cfg.backup_integrity_max_age_secs = v
+        }
+        if ms_toml_opt_i64(bk, "backups", "integrity_critical_age_secs")? is .Some(v) {
+            if v < 0 || v > 31_536_000 {
+                fail ConfigError { message: "config field 'backups.integrity_critical_age_secs' must be between 0 and 31536000 (got $v)" }
+            }
+            cfg.backup_integrity_critical_age_secs = v
+        }
         if bk.get("targets") is .Some(tval) {
             match tval {
                 toml.Value.Array { items } => {
@@ -1815,11 +2022,17 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
                         }
                         let max_age = ms_toml_opt_i64(entry, sec, "max_age_secs")? ?? 0
                         let crit_age = ms_toml_opt_i64(entry, sec, "critical_age_secs")? ?? 0
-                        if max_age < 0 || crit_age < 0 {
+                        let integrity_file = (ms_toml_opt_str(entry, sec, "integrity_file")? ?? "").trim()
+                        let int_max_age = ms_toml_opt_i64(entry, sec, "integrity_max_age_secs")? ?? 0
+                        let int_crit_age = ms_toml_opt_i64(entry, sec, "integrity_critical_age_secs")? ?? 0
+                        if max_age < 0 || crit_age < 0 || int_max_age < 0 || int_crit_age < 0 {
                             fail ConfigError { message: "config section '$sec' age thresholds must be >= 0" }
                         }
                         if max_age > 0 && crit_age > 0 && crit_age < max_age {
                             fail ConfigError { message: "config section '$sec' critical_age_secs must be >= max_age_secs" }
+                        }
+                        if int_max_age > 0 && int_crit_age > 0 && int_crit_age < int_max_age {
+                            fail ConfigError { message: "config section '$sec' integrity_critical_age_secs must be >= integrity_max_age_secs" }
                         }
                         cfg.backup_targets.push(BackupTargetSpec {
                             name,
@@ -1827,6 +2040,9 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
                             path,
                             max_age_secs: max_age,
                             critical_age_secs: crit_age,
+                            integrity_file,
+                            integrity_max_age_secs: int_max_age,
+                            integrity_critical_age_secs: int_crit_age,
                         })
                     }
                 },
@@ -1836,6 +2052,9 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
     }
     if cfg.backup_max_age_secs > 0 && cfg.backup_critical_age_secs > 0 && cfg.backup_critical_age_secs < cfg.backup_max_age_secs {
         fail ConfigError { message: "backups.critical_age_secs (${cfg.backup_critical_age_secs}) must be >= backups.max_age_secs (${cfg.backup_max_age_secs})" }
+    }
+    if cfg.backup_integrity_max_age_secs > 0 && cfg.backup_integrity_critical_age_secs > 0 && cfg.backup_integrity_critical_age_secs < cfg.backup_integrity_max_age_secs {
+        fail ConfigError { message: "backups.integrity_critical_age_secs (${cfg.backup_integrity_critical_age_secs}) must be >= backups.integrity_max_age_secs (${cfg.backup_integrity_max_age_secs})" }
     }
 
     if ms_toml_opt_table(doc, "root", "storage")? is .Some(st) {
@@ -2043,6 +2262,8 @@ pub fn build_mesh_storage_collect_config(
     let cli_key_warn: Option<i64> = .None
     let cli_key_crit: Option<i64> = .None
     let cli_backup_max_age: Option<i64> = .None
+    let cli_backup_int_max_age: Option<i64> = .None
+    let cli_backup_int_crit_age: Option<i64> = .None
     let cli_backups = Vec.new<BackupTargetSpec>()
     let cli_probe_zpool: Option<bool> = .None
     let cli_zpool_file: Option<str> = .None
@@ -2148,6 +2369,26 @@ pub fn build_mesh_storage_collect_config(
             }
             cli_backup_max_age = .Some(n)
             i += 2
+        } else if a == "--backup-integrity-max-age-secs" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--backup-integrity-max-age-secs requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --backup-integrity-max-age-secs '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 31_536_000 {
+                fail ConfigError { message: "--backup-integrity-max-age-secs must be between 0 and 31536000 (got $n)" }
+            }
+            cli_backup_int_max_age = .Some(n)
+            i += 2
+        } else if a == "--backup-integrity-critical-age-secs" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--backup-integrity-critical-age-secs requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --backup-integrity-critical-age-secs '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 31_536_000 {
+                fail ConfigError { message: "--backup-integrity-critical-age-secs must be between 0 and 31536000 (got $n)" }
+            }
+            cli_backup_int_crit_age = .Some(n)
+            i += 2
         } else if a == "--pool-json" {
             if i + 1 >= ms_args.len { fail ConfigError { message: "--pool-json requires [NAME=]PATH" } }
             let (name, path) = parse_name_eq_path(ms_args[i + 1])?
@@ -2219,6 +2460,8 @@ pub fn build_mesh_storage_collect_config(
     if cli_key_warn is .Some(v) { cfg.key_expiry_warn_days = v }
     if cli_key_crit is .Some(v) { cfg.key_expiry_critical_days = v }
     if cli_backup_max_age is .Some(v) { cfg.backup_max_age_secs = v }
+    if cli_backup_int_max_age is .Some(v) { cfg.backup_integrity_max_age_secs = v }
+    if cli_backup_int_crit_age is .Some(v) { cfg.backup_integrity_critical_age_secs = v }
     if cli_probe_zpool is .Some(b) { cfg.probe_zpool = b }
     if cli_zpool_file is .Some(p) { cfg.zpool_file = p }
     if cli_pool_warn is .Some(v) { cfg.pool_warn_pct = v }
@@ -2243,6 +2486,9 @@ pub fn build_mesh_storage_collect_config(
             path: cli_backups[j].path.clone(),
             max_age_secs: cli_backups[j].max_age_secs,
             critical_age_secs: cli_backups[j].critical_age_secs,
+            integrity_file: cli_backups[j].integrity_file.clone(),
+            integrity_max_age_secs: cli_backups[j].integrity_max_age_secs,
+            integrity_critical_age_secs: cli_backups[j].integrity_critical_age_secs,
         })
     }
     for j in 0..cli_pools.len() {
@@ -2266,6 +2512,9 @@ pub fn build_mesh_storage_collect_config(
     }
     if cfg.pool_warn_pct > cfg.pool_critical_pct {
         fail ConfigError { message: "--pool-warn-pct (${cfg.pool_warn_pct}) must not exceed --pool-critical-pct (${cfg.pool_critical_pct})" }
+    }
+    if cfg.backup_integrity_max_age_secs > 0 && cfg.backup_integrity_critical_age_secs > 0 && cfg.backup_integrity_critical_age_secs < cfg.backup_integrity_max_age_secs {
+        fail ConfigError { message: "--backup-integrity-critical-age-secs (${cfg.backup_integrity_critical_age_secs}) must be >= --backup-integrity-max-age-secs (${cfg.backup_integrity_max_age_secs})" }
     }
     (cfg, dry_run)
 }
@@ -2336,7 +2585,7 @@ pub fn collect_mesh_storage_facts(
         }
     }
 
-    // 2. Backup freshness targets
+    // 2. Backup freshness & optional integrity verification targets
     for i in 0..cfg.backup_targets.len() {
         let tgt = cfg.backup_targets[i]
         let eff_max = if tgt.max_age_secs > 0 { tgt.max_age_secs } else { cfg.backup_max_age_secs }
@@ -2347,18 +2596,61 @@ pub fn collect_mesh_storage_facts(
         } else {
             cfg.backup_critical_age_secs
         }
+        let eff_int_max = if tgt.integrity_max_age_secs > 0 {
+            tgt.integrity_max_age_secs
+        } else {
+            cfg.backup_integrity_max_age_secs
+        }
+        let eff_int_crit = if tgt.integrity_critical_age_secs > 0 {
+            tgt.integrity_critical_age_secs
+        } else if tgt.integrity_max_age_secs > 0 {
+            tgt.integrity_max_age_secs * 2
+        } else {
+            cfg.backup_integrity_critical_age_secs
+        }
+
+        let int_overlay: Option<BackupIntegrityResult> = .None
+        if !tgt.integrity_file.is_empty() {
+            match (try ms_read_bounded_text(tgt.integrity_file)) {
+                .Ok(raw_int) => {
+                    match (try parse_backup_integrity_json(raw_int)) {
+                        .Ok(res) => int_overlay = .Some(res),
+                        .Err(e) => {
+                            any_probe_failed = true
+                            int_overlay = .Some(BackupIntegrityResult {
+                                tracked: true,
+                                has_result: true,
+                                ok: false,
+                                detail: e.message,
+                            })
+                        },
+                    }
+                },
+                .Err(e) => {
+                    any_probe_failed = true
+                    int_overlay = .Some(BackupIntegrityResult {
+                        tracked: true,
+                        has_result: true,
+                        ok: false,
+                        detail: e.message,
+                    })
+                },
+            }
+        }
+
         if tgt.backend == "path" {
-            facts.push(probe_backup_path(tgt.name, tgt.path, eff_max, eff_crit))
+            let pf = probe_backup_path(tgt.name, tgt.path, eff_max, eff_crit)
+            facts.push(apply_backup_integrity_to_fact(pf, int_overlay, eff_int_max, eff_int_crit))
         } else {
             let read_res = try ms_read_bounded_text(tgt.path)
             match read_res {
                 .Ok(raw_text) => {
                     if tgt.backend == "restic" {
                         match (try parse_restic_snapshots_json(tgt.name, tgt.path, raw_text, eff_max, eff_crit)) {
-                            .Ok(f) => facts.push(f),
+                            .Ok(f) => facts.push(apply_backup_integrity_to_fact(f, int_overlay, eff_int_max, eff_int_crit)),
                             .Err(e) => {
                                 any_probe_failed = true
-                                facts.push(FactInput {
+                                let ef = FactInput {
                                     entity_key: "backup/${sanitize_entity_segment(tgt.name)}",
                                     kind: "backup_status",
                                     payload_json: std.json.encode(BackupStatusPayload {
@@ -2371,23 +2663,45 @@ pub fn collect_mesh_storage_facts(
                                         critical_age_secs: eff_crit,
                                         error: e.message,
                                     }),
-                                })
+                                }
+                                facts.push(apply_backup_integrity_to_fact(ef, int_overlay, eff_int_max, eff_int_crit))
                             },
                         }
                     } else {
                         match (try parse_backup_status_json(tgt.name, tgt.path, raw_text, eff_max, eff_crit)) {
                             .Ok(bfacts) => {
                                 for k in 0..bfacts.len() {
-                                    facts.push(FactInput {
+                                    let bf = FactInput {
                                         entity_key: bfacts[k].entity_key.clone(),
                                         kind: bfacts[k].kind.clone(),
                                         payload_json: bfacts[k].payload_json.clone(),
-                                    })
+                                    }
+                                    let merged = if int_overlay is .Some(ov) {
+                                        apply_backup_integrity_to_fact(
+                                            bf,
+                                            .Some(BackupIntegrityResult {
+                                                tracked: ov.tracked,
+                                                has_result: ov.has_result,
+                                                ok: ov.ok,
+                                                checked_at: ov.checked_at.clone(),
+                                                checked_ts: ov.checked_ts,
+                                                max_age_secs: ov.max_age_secs,
+                                                critical_age_secs: ov.critical_age_secs,
+                                                tool: ov.tool.clone(),
+                                                detail: ov.detail.clone(),
+                                            }),
+                                            eff_int_max,
+                                            eff_int_crit,
+                                        )
+                                    } else {
+                                        apply_backup_integrity_to_fact(bf, .None, eff_int_max, eff_int_crit)
+                                    }
+                                    facts.push(merged)
                                 }
                             },
                             .Err(e) => {
                                 any_probe_failed = true
-                                facts.push(FactInput {
+                                let ef = FactInput {
                                     entity_key: "backup/${sanitize_entity_segment(tgt.name)}",
                                     kind: "backup_status",
                                     payload_json: std.json.encode(BackupStatusPayload {
@@ -2400,14 +2714,15 @@ pub fn collect_mesh_storage_facts(
                                         critical_age_secs: eff_crit,
                                         error: e.message,
                                     }),
-                                })
+                                }
+                                facts.push(apply_backup_integrity_to_fact(ef, int_overlay, eff_int_max, eff_int_crit))
                             },
                         }
                     }
                 },
                 .Err(e) => {
                     any_probe_failed = true
-                    facts.push(FactInput {
+                    let ef = FactInput {
                         entity_key: "backup/${sanitize_entity_segment(tgt.name)}",
                         kind: "backup_status",
                         payload_json: std.json.encode(BackupStatusPayload {
@@ -2420,7 +2735,8 @@ pub fn collect_mesh_storage_facts(
                             critical_age_secs: eff_crit,
                             error: e.message,
                         }),
-                    })
+                    }
+                    facts.push(apply_backup_integrity_to_fact(ef, int_overlay, eff_int_max, eff_int_crit))
                 },
             }
         }

@@ -1583,6 +1583,137 @@ test "eval_host_resources evaluates Linux power_supply AC power, low/critical ba
     assert laptop_res[0].title == "Critical battery on laptop-a (15%)"
 }
 
+test "eval_host_resources evaluates opt-in unexpected reboots and macOS/Linux panic and crash bursts" {
+    let sources: Vec<SourceRecord> = []
+    let default_cfg = default_thresholds()
+
+    // 1. Default config is opt-in: without reboot_tracking_enabled or [stability] thresholds, 0 anomalies fire.
+    let opt_in_gated = [
+        mk_entity("node-a", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"unexpected_reboot\":true,\"reboot_reason\":\"boot_id_changed\",\"boot_id\":\"bbbb2222-1111\",\"prev_boot_id\":\"aaaa1111-0000\",\"reboot_uptime_secs\":35,\"reboot_prev_uptime_secs\":86400,\"panic_burst_delta\":2,\"crash_burst_delta\":6}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), opt_in_gated, 5000, default_cfg).len() == 0
+
+    // 2. Enabling hub [stability] thresholds fires unexpected reboot + panic burst (critical) + crash burst (warn).
+    let stab_cfg = default_thresholds()
+    stab_cfg.stability_unexpected_reboot_enabled = true
+    stab_cfg.stability_unexpected_reboot_severity = "warn"
+    stab_cfg.stability_panic_burst_warn = 1
+    stab_cfg.stability_panic_burst_critical = 2
+    stab_cfg.stability_crash_burst_warn = 5
+    stab_cfg.stability_crash_burst_critical = 10
+
+    let findings = evaluate_anomalies(sources.view_of(), opt_in_gated, 5000, stab_cfg)
+    assert findings.len() == 3
+    assert findings[0].dedup_key == "host_reboot:node-a"
+    assert findings[0].severity == "warn"
+    assert findings[0].category == "stability"
+    assert findings[0].summary.contains("boot_id aaaa1111 -> bbbb2222")
+    assert findings[0].summary.contains("uptime ")
+
+    assert findings[1].dedup_key == "host_panic_burst:node-a"
+    assert findings[1].severity == "critical"
+    assert findings[1].category == "stability"
+    assert findings[1].title == "Kernel panic burst on node-a (+2)"
+
+    assert findings[2].dedup_key == "host_crash_burst:node-a"
+    assert findings[2].severity == "warn"
+    assert findings[2].category == "stability"
+    assert findings[2].title == "Crash burst on node-a (+6)"
+
+    // 3. Collector-side opt-in (reboot_tracking_enabled=true & payload thresholds) fires even with default hub config,
+    // while explicit payload 0 disables burst alerts for a specific host.
+    let collector_opt_in = [
+        mk_entity("mac-a", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"reboot_tracking_enabled\":true,\"unexpected_reboot\":true,\"reboot_reason\":\"uptime_dropped\",\"reboot_uptime_secs\":20,\"reboot_prev_uptime_secs\":7200,\"reboot_severity\":\"critical\",\"panic_burst_delta\":1,\"panic_burst_warn\":1,\"panic_burst_critical\":3,\"panic_burst_summary\":\"panic-full-2026-12-30.panic\",\"crash_burst_delta\":12,\"crash_burst_warn\":5,\"crash_burst_critical\":10,\"crash_burst_summary\":\"Worker-1.ips, Worker-2.ips\"}"),
+        mk_entity("node-waived", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"reboot_tracking_enabled\":false,\"unexpected_reboot\":true,\"panic_burst_delta\":3,\"panic_burst_warn\":0,\"panic_burst_critical\":0,\"crash_burst_delta\":9,\"crash_burst_warn\":0,\"crash_burst_critical\":0}"),
+    ]
+    let f_col = evaluate_anomalies(sources.view_of(), collector_opt_in, 5000, stab_cfg)
+    assert f_col.len() == 3
+    assert f_col[0].dedup_key == "host_reboot:mac-a"
+    assert f_col[0].severity == "critical"
+    assert f_col[0].summary.contains("reason=uptime_dropped")
+    assert f_col[1].dedup_key == "host_panic_burst:mac-a"
+    assert f_col[1].severity == "warn"
+    assert f_col[1].summary.contains("panic-full-2026-12-30.panic")
+    assert f_col[2].dedup_key == "host_crash_burst:mac-a"
+    assert f_col[2].severity == "critical"
+    assert f_col[2].summary.contains("Worker-1.ips")
+
+    // 4. Critical-only panic threshold (warn=0, critical=1) still escalates cleanly.
+    let crit_only_cfg = default_thresholds()
+    crit_only_cfg.stability_panic_burst_critical = 1
+    let linux_pstore = [
+        mk_entity("lin-a", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"panic_burst_delta\":1,\"panic_burst_summary\":\"pstore: dmesg-efi-1\"}"),
+    ]
+    let f_crit_only = evaluate_anomalies(sources.view_of(), linux_pstore, 5000, crit_only_cfg)
+    assert f_crit_only.len() == 1
+    assert f_crit_only[0].dedup_key == "host_panic_burst:lin-a"
+    assert f_crit_only[0].severity == "critical"
+    assert f_crit_only[0].summary.contains("pstore: dmesg-efi-1")
+}
+
+test "eval_backup_status surfaces fresh-but-corrupt backups and stale or missing integrity verification" {
+    // 2026-12-30T12:00:00Z
+    let now_secs: i64 = 1_798_632_000
+    let sources: Vec<SourceRecord> = []
+    let default_cfg = default_thresholds()
+
+    let entities = [
+        // Fresh snapshot (1h ago) AND fresh passing integrity check (12h ago, max 7d) -> 0 anomalies.
+        mk_entity("node-a", "backup/ok-verified", "backup_status",
+            "{\"name\":\"ok-verified\",\"backend\":\"restic\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":1798628400,\"max_age_secs\":86400,\"integrity_tracked\":true,\"integrity_has_result\":true,\"integrity_ok\":true,\"integrity_checked_at\":\"2026-12-30T00:00:00Z\",\"integrity_checked_ts\":1798588800,\"integrity_max_age_secs\":604800,\"integrity_critical_age_secs\":1209600,\"integrity_tool\":\"restic check --read-data\"}"),
+        // Fresh snapshot (1h ago) BUT corrupt (`integrity_ok: false`) -> critical `backup_integrity_failed`!
+        mk_entity("node-a", "backup/fresh-corrupt", "backup_status",
+            "{\"name\":\"fresh-corrupt\",\"backend\":\"restic\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":1798628400,\"max_age_secs\":86400,\"integrity_ok\":false,\"integrity_checked_at\":\"2026-12-30T11:30:00Z\",\"integrity_checked_ts\":1798630200,\"integrity_tool\":\"restic check --read-data\",\"integrity_detail\":\"pack 9a8b7c checksum mismatch\"}"),
+        // Fresh snapshot (1h ago), passing integrity check 9 days ago (> 7d warn, < 14d crit) -> warn `backup_integrity_stale`!
+        mk_entity("node-a", "backup/verify-warn", "backup_status",
+            "{\"name\":\"verify-warn\",\"backend\":\"rclone\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":1798628400,\"max_age_secs\":86400,\"integrity_ok\":true,\"integrity_checked_at\":\"2026-12-21T12:00:00Z\",\"integrity_max_age_secs\":604800,\"integrity_critical_age_secs\":1209600,\"integrity_tool\":\"rclone cryptcheck\"}"),
+        // Fresh snapshot (1h ago), passing integrity check 20 days ago (>= 14d crit) -> critical `backup_integrity_stale`!
+        mk_entity("node-a", "backup/verify-crit", "backup_status",
+            "{\"name\":\"verify-crit\",\"backend\":\"json\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":1798628400,\"max_age_secs\":86400,\"integrity_ok\":true,\"integrity_checked_at\":\"2026-12-10T12:00:00Z\",\"integrity_max_age_secs\":604800,\"integrity_critical_age_secs\":1209600,\"integrity_tool\":\"restore-drill\"}"),
+        // Fresh snapshot (1h ago), target opted into integrity_max_age_secs but never checked -> warn `backup_integrity_stale` (unverified).
+        mk_entity("node-a", "backup/never-verified", "backup_status",
+            "{\"name\":\"never-verified\",\"backend\":\"restic\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":1798628400,\"max_age_secs\":86400,\"integrity_max_age_secs\":604800}"),
+        // Legacy backup without integrity fields and default hub config (backup_integrity_max_age_secs == 0) -> 0 anomalies.
+        mk_entity("node-a", "backup/legacy-no-int", "backup_status",
+            "{\"name\":\"legacy-no-int\",\"backend\":\"restic\",\"status\":\"ok\",\"healthy\":true,\"last_success_ts\":1798628400,\"max_age_secs\":86400}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now_secs, default_cfg)
+    assert findings.len() == 4
+
+    assert findings[0].dedup_key == "backup_integrity_failed:node-a:fresh-corrupt"
+    assert findings[0].severity == "critical"
+    assert findings[0].category == "backup"
+    assert findings[0].summary.contains("restic check --read-data")
+    assert findings[0].summary.contains("checksum mismatch")
+
+    assert findings[1].dedup_key == "backup_integrity_stale:node-a:verify-warn"
+    assert findings[1].severity == "warn"
+    assert findings[1].category == "backup"
+    assert findings[1].summary.contains("rclone cryptcheck")
+
+    assert findings[2].dedup_key == "backup_integrity_stale:node-a:verify-crit"
+    assert findings[2].severity == "critical"
+    assert findings[2].category == "backup"
+
+    assert findings[3].dedup_key == "backup_integrity_stale:node-a:never-verified"
+    assert findings[3].severity == "warn"
+    assert findings[3].title.contains("unverified")
+
+    // Enabling hub-wide [storage] backup_integrity_max_age_secs also flags legacy-no-int as unverified.
+    let hub_int_cfg = default_thresholds()
+    hub_int_cfg.backup_integrity_max_age_secs = 604_800
+    hub_int_cfg.backup_integrity_critical_age_secs = 1_209_600
+    let hub_findings = evaluate_anomalies(sources.view_of(), entities, now_secs, hub_int_cfg)
+    assert hub_findings.len() == 5
+    assert hub_findings[4].dedup_key == "backup_integrity_stale:node-a:legacy-no-int"
+    assert hub_findings[4].severity == "warn"
+}
+
 test "security-posture rules evaluate Homebrew, macOS posture/TCC, config integrity drift, and GitHub security alerts" {
     let sources = Vec.new<SourceRecord>()
     let cfg = default_thresholds()
