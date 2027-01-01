@@ -292,7 +292,7 @@ pool_warn_pct = 80
 pool_critical_pct = 92
 pool_max_age_secs = 86400
 
-# Collector-side mesh-storage backup integrity example (`fleet-hub collect mesh-storage --config <path>`):
+# Collector-side mesh-storage backup integrity example (`fleet-agent collect mesh-storage --config <path>`):
 # [backups]
 # max_age_secs = 86400
 # integrity_max_age_secs = 604800
@@ -317,7 +317,7 @@ state_dir_entries_critical = 2000
 # Optional global state directory recursive size thresholds (MiB; 0 disables unless set per target).
 state_dir_size_warn_mb = 0
 state_dir_size_critical_mb = 0
-# Collector-side drift state directory example (`fleet-hub collect drift --config <path>`):
+# Collector-side drift state directory example (`fleet-agent collect drift --config <path>`):
 # [[state_bloat.dirs]]
 # name = "agent-worktrees"
 # path = "/var/lib/agent-board/worktrees"
@@ -370,7 +370,7 @@ cloudflared_min_ha_connections = 4
 # Optional global local proxy egress latency warning threshold (milliseconds; 0 disables unless set per target).
 proxy_latency_warn_ms = 0
 
-# Collector-side examples (used with `fleet-hub collect probe --config <path>`):
+# Collector-side examples (used with `fleet-agent collect probe --config <path>`):
 # [[probe.domain]]
 # name = "example.com"
 # domain = "example.com"
@@ -453,11 +453,40 @@ proxy_latency_warn_ms = 0
 # warn_pct = 80
 # critical_pct = 95
 #
-# Collector-side Terraform plan drift example (used with `fleet-hub collect drift --config <path>`):
+# Collector-side Terraform plan drift example (used with `fleet-agent collect drift --config <path>`):
 # [[terraform.roots]]
 # root = "prod-network"
 # status_file = "/var/lib/fleet-hub/terraform/prod-network-plan.json"
 # max_age_secs = 86400
+#
+# Collector-side cockpit example (used with `fleet-agent collect cockpit --config <path>`):
+# `worktree_roots` accepts both plain directories and glob/prefix patterns (supporting `~/`, `*`, `?`)
+# so ad-hoc worktrees created beside main repo checkouts are detected as stranded when stale.
+# [collector]
+# host = "node-b"
+# hub_url = "http://127.0.0.1:9490"
+# interval_secs = 300
+# worktree_roots = [
+#   "~/.local/share/agent-board/worktrees",
+#   "~/dev/*-wt-*",
+#   "~/work/*/worktrees",
+# ]
+# worktree_stale_secs = 86400
+# exclude_paths = ["~/dev/archived-wt-*"]
+#
+# Collector-side local-only repo hygiene scan example (used with `fleet-agent collect repo --config <path>`,
+# or via CLI `fleet-agent collect repo --host node-b --local-only --scan-dir ~/dev`):
+# Reports dirty default branches, unpushed commits, and stale non-default branches across
+# boarded and unboarded local git repos without duplicating GitHub API calls.
+# [collector]
+# host = "node-b"
+# source_id = "repo-local@node-b"
+# hub_url = "http://127.0.0.1:9490"
+# interval_secs = 900
+# local_only = true
+# scan_dirs = ["~/dev", "~/work"]
+# exclude_dirs = ["archive-*"]
+# stale_branch_days = 14
 
 [meta_process]
 # Fleet-wide meta-process compliance mode across active board-backed repositories:

@@ -975,7 +975,17 @@ priv fn eval_repo_state(e: fleet_core.EntityRecord, mut out: Vec<fleet_core.Anom
 
     let dirty_main = json_bool(e.payload_json, "dirty_main", false)
     let stranded = json_i64(e.payload_json, "stranded_worktrees", 0)
-    if dirty_main || stranded > 0 {
+    let unpushed = json_i64(e.payload_json, "unpushed_commits", 0)
+    let stale_branches = json_i64(e.payload_json, "stale_branches", 0)
+    if dirty_main || stranded > 0 || unpushed > 0 || stale_branches > 0 {
+        let summary = "dirty_main=$dirty_main, stranded_worktrees=$stranded"
+        if unpushed > 0 {
+            summary.push(", unpushed_commits=$unpushed")
+        }
+        if stale_branches > 0 {
+            summary.push(", stale_branches=$stale_branches")
+        }
+        summary.push(" on ${e.host}")
         out.push(fleet_core.AnomalyFinding {
             dedup_key: "worktree_hygiene:${e.host}:$repo",
             severity: "warn",
@@ -983,7 +993,7 @@ priv fn eval_repo_state(e: fleet_core.EntityRecord, mut out: Vec<fleet_core.Anom
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
             title: "Checkout/worktree hygiene drift on $repo (${e.host})",
-            summary: "dirty_main=$dirty_main, stranded_worktrees=$stranded on ${e.host}",
+            summary,
             evidence_json: e.payload_json.clone(),
         })
     }

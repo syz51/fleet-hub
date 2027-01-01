@@ -11,6 +11,7 @@ import type {
   EntityRecord,
   HealthResponse,
   SourceRecord,
+  SseDeltaEvent,
   StreamConnectionMode,
   ThemePreference,
   TransitionRecord,
@@ -209,11 +210,66 @@ export interface InspectorTarget {
 
 const [inspectorTarget, setInspectorTarget] = createSignal<InspectorTarget | null>(null);
 
+export const CLOCK_TICK_MS = 5_000;
+
+export function computeStaleSourceKey(
+  sources: readonly SourceKeyedRecord[],
+  nowSecs: number,
+): string {
+  const stale: string[] = [];
+  for (const s of sources) {
+    if (nowSecs - s.last_seen_at > s.expected_interval_secs + 30) {
+      stale.push(s._pk);
+    }
+  }
+  stale.sort();
+  return stale.join("\0");
+}
+
+export function sortSourceKeys(
+  sources: readonly SourceKeyedRecord[],
+  staleKey: string,
+): string[] {
+  const staleSet = new Set(staleKey ? staleKey.split("\0") : []);
+  return [...sources]
+    .sort((a, b) => {
+      const aStale = staleSet.has(a._pk) ? 1 : 0;
+      const bStale = staleSet.has(b._pk) ? 1 : 0;
+      if (aStale !== bStale) return bStale - aStale;
+      return a.host.localeCompare(b.host) || a.source_id.localeCompare(b.source_id);
+    })
+    .map((s) => s._pk);
+}
+
+/**
+ * Returns true when an incoming SSE `ingest` delta represents a pure collector
+ * heartbeat: zero entity transitions, unchanged health counts, and a source
+ * already cached in `sourcesCollection`. In that case we update source freshness
+ * in place and skip full `/v1/anomalies` + `/v1/entities` refetches.
+ */
+export function isHeartbeatOnlyIngest(
+  ev: SseDeltaEvent,
+  prevHealth: HealthResponse | null,
+  hasKnownSource: boolean,
+): boolean {
+  if (ev.kind !== "ingest") return false;
+  if ((ev.transitions ?? 0) > 0) return false;
+  if (!prevHealth) return false;
+  if (!ev.host || !ev.source_id || !hasKnownSource) return false;
+  return (
+    ev.active_anomalies === prevHealth.active_anomalies &&
+    ev.critical_anomalies === prevHealth.critical_anomalies &&
+    ev.sources_count === prevHealth.sources_count &&
+    ev.entities_count === prevHealth.entities_count
+  );
+}
+
 let sseHandle: { stop: () => void; reconnectNow: () => void } | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let deltaDebounce: ReturnType<typeof setTimeout> | null = null;
 let pendingDeltaHasTransitions = false;
+let visibilityHandler: (() => void) | null = null;
 let initialized = false;
 let authEpoch = 0;
 let coreRefreshSeq = 0;
@@ -546,6 +602,7 @@ export function initFleetStore(): void {
       });
     },
     onDelta(ev) {
+      const prevHealth = health();
       setLastEventSeq(ev.seq);
       setHealth((prev) => ({
         ok: true,
@@ -555,6 +612,19 @@ export function initFleetStore(): void {
         active_anomalies: ev.active_anomalies,
         critical_anomalies: ev.critical_anomalies,
       }));
+
+      const srcPk = ev.host && ev.source_id ? `${ev.host}::${ev.source_id}` : "";
+      const existingSource = srcPk ? sourcesCollection.get(srcPk) : undefined;
+      if (isHeartbeatOnlyIngest(ev, prevHealth, existingSource !== undefined)) {
+        if (existingSource && ev.ts > existingSource.last_seen_at) {
+          sourcesCollection.update(srcPk, (draft) => {
+            draft.last_seen_at = ev.ts;
+          });
+        }
+        setLastSyncAt(Math.floor(Date.now() / 1000));
+        return;
+      }
+
       scheduleDeltaRefresh((ev.transitions ?? 0) > 0);
     },
     onAuthError(status) {
@@ -572,18 +642,41 @@ export function initFleetStore(): void {
     void refreshCore();
   }, 15_000);
 
-  // Shared 1s clock ticks relative timestamps without spawning per-card timers.
+  // Shared throttled clock (5s) updates relative timestamps with minimal idle layout churn.
   clockTimer = setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
     setNowSecs(Math.floor(Date.now() / 1000));
-  }, 1000);
+  }, CLOCK_TICK_MS);
+
+  if (typeof document !== "undefined") {
+    visibilityHandler = () => {
+      if (!document.hidden) {
+        setNowSecs(Math.floor(Date.now() / 1000));
+      }
+    };
+    document.addEventListener("visibilitychange", visibilityHandler);
+  }
 }
 
 export function disposeFleetStore(): void {
   sseHandle?.stop();
   sseHandle = null;
-  if (pollTimer !== null) clearInterval(pollTimer);
-  if (clockTimer !== null) clearInterval(clockTimer);
-  if (deltaDebounce !== null) clearTimeout(deltaDebounce);
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  if (clockTimer !== null) {
+    clearInterval(clockTimer);
+    clockTimer = null;
+  }
+  if (deltaDebounce !== null) {
+    clearTimeout(deltaDebounce);
+    deltaDebounce = null;
+  }
+  if (visibilityHandler !== null && typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", visibilityHandler);
+    visibilityHandler = null;
+  }
   pendingDeltaHasTransitions = false;
   initialized = false;
 }

@@ -1598,6 +1598,7 @@ priv fn sp_is_github_feature_disabled_error(stderr: str, stdout: str) -> bool {
         low.contains("vulnerability alerts are disabled") ||
         low.contains("must enable") ||
         low.contains("not enabled for this repository") ||
+        low.contains("not available for archived repositories") ||
         low.contains("http 404") ||
         low.contains("404 not found")
 }

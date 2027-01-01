@@ -445,6 +445,32 @@ test "GitHub security alert parsers aggregate Secret Scanning & Dependabot count
     assert dep_sum.high == 3
 }
 
+test "sp_is_github_feature_disabled_error treats archived-repo Dependabot 403 and disabled features as disabled" {
+    // Archived-repository HTTP 403 via gh stderr or JSON stdout
+    assert sp_is_github_feature_disabled_error(
+        "gh: Dependabot alerts are not available for archived repositories. (HTTP 403)",
+        "",
+    )
+    assert sp_is_github_feature_disabled_error(
+        "",
+        "{\"message\":\"Dependabot alerts are not available for archived repositories.\",\"status\":\"403\"}",
+    )
+
+    // Other disabled-feature responses
+    assert sp_is_github_feature_disabled_error("Dependabot alerts are disabled for this repository.", "")
+    assert sp_is_github_feature_disabled_error("Secret scanning is disabled on this repository.", "")
+    assert sp_is_github_feature_disabled_error("Feature is not enabled for this repository.", "")
+    assert sp_is_github_feature_disabled_error("gh: Not Found (HTTP 404)", "")
+
+    // Genuine probe failures (auth/rate-limit/server errors) must NOT be treated as disabled
+    assert !sp_is_github_feature_disabled_error(
+        "gh: Resource not accessible by personal access token (HTTP 403)",
+        "",
+    )
+    assert !sp_is_github_feature_disabled_error("gh: API rate limit exceeded (HTTP 403)", "")
+    assert !sp_is_github_feature_disabled_error("HTTP 500 Internal Server Error", "")
+}
+
 test "security-audit and workstation collectors wire all four security-posture checks end-to-end" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("fleet-hub-posture-e2e-")?

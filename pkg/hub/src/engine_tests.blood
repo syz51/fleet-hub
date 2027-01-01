@@ -1908,3 +1908,23 @@ test "docker_disk_usage, journald_usage, and state_dir size rules evaluate confi
         assert example.thresholds.state_dir_size_critical_mb == 0
     }
 }
+
+test "eval_repo_state surfaces unpushed commits and stale branches under worktree_hygiene" {
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let entities = [
+        mk_entity("node-b", "repo/example/clean", "repo_state", "{\"repo\":\"example/clean\",\"dirty_main\":false,\"stranded_worktrees\":0,\"unpushed_commits\":0,\"stale_branches\":0}"),
+        mk_entity("node-b", "repo/example/unpushed", "repo_state", "{\"repo\":\"example/unpushed\",\"dirty_main\":false,\"stranded_worktrees\":0,\"unpushed_commits\":3,\"stale_branches\":0}"),
+        mk_entity("node-b", "repo/example/stale", "repo_state", "{\"repo\":\"example/stale\",\"dirty_main\":false,\"stranded_worktrees\":0,\"unpushed_commits\":0,\"stale_branches\":2}"),
+        mk_entity("node-b", "repo/example/both", "repo_state", "{\"repo\":\"example/both\",\"dirty_main\":true,\"stranded_worktrees\":0,\"unpushed_commits\":1,\"stale_branches\":4}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), entities, 2000, fleet_core.default_thresholds())
+    assert res.len() == 3
+    assert res[0].dedup_key == "worktree_hygiene:node-b:example/unpushed"
+    assert res[0].summary.contains("unpushed_commits=3")
+    assert res[1].dedup_key == "worktree_hygiene:node-b:example/stale"
+    assert res[1].summary.contains("stale_branches=2")
+    assert res[2].dedup_key == "worktree_hygiene:node-b:example/both"
+    assert res[2].summary.contains("dirty_main=true")
+    assert res[2].summary.contains("unpushed_commits=1")
+    assert res[2].summary.contains("stale_branches=4")
+}

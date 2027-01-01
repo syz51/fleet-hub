@@ -153,6 +153,15 @@ priv struct RepoStatePayload {
     failing_checks: Vec<str> = [],
     dirty_main: bool,
     stranded_worktrees: i64,
+    @std.Json(omit_empty)
+    current_branch: str = "",
+    unpushed_commits: i64 = 0,
+    stale_branches: i64 = 0,
+    @std.Json(omit_empty)
+    stale_branch_names: Vec<str> = [],
+    local_only: bool = false,
+    @std.Json(omit_empty)
+    checkout_path: str = "",
 }
 
 @derive(std.Json)
@@ -3435,6 +3444,12 @@ pub struct RepoStateSpec {
     pub failing_checks: Vec<str> = [],
     pub dirty_main: bool = false,
     pub stranded_worktrees: i64 = 0,
+    pub current_branch: str = "",
+    pub unpushed_commits: i64 = 0,
+    pub stale_branches: i64 = 0,
+    pub stale_branch_names: Vec<str> = [],
+    pub local_only: bool = false,
+    pub checkout_path: str = "",
 }
 
 pub fn build_repo_state_fact(move spec: RepoStateSpec) -> fleet_core.FactInput {
@@ -3451,7 +3466,524 @@ pub fn build_repo_state_fact(move spec: RepoStateSpec) -> fleet_core.FactInput {
             failing_checks: spec.failing_checks,
             dirty_main: spec.dirty_main,
             stranded_worktrees: spec.stranded_worktrees,
+            current_branch: spec.current_branch,
+            unpushed_commits: spec.unpushed_commits,
+            stale_branches: spec.stale_branches,
+            stale_branch_names: spec.stale_branch_names,
+            local_only: spec.local_only,
+            checkout_path: spec.checkout_path,
         }),
+    }
+}
+
+/// One local branch entry parsed from `git for-each-ref`.
+pub struct LocalBranchInfo {
+    pub name: str,
+    pub committer_ts: i64 = 0,
+    pub upstream: str = "",
+    pub upstream_track: str = "",
+}
+
+/// Result of inspecting one local git repository checkout without invoking GitHub APIs.
+pub struct LocalRepoInspection {
+    pub repo_label: str,
+    pub checkout_path: str,
+    pub default_branch: str = "",
+    pub current_branch: str = "",
+    pub head_sha: str = "",
+    pub dirty_main: bool = false,
+    pub unpushed_commits: i64 = 0,
+    pub stale_branches: i64 = 0,
+    pub stale_branch_names: Vec<str> = [],
+    pub probe_error: str = "",
+}
+
+priv fn strip_git_suffix_and_slashes(raw: str) -> str {
+    let s = raw.trim()
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1
+    }
+    let end = s.len()
+    while end > start && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let cleaned = s[start..end].clone()
+    if cleaned.ends_with(".git") && cleaned.len() > 4 {
+        return cleaned[0..(cleaned.len() - 4)].clone()
+    }
+    cleaned
+}
+
+/// Parse a git remote URL into a normalized, credential-free repo label (`owner/repo` for
+/// GitHub, `<host>/<path>` for other hosted remotes). Returns `.None` for local filesystem
+/// or `file://` remotes so callers fall back to `local://<dirname>`.
+pub fn parse_git_remote_repo_label(remote_url: str) -> Option<str> {
+    let clean = remote_url.trim()
+    if clean.is_empty() {
+        return .None
+    }
+
+    if (try clean.find("://")) is .Ok(scheme_idx) {
+        let scheme = std.text.ascii_lower_str(clean[0..scheme_idx].clone())
+        if scheme == "file" {
+            return .None
+        }
+        let rest = clean[(scheme_idx + 3)..clean.len()].clone()
+        let slash_idx = rest.find("/") catch {
+            NotFound => return .None,
+        }
+        let authority = rest[0..slash_idx].clone()
+        let path_part = strip_git_suffix_and_slashes(rest[(slash_idx + 1)..rest.len()].clone())
+        if path_part.is_empty() {
+            return .None
+        }
+        let last_at: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == '@' {
+                last_at = .Some(i)
+            }
+        }
+        let host_port = if last_at is .Some(at_i) {
+            authority[(at_i + 1)..authority.len()].clone()
+        } else {
+            authority
+        }
+        let host = if (try host_port.find(":")) is .Ok(col_i) && !host_port.starts_with("[") {
+            host_port[0..col_i].clone()
+        } else {
+            host_port
+        }
+        let host_low = std.text.ascii_lower_str(host.trim())
+        if host_low.is_empty() {
+            return .None
+        }
+        if host_low == "github.com" {
+            return .Some(path_part)
+        }
+        return .Some("$host_low/$path_part")
+    }
+
+    // SCP-style SSH remote: e.g. `git@github.com:owner/repo.git`.
+    if (try clean.find("@")) is .Ok(at_idx) && !clean.starts_with("/") && !clean.starts_with(".") {
+        let after_at = clean[(at_idx + 1)..clean.len()].clone()
+        if (try after_at.find(":")) is .Ok(col_idx) && col_idx > 0 {
+            let host_low = std.text.ascii_lower_str(after_at[0..col_idx].trim())
+            let path_part = strip_git_suffix_and_slashes(after_at[(col_idx + 1)..after_at.len()].clone())
+            if host_low.is_empty() || path_part.is_empty() {
+                return .None
+            }
+            if host_low == "github.com" {
+                return .Some(path_part)
+            }
+            return .Some("$host_low/$path_part")
+        }
+    }
+
+    .None
+}
+
+/// Parse tab-delimited output of
+/// `git for-each-ref --format=%(refname:short)%09%(committerdate:unix)%09%(upstream:short)%09%(upstream:track) refs/heads`.
+pub fn parse_git_for_each_ref_branches(output: str) -> Vec<LocalBranchInfo> {
+    let out = Vec.new<LocalBranchInfo>()
+    let lines = output.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].replace("\r", "")
+        if line.trim().is_empty() {
+            continue
+        }
+        let cols = line.split("\t")
+        if cols.is_empty() {
+            continue
+        }
+        let name = cols[0].trim()
+        if name.is_empty() {
+            continue
+        }
+        let ts: i64 = if cols.len() >= 2 {
+            std.num.parse_i64(cols[1].trim()) catch {
+                std.Malformed { .. } | std.Overflow => 0,
+            }
+        } else {
+            0
+        }
+        let upstream = if cols.len() >= 3 { cols[2].trim() } else { "" }
+        let track = if cols.len() >= 4 { cols[3].trim() } else { "" }
+        out.push(LocalBranchInfo {
+            name,
+            committer_ts: ts,
+            upstream,
+            upstream_track: track,
+        })
+    }
+    out
+}
+
+/// Resolve a repo's default branch locally without GitHub API calls.
+pub fn resolve_local_default_branch(
+    explicit_branch: str,
+    origin_head_ref: str,
+    branches: [LocalBranchInfo],
+    current_branch: str,
+) -> str {
+    let exp = explicit_branch.trim()
+    if !exp.is_empty() {
+        return exp
+    }
+    let orig = origin_head_ref.trim()
+    if !orig.is_empty() {
+        let stripped = if orig.starts_with("refs/remotes/") {
+            orig[13..orig.len()].clone()
+        } else {
+            orig
+        }
+        let branch_part = if (try stripped.find("/")) is .Ok(sl_idx) && sl_idx + 1 < stripped.len() {
+            stripped[(sl_idx + 1)..stripped.len()].clone()
+        } else {
+            stripped
+        }
+        if !branch_part.trim().is_empty() {
+            return branch_part.trim()
+        }
+    }
+    let has_main = false
+    let has_master = false
+    for i in 0..branches.len {
+        if branches[i].name == "main" {
+            has_main = true
+        } else if branches[i].name == "master" {
+            has_master = true
+        }
+    }
+    if has_main {
+        return "main"
+    }
+    if has_master {
+        return "master"
+    }
+    let cur = current_branch.trim()
+    if !cur.is_empty() && cur != "HEAD" {
+        return cur
+    }
+    ""
+}
+
+/// Return `true` when `porcelain` shows uncommitted changes on the repository's default branch.
+pub fn is_dirty_default_branch(porcelain: str, current_branch: str, default_branch: str) -> bool {
+    if !parse_git_status_dirty(porcelain) {
+        return false
+    }
+    let def_b = default_branch.trim()
+    if def_b.is_empty() {
+        return true
+    }
+    let cur_b = current_branch.trim()
+    if cur_b.is_empty() || cur_b == "HEAD" {
+        return false
+    }
+    cur_b == def_b
+}
+
+/// Find non-default local branches whose latest commit is at least `stale_branch_secs` old.
+pub fn find_stale_branches(
+    branches: [LocalBranchInfo],
+    default_branch: str,
+    now_secs: i64,
+    stale_branch_secs: i64,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    if stale_branch_secs <= 0 || now_secs <= 0 {
+        return out
+    }
+    let def_b = default_branch.trim()
+    for i in 0..branches.len {
+        let b = branches[i]
+        if !def_b.is_empty() {
+            if b.name == def_b {
+                continue
+            }
+        } else if b.name == "main" || b.name == "master" {
+            continue
+        }
+        if b.committer_ts > 0 && now_secs > b.committer_ts && (now_secs - b.committer_ts) >= stale_branch_secs {
+            out.push(b.name.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn repo_skip_scan_dir_name(name: str) -> bool {
+    name.starts_with(".") ||
+        name == "node_modules" ||
+        name == "target" ||
+        name == "vendor" ||
+        name == "venv" ||
+        name == "__pycache__"
+}
+
+priv fn repo_matches_exclude(dir_name: str, full_path: str, home_dir: str, exclude_dirs: [str]) -> bool {
+    let full_norm = normalize_config_sync_path(full_path, home_dir)
+    for i in 0..exclude_dirs.len {
+        let raw_ex = exclude_dirs[i].trim()
+        if raw_ex.is_empty() {
+            continue
+        }
+        if glob_match_name(raw_ex, dir_name) {
+            return true
+        }
+        let ex_norm = normalize_config_sync_path(raw_ex, home_dir)
+        if !ex_norm.is_empty() {
+            if full_norm == ex_norm || full_norm.starts_with("$ex_norm/") {
+                return true
+            }
+            if glob_match_name(ex_norm, full_norm) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn repo_list_dir_sorted(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by { a, b =>
+        if a.name < b.name {
+            Ordering.Less
+        } else if a.name > b.name {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    entries
+}
+
+/// Discover standalone local git repository checkouts under `scan_dir` (up to 2 levels deep).
+/// Distinguishes standalone checkouts (`.git` directory) from linked worktrees (`.git` file),
+/// skipping linked worktrees so they are not duplicated with their parent repo and instead
+/// remain handled by `cockpit` worktree staleness checks.
+pub fn discover_local_git_repos(
+    scan_dir: str,
+    home_dir: str,
+    exclude_dirs: [str],
+    max_repos: u64,
+) -> Vec<str> needs { std.sys.Fs } fails { fleet_core.CollectorError } {
+    let expanded = normalize_config_sync_path(scan_dir, home_dir)
+    if expanded.is_empty() {
+        fail fleet_core.CollectorError { message: "scan-dir path must not be empty" }
+    }
+    if is_offlimits_cockpit_path(expanded, []) {
+        fail fleet_core.CollectorError { message: "scan-dir '$scan_dir' is an off-limits path" }
+    }
+    let root_entries = repo_list_dir_sorted(expanded) catch {
+        std.sys.IoError { .. } => fail fleet_core.CollectorError { message: "unable to scan directory '${redact_cockpit_text(expanded, 140)}'" },
+    }
+    let out = Vec.new<str>()
+    if max_repos == 0 {
+        return out
+    }
+
+    // If scan_dir itself is a standalone git checkout (`.git` directory), inspect it directly.
+    let self_git = std.path.join(expanded, ".git")
+    if (try std.sys.Fs.lstat(self_git)) is .Ok(st) {
+        if st.kind == std.sys.FileKind.Dir {
+            out.push(expanded)
+            return out
+        }
+    }
+
+    for i in 0..root_entries.len() {
+        if out.len() >= max_repos {
+            break
+        }
+        let d1 = root_entries[i]
+        if d1.kind != std.sys.FileKind.Dir || repo_skip_scan_dir_name(d1.name) {
+            continue
+        }
+        let p1 = std.path.join(expanded, d1.name)
+        if is_offlimits_cockpit_path(p1, []) || repo_matches_exclude(d1.name, p1, home_dir, exclude_dirs) {
+            continue
+        }
+        let git1 = std.path.join(p1, ".git")
+        if (try std.sys.Fs.lstat(git1)) is .Ok(st1) {
+            if st1.kind == std.sys.FileKind.Dir {
+                out.push(p1)
+            }
+            // Do not descend into standalone repos or linked worktrees (`.git` file).
+            continue
+        }
+        let level2 = repo_list_dir_sorted(p1) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for j in 0..level2.len() {
+            if out.len() >= max_repos {
+                break
+            }
+            let d2 = level2[j]
+            if d2.kind != std.sys.FileKind.Dir || repo_skip_scan_dir_name(d2.name) {
+                continue
+            }
+            let p2 = std.path.join(p1, d2.name)
+            if is_offlimits_cockpit_path(p2, []) || repo_matches_exclude(d2.name, p2, home_dir, exclude_dirs) {
+                continue
+            }
+            let git2 = std.path.join(p2, ".git")
+            if (try std.sys.Fs.lstat(git2)) is .Ok(st2) {
+                if st2.kind == std.sys.FileKind.Dir {
+                    out.push(p2)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Inputs for inspecting one local git checkout without GitHub API probes.
+pub struct LocalRepoInspectOptions {
+    pub checkout_path: str,
+    pub explicit_repo: str = "",
+    pub explicit_branch: str = "",
+    pub expected_sha: str = "",
+    pub now_secs: i64 = 0,
+    pub stale_branch_days: i64 = 14,
+}
+
+/// Inspect one local git repository checkout for default branch dirtiness, unpushed commits,
+/// and stale local branches without invoking GitHub (`gh`) APIs.
+pub fn inspect_local_git_repo(
+    opts: LocalRepoInspectOptions,
+) -> LocalRepoInspection needs { std.sys.Process } {
+    let checkout_path = opts.checkout_path
+    let repo_label = opts.explicit_repo.trim()
+    if repo_label.is_empty() {
+        match run_cmd_exec("git", ["-C", checkout_path.clone(), "remote", "get-url", "origin"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                if parse_git_remote_repo_label(stdout) is .Some(lbl) {
+                    repo_label = lbl
+                }
+            },
+            _ => (),
+        }
+    }
+    if repo_label.is_empty() {
+        let base = basename_of(checkout_path)
+        repo_label = if base.is_empty() { "local://repo" } else { "local://$base" }
+    }
+
+    let current_branch = ""
+    match run_cmd_exec("git", ["-C", checkout_path.clone(), "rev-parse", "--abbrev-ref", "HEAD"]) {
+        CmdExecResult.Ok { stdout, .. } => current_branch = stdout.trim(),
+        CmdExecResult.Nonzero { .. } => {
+            // Unborn branch (repo initialized with 0 commits).
+            match run_cmd_exec("git", ["-C", checkout_path.clone(), "symbolic-ref", "--short", "HEAD"]) {
+                CmdExecResult.Ok { stdout, .. } => current_branch = stdout.trim(),
+                _ => (),
+            }
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    let branches = Vec.new<LocalBranchInfo>()
+    match run_cmd_exec("git", [
+        "-C", checkout_path.clone(),
+        "for-each-ref",
+        "--format=%(refname:short)%09%(committerdate:unix)%09%(upstream:short)%09%(upstream:track)",
+        "refs/heads",
+    ]) {
+        CmdExecResult.Ok { stdout, .. } => branches = parse_git_for_each_ref_branches(stdout),
+        _ => (),
+    }
+
+    let origin_head_ref = ""
+    match run_cmd_exec("git", ["-C", checkout_path.clone(), "symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        CmdExecResult.Ok { stdout, .. } => origin_head_ref = stdout.trim(),
+        _ => (),
+    }
+
+    let default_branch = resolve_local_default_branch(opts.explicit_branch, origin_head_ref, branches.view_of(), current_branch)
+
+    let porcelain = ""
+    let probe_error = ""
+    match run_cmd_exec("git", ["-C", checkout_path.clone(), "status", "--porcelain"]) {
+        CmdExecResult.Ok { stdout, .. } => porcelain = stdout,
+        CmdExecResult.Nonzero { stderr, exit_code, .. } => {
+            let msg = stderr.trim()
+            probe_error = if msg.is_empty() { "git status exited $exit_code" } else { redact_cockpit_text(msg, 200) }
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    let head_sha = opts.expected_sha.trim()
+    if head_sha.is_empty() && probe_error.is_empty() {
+        match run_cmd_exec("git", ["-C", checkout_path.clone(), "rev-parse", "--short=12", "HEAD"]) {
+            CmdExecResult.Ok { stdout, .. } => head_sha = stdout.trim(),
+            CmdExecResult.Nonzero { .. } => {
+                // Only treat missing HEAD as ok when unborn (0 commits in refs/heads).
+                if !branches.is_empty() {
+                    probe_error = "git rev-parse HEAD failed"
+                }
+            },
+            CmdExecResult.Missing => (),
+        }
+    }
+
+    let dirty_main = if probe_error.is_empty() {
+        is_dirty_default_branch(porcelain, current_branch, default_branch)
+    } else {
+        false
+    }
+
+    let unpushed_commits: i64 = 0
+    if probe_error.is_empty() && !branches.is_empty() {
+        let has_remote_refs = match run_cmd_exec("git", [
+            "-C", checkout_path.clone(),
+            "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes",
+        ]) {
+            CmdExecResult.Ok { stdout, .. } => !stdout.trim().is_empty(),
+            _ => false,
+        }
+        if has_remote_refs {
+            match run_cmd_exec("git", ["-C", checkout_path.clone(), "rev-list", "--count", "--branches", "--not", "--remotes"]) {
+                CmdExecResult.Ok { stdout, .. } => {
+                    let n = std.num.parse_i64(stdout.trim()) catch {
+                        std.Malformed { .. } | std.Overflow => 0,
+                    }
+                    if n > 0 {
+                        unpushed_commits = n
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
+    let stale_secs = if opts.stale_branch_days > 0 { opts.stale_branch_days * 86_400 } else { 0 }
+    let all_stale = if probe_error.is_empty() {
+        find_stale_branches(branches.view_of(), default_branch, opts.now_secs, stale_secs)
+    } else {
+        Vec.new<str>()
+    }
+    let stale_count = all_stale.len().to_i64()
+    let capped_stale = Vec.new<str>()
+    let max_names: u64 = if all_stale.len() > 20 { 20 } else { all_stale.len() }
+    for i in 0..max_names {
+        capped_stale.push(all_stale[i].clone())
+    }
+
+    LocalRepoInspection {
+        repo_label,
+        checkout_path: checkout_path.clone(),
+        default_branch,
+        current_branch,
+        head_sha,
+        dirty_main,
+        unpushed_commits,
+        stale_branches: stale_count,
+        stale_branch_names: move capped_stale,
+        probe_error,
     }
 }
 
@@ -4811,10 +5343,16 @@ pub fn run_collect_profiler(opts: ProfilerCollectOptions) -> u8 needs { std.sys.
 
 /// Parameters for the repo/PR/CI/deploy-drift collector.
 pub struct RepoCollectOptions {
-    pub host: str,
-    pub repo: str,
+    pub host: str = "localhost",
+    pub repo: str = "",
     pub branch: str = "",
     pub checkout_path: str = "",
+    pub scan_dirs: Vec<str> = [],
+    pub exclude_dirs: Vec<str> = [],
+    pub local_only: bool = false,
+    pub stale_branch_days: i64 = 14,
+    pub max_scan_repos: u64 = 200,
+    pub source_id: str = "",
     pub service: str = "",
     pub deployed_sha: str = "",
     pub expected_sha: str = "",
@@ -4827,32 +5365,428 @@ pub struct RepoCollectOptions {
     pub dry_run: bool = false,
 }
 
-/// Live repo, PR/CI, and deploy-drift collector.
+priv fn repo_toml_opt_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v.trim()),
+            _ => fail fleet_core.ConfigError { message: "repo collector config '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn repo_toml_opt_i64(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail fleet_core.ConfigError { message: "repo collector config '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn repo_toml_opt_bool(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Bool { v } => .Some(v),
+            _ => fail fleet_core.ConfigError { message: "repo collector config '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn repo_toml_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => {
+                            let clean = v.trim()
+                            if !clean.is_empty() {
+                                out.push(clean)
+                            }
+                        },
+                        _ => fail fleet_core.ConfigError { message: "repo collector config '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail fleet_core.ConfigError { message: "repo collector config '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Parse a `fleet-agent collect repo --config <path>` TOML file (`[collector]` table).
+pub fn parse_repo_collector_toml(raw_toml: str) -> RepoCollectOptions fails { fleet_core.ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.ConfigError { message: "repo collector TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let opts = RepoCollectOptions {}
+    if doc.get("collector") is .Some(col_val) {
+        if !(col_val is toml.Value.Table { .. }) {
+            fail fleet_core.ConfigError { message: "repo collector config 'collector' must be a table" }
+        }
+        if repo_toml_opt_str(col_val, "collector", "host")? is .Some(v) && !v.is_empty() {
+            opts.host = v
+        }
+        if repo_toml_opt_str(col_val, "collector", "source_id")? is .Some(v) {
+            opts.source_id = v
+        }
+        if repo_toml_opt_str(col_val, "collector", "hub_url")? is .Some(v) {
+            opts.hub_url = v
+        }
+        if repo_toml_opt_i64(col_val, "collector", "interval_secs")? is .Some(v) {
+            if v < 10 || v > 86_400 {
+                fail fleet_core.ConfigError { message: "repo collector config 'collector.interval_secs' must be between 10 and 86400 (got $v)" }
+            }
+            opts.interval_secs = v
+        }
+        if repo_toml_opt_str(col_val, "collector", "repo")? is .Some(v) {
+            opts.repo = v
+        }
+        if repo_toml_opt_str(col_val, "collector", "branch")? is .Some(v) {
+            opts.branch = v
+        }
+        if repo_toml_opt_str(col_val, "collector", "checkout_path")? is .Some(v) {
+            opts.checkout_path = v
+        }
+        if repo_toml_opt_bool(col_val, "collector", "local_only")? is .Some(b) {
+            opts.local_only = b
+        }
+        if repo_toml_opt_str_list(col_val, "collector", "scan_dirs")? is .Some(list) {
+            opts.scan_dirs = list
+        }
+        if repo_toml_opt_str_list(col_val, "collector", "exclude_dirs")? is .Some(list) {
+            opts.exclude_dirs = list
+        }
+        if repo_toml_opt_i64(col_val, "collector", "stale_branch_days")? is .Some(v) {
+            if v < 0 || v > 3650 {
+                fail fleet_core.ConfigError { message: "repo collector config 'collector.stale_branch_days' must be between 0 and 3650 (got $v)" }
+            }
+            opts.stale_branch_days = v
+        }
+        if repo_toml_opt_i64(col_val, "collector", "max_scan_repos")? is .Some(v) {
+            if v < 1 || v > 2000 {
+                fail fleet_core.ConfigError { message: "repo collector config 'collector.max_scan_repos' must be between 1 and 2000 (got $v)" }
+            }
+            opts.max_scan_repos = v.to_u64()
+        }
+    }
+    opts
+}
+
+pub fn load_repo_collector_config(path: str) -> RepoCollectOptions needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail fleet_core.ConfigError { message: "unable to read repo collector config '$path'" },
+        std.Malformed { .. } => fail fleet_core.ConfigError { message: "repo collector config '$path' is not valid UTF-8" },
+    }
+    parse_repo_collector_toml(text)?
+}
+
+/// Parse `fleet-agent collect repo` CLI arguments (slice after `"repo"`), loading optional `--config` TOML.
+pub fn build_repo_collect_options(
+    repo_args: [str],
+    token: str,
+) -> RepoCollectOptions needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_source_id: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_repo: Option<str> = .None
+    let cli_branch: Option<str> = .None
+    let cli_checkout_path: Option<str> = .None
+    let cli_scan_dirs = Vec.new<str>()
+    let cli_exclude_dirs = Vec.new<str>()
+    let cli_local_only: Option<bool> = .None
+    let cli_stale_days: Option<i64> = .None
+    let cli_service: Option<str> = .None
+    let cli_deployed_sha: Option<str> = .None
+    let cli_expected_sha: Option<str> = .None
+    let cli_check_sec: Option<bool> = .None
+    let cli_dep_json: Option<str> = .None
+    let cli_ss_json: Option<str> = .None
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < repo_args.len {
+        let a = repo_args[i]
+        if a == "--config" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--config requires a file path" } }
+            config_path = repo_args[i + 1].trim()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--host requires a hostname" } }
+            cli_host = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--source-id requires a source id" } }
+            cli_source_id = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--hub requires a URL" } }
+            cli_hub = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--interval requires an integer" } }
+            let n = std.num.parse_i64(repo_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --interval '${repo_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 {
+                fail fleet_core.ConfigError { message: "--interval must be between 10 and 86400 (got $n)" }
+            }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--repo" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--repo requires a repo slug" } }
+            cli_repo = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--branch" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--branch requires a branch name" } }
+            cli_branch = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--path" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--path requires a directory path" } }
+            cli_checkout_path = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--local-only" {
+            cli_local_only = .Some(true)
+            i += 1
+        } else if a == "--scan-dir" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--scan-dir requires a directory path" } }
+            let d = repo_args[i + 1].trim()
+            if d.is_empty() { fail fleet_core.ConfigError { message: "--scan-dir must not be empty" } }
+            cli_scan_dirs.push(d)
+            i += 2
+        } else if a == "--exclude-dir" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--exclude-dir requires a directory name or pattern" } }
+            let ex = repo_args[i + 1].trim()
+            if !ex.is_empty() { cli_exclude_dirs.push(ex) }
+            i += 2
+        } else if a == "--stale-branch-days" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--stale-branch-days requires an integer" } }
+            let n = std.num.parse_i64(repo_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --stale-branch-days '${repo_args[i + 1]}'" },
+            }
+            if n < 0 || n > 3650 {
+                fail fleet_core.ConfigError { message: "--stale-branch-days must be between 0 and 3650 (got $n)" }
+            }
+            cli_stale_days = .Some(n)
+            i += 2
+        } else if a == "--service" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--service requires a service name" } }
+            cli_service = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--deployed-sha" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--deployed-sha requires a commit SHA" } }
+            cli_deployed_sha = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--expected-sha" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--expected-sha requires a commit SHA" } }
+            cli_expected_sha = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--check-security-alerts" {
+            cli_check_sec = .Some(true)
+            i += 1
+        } else if a == "--dependabot-json" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--dependabot-json requires a file path" } }
+            cli_dep_json = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--secret-scanning-json" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--secret-scanning-json requires a file path" } }
+            cli_ss_json = .Some(repo_args[i + 1].trim())
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail fleet_core.ConfigError { message: "unknown collect repo option: '$a'" }
+        }
+    }
+
+    let opts = if !config_path.is_empty() {
+        load_repo_collector_config(config_path)?
+    } else {
+        RepoCollectOptions {}
+    }
+    if cli_host is .Some(h) {
+        if h.is_empty() { fail fleet_core.ConfigError { message: "--host must not be empty" } }
+        opts.host = h
+    }
+    if cli_source_id is .Some(s) { opts.source_id = s }
+    if cli_hub is .Some(u) { opts.hub_url = u }
+    if cli_interval is .Some(iv) { opts.interval_secs = iv }
+    if cli_repo is .Some(r) { opts.repo = r }
+    if cli_branch is .Some(b) { opts.branch = b }
+    if cli_checkout_path is .Some(p) { opts.checkout_path = p }
+    if cli_local_only is .Some(b) { opts.local_only = b }
+    if cli_stale_days is .Some(d) { opts.stale_branch_days = d }
+    if cli_service is .Some(s) { opts.service = s }
+    if cli_deployed_sha is .Some(s) { opts.deployed_sha = s }
+    if cli_expected_sha is .Some(s) { opts.expected_sha = s }
+    if cli_check_sec is .Some(b) { opts.check_security_alerts = b }
+    if cli_dep_json is .Some(p) { opts.dependabot_json = p }
+    if cli_ss_json is .Some(p) { opts.secret_scanning_json = p }
+    for j in 0..cli_scan_dirs.len() {
+        opts.scan_dirs.push(cli_scan_dirs[j].clone())
+    }
+    for j in 0..cli_exclude_dirs.len() {
+        opts.exclude_dirs.push(cli_exclude_dirs[j].clone())
+    }
+    opts.token = token.clone()
+    opts.dry_run = dry_run
+    opts
+}
+
+/// Live repo, PR/CI, local-only hygiene, and deploy-drift collector.
 pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let home_dir = std.sys.Env.var("HOME") ?? ""
     let facts = Vec.new<fleet_core.FactInput>()
+    let any_probe_failed = false
+
+    // Directory-scan mode (`--scan-dir DIR`): inherently local-only, never duplicates GitHub API calls.
+    if !opts.scan_dirs.is_empty() {
+        let seen_paths = Set.new<str>()
+        let discovered = Vec.new<str>()
+        for i in 0..opts.scan_dirs.len() {
+            let found = discover_local_git_repos(
+                opts.scan_dirs[i],
+                home_dir,
+                opts.exclude_dirs.view_of(),
+                opts.max_scan_repos,
+            ) catch {
+                e => {
+                    any_probe_failed = true
+                    facts.push(build_probe_alert_fact("repo-scan-dir", opts.host, e.message))
+                    continue
+                },
+            }
+            for j in 0..found.len() {
+                let norm_p = normalize_config_sync_path(found[j], home_dir)
+                if seen_paths.insert(norm_p.clone()) {
+                    discovered.push(found[j].clone())
+                }
+            }
+        }
+        discovered.sort()
+
+        let seen_labels = Set.new<str>()
+        for i in 0..discovered.len() {
+            let repo_dir = discovered[i]
+            let insp = inspect_local_git_repo(LocalRepoInspectOptions {
+                checkout_path: repo_dir.clone(),
+                explicit_branch: opts.branch.clone(),
+                now_secs,
+                stale_branch_days: opts.stale_branch_days,
+            })
+            if !insp.probe_error.is_empty() {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("git-local:${insp.repo_label}", opts.host, insp.probe_error))
+                continue
+            }
+            let eff_label = insp.repo_label.clone()
+            if !seen_labels.insert(eff_label.clone()) {
+                let path_hash = fleet_core.hash_payload(repo_dir)
+                let h8 = if path_hash.len() > 8 { path_hash[0..8].clone() } else { path_hash }
+                eff_label = "$eff_label@$h8"
+                let _ = seen_labels.insert(eff_label.clone())
+            }
+            facts.push(build_repo_state_fact(move RepoStateSpec {
+                repo: eff_label,
+                default_branch: insp.default_branch,
+                default_sha: insp.head_sha,
+                open_prs: 0,
+                stalled_prs: 0,
+                failing_ci: 0,
+                failing_checks: [],
+                dirty_main: insp.dirty_main,
+                stranded_worktrees: 0,
+                current_branch: insp.current_branch,
+                unpushed_commits: insp.unpushed_commits,
+                stale_branches: insp.stale_branches,
+                stale_branch_names: insp.stale_branch_names,
+                local_only: true,
+                checkout_path: redact_cockpit_text(repo_dir, 160),
+            }))
+        }
+
+        let source_id = if opts.source_id.is_empty() {
+            "repo-local@${opts.host}"
+        } else {
+            opts.source_id.clone()
+        }
+        let envelope = fleet_core.build_ingest_json(
+            source_id,
+            opts.host,
+            opts.interval_secs,
+            now_secs,
+            !any_probe_failed,
+            facts.view_of(),
+        )
+        if opts.dry_run || opts.hub_url.is_empty() {
+            std.sys.Stdio.write_out("$envelope\n") catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        let reply = fleet_core.post_ingest_json(opts.hub_url, opts.token, envelope) catch {
+            e => {
+                std.sys.Stdio.eprintln("collect repo error: ${e.message}")
+                return 1
+            },
+        }
+        std.sys.Stdio.write_out("$reply\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
 
     let head_sha = opts.expected_sha.clone()
     let dirty_main = false
-    let any_probe_failed = false
-    if !opts.checkout_path.is_empty() {
-        if head_sha.is_empty() {
-            match run_cmd_probe("git", ["-C", opts.checkout_path.clone(), "rev-parse", "--short=12", "HEAD"]) {
-                CmdProbe.Ok(s) => head_sha = s.trim(),
-                CmdProbe.Failed(err) => {
-                    any_probe_failed = true
-                    facts.push(build_probe_alert_fact("git-rev-parse", opts.host, err))
-                },
-                CmdProbe.Missing => (),
+    let current_branch = ""
+    let default_branch = opts.branch.trim()
+    let unpushed_commits: i64 = 0
+    let stale_branches: i64 = 0
+    let stale_branch_names = Vec.new<str>()
+    let inspected_repo_label = ""
+    let eff_checkout_path = if !opts.checkout_path.is_empty() {
+        normalize_config_sync_path(opts.checkout_path, home_dir)
+    } else {
+        ""
+    }
+    if !eff_checkout_path.is_empty() {
+        let insp = inspect_local_git_repo(LocalRepoInspectOptions {
+            checkout_path: eff_checkout_path.clone(),
+            explicit_repo: opts.repo.clone(),
+            explicit_branch: opts.branch.clone(),
+            expected_sha: opts.expected_sha.clone(),
+            now_secs,
+            stale_branch_days: opts.stale_branch_days,
+        })
+        inspected_repo_label = insp.repo_label
+        if !insp.probe_error.is_empty() {
+            any_probe_failed = true
+            facts.push(build_probe_alert_fact("git-local", opts.host, insp.probe_error))
+        } else {
+            if head_sha.is_empty() {
+                head_sha = insp.head_sha
             }
-        }
-        match run_cmd_probe("git", ["-C", opts.checkout_path.clone(), "status", "--porcelain"]) {
-            CmdProbe.Ok(st) => dirty_main = parse_git_status_dirty(st),
-            CmdProbe.Failed(err) => {
-                any_probe_failed = true
-                facts.push(build_probe_alert_fact("git-status", opts.host, err))
-            },
-            CmdProbe.Missing => (),
+            if default_branch.is_empty() {
+                default_branch = insp.default_branch
+            }
+            current_branch = insp.current_branch
+            dirty_main = insp.dirty_main
+            unpushed_commits = insp.unpushed_commits
+            stale_branches = insp.stale_branches
+            stale_branch_names = insp.stale_branch_names
         }
     }
 
@@ -4860,95 +5794,103 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
     let stalled_prs: i64 = 0
     let failing_ci: i64 = 0
     let failing_checks = Vec.new<str>()
-    let default_branch = opts.branch.trim()
-    if parse_github_repo_slug(opts.repo) is .Some(gh_repo) {
-        if default_branch.is_empty() {
-            match run_cmd_probe("gh", ["repo", "view", gh_repo.clone(), "--json", "defaultBranchRef"]) {
-                CmdProbe.Ok(view_out) => {
-                    let parsed_b = parse_default_branch_json(view_out)
-                    default_branch = if parsed_b.is_empty() { "main" } else { parsed_b }
-                },
-                CmdProbe.Failed(err) => {
-                    any_probe_failed = true
-                    facts.push(build_probe_alert_fact("gh-repo-view", opts.host, err))
-                    default_branch = "main"
-                },
-                CmdProbe.Missing => default_branch = "main",
+    if !opts.local_only {
+        if parse_github_repo_slug(opts.repo) is .Some(gh_repo) {
+            if default_branch.is_empty() {
+                match run_cmd_probe("gh", ["repo", "view", gh_repo.clone(), "--json", "defaultBranchRef"]) {
+                    CmdProbe.Ok(view_out) => {
+                        let parsed_b = parse_default_branch_json(view_out)
+                        default_branch = if parsed_b.is_empty() { "main" } else { parsed_b }
+                    },
+                    CmdProbe.Failed(err) => {
+                        any_probe_failed = true
+                        facts.push(build_probe_alert_fact("gh-repo-view", opts.host, err))
+                        default_branch = "main"
+                    },
+                    CmdProbe.Missing => default_branch = "main",
+                }
             }
-        }
 
-        let check_runs_json = ""
-        let commit_status_json = ""
-        let workflow_runs_json = ""
-        match run_cmd_probe("gh", ["api", "repos/$gh_repo/commits/$default_branch/check-runs?per_page=100"]) {
-            CmdProbe.Ok(out) => check_runs_json = out,
-            CmdProbe.Failed(err) => {
-                any_probe_failed = true
-                facts.push(build_probe_alert_fact("gh-check-runs", opts.host, err))
-            },
-            CmdProbe.Missing => (),
-        }
-        match run_cmd_probe("gh", ["api", "repos/$gh_repo/commits/$default_branch/status"]) {
-            CmdProbe.Ok(out) => commit_status_json = out,
-            CmdProbe.Failed(err) => {
-                any_probe_failed = true
-                facts.push(build_probe_alert_fact("gh-commit-status", opts.host, err))
-            },
-            CmdProbe.Missing => (),
-        }
-
-        let ci_eval = evaluate_commit_ci_json(CommitCiInputs {
-            check_runs_json: check_runs_json.clone(),
-            commit_status_json: commit_status_json.clone(),
-            workflow_runs_json: "",
-            default_branch: default_branch.clone(),
-        })
-        if ci_eval.evaluated_signals == 0 {
-            match run_cmd_probe("gh", [
-                "run", "list", "-R", gh_repo.clone(),
-                "--branch", default_branch.clone(),
-                "--limit", "20",
-                "--json", "workflowName,headBranch,headSha,status,conclusion,createdAt,event",
-            ]) {
-                CmdProbe.Ok(runs_out) => workflow_runs_json = runs_out,
+            let check_runs_json = ""
+            let commit_status_json = ""
+            let workflow_runs_json = ""
+            match run_cmd_probe("gh", ["api", "repos/$gh_repo/commits/$default_branch/check-runs?per_page=100"]) {
+                CmdProbe.Ok(out) => check_runs_json = out,
                 CmdProbe.Failed(err) => {
                     any_probe_failed = true
-                    facts.push(build_probe_alert_fact("gh-run-list", opts.host, err))
+                    facts.push(build_probe_alert_fact("gh-check-runs", opts.host, err))
                 },
                 CmdProbe.Missing => (),
             }
-            ci_eval = evaluate_commit_ci_json(CommitCiInputs {
-                check_runs_json,
-                commit_status_json,
-                workflow_runs_json,
+            match run_cmd_probe("gh", ["api", "repos/$gh_repo/commits/$default_branch/status"]) {
+                CmdProbe.Ok(out) => commit_status_json = out,
+                CmdProbe.Failed(err) => {
+                    any_probe_failed = true
+                    facts.push(build_probe_alert_fact("gh-commit-status", opts.host, err))
+                },
+                CmdProbe.Missing => (),
+            }
+
+            let ci_eval = evaluate_commit_ci_json(CommitCiInputs {
+                check_runs_json: check_runs_json.clone(),
+                commit_status_json: commit_status_json.clone(),
+                workflow_runs_json: "",
                 default_branch: default_branch.clone(),
             })
-        }
-        failing_ci = ci_eval.failing_ci
-        failing_checks = ci_eval.failing_checks
-        if head_sha.is_empty() && !ci_eval.head_sha.is_empty() {
-            head_sha = if ci_eval.head_sha.len() > 12 {
-                ci_eval.head_sha[0..12].clone()
-            } else {
-                ci_eval.head_sha
+            if ci_eval.evaluated_signals == 0 {
+                match run_cmd_probe("gh", [
+                    "run", "list", "-R", gh_repo.clone(),
+                    "--branch", default_branch.clone(),
+                    "--limit", "20",
+                    "--json", "workflowName,headBranch,headSha,status,conclusion,createdAt,event",
+                ]) {
+                    CmdProbe.Ok(runs_out) => workflow_runs_json = runs_out,
+                    CmdProbe.Failed(err) => {
+                        any_probe_failed = true
+                        facts.push(build_probe_alert_fact("gh-run-list", opts.host, err))
+                    },
+                    CmdProbe.Missing => (),
+                }
+                ci_eval = evaluate_commit_ci_json(CommitCiInputs {
+                    check_runs_json,
+                    commit_status_json,
+                    workflow_runs_json,
+                    default_branch: default_branch.clone(),
+                })
             }
-        }
+            failing_ci = ci_eval.failing_ci
+            failing_checks = ci_eval.failing_checks
+            if head_sha.is_empty() && !ci_eval.head_sha.is_empty() {
+                head_sha = if ci_eval.head_sha.len() > 12 {
+                    ci_eval.head_sha[0..12].clone()
+                } else {
+                    ci_eval.head_sha
+                }
+            }
 
-        match run_cmd_probe("gh", ["pr", "list", "-R", gh_repo.clone(), "--state", "open", "--json", "number,updatedAt"]) {
-            CmdProbe.Ok(prs_out) => {
-                let (op, st) = count_prs_json(prs_out, now_secs, 24)
-                open_prs = op
-                stalled_prs = st
-            },
-            CmdProbe.Failed(err) => {
-                any_probe_failed = true
-                facts.push(build_probe_alert_fact("gh-pr-list", opts.host, err))
-            },
-            CmdProbe.Missing => (),
+            match run_cmd_probe("gh", ["pr", "list", "-R", gh_repo.clone(), "--state", "open", "--json", "number,updatedAt"]) {
+                CmdProbe.Ok(prs_out) => {
+                    let (op, st) = count_prs_json(prs_out, now_secs, 24)
+                    open_prs = op
+                    stalled_prs = st
+                },
+                CmdProbe.Failed(err) => {
+                    any_probe_failed = true
+                    facts.push(build_probe_alert_fact("gh-pr-list", opts.host, err))
+                },
+                CmdProbe.Missing => (),
+            }
         }
     }
 
-    let repo_label = if opts.repo.is_empty() { opts.checkout_path.clone() } else { opts.repo.clone() }
+    let repo_label = if !opts.repo.is_empty() {
+        opts.repo.clone()
+    } else if !inspected_repo_label.is_empty() {
+        inspected_repo_label
+    } else {
+        opts.checkout_path.clone()
+    }
+    let redacted_path = if eff_checkout_path.is_empty() { "" } else { redact_cockpit_text(eff_checkout_path, 160) }
     if !any_probe_failed {
         facts.push(build_repo_state_fact(move RepoStateSpec {
             repo: repo_label.clone(),
@@ -4960,6 +5902,12 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
             failing_checks: move failing_checks,
             dirty_main,
             stranded_worktrees: 0,
+            current_branch,
+            unpushed_commits,
+            stale_branches,
+            stale_branch_names: move stale_branch_names,
+            local_only: opts.local_only,
+            checkout_path: redacted_path,
         }))
     }
 
@@ -4972,11 +5920,12 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
         }))
     }
 
-    if opts.check_security_alerts || !opts.dependabot_json.is_empty() || !opts.secret_scanning_json.is_empty() {
+    let want_live_sec = opts.check_security_alerts && !opts.local_only
+    if want_live_sec || !opts.dependabot_json.is_empty() || !opts.secret_scanning_json.is_empty() {
         let (gh_fact, gh_failed) = probe_github_security_alerts_fact(GithubRepoSecurityTarget {
             repo: repo_label.clone(),
             exposure: "internal",
-            probe_live: opts.check_security_alerts,
+            probe_live: want_live_sec,
             secret_scanning_file: opts.secret_scanning_json.clone(),
             dependabot_file: opts.dependabot_json.clone(),
         })
@@ -4986,7 +5935,12 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
         facts.push(move gh_fact)
     }
 
-    let envelope = fleet_core.build_ingest_json("repo-drift@${opts.host}:$repo_label", opts.host, opts.interval_secs, now_secs, !any_probe_failed, facts.view_of())
+    let source_id = if !opts.source_id.is_empty() {
+        opts.source_id.clone()
+    } else {
+        "repo-drift@${opts.host}:$repo_label"
+    }
+    let envelope = fleet_core.build_ingest_json(source_id, opts.host, opts.interval_secs, now_secs, !any_probe_failed, facts.view_of())
     if opts.dry_run || opts.hub_url.is_empty() {
         std.sys.Stdio.write_out("$envelope\n") catch {
             std.sys.IoError { .. } => return 1,
