@@ -298,9 +298,26 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
     let budget_cloud_critical_pct: i64 = 95
     let budget_cloud_noncurrent_warn_pct: i64 = 30
     let budget_cloud_noncurrent_critical_pct: i64 = 60
+    let budget_cloud_spend_warn_pct: i64 = 80
+    let budget_cloud_spend_critical_pct: i64 = 100
+    let budget_cloud_spend_spike_warn_pct: i64 = 200
+    let budget_cloud_spend_spike_critical_pct: i64 = 300
+    let budget_cloud_spend_min_cents: i64 = 0
     let budget_telemetry_max_age_secs: i64 = 86_400
     let mesh_key_expiry_warn_days: i64 = 14
     let mesh_key_expiry_critical_days: i64 = 3
+    let link_wifi_rssi_warn_dbm: i64 = -75
+    let link_wifi_rssi_critical_dbm: i64 = -85
+    let link_wifi_signal_warn_pct: i64 = 35
+    let link_wifi_signal_critical_pct: i64 = 20
+    let link_wifi_disconnects_warn: i64 = 3
+    let link_wifi_disconnects_critical: i64 = 10
+    let link_gateway_loss_warn_pct: i64 = 20
+    let link_gateway_loss_critical_pct: i64 = 50
+    let link_gateway_rtt_warn_ms: i64 = 50
+    let link_gateway_rtt_critical_ms: i64 = 200
+    let notification_failure_warn_count: i64 = 1
+    let notification_failure_critical_count: i64 = 3
     let backup_max_age_secs: i64 = 86_400
     let backup_critical_age_secs: i64 = 172_800
     let backup_integrity_max_age_secs: i64 = 0
@@ -1018,6 +1035,54 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
         fail fleet_core.ConfigError { message: "mesh.key_expiry_critical_days ($mesh_key_expiry_critical_days) must not exceed mesh.key_expiry_warn_days ($mesh_key_expiry_warn_days)" }
     }
 
+    if fleet_core.opt_table_field(doc, "root", "link")? is .Some(lnk) {
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_rssi_warn_dbm")? is .Some(v) {
+            link_wifi_rssi_warn_dbm = fleet_core.validate_range("link", "wifi_rssi_warn_dbm", v, -120, 0)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_rssi_critical_dbm")? is .Some(v) {
+            link_wifi_rssi_critical_dbm = fleet_core.validate_range("link", "wifi_rssi_critical_dbm", v, -120, 0)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_signal_warn_pct")? is .Some(v) {
+            link_wifi_signal_warn_pct = fleet_core.validate_range("link", "wifi_signal_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_signal_critical_pct")? is .Some(v) {
+            link_wifi_signal_critical_pct = fleet_core.validate_range("link", "wifi_signal_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_disconnects_warn")? is .Some(v) {
+            link_wifi_disconnects_warn = fleet_core.validate_range("link", "wifi_disconnects_warn", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "wifi_disconnects_critical")? is .Some(v) {
+            link_wifi_disconnects_critical = fleet_core.validate_range("link", "wifi_disconnects_critical", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_loss_warn_pct")? is .Some(v) {
+            link_gateway_loss_warn_pct = fleet_core.validate_range("link", "gateway_loss_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_loss_critical_pct")? is .Some(v) {
+            link_gateway_loss_critical_pct = fleet_core.validate_range("link", "gateway_loss_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_rtt_warn_ms")? is .Some(v) {
+            link_gateway_rtt_warn_ms = fleet_core.validate_range("link", "gateway_rtt_warn_ms", v, 0, 60_000)?
+        }
+        if fleet_core.opt_i64_field(lnk, "link", "gateway_rtt_critical_ms")? is .Some(v) {
+            link_gateway_rtt_critical_ms = fleet_core.validate_range("link", "gateway_rtt_critical_ms", v, 0, 60_000)?
+        }
+    }
+    if link_wifi_rssi_warn_dbm < 0 && link_wifi_rssi_critical_dbm < 0 && link_wifi_rssi_critical_dbm > link_wifi_rssi_warn_dbm {
+        fail fleet_core.ConfigError { message: "link.wifi_rssi_critical_dbm ($link_wifi_rssi_critical_dbm) must be <= link.wifi_rssi_warn_dbm ($link_wifi_rssi_warn_dbm)" }
+    }
+    if link_wifi_signal_warn_pct > 0 && link_wifi_signal_critical_pct > link_wifi_signal_warn_pct {
+        fail fleet_core.ConfigError { message: "link.wifi_signal_critical_pct ($link_wifi_signal_critical_pct) must not exceed link.wifi_signal_warn_pct ($link_wifi_signal_warn_pct)" }
+    }
+    if link_wifi_disconnects_warn > 0 && link_wifi_disconnects_critical > 0 && link_wifi_disconnects_warn > link_wifi_disconnects_critical {
+        fail fleet_core.ConfigError { message: "link.wifi_disconnects_warn ($link_wifi_disconnects_warn) must not exceed link.wifi_disconnects_critical ($link_wifi_disconnects_critical)" }
+    }
+    if link_gateway_loss_warn_pct > 0 && link_gateway_loss_critical_pct > 0 && link_gateway_loss_warn_pct > link_gateway_loss_critical_pct {
+        fail fleet_core.ConfigError { message: "link.gateway_loss_warn_pct ($link_gateway_loss_warn_pct) must not exceed link.gateway_loss_critical_pct ($link_gateway_loss_critical_pct)" }
+    }
+    if link_gateway_rtt_warn_ms > 0 && link_gateway_rtt_critical_ms > 0 && link_gateway_rtt_warn_ms > link_gateway_rtt_critical_ms {
+        fail fleet_core.ConfigError { message: "link.gateway_rtt_warn_ms ($link_gateway_rtt_warn_ms) must not exceed link.gateway_rtt_critical_ms ($link_gateway_rtt_critical_ms)" }
+    }
+
     if fleet_core.opt_table_field(doc, "root", "storage")? is .Some(stg) {
         if fleet_core.opt_i64_field(stg, "storage", "backup_max_age_secs")? is .Some(v) {
             backup_max_age_secs = fleet_core.validate_range("storage", "backup_max_age_secs", v, 0, 31_536_000)?
@@ -1295,9 +1360,31 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
         if fleet_core.opt_i64_field(bdg, "budget", "cloud_noncurrent_critical_pct")? is .Some(v) {
             budget_cloud_noncurrent_critical_pct = fleet_core.validate_range("budget", "cloud_noncurrent_critical_pct", v, 0, 100)?
         }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_warn_pct")? is .Some(v) {
+            budget_cloud_spend_warn_pct = fleet_core.validate_range("budget", "cloud_spend_warn_pct", v, 0, 1000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_critical_pct")? is .Some(v) {
+            budget_cloud_spend_critical_pct = fleet_core.validate_range("budget", "cloud_spend_critical_pct", v, 0, 1000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_spike_warn_pct")? is .Some(v) {
+            budget_cloud_spend_spike_warn_pct = fleet_core.validate_range("budget", "cloud_spend_spike_warn_pct", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_spike_critical_pct")? is .Some(v) {
+            budget_cloud_spend_spike_critical_pct = fleet_core.validate_range("budget", "cloud_spend_spike_critical_pct", v, 0, 100_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "cloud_spend_min_cents")? is .Some(v) {
+            budget_cloud_spend_min_cents = fleet_core.validate_range("budget", "cloud_spend_min_cents", v, 0, 1_000_000_000)?
+        }
         if fleet_core.opt_i64_field(bdg, "budget", "telemetry_max_age_secs")? is .Some(v) {
             budget_telemetry_max_age_secs = fleet_core.validate_range("budget", "telemetry_max_age_secs", v, 0, 2_592_000)?
         }
+    }
+
+    if budget_cloud_spend_warn_pct > 0 && budget_cloud_spend_critical_pct > 0 && budget_cloud_spend_warn_pct > budget_cloud_spend_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.cloud_spend_warn_pct ($budget_cloud_spend_warn_pct) must not exceed budget.cloud_spend_critical_pct ($budget_cloud_spend_critical_pct)" }
+    }
+    if budget_cloud_spend_spike_warn_pct > 0 && budget_cloud_spend_spike_critical_pct > 0 && budget_cloud_spend_spike_warn_pct > budget_cloud_spend_spike_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.cloud_spend_spike_warn_pct ($budget_cloud_spend_spike_warn_pct) must not exceed budget.cloud_spend_spike_critical_pct ($budget_cloud_spend_spike_critical_pct)" }
     }
 
     if budget_token_spike_warn_pct > 0 && budget_token_spike_critical_pct > 0 && budget_token_spike_warn_pct > budget_token_spike_critical_pct {
@@ -1498,6 +1585,17 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
         }
         if fleet_core.opt_str_field(ntf, "notifications", "min_severity")? is .Some(v) {
             notifications.min_severity = fleet_core.validate_severity("notifications", "min_severity", v)?
+        }
+        if fleet_core.opt_i64_field(ntf, "notifications", "failure_warn_count")? is .Some(v) {
+            notification_failure_warn_count = fleet_core.validate_range("notifications", "failure_warn_count", v, 0, 1000)?
+            notifications.failure_warn_count = notification_failure_warn_count
+        }
+        if fleet_core.opt_i64_field(ntf, "notifications", "failure_critical_count")? is .Some(v) {
+            notification_failure_critical_count = fleet_core.validate_range("notifications", "failure_critical_count", v, 0, 1000)?
+            notifications.failure_critical_count = notification_failure_critical_count
+        }
+        if notification_failure_warn_count > 0 && notification_failure_critical_count > 0 && notification_failure_warn_count > notification_failure_critical_count {
+            fail fleet_core.ConfigError { message: "notifications.failure_warn_count ($notification_failure_warn_count) must not exceed notifications.failure_critical_count ($notification_failure_critical_count)" }
         }
         if fleet_core.opt_table_field(ntf, "notifications", "webhook")? is .Some(wh) {
             if fleet_core.opt_bool_field(wh, "notifications.webhook", "enabled")? is .Some(v) {
@@ -1704,9 +1802,26 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
             budget_cloud_critical_pct,
             budget_cloud_noncurrent_warn_pct,
             budget_cloud_noncurrent_critical_pct,
+            budget_cloud_spend_warn_pct,
+            budget_cloud_spend_critical_pct,
+            budget_cloud_spend_spike_warn_pct,
+            budget_cloud_spend_spike_critical_pct,
+            budget_cloud_spend_min_cents,
             budget_telemetry_max_age_secs,
             mesh_key_expiry_warn_days,
             mesh_key_expiry_critical_days,
+            link_wifi_rssi_warn_dbm,
+            link_wifi_rssi_critical_dbm,
+            link_wifi_signal_warn_pct,
+            link_wifi_signal_critical_pct,
+            link_wifi_disconnects_warn,
+            link_wifi_disconnects_critical,
+            link_gateway_loss_warn_pct,
+            link_gateway_loss_critical_pct,
+            link_gateway_rtt_warn_ms,
+            link_gateway_rtt_critical_ms,
+            notification_failure_warn_count,
+            notification_failure_critical_count,
             backup_max_age_secs,
             backup_critical_age_secs,
             backup_integrity_max_age_secs,

@@ -1458,3 +1458,451 @@ test "parse_workstation_collector_toml parses [power] section and rejects invert
     assert (try fleet_collectors.parse_workstation_collector_toml("[power]\nbattery_wear_warn_pct = 60\nbattery_wear_critical_pct = 30\n")).is_err()
     assert (try fleet_collectors.parse_workstation_collector_toml("[power]\nbattery_cycles_warn = 900\nbattery_cycles_critical = 500\n")).is_err()
 }
+
+test "Wi-Fi and LAN gateway parsers handle Linux iw/nmcli, macOS airport/wdutil/system_profiler, and ping" {
+    // 1. Linux `iw dev` + `iw dev wlan0 link`
+    let iw_devs = fleet_collectors.parse_iw_dev_interfaces("phy#0\n\tInterface wlan0\n\t\ttype managed\n")
+    assert iw_devs.len() == 1
+    assert iw_devs[0] == "wlan0"
+
+    let iw_ok = fleet_collectors.parse_iw_link_output(
+        "",
+        "Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n\tSSID: OfficeNet\n\tfreq: 5180\n\tsignal: -62 dBm\n\ttx bitrate: 433.3 MBit/s\n",
+    )
+    assert iw_ok.source == "iw"
+    assert iw_ok.interface == "wlan0"
+    assert iw_ok.connected == true
+    assert iw_ok.ssid == "OfficeNet"
+    assert iw_ok.has_rssi == true
+    assert iw_ok.rssi_dbm == -62
+
+    let iw_down = fleet_collectors.parse_iw_link_output("wlp2s0", "Not connected.\n")
+    assert iw_down.interface == "wlp2s0"
+    assert iw_down.connected == false
+
+    // 2. Linux `nmcli` terse output (connected with escaped colon in SSID + disconnected + UTF-8 SSIDs + `\\:`)
+    let nm_ok_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "wlan0:wifi:connected:Office\\:5G\nyes:wlan0:Office\\:5G:28\nno:wlan0:Guest:80\n",
+        "",
+    )
+    assert nm_ok_opt is .Some(_)
+    if nm_ok_opt is .Some(nm) {
+        assert nm.source == "nmcli"
+        assert nm.interface == "wlan0"
+        assert nm.connected == true
+        assert nm.ssid == "Office:5G"
+        assert nm.signal_pct == 28
+    }
+    let nm_utf8_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "no:wlan0:Alice’s Phone:40\nyes:wlan0:Café☕无线:72\nno:wlan0:Guest:80\n",
+        "",
+    )
+    assert nm_utf8_opt is .Some(_)
+    if nm_utf8_opt is .Some(nm) {
+        assert nm.source == "nmcli"
+        assert nm.interface == "wlan0"
+        assert nm.connected == true
+        assert nm.ssid == "Café☕无线"
+        assert nm.signal_pct == 72
+    }
+    let nm_bslash_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "no:wlan0:Alice’s Hotspot:35\nyes:wlan0:Lab\\\\:65\n",
+        "",
+    )
+    assert nm_bslash_opt is .Some(_)
+    if nm_bslash_opt is .Some(nm) {
+        assert nm.connected == true
+        assert nm.interface == "wlan0"
+        assert nm.ssid == "Lab\\"
+        assert nm.signal_pct == 65
+    }
+    let nm_bslash_colon_opt = fleet_collectors.parse_nmcli_wifi_output(
+        "yes:wlan0:Lab\\\\\\:5G:54\n",
+        "",
+    )
+    assert nm_bslash_colon_opt is .Some(_)
+    if nm_bslash_colon_opt is .Some(nm) {
+        assert nm.connected == true
+        assert nm.ssid == "Lab\\:5G"
+        assert nm.signal_pct == 54
+    }
+    let nm_disc = fleet_collectors.parse_nmcli_wifi_output("wlan0:wifi:disconnected:\neth0:ethernet:connected:Wired\n", "")
+    assert nm_disc is .Some(_)
+    if nm_disc is .Some(nm) {
+        assert nm.connected == false
+        assert nm.interface == "wlan0"
+    }
+
+    // 3. macOS `airport -I`, `wdutil info`, and `system_profiler SPAirPortDataType`
+    let ap_ok_opt = fleet_collectors.parse_macos_wifi_output("en0", """
+             agrCtlRSSI: -58
+            agrCtlNoise: -92
+                  state: running
+                   SSID: StudioWiFi
+    """)
+    assert ap_ok_opt is .Some(_)
+    if ap_ok_opt is .Some(ap_ok) {
+        assert ap_ok.source == "macos-airport"
+        assert ap_ok.connected == true
+        assert ap_ok.rssi_dbm == -58
+        assert ap_ok.noise_dbm == -92
+        assert ap_ok.ssid == "StudioWiFi"
+    }
+
+    let ap_off_opt = fleet_collectors.parse_macos_wifi_output("en0", "AirPort: Off\n")
+    assert ap_off_opt is .Some(_)
+    if ap_off_opt is .Some(ap_off) {
+        assert ap_off.connected == false
+    }
+
+    // Unprivileged `wdutil info` usage text and deprecated `airport -I` warning return .None so live probing falls through.
+    let wd_usage = fleet_collectors.parse_macos_wifi_output("en0", """
+        usage: sudo wdutil diagnose [-q] [-f outputDirectoryPath]
+               sudo wdutil info
+               sudo wdutil log [{+|-} {wifi|airportd|eapol|dhcp|dns|...}]
+    """)
+    assert wd_usage.is_none()
+
+    let ap_dep = fleet_collectors.parse_macos_wifi_output(
+        "en0",
+        "WARNING: The airport command line tool is deprecated and will be removed in a future release.\n",
+    )
+    assert ap_dep.is_none()
+
+    let wd_ok_opt = fleet_collectors.parse_macos_wifi_output("", """
+        WIFI
+        --------------------------------------------------------------------
+            Interface Name       : en0
+            Power                : On [On]
+            SSID                 : <redacted>
+            RSSI                 : -81 dBm
+            Noise                : -90 dBm
+        BLUETOOTH
+        --------------------------------------------------------------------
+            Power                : Off
+    """)
+    assert wd_ok_opt is .Some(_)
+    if wd_ok_opt is .Some(wd_ok) {
+        assert wd_ok.source == "macos-wdutil"
+        assert wd_ok.interface == "en0"
+        assert wd_ok.connected == true
+        assert wd_ok.has_rssi == true
+        assert wd_ok.rssi_dbm == -81
+    }
+
+    // system_profiler with BOTH Current Network Information and Other Local Wi-Fi Networks:
+    // neighbor AP Signal / Noise must NOT overwrite connected RSSI/noise.
+    let sp_ok_opt = fleet_collectors.parse_macos_wifi_output("en0", """
+        en0:
+          Status: Connected
+          Current Network Information:
+            LabNet:
+              PHY Mode: 802.11ax
+              Signal / Noise: -67 dBm / -90 dBm
+          Other Local Wi-Fi Networks:
+            NeighborAP1:
+              PHY Mode: 802.11ax
+              Signal / Noise: -42 dBm / -91 dBm
+            NeighborAP2:
+              PHY Mode: 802.11ac
+              Signal / Noise: -88 dBm / -94 dBm
+    """)
+    assert sp_ok_opt is .Some(_)
+    if sp_ok_opt is .Some(sp_ok) {
+        assert sp_ok.source == "macos-system-profiler"
+        assert sp_ok.connected == true
+        assert sp_ok.ssid == "LabNet"
+        assert sp_ok.rssi_dbm == -67
+        assert sp_ok.noise_dbm == -90
+    }
+
+    // Disconnected system_profiler output with neighbor APs must stay disconnected with has_rssi=false.
+    let sp_disc_opt = fleet_collectors.parse_macos_wifi_output("en0", """
+        en0:
+          Card Type: Wi-Fi
+          Status: Not Associated
+          Other Local Wi-Fi Networks:
+            NeighborAP1:
+              PHY Mode: 802.11ax
+              Signal / Noise: -45 dBm / -90 dBm
+    """)
+    assert sp_disc_opt is .Some(_)
+    if sp_disc_opt is .Some(sp_disc) {
+        assert sp_disc.source == "macos-system-profiler"
+        assert sp_disc.connected == false
+        assert sp_disc.has_rssi == false
+    }
+
+    // OS-specific gateway ping args: macOS/FreeBSD uses milliseconds for -W; Linux uses seconds.
+    let mac_ping_args = fleet_collectors.build_gateway_ping_args("macos", "198.51.100.1", 3, 2)
+    assert mac_ping_args.len() == 5
+    assert mac_ping_args[0] == "-c"
+    assert mac_ping_args[1] == "3"
+    assert mac_ping_args[2] == "-W"
+    assert mac_ping_args[3] == "2000"
+    assert mac_ping_args[4] == "198.51.100.1"
+
+    let linux_ping_args = fleet_collectors.build_gateway_ping_args("linux", "192.0.2.1", 3, 2)
+    assert linux_ping_args.len() == 5
+    assert linux_ping_args[2] == "-W"
+    assert linux_ping_args[3] == "2"
+    assert linux_ping_args[4] == "192.0.2.1"
+
+    // 4. Wi-Fi disconnect log counting
+    let disc_cnt = fleet_collectors.parse_wifi_disconnect_count("""
+        Jan 01 10:00:01 node-a wpa_supplicant: wlan0: CTRL-EVENT-DISCONNECTED reason=3
+        Jan 01 10:01:00 node-a kernel: wlan0: deauthenticated from aa:bb:cc:dd:ee:ff
+        Jan 01 10:02:00 node-a kernel: wlan0: associated successfully
+        Jan 01 10:03:00 node-a NetworkManager: wlan0: link down
+    """)
+    assert disc_cnt == 3
+
+    // 5. Default gateway discovery (Linux + macOS) and ping summary parsing (Linux + macOS)
+    assert fleet_collectors.parse_default_gateway_ip("default via 192.0.2.1 dev eth0 proto dhcp\n") == .Some("192.0.2.1")
+    assert fleet_collectors.parse_default_gateway_ip("   route to: default\n    gateway: 198.51.100.1\n  interface: en0\n") == .Some("198.51.100.1")
+
+    let ping_linux_ok = fleet_collectors.parse_ping_summary("192.0.2.1", """
+        3 packets transmitted, 3 received, 0% packet loss, time 2002ms
+        rtt min/avg/max/mdev = 1.100/2.600/3.900/0.800 ms
+    """, 0)
+    assert ping_linux_ok.reachable == true
+    assert ping_linux_ok.loss_pct == 0
+    assert ping_linux_ok.rtt_ms == 3
+
+    let ping_mac_deg = fleet_collectors.parse_ping_summary("198.51.100.1", """
+        3 packets transmitted, 2 packets received, 33.3% packet loss
+        round-trip min/avg/max/stddev = 20.0/75.4/110.2/12.1 ms
+    """, 0)
+    assert ping_mac_deg.reachable == true
+    assert ping_mac_deg.loss_pct == 33
+    assert ping_mac_deg.rtt_ms == 75
+
+    let ping_down = fleet_collectors.parse_ping_summary("192.0.2.1", "3 packets transmitted, 0 received, 100% packet loss\n", 1)
+    assert ping_down.reachable == false
+    assert ping_down.loss_pct == 100
+    assert ping_down.rtt_ms == -1
+}
+
+test "probe_link_quality_facts and eval_link_quality detect weak Wi-Fi, disconnects, and LAN gateway issues" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-link-probe-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let wifi_file = tmp.join("iw-link.txt")?
+        let disc_file = tmp.join("wifi-disc.log")?
+        let route_file = tmp.join("route.txt")?
+        let ping_file = tmp.join("ping.txt")?
+
+        std.sys.write_text(wifi_file, "Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n\tSSID: LabWiFi\n\tsignal: -87 dBm\n")?
+        std.sys.write_text(disc_file, "wlan0: CTRL-EVENT-DISCONNECTED\nwlan0: deauthenticated\nwlan0: disassociated\nwlan0: lost carrier\n")?
+        std.sys.write_text(route_file, "default via 192.0.2.1 dev wlan0\n")?
+        std.sys.write_text(ping_file, "3 packets transmitted, 0 received, 100% packet loss\n")?
+
+        let lcfg = fleet_collectors.LinkProbeConfig {
+            check_wifi: true,
+            wifi_file: wifi_file.clone(),
+            wifi_disconnect_log_file: disc_file,
+            expect_wifi_connected: true,
+            check_gateway: true,
+            gateway_route_file: route_file,
+            gateway_ping_file: ping_file.clone(),
+        }
+        let facts = Vec.new<fleet_core.FactInput>()
+        let failed = fleet_collectors.probe_link_quality_facts("laptop-a", lcfg, mut facts)
+        assert failed == false
+        assert facts.len() == 1
+        assert facts[0].kind == "link_quality"
+        assert facts[0].entity_key == "net/link:wlan0"
+
+        let ents = [
+            fleet_core.EntityRecord {
+                host: "laptop-a",
+                source_id: "host-workstation@laptop-a",
+                entity_key: facts[0].entity_key.clone(),
+                kind: facts[0].kind.clone(),
+                payload_json: facts[0].payload_json.clone(),
+                payload_hash: "lh1",
+                first_seen_at: 1000,
+                last_seen_at: 1000,
+                updated_at: 1000,
+            },
+        ]
+        let no_srcs = Vec.new<fleet_core.SourceRecord>()
+        let anoms = evaluate_anomalies(no_srcs.view_of(), ents, 1000, fleet_core.default_thresholds())
+        assert anoms.len() == 3
+        assert anoms[0].dedup_key == "wifi_signal:laptop-a:wlan0"
+        assert anoms[0].severity == "critical"
+        assert anoms[1].dedup_key == "wifi_disconnects:laptop-a:wlan0"
+        assert anoms[1].severity == "warn"
+        assert anoms[2].dedup_key == "lan_gateway:laptop-a:192.0.2.1"
+        assert anoms[2].severity == "critical"
+
+        // Disconnected Wi-Fi triggers wifi_disconnected when expected, and stays quiet when allow_disconnected.
+        let disc_fact = fleet_collectors.build_link_quality_fact(.Some(fleet_collectors.parse_iw_link_output("wlan0", "Not connected.\n")), .None, true)
+        let disc_anoms = evaluate_anomalies(no_srcs.view_of(), [
+            fleet_core.EntityRecord {
+                host: "laptop-a",
+                source_id: "host-workstation@laptop-a",
+                entity_key: disc_fact.entity_key.clone(),
+                kind: disc_fact.kind.clone(),
+                payload_json: disc_fact.payload_json.clone(),
+                payload_hash: "lh2",
+                first_seen_at: 1000,
+                last_seen_at: 1000,
+                updated_at: 1000,
+            },
+        ], 1000, fleet_core.default_thresholds())
+        assert disc_anoms.len() == 1
+        assert disc_anoms[0].dedup_key == "wifi_disconnected:laptop-a:wlan0"
+
+        let opt_disc_fact = fleet_collectors.build_link_quality_fact(.Some(fleet_collectors.parse_iw_link_output("wlan0", "Not connected.\n")), .None, false)
+        let opt_anoms = evaluate_anomalies(no_srcs.view_of(), [
+            fleet_core.EntityRecord {
+                host: "laptop-a",
+                source_id: "host-workstation@laptop-a",
+                entity_key: opt_disc_fact.entity_key.clone(),
+                kind: opt_disc_fact.kind.clone(),
+                payload_json: opt_disc_fact.payload_json.clone(),
+                payload_hash: "lh3",
+                first_seen_at: 1000,
+                last_seen_at: 1000,
+                updated_at: 1000,
+            },
+        ], 1000, fleet_core.default_thresholds())
+        assert opt_anoms.len() == 0
+
+        // Hub [link] and collector [link] TOML config validation.
+        let ws_cfg = fleet_collectors.parse_workstation_collector_toml("""
+            [collector]
+            host = "laptop-a"
+
+            [link]
+            check_wifi = true
+            wifi_interface = "wlan0"
+            expect_wifi_connected = true
+            check_gateway = true
+            gateway_ip = "192.0.2.1"
+            gateway_ping_count = 4
+            gateway_timeout_secs = 3
+        """)?
+        assert ws_cfg.link.check_wifi == true
+        assert ws_cfg.link.wifi_interface == "wlan0"
+        assert ws_cfg.link.check_gateway == true
+        assert ws_cfg.link.gateway_ip == "192.0.2.1"
+        assert ws_cfg.link.gateway_ping_count == 4
+
+        let hub_cfg = parse_config_toml("""
+            [link]
+            wifi_rssi_warn_dbm = -72
+            wifi_rssi_critical_dbm = -82
+            wifi_signal_warn_pct = 40
+            wifi_signal_critical_pct = 15
+            wifi_disconnects_warn = 2
+            wifi_disconnects_critical = 8
+            gateway_loss_warn_pct = 10
+            gateway_loss_critical_pct = 40
+            gateway_rtt_warn_ms = 30
+            gateway_rtt_critical_ms = 120
+        """)?
+        assert hub_cfg.thresholds.link_wifi_rssi_warn_dbm == -72
+        assert hub_cfg.thresholds.link_wifi_rssi_critical_dbm == -82
+        assert (try parse_config_toml("[link]\nwifi_rssi_warn_dbm = -85\nwifi_rssi_critical_dbm = -70\n")).is_err()
+        assert (try parse_config_toml("[link]\ngateway_loss_warn_pct = 60\ngateway_loss_critical_pct = 30\n")).is_err()
+    }
+}
+
+priv layer FakeMacosLinkProbeProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        if prog == "uname" && a0 == "-s" {
+            return fake_cmd_ok("Darwin\n")
+        }
+        if prog == "wdutil" && a0 == "info" {
+            // Unprivileged macOS `wdutil info` prints usage text and exits 0.
+            return fake_cmd_ok("usage: sudo wdutil diagnose [-q]\n       sudo wdutil info\n")
+        }
+        if prog.ends_with("/airport") && a0 == "-I" {
+            return fake_cmd_ok("WARNING: The airport command line tool is deprecated.\n")
+        }
+        if prog == "system_profiler" && a0 == "SPAirPortDataType" {
+            return fake_cmd_ok("""
+                Wi-Fi:
+                  Interfaces:
+                    en0:
+                      Status: Connected
+                      Current Network Information:
+                        OfficeWiFi:
+                          PHY Mode: 802.11ax
+                          Signal / Noise: -64 dBm / -91 dBm
+                      Other Local Wi-Fi Networks:
+                        NeighborNet:
+                          PHY Mode: 802.11ac
+                          Signal / Noise: -35 dBm / -90 dBm
+            """)
+        }
+        if prog == "route" && a0 == "-n" {
+            return fake_cmd_ok("   route to: default\n    gateway: 198.51.100.1\n  interface: en0\n")
+        }
+        if prog == "ping" {
+            // Verify macOS BSD ping receives -W in milliseconds (2000), not seconds (2).
+            if cmd.args.len() == 5 && cmd.args[0] == "-c" && cmd.args[1] == "3" &&
+                cmd.args[2] == "-W" && cmd.args[3] == "2000" && cmd.args[4] == "198.51.100.1" {
+                return fake_cmd_ok("3 packets transmitted, 3 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 3.1/4.6/6.2/1.1 ms\n")
+            }
+            return fake_cmd_fail(2, "unexpected macOS ping args")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "probe_link_quality_facts falls through unprivileged macOS wdutil to system_profiler and uses ms -W for macOS ping" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeMacosLinkProbeProcess } {
+            let lcfg = fleet_collectors.LinkProbeConfig {
+                check_wifi: true,
+                expect_wifi_connected: true,
+                check_gateway: true,
+                gateway_ping_count: 3,
+                gateway_timeout_secs: 2,
+            }
+            let facts = Vec.new<fleet_core.FactInput>()
+            let failed = fleet_collectors.probe_link_quality_facts("mac-laptop", lcfg, mut facts)
+            assert failed == false
+            assert facts.len() == 1
+            assert facts[0].kind == "link_quality"
+            assert facts[0].entity_key == "net/link:en0"
+            assert facts[0].payload_json.contains("\"source\":\"macos-system-profiler\"")
+            assert facts[0].payload_json.contains("\"connected\":true")
+            assert facts[0].payload_json.contains("\"ssid\":\"OfficeWiFi\"")
+            assert facts[0].payload_json.contains("\"rssi_dbm\":-64")
+            assert facts[0].payload_json.contains("\"noise_dbm\":-91")
+            assert facts[0].payload_json.contains("\"gateway_ip\":\"198.51.100.1\"")
+            assert facts[0].payload_json.contains("\"gateway_reachable\":true")
+            assert facts[0].payload_json.contains("\"gateway_loss_pct\":0")
+            assert facts[0].payload_json.contains("\"gateway_rtt_ms\":5")
+        }
+    }
+}

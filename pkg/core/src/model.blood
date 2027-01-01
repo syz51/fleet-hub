@@ -96,8 +96,36 @@ pub struct NotificationsConfig {
     pub digest_interval_secs: i64 = 300,
     pub max_items: i64 = 50,
     pub min_severity: str = "critical",
+    pub failure_warn_count: i64 = 1,
+    pub failure_critical_count: i64 = 3,
     pub webhook: WebhookDigestConfig = WebhookDigestConfig {},
     pub email: EmailDigestConfig = EmailDigestConfig {},
+}
+
+/// Persisted delivery-health counters for a single notification channel.
+@derive(Copy, std.Json)
+pub struct NotificationChannelHealth {
+    pub last_success_at: i64 = 0,
+    pub last_failure_at: i64 = 0,
+    pub consecutive_failures: i64 = 0,
+}
+
+/// Aggregate notification delivery health exposed on `/metrics`.
+@derive(Copy, std.Json)
+pub struct NotificationDeliveryHealth {
+    pub webhook: NotificationChannelHealth = NotificationChannelHealth {},
+    pub email: NotificationChannelHealth = NotificationChannelHealth {},
+}
+
+/// Hub self-monitoring entity payload (`kind: "notification_health"`).
+@derive(std.Json)
+pub struct NotificationHealthPayload {
+    pub channel: str,
+    pub healthy: bool = true,
+    pub last_success_at: i64 = 0,
+    pub last_failure_at: i64 = 0,
+    pub consecutive_failures: i64 = 0,
+    pub last_error: str = "",
 }
 
 /// Threshold, skew, mount, and retention configuration for deterministic anomaly evaluation.
@@ -225,9 +253,26 @@ pub struct ThresholdsConfig {
     pub budget_cloud_critical_pct: i64 = 95,
     pub budget_cloud_noncurrent_warn_pct: i64 = 30,
     pub budget_cloud_noncurrent_critical_pct: i64 = 60,
+    pub budget_cloud_spend_warn_pct: i64 = 80,
+    pub budget_cloud_spend_critical_pct: i64 = 100,
+    pub budget_cloud_spend_spike_warn_pct: i64 = 200,
+    pub budget_cloud_spend_spike_critical_pct: i64 = 300,
+    pub budget_cloud_spend_min_cents: i64 = 0,
     pub budget_telemetry_max_age_secs: i64 = 86_400,
     pub mesh_key_expiry_warn_days: i64 = 14,
     pub mesh_key_expiry_critical_days: i64 = 3,
+    pub link_wifi_rssi_warn_dbm: i64 = -75,
+    pub link_wifi_rssi_critical_dbm: i64 = -85,
+    pub link_wifi_signal_warn_pct: i64 = 35,
+    pub link_wifi_signal_critical_pct: i64 = 20,
+    pub link_wifi_disconnects_warn: i64 = 3,
+    pub link_wifi_disconnects_critical: i64 = 10,
+    pub link_gateway_loss_warn_pct: i64 = 20,
+    pub link_gateway_loss_critical_pct: i64 = 50,
+    pub link_gateway_rtt_warn_ms: i64 = 50,
+    pub link_gateway_rtt_critical_ms: i64 = 200,
+    pub notification_failure_warn_count: i64 = 1,
+    pub notification_failure_critical_count: i64 = 3,
     pub backup_max_age_secs: i64 = 86_400,
     pub backup_critical_age_secs: i64 = 172_800,
     pub backup_integrity_max_age_secs: i64 = 0,
@@ -396,6 +441,7 @@ pub struct DigestDispatchResult {
     pub email_sent: u64 = 0,
     pub webhook_error: str = "",
     pub email_error: str = "",
+    pub health_changed: bool = false,
 }
 
 /// Summary counters returned by `run_maintenance_tick`.
