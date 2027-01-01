@@ -43,4 +43,10 @@ export default defineConfig({
     environment: "node",
     include: ["src/**/*.test.ts"],
   },
+  lint: {
+    ignorePatterns: ["dist/**"],
+    options: {
+      denyWarnings: true,
+    },
+  },
 });
