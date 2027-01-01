@@ -19,8 +19,22 @@ priv fn has_safe_ui_path(path: str) -> bool {
     if path.is_empty() || !path.starts_with("/") {
         return false
     }
-    if path.contains("..") || path.contains("\\") || path.contains("\0") {
+    if path.contains("//") || path.contains("..") || path.contains("\\") || path.contains("\0") {
         return false
+    }
+    if path == "/" {
+        return true
+    }
+    let rel = path[1..path.len()].clone()
+    if rel.starts_with("/") {
+        return false
+    }
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false
+        }
     }
     true
 }
@@ -143,17 +157,46 @@ priv fn decode_asset_bytes(asset: EmbeddedUiAsset, keep_gzip: bool) -> Vec<u8> f
     }
 }
 
-priv fn serve_ui_from_disk(ui_dir: str, path: str) -> Option<http.Response> needs { std.sys.Fs } {
-    let clean_rel = if path == "/" { "index.html" } else { path[1..path.len()].clone() }
-    let candidate = std.path.join(ui_dir, clean_rel)
-    let cand_exists = std.sys.Fs.exists(candidate) catch {
-        std.sys.IoError { .. } => false,
+/// Verify every intermediate path component inside `ui_dir` is a non-symlink directory
+/// and the leaf is a non-symlink regular file, then read bounded bytes with `O_NOFOLLOW`.
+priv fn read_safe_ui_file(ui_dir: str, rel_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if rel_path.is_empty() || rel_path.starts_with("/") || rel_path.contains("..") || rel_path.contains("\\") || rel_path.contains("\0") {
+        return .None
     }
-    if cand_exists {
-        let bytes = std.sys.Fs.read(candidate) catch {
+    let parts = rel_path.split("/")
+    if parts.is_empty() {
+        return .None
+    }
+    let cur = ui_dir.clone()
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return .None
+        }
+        cur = std.path.join(cur, seg)
+        let st = std.sys.Fs.lstat(cur) catch {
             std.sys.IoError { .. } => return .None,
         }
-        let ct = content_type_for_path(candidate)
+        if i + 1 < parts.len() {
+            if st.kind != std.sys.FileKind.Dir {
+                return .None
+            }
+        } else {
+            if st.kind != std.sys.FileKind.File {
+                return .None
+            }
+        }
+    }
+    let buf = std.sys.Fs.read_regular_bounded_nofollow(cur, MAX_UI_ASSET_DECOMPRESS_BYTES) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn serve_ui_from_disk(ui_dir: str, path: str) -> Option<http.Response> needs { std.sys.Fs } {
+    let clean_rel = if path == "/" { "index.html" } else { path[1..path.len()].clone() }
+    if read_safe_ui_file(ui_dir, clean_rel) is .Some(bytes) {
+        let ct = content_type_for_path(clean_rel)
         let is_html = ct.starts_with("text/html")
         let cache = if path.starts_with("/assets/") {
             "public, max-age=31536000, immutable"
@@ -168,14 +211,7 @@ priv fn serve_ui_from_disk(ui_dir: str, path: str) -> Option<http.Response> need
     if looks_like_static_asset_path(path) {
         return .Some(http.Response.error_json(404, "not_found", "ui asset not found"))
     }
-    let fallback = std.path.join(ui_dir, "index.html")
-    let fb_exists = std.sys.Fs.exists(fallback) catch {
-        std.sys.IoError { .. } => false,
-    }
-    if fb_exists {
-        let bytes = std.sys.Fs.read(fallback) catch {
-            std.sys.IoError { .. } => return .None,
-        }
+    if read_safe_ui_file(ui_dir, "index.html") is .Some(bytes) {
         let resp = http.Response.bytes(200, move bytes)
             .with_content_type("text/html; charset=utf-8")
             .with_header("Cache-Control", "no-cache")

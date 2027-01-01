@@ -71,12 +71,12 @@ export function EntitiesPage() {
     },
   });
 
+  // Mount/unmount scroll observers strictly when the scroll container changes (never on filter count changes).
   createEffect(
-    () => ({ el: scrollEl(), count: filtered().length }),
-    ({ el, count }) => {
+    () => scrollEl(),
+    (el) => {
       virtualizer.setOptions({
         ...virtualizer.options,
-        count,
         getScrollElement: () => el,
       });
       virtualizer._willUpdate();
@@ -87,6 +87,20 @@ export function EntitiesPage() {
       return () => {
         cleanup?.();
       };
+    },
+  );
+
+  // Update virtualizer count in place without detaching ResizeObserver/scroll listeners.
+  createEffect(
+    () => filtered().length,
+    (count) => {
+      virtualizer.setOptions({
+        ...virtualizer.options,
+        count,
+      });
+      virtualizer._willUpdate();
+      setVirtualItems([...virtualizer.getVirtualItems()]);
+      setTotalSize(virtualizer.getTotalSize());
     },
   );
 
@@ -163,15 +177,16 @@ export function EntitiesPage() {
           <span class="text-right">Updated</span>
         </div>
 
-        <Show
-          when={filtered().length > 0}
-          fallback={
-            <div class="py-12 text-center font-mono text-xs" style={{ color: "var(--text-muted)" }}>
-              No entities match the current filter.
-            </div>
-          }
-        >
-          <div ref={(el) => setScrollEl(el)} class="max-h-[65vh] overflow-y-auto" data-ui-scroll-anchor>
+        {/* Keep the scroll container mounted so observers never bind to a detached node when filtered becomes empty. */}
+        <div ref={(el) => setScrollEl(el)} class="max-h-[65vh] overflow-y-auto" data-ui-scroll-anchor>
+          <Show
+            when={filtered().length > 0}
+            fallback={
+              <div class="py-12 text-center font-mono text-xs" style={{ color: "var(--text-muted)" }}>
+                No entities match the current filter.
+              </div>
+            }
+          >
             <div style={{ height: `${totalSize()}px`, position: "relative" }}>
               <For each={virtualItems()}>
                 {(vRow) => {
@@ -223,8 +238,8 @@ export function EntitiesPage() {
                 }}
               </For>
             </div>
-          </div>
-        </Show>
+          </Show>
+        </div>
       </div>
     </div>
   );

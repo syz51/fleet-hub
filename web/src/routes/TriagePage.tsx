@@ -215,9 +215,16 @@ export function TriagePage() {
     () => true,
     () => {
       const onKey = (e: KeyboardEvent) => {
+        if (e.metaKey || e.ctrlKey || e.altKey) return;
         if (fleetStore.commandOpen() || fleetStore.authDialogOpen() || fleetStore.inspectorTarget()) return;
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+        const target = e.target as HTMLElement | null;
+        if (
+          target?.closest(
+            "input, textarea, select, button, a, summary, [role='button'], [contenteditable='true']",
+          )
+        ) {
+          return;
+        }
         const list = filtered();
         if (list.length === 0) return;
 

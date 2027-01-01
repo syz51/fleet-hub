@@ -49,13 +49,17 @@ pub struct SsePingEvent {
     pub ts: i64,
 }
 
-@derive(Copy)
 priv struct SseRuntimeState {
     pub seq: u64 = 0u64,
     pub last_maint_secs: i64 = 0,
     pub last_ping_secs: i64 = 0,
     pub last_active: u64 = 0u64,
     pub last_critical: u64 = 0u64,
+    pub last_warn: u64 = 0u64,
+    pub last_info: u64 = 0u64,
+    pub last_stale: u64 = 0u64,
+    pub last_suppressed: u64 = 0u64,
+    pub last_flapping: u64 = 0u64,
     pub has_baseline: bool = false,
 }
 
@@ -1036,7 +1040,7 @@ priv layer HubTickerLive(
             }
         })
         if run_maint {
-            let _ = run_background_tick_for_config(cfg, now_secs)
+            let (_ok, tick_res) = run_background_tick_detailed(cfg, now_secs)
             if http.SseHub.is_active() && http.SseHub.subscriber_count(SSE_TOPIC_FLEET) > 0u64 {
                 let stats_opt = {
                     let store = open_readonly_store(cfg.db_path) catch {
@@ -1054,9 +1058,22 @@ priv layer HubTickerLive(
                     }
                 }
                 let changed = std.sync.Shared.with_mutex(sse_rt, { mut st =>
-                    let diff = !st.has_baseline || st.last_active != stats_opt.active_anomalies || st.last_critical != stats_opt.critical_anomalies
+                    let diff = !st.has_baseline
+                        || tick_res.snoozes_expired > 0
+                        || st.last_active != stats_opt.active_anomalies
+                        || st.last_critical != stats_opt.critical_anomalies
+                        || st.last_warn != stats_opt.warn_anomalies
+                        || st.last_info != stats_opt.info_anomalies
+                        || st.last_stale != tick_res.stale_findings
+                        || st.last_suppressed != tick_res.suppressed_findings
+                        || st.last_flapping != tick_res.flapping_held
                     st.last_active = stats_opt.active_anomalies
                     st.last_critical = stats_opt.critical_anomalies
+                    st.last_warn = stats_opt.warn_anomalies
+                    st.last_info = stats_opt.info_anomalies
+                    st.last_stale = tick_res.stale_findings
+                    st.last_suppressed = tick_res.suppressed_findings
+                    st.last_flapping = tick_res.flapping_held
                     st.has_baseline = true
                     diff
                 })
@@ -1163,20 +1180,18 @@ priv fn clamp_tick_ms(tick_secs: i64) -> u64 {
     (clamped * 1000).to_u64()
 }
 
-/// Run one background maintenance tick against `cfg.db_path` (staleness, snooze expiry, retention,
-/// maintenance-window wakeups, flapping cooldowns, and optional critical anomaly digest delivery).
-pub fn run_background_tick_for_config(cfg: ServerConfig, now_secs: i64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+priv fn run_background_tick_detailed(cfg: ServerConfig, now_secs: i64) -> (bool, MaintenanceTickResult) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
     let store = open_rw_store(cfg.db_path) catch {
         e => {
             std.sys.Stdio.eprintln("warn: background tick failed to open store: ${e.message}")
-            return false
+            return (false, MaintenanceTickResult {})
         },
     }
     defer { close_store(move store) }
-    let _ = run_maintenance_tick(mut store, now_secs, cfg.thresholds) catch {
+    let tick_res = run_maintenance_tick(mut store, now_secs, cfg.thresholds) catch {
         e => {
             std.sys.Stdio.eprintln("warn: background maintenance tick failed: ${e.message}")
-            return false
+            return (false, MaintenanceTickResult {})
         },
     }
     if cfg.notifications.webhook.enabled || cfg.notifications.email.enabled {
@@ -1193,7 +1208,14 @@ pub fn run_background_tick_for_config(cfg: ServerConfig, now_secs: i64) -> bool 
             std.sys.Stdio.eprintln("warn: email digest delivery failed: ${dig.email_error}")
         }
     }
-    true
+    (true, tick_res)
+}
+
+/// Run one background maintenance tick against `cfg.db_path` (staleness, snooze expiry, retention,
+/// maintenance-window wakeups, flapping cooldowns, and optional critical anomaly digest delivery).
+priv fn run_background_tick_for_config(cfg: ServerConfig, now_secs: i64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let (ok, _res) = run_background_tick_detailed(cfg, now_secs)
+    ok
 }
 
 /// Start the loopback HTTP server until SIGINT/SIGTERM.

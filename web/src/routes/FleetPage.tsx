@@ -39,13 +39,10 @@ export function FleetPage() {
     return Array.from(set).sort();
   });
 
+  // Keep matrix independent of the 1s clock signal so `<For>` never tears down DOM rows per tick.
   const matrix = createMemo(() => {
-    const now = fleetStore.nowSecs();
     return hosts().map((host) => {
       const hostSources = sources().filter((s) => s.host === host);
-      const staleSources = hostSources.filter(
-        (s) => now - s.last_seen_at > s.expected_interval_secs + 30,
-      ).length;
       const latestSeen = hostSources.reduce((m, s) => Math.max(m, s.last_seen_at), 0);
       const hostAnoms = anomalies().filter((a) => a.host === host && a.state === "active");
       const hostEnts = entities().filter((e) => e.host === host);
@@ -68,8 +65,8 @@ export function FleetPage() {
 
       return {
         host,
+        hostSources,
         sourceCount: hostSources.length,
-        staleSources,
         entityCount: hostEnts.length,
         activeCount: hostAnoms.length,
         criticalCount: hostAnoms.filter((a) => a.severity === "critical").length,
@@ -120,7 +117,14 @@ export function FleetPage() {
             </thead>
             <tbody>
               <For each={matrix()}>
-                {(row) => (
+                {(row) => {
+                  const staleSources = () => {
+                    const now = fleetStore.nowSecs();
+                    return row.hostSources.filter(
+                      (s) => now - s.last_seen_at > s.expected_interval_secs + 30,
+                    ).length;
+                  };
+                  return (
                   <tr
                     class="border-b last:border-b-0 transition-colors hover:bg-[var(--surface-subtle)]"
                     style={{ "border-color": "var(--border)" }}
@@ -138,7 +142,7 @@ export function FleetPage() {
                             background:
                               row.criticalCount > 0
                                 ? "var(--crit)"
-                                : row.activeCount > 0 || row.staleSources > 0
+                                : row.activeCount > 0 || staleSources() > 0
                                   ? "var(--warn)"
                                   : "var(--ok)",
                           }}
@@ -147,8 +151,8 @@ export function FleetPage() {
                       </button>
                       <div class="mt-0.5 pl-4 font-mono text-[10.5px] tabular-nums" style={{ color: "var(--text-muted)" }}>
                         {row.sourceCount} src · {row.entityCount} ent
-                        <Show when={row.staleSources > 0}>
-                          <span style={{ color: "var(--warn-text)" }}> · {row.staleSources} stale</span>
+                        <Show when={staleSources() > 0}>
+                          <span style={{ color: "var(--warn-text)" }}> · {staleSources()} stale</span>
                         </Show>
                       </div>
                     </td>
@@ -214,7 +218,8 @@ export function FleetPage() {
                       {formatAge(row.latestSeen, fleetStore.nowSecs())}
                     </td>
                   </tr>
-                )}
+                  );
+                }}
               </For>
             </tbody>
           </table>

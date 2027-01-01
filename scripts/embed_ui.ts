@@ -8,8 +8,8 @@
  *   bun run scripts/embed_ui.ts --check    # verify src/ui_assets.blood matches web/dist/
  */
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { extname, join, relative, resolve } from "node:path";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, relative, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const DIST_DIR = join(REPO_ROOT, "web", "dist");
@@ -87,7 +87,16 @@ for (const file of files) {
   let isGzipped = false;
   let payload: Uint8Array = raw;
   if (!ALREADY_COMPRESSED_EXTS.has(ext) && raw.byteLength >= 128) {
-    const gz = Bun.gzipSync(raw, { level: 9 });
+    const gz = new Uint8Array(Bun.gzipSync(raw, { level: 9 }));
+    // Normalize RFC 1952 gzip header MTIME (bytes 4..7) and OS byte (byte 9 = 0x03 Unix)
+    // so output is 100% byte-for-byte identical across macOS and Linux CI.
+    if (gz.byteLength >= 10 && gz[0] === 0x1f && gz[1] === 0x8b) {
+      gz[4] = 0;
+      gz[5] = 0;
+      gz[6] = 0;
+      gz[7] = 0;
+      gz[9] = 0x03;
+    }
     if (gz.byteLength < raw.byteLength) {
       isGzipped = true;
       payload = gz;
@@ -158,6 +167,7 @@ if (checkOnly) {
   process.exit(0);
 }
 
+mkdirSync(dirname(OUT_FILE), { recursive: true });
 writeFileSync(OUT_FILE, output, "utf8");
 
 // Print clear bundle profile summary

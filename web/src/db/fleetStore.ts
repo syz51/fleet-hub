@@ -53,29 +53,58 @@ export const diffsCollection = createCollection(
   }),
 );
 
+function shallowEqualRecord(a: object, b: object): boolean {
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysB = Object.keys(recB);
+  for (const k of keysB) {
+    if (!Object.is(recA[k], recB[k])) return false;
+  }
+  return true;
+}
+
 function syncCollection<T extends object, K extends string | number>(
   collection: Collection<T, K>,
   nextRows: T[],
   getKey: (item: T) => K,
 ): void {
   const nextKeys = new Set<K>();
+  const toInsert: T[] = [];
+  const toUpdateKeys: K[] = [];
+  const toUpdateRows = new Map<K, T>();
+
   for (const row of nextRows) {
     const k = getKey(row);
     nextKeys.add(k);
-    if (collection.has(k)) {
-      collection.update(k, (draft) => {
-        Object.assign(draft, row);
-      });
+    const existing = collection.get(k);
+    if (existing) {
+      if (!shallowEqualRecord(existing, row)) {
+        toUpdateKeys.push(k);
+        toUpdateRows.set(k, row);
+      }
     } else {
-      collection.insert(row);
+      toInsert.push(row);
     }
   }
+
+  const toDelete: K[] = [];
   for (const existing of collection.toArray) {
     const k = getKey(existing);
     if (!nextKeys.has(k)) {
-      collection.delete(k);
+      toDelete.push(k);
     }
   }
+
+  if (toInsert.length > 0) collection.insert(toInsert);
+  if (toUpdateKeys.length > 0) {
+    collection.update(toUpdateKeys, (drafts) => {
+      for (let i = 0; i < toUpdateKeys.length; i++) {
+        const nextRow = toUpdateRows.get(toUpdateKeys[i]);
+        if (nextRow) Object.assign(drafts[i], nextRow);
+      }
+    });
+  }
+  if (toDelete.length > 0) collection.delete(toDelete);
 }
 
 const THEME_STORAGE_KEY = "fleet_hub_theme";
@@ -135,6 +164,19 @@ let pollTimer: ReturnType<typeof setInterval> | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let deltaDebounce: ReturnType<typeof setTimeout> | null = null;
 let initialized = false;
+let authEpoch = 0;
+let coreRefreshSeq = 0;
+
+function clearAllCachedFleetData(): void {
+  syncCollection(anomaliesCollection, [], (a) => a.id);
+  syncCollection(sourcesCollection, [], (s) => s._pk);
+  syncCollection(entitiesCollection, [], (e) => e._pk);
+  syncCollection(diffsCollection, [], (t) => t.id);
+  setEntitiesLoaded(false);
+  setDiffsLoaded(false);
+  setInspectorTarget(null);
+  setHealth(null);
+}
 
 export function setTheme(next: ThemePreference): void {
   setThemeSignal(next);
@@ -147,15 +189,20 @@ export function setTheme(next: ThemePreference): void {
 }
 
 export function updateSessionToken(token: string): void {
+  authEpoch += 1;
   setStoredToken(token);
-  setHasToken(Boolean(token.trim()));
+  const present = Boolean(token.trim());
+  setHasToken(present);
   setAuthStatus("ok");
   setErrorMessage("");
+  clearAllCachedFleetData();
   sseHandle?.reconnectNow();
   void refreshCore();
 }
 
 export async function refreshCore(): Promise<void> {
+  const epoch = authEpoch;
+  const reqSeq = ++coreRefreshSeq;
   setRefreshing(true);
   try {
     const [hz, openList, suppressedList, resolvedList, srcList] = await Promise.all([
@@ -165,6 +212,8 @@ export async function refreshCore(): Promise<void> {
       fleetApi.anomalies("resolved", 200),
       fleetApi.sources(),
     ]);
+    // Discard stale responses superseded by a newer refresh or token change.
+    if (epoch !== authEpoch || reqSeq !== coreRefreshSeq) return;
 
     setHealth(hz);
     setAuthStatus("ok");
@@ -183,27 +232,30 @@ export async function refreshCore(): Promise<void> {
     );
     setLastSyncAt(Math.floor(Date.now() / 1000));
   } catch (err) {
+    if (epoch !== authEpoch || reqSeq !== coreRefreshSeq) return;
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
       setAuthStatus(err.status === 401 ? "needs_token" : "forbidden");
       setErrorMessage(formatApiError("Unable to load fleet state", err));
       if (err.status === 401) {
-        syncCollection(anomaliesCollection, [], (a) => a.id);
-        syncCollection(sourcesCollection, [], (s) => s._pk);
-        setHealth(null);
+        clearAllCachedFleetData();
       }
     } else {
       setErrorMessage(formatApiError("Failed to refresh fleet-hub", err));
     }
   } finally {
-    setBootLoading(false);
-    setRefreshing(false);
+    if (reqSeq === coreRefreshSeq) {
+      setBootLoading(false);
+      setRefreshing(false);
+    }
   }
 }
 
 export async function ensureEntitiesLoaded(force = false): Promise<void> {
   if (entitiesLoaded() && !force) return;
+  const epoch = authEpoch;
   try {
     const rows = await fleetApi.entities({ limit: 1500 });
+    if (epoch !== authEpoch) return;
     syncCollection(
       entitiesCollection,
       rows.map((e) => ({ ...e, _pk: `${e.host}::${e.source_id}::${e.entity_key}` })),
@@ -211,17 +263,29 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
     );
     setEntitiesLoaded(true);
   } catch (err) {
+    if (epoch !== authEpoch) return;
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthStatus("needs_token");
+      clearAllCachedFleetData();
+    }
     setErrorMessage(formatApiError("Failed to load entities", err));
   }
 }
 
 export async function ensureDiffsLoaded(force = false): Promise<void> {
   if (diffsLoaded() && !force) return;
+  const epoch = authEpoch;
   try {
     const rows = await fleetApi.diffs({ limit: 150 });
+    if (epoch !== authEpoch) return;
     syncCollection(diffsCollection, rows, (t) => t.id);
     setDiffsLoaded(true);
   } catch (err) {
+    if (epoch !== authEpoch) return;
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthStatus("needs_token");
+      clearAllCachedFleetData();
+    }
     setErrorMessage(formatApiError("Failed to load recent diffs", err));
   }
 }

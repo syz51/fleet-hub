@@ -9,7 +9,8 @@ RUN bun install --cwd /src/web --frozen-lockfile
 COPY web ./web
 COPY scripts/embed_ui.ts ./scripts/embed_ui.ts
 
-RUN bun run --cwd /src/web typecheck && \
+RUN mkdir -p /src/src && \
+    bun run --cwd /src/web typecheck && \
     bun run --cwd /src/web lint && \
     bun run --cwd /src/web test && \
     bun run --cwd /src/web build:embed

@@ -50,14 +50,18 @@ test "serve_ui_request serves embedded HTML with CSP, ETag 304, SPA fallback, an
         let miss_wire = ui_test_resp_body(move miss_resp)?
         assert miss_wire.starts_with("HTTP/1.1 404 ")
 
-        // Path traversal is rejected with 400.
+        // Path traversal and leading double-slash absolute paths are rejected with 400.
         let bad_resp = serve_ui_request("", http.Method.Get, "/../etc/passwd", .None, .None)
         let bad_wire = ui_test_resp_body(move bad_resp)?
         assert bad_wire.starts_with("HTTP/1.1 400 ")
+
+        let dbl_resp = serve_ui_request("", http.Method.Get, "//etc/passwd", .None, .None)
+        let dbl_wire = ui_test_resp_body(move dbl_resp)?
+        assert dbl_wire.starts_with("HTTP/1.1 400 ")
     }
 }
 
-test "serve_ui_request supports --ui-dir disk override with SPA fallback" {
+test "serve_ui_request supports --ui-dir disk override and blocks // absolute escape" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-dir-")?
         defer {
@@ -74,6 +78,10 @@ test "serve_ui_request supports --ui-dir disk override with SPA fallback" {
         assert wire.starts_with("HTTP/1.1 200 ")
         assert wire.contains("disk-ui-override")
         assert wire.contains("Content-Security-Policy:")
+
+        let escape_resp = serve_ui_request(dir.path(), http.Method.Get, "//etc/passwd", .None, .None)
+        let escape_wire = ui_test_resp_body(move escape_resp)?
+        assert escape_wire.starts_with("HTTP/1.1 400 ")
     }
 }
 

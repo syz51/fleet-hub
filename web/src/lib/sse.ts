@@ -59,44 +59,67 @@ export interface FleetStreamCallbacks {
   onAuthError: (status: 401 | 403) => void;
 }
 
+const SSE_IDLE_WATCHDOG_MS = 65_000;
+
 /**
  * Auth-safe fetch()+ReadableStream SSE client.
- * Never puts bearer tokens in URLs; falls back cleanly with jittered exponential backoff.
+ * Never puts bearer tokens in URLs; guards against stale reconnect races with a
+ * monotonic connection generation counter and resets on silent half-open drops via
+ * a 65s idle watchdog (server emits `ping` every 25s).
  */
 export function startFleetEventStream(callbacks: FleetStreamCallbacks): {
   stop: () => void;
   reconnectNow: () => void;
 } {
   let stopped = false;
+  let connGen = 0;
   let controller: AbortController | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
   let lastEventId = "";
 
-  const clearTimer = () => {
+  const clearTimers = () => {
     if (retryTimer !== null) {
       clearTimeout(retryTimer);
       retryTimer = null;
     }
+    if (watchdogTimer !== null) {
+      clearTimeout(watchdogTimer);
+      watchdogTimer = null;
+    }
   };
 
-  const scheduleReconnect = () => {
-    if (stopped) return;
-    clearTimer();
+  const resetWatchdog = (gen: number, ac: AbortController) => {
+    if (watchdogTimer !== null) clearTimeout(watchdogTimer);
+    watchdogTimer = setTimeout(() => {
+      if (stopped || gen !== connGen) return;
+      ac.abort();
+      scheduleReconnect(gen);
+    }, SSE_IDLE_WATCHDOG_MS);
+  };
+
+  const scheduleReconnect = (gen: number) => {
+    if (stopped || gen !== connGen) return;
+    clearTimers();
     const baseMs = Math.min(30_000, 1000 * 2 ** Math.min(attempt, 5));
     const jitter = Math.floor(Math.random() * 450);
     attempt += 1;
     callbacks.onMode("polling");
     retryTimer = setTimeout(() => {
+      if (stopped || gen !== connGen) return;
       void connect();
     }, baseMs + jitter);
   };
 
   const connect = async () => {
     if (stopped) return;
-    clearTimer();
+    const gen = ++connGen;
+    clearTimers();
     controller?.abort();
-    controller = new AbortController();
+    const ac = new AbortController();
+    controller = ac;
+
     const path = "/v1/events";
     const headers = new Headers({
       Accept: "text/event-stream",
@@ -116,29 +139,35 @@ export function startFleetEventStream(callbacks: FleetStreamCallbacks): {
       const resp = await fetch(path, {
         method: "GET",
         headers,
-        signal: controller.signal,
+        signal: ac.signal,
         cache: "no-store",
       });
+      if (stopped || gen !== connGen) return;
+
       if (resp.status === 401 || resp.status === 403) {
+        clearTimers();
         callbacks.onMode("auth_required");
         callbacks.onAuthError(resp.status);
         return;
       }
       if (!resp.ok || !resp.body) {
-        scheduleReconnect();
+        scheduleReconnect(gen);
         return;
       }
 
       attempt = 0;
       callbacks.onMode("live");
+      resetWatchdog(gen, ac);
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       const parser = new SseStreamParser();
 
-      while (!stopped) {
+      while (!stopped && gen === connGen) {
         const { done, value } = await reader.read();
+        if (stopped || gen !== connGen) return;
         if (done) break;
+        resetWatchdog(gen, ac);
         const text = decoder.decode(value, { stream: true });
         for (const frame of parser.feed(text)) {
           if (frame.id) lastEventId = frame.id;
@@ -148,16 +177,16 @@ export function startFleetEventStream(callbacks: FleetStreamCallbacks): {
             } else if (frame.event === "fleet_delta") {
               callbacks.onDelta(JSON.parse(frame.data) as SseDeltaEvent);
             }
+            // `ping` frames reset the watchdog above without triggering fetches.
           } catch {
             // Ignore malformed SSE payload rather than killing the stream.
           }
         }
       }
-      if (!stopped) scheduleReconnect();
-    } catch (err) {
-      if (stopped) return;
-      if (err instanceof DOMException && err.name === "AbortError") return;
-      scheduleReconnect();
+      if (!stopped && gen === connGen) scheduleReconnect(gen);
+    } catch {
+      if (stopped || gen !== connGen) return;
+      scheduleReconnect(gen);
     }
   };
 
@@ -166,13 +195,14 @@ export function startFleetEventStream(callbacks: FleetStreamCallbacks): {
   return {
     stop() {
       stopped = true;
-      clearTimer();
+      connGen += 1;
+      clearTimers();
       controller?.abort();
     },
     reconnectNow() {
       if (stopped) return;
       attempt = 0;
-      clearTimer();
+      clearTimers();
       controller?.abort();
       void connect();
     },
