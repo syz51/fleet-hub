@@ -3906,6 +3906,516 @@ priv fn eval_secret_delivery(
     }
 }
 
+priv fn eval_postgres_health(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let target = json_str(e.payload_json, "target", "")
+    let database = json_str(e.payload_json, "database", "")
+    let ready = json_bool(e.payload_json, "ready", true)
+    let ready_detail = json_str(e.payload_json, "ready_detail", "")
+    let err = json_str(e.payload_json, "error", "")
+
+    let label = if !database.is_empty() {
+        "$name ($database)"
+    } else if !target.is_empty() {
+        "$name ($target)"
+    } else {
+        name.clone()
+    }
+
+    // 1. Readiness / query failure.
+    if !ready || !err.is_empty() {
+        let summary = if !err.is_empty() {
+            err
+        } else if !ready_detail.is_empty() {
+            "PostgreSQL '$label' is not accepting connections: $ready_detail"
+        } else {
+            "PostgreSQL '$label' is not accepting connections (pg_isready failed)"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "postgres_down:${e.host}:$name",
+            severity: "critical",
+            category: "database",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: if !ready { "PostgreSQL unreachable: $label on ${e.host}" } else { "PostgreSQL health probe failed: $label on ${e.host}" },
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+        if !ready {
+            return
+        }
+    }
+
+    // 2. Connection saturation (active / total vs max_connections).
+    let total_conns = json_i64(e.payload_json, "total_connections", 0)
+    let active_conns = json_i64(e.payload_json, "active_connections", 0)
+    let max_conns = json_i64(e.payload_json, "max_connections", 0)
+    let raw_conn_pct = json_i64(e.payload_json, "connections_used_pct", -1)
+    let eff_conn_pct = if raw_conn_pct >= 0 {
+        raw_conn_pct
+    } else if max_conns > 0 {
+        let used_c = if total_conns > 0 { total_conns } else { active_conns }
+        safe_ratio_x100(used_c, max_conns)
+    } else {
+        -1
+    }
+    let p_cw = json_i64(e.payload_json, "conn_warn_pct", 0)
+    let p_cc = json_i64(e.payload_json, "conn_critical_pct", 0)
+    let conn_warn = if p_cw > 0 { p_cw } else { cfg.probe_postgres_conn_warn_pct }
+    let conn_crit = if p_cc > 0 { p_cc } else { cfg.probe_postgres_conn_critical_pct }
+    if eff_conn_pct >= 0 {
+        let c_sev = if conn_crit > 0 && eff_conn_pct >= conn_crit {
+            "critical"
+        } else if conn_warn > 0 && eff_conn_pct >= conn_warn {
+            "warn"
+        } else {
+            ""
+        }
+        if !c_sev.is_empty() {
+            let used_c = if total_conns > 0 { total_conns } else { active_conns }
+            out.push(AnomalyFinding {
+                dedup_key: "postgres_connections:${e.host}:$name",
+                severity: c_sev,
+                category: "database",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "PostgreSQL connection saturation: $label (${eff_conn_pct}%) on ${e.host}",
+                summary: "PostgreSQL '$label' is using $used_c/$max_conns connections ($active_conns active, ${eff_conn_pct}%; warn >= ${conn_warn}%, critical >= ${conn_crit}%)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+
+    // 3. Database size ceiling.
+    let db_size_bytes = json_i64(e.payload_json, "db_size_bytes", 0)
+    let raw_size_mb = json_i64(e.payload_json, "db_size_mb", 0)
+    let eff_size_mb = if raw_size_mb > 0 { raw_size_mb } else if db_size_bytes > 0 { db_size_bytes / 1_048_576 } else { 0 }
+    let p_sw = json_i64(e.payload_json, "db_size_warn_mb", 0)
+    let p_sc = json_i64(e.payload_json, "db_size_critical_mb", 0)
+    let size_warn = if p_sw > 0 { p_sw } else { cfg.probe_postgres_db_size_warn_mb }
+    let size_crit = if p_sc > 0 { p_sc } else { cfg.probe_postgres_db_size_critical_mb }
+    if eff_size_mb > 0 {
+        let s_sev = if size_crit > 0 && eff_size_mb >= size_crit {
+            "critical"
+        } else if size_warn > 0 && eff_size_mb >= size_warn {
+            "warn"
+        } else {
+            ""
+        }
+        if !s_sev.is_empty() {
+            out.push(AnomalyFinding {
+                dedup_key: "postgres_db_size:${e.host}:$name",
+                severity: s_sev,
+                category: "database",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "PostgreSQL database bloat: $label (${eff_size_mb} MiB) on ${e.host}",
+                summary: "PostgreSQL '$label' size is ${eff_size_mb} MiB (warn >= ${size_warn} MiB, critical >= ${size_crit} MiB)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+
+    // 4. Dead-tuple ratio and autovacuum lag.
+    let dead_tuples = json_i64(e.payload_json, "dead_tuples", 0)
+    let live_tuples = json_i64(e.payload_json, "live_tuples", 0)
+    let raw_dead_pct = json_i64(e.payload_json, "dead_tuple_pct", -1)
+    let eff_dead_pct = if raw_dead_pct >= 0 {
+        raw_dead_pct
+    } else if dead_tuples > 0 && (live_tuples + dead_tuples) > 0 {
+        safe_ratio_x100(dead_tuples, live_tuples + dead_tuples)
+    } else {
+        -1
+    }
+    let worst_tbl = json_str(e.payload_json, "worst_dead_tuple_table", "")
+    let p_dw = json_i64(e.payload_json, "dead_tuple_warn_pct", 0)
+    let p_dc = json_i64(e.payload_json, "dead_tuple_critical_pct", 0)
+    let dead_warn = if p_dw > 0 { p_dw } else { cfg.probe_postgres_dead_tuple_warn_pct }
+    let dead_crit = if p_dc > 0 { p_dc } else { cfg.probe_postgres_dead_tuple_critical_pct }
+
+    let autovac_lag = json_i64(e.payload_json, "autovacuum_lag_secs", -1)
+    let autovac_tbl = json_str(e.payload_json, "autovacuum_lag_table", "")
+    let p_aw = json_i64(e.payload_json, "autovacuum_max_age_secs", 0)
+    let p_ac = json_i64(e.payload_json, "autovacuum_critical_age_secs", 0)
+    let autovac_warn = if p_aw > 0 { p_aw } else { cfg.probe_postgres_autovacuum_max_age_secs }
+    let autovac_crit = if p_ac > 0 {
+        p_ac
+    } else if p_aw > 0 {
+        p_aw * 3
+    } else {
+        cfg.probe_postgres_autovacuum_critical_age_secs
+    }
+
+    let vac_sev = ""
+    let vac_reasons = Vec.new<str>()
+    if eff_dead_pct >= 0 && (dead_tuples > 0 || raw_dead_pct > 0) {
+        let tbl_tag = if worst_tbl.is_empty() { "" } else { " on $worst_tbl" }
+        if dead_crit > 0 && eff_dead_pct >= dead_crit {
+            vac_sev = max_severity(vac_sev, "critical")
+            vac_reasons.push("dead tuples ${eff_dead_pct}%$tbl_tag ($dead_tuples dead; critical >= ${dead_crit}%)")
+        } else if dead_warn > 0 && eff_dead_pct >= dead_warn {
+            vac_sev = max_severity(vac_sev, "warn")
+            vac_reasons.push("dead tuples ${eff_dead_pct}%$tbl_tag ($dead_tuples dead; warn >= ${dead_warn}%)")
+        }
+    }
+    if autovac_lag > 0 {
+        let lag_str = format_duration_compact(autovac_lag)
+        let tbl_tag = if autovac_tbl.is_empty() { "" } else { " on $autovac_tbl" }
+        if autovac_crit > 0 && autovac_lag >= autovac_crit {
+            vac_sev = max_severity(vac_sev, "critical")
+            vac_reasons.push("autovacuum lag $lag_str$tbl_tag (>= critical ${format_duration_compact(autovac_crit)})")
+        } else if autovac_warn > 0 && autovac_lag > autovac_warn {
+            vac_sev = max_severity(vac_sev, "warn")
+            vac_reasons.push("autovacuum lag $lag_str$tbl_tag (> warn ${format_duration_compact(autovac_warn)})")
+        }
+    }
+    if !vac_reasons.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "postgres_autovacuum:${e.host}:$name",
+            severity: vac_sev,
+            category: "database",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "PostgreSQL dead-tuple/autovacuum lag: $label on ${e.host}",
+            summary: "PostgreSQL '$label' vacuum pressure: ${std.text.join(vac_reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 5. Optional backup restore-drill freshness marker.
+    let drill_checked = json_bool(e.payload_json, "restore_drill_checked", false)
+    if drill_checked {
+        let drill_ok = json_bool(e.payload_json, "restore_drill_ok", true)
+        let drill_err = json_str(e.payload_json, "restore_drill_error", "")
+        let drill_ts = json_i64(e.payload_json, "restore_drill_ts", 0)
+        let drill_at = json_str(e.payload_json, "restore_drill_at", "")
+        let drill_age_raw = json_i64(e.payload_json, "restore_drill_age_secs", -1)
+        if !drill_ok || !drill_err.is_empty() {
+            out.push(AnomalyFinding {
+                dedup_key: "postgres_restore_drill:${e.host}:$name",
+                severity: "critical",
+                category: "database",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "PostgreSQL restore drill failed: $label on ${e.host}",
+                summary: if !drill_err.is_empty() { drill_err } else { "PostgreSQL '$label' backup restore-drill marker reported failure" },
+                evidence_json: e.payload_json.clone(),
+            })
+        } else {
+            let eff_age = if drill_ts > 0 && now_secs > drill_ts {
+                now_secs - drill_ts
+            } else {
+                drill_age_raw
+            }
+            let p_rw = json_i64(e.payload_json, "restore_drill_max_age_secs", 0)
+            let p_rc = json_i64(e.payload_json, "restore_drill_critical_age_secs", 0)
+            let drill_warn = if p_rw > 0 { p_rw } else { cfg.probe_postgres_restore_drill_max_age_secs }
+            let drill_crit = if p_rc > 0 {
+                p_rc
+            } else if p_rw > 0 {
+                p_rw * 2
+            } else {
+                cfg.probe_postgres_restore_drill_critical_age_secs
+            }
+            let r_sev = if eff_age > 0 && drill_crit > 0 && eff_age >= drill_crit {
+                "critical"
+            } else if eff_age > 0 && drill_warn > 0 && eff_age > drill_warn {
+                "warn"
+            } else {
+                ""
+            }
+            if !r_sev.is_empty() {
+                let age_str = format_duration_compact(eff_age)
+                let at_tag = if drill_at.is_empty() { "" } else { " (last drill $drill_at)" }
+                out.push(AnomalyFinding {
+                    dedup_key: "postgres_restore_drill:${e.host}:$name",
+                    severity: r_sev,
+                    category: "database",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "PostgreSQL restore drill stale: $label ($age_str) on ${e.host}",
+                    summary: "PostgreSQL '$label' backup restore drill is $age_str old$at_tag (max ${format_duration_compact(drill_warn)})",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn eval_terraform_drift(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let root = json_str(e.payload_json, "root", e.entity_key)
+    let workspace = json_str(e.payload_json, "workspace", "default")
+    let exit_code = json_i64(e.payload_json, "exit_code", 0)
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "clean").trim())
+    let drifted = json_bool(e.payload_json, "drifted", false)
+    let add_c = json_i64(e.payload_json, "add_count", 0)
+    let chg_c = json_i64(e.payload_json, "change_count", 0)
+    let del_c = json_i64(e.payload_json, "destroy_count", 0)
+    let rep_c = json_i64(e.payload_json, "replace_count", 0)
+    let observed_at = json_i64(e.payload_json, "observed_at", 0)
+    let observed_str = json_str(e.payload_json, "observed_at_str", "")
+    let optional = json_bool(e.payload_json, "optional", false)
+    let err = json_str(e.payload_json, "error", "")
+    let raw_sev = json_str(e.payload_json, "severity", "").trim()
+    let eff_drift_sev = if !raw_sev.is_empty() {
+        normalize_severity(raw_sev)
+    } else if !cfg.terraform_drift_severity.is_empty() {
+        normalize_severity(cfg.terraform_drift_severity)
+    } else {
+        "warn"
+    }
+
+    if status == "missing" && optional && err.is_empty() {
+        return
+    }
+
+    let ws_tag = if workspace.is_empty() || workspace == "default" { "" } else { " [ws=$workspace]" }
+
+    // 1. Plan execution error / missing / malformed status.
+    if status == "error" || status == "missing" || exit_code == 1 || exit_code < 0 || !err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "terraform_error:${e.host}:$root",
+            severity: "critical",
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Terraform plan failed: $root$ws_tag on ${e.host}",
+            summary: if !err.is_empty() { err } else { "Terraform plan for root '$root'$ws_tag exited $exit_code (status=$status)" },
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 2. Plan drift detected (`terraform plan -detailed-exitcode` == 2 or non-zero resource diff).
+    let total_changes = add_c + chg_c + del_c + rep_c
+    if drifted || exit_code == 2 || total_changes > 0 || status == "drifted" {
+        let diff_tag = if rep_c > 0 {
+            "+$add_c/~$chg_c/-$del_c/-+$rep_c"
+        } else {
+            "+$add_c/~$chg_c/-$del_c"
+        }
+        let resources = json_str_list(e.payload_json, "changed_resources")
+        let res_tag = if resources.is_empty() {
+            ""
+        } else {
+            let show_n = if resources.len() > 5 { 5 } else { resources.len() }
+            let preview = Vec.with_capacity<str>(show_n)
+            for idx in 0..show_n {
+                preview.push(resources[idx].clone())
+            }
+            let suffix = if resources.len() > 5 { " (+${resources.len() - 5} more)" } else { "" }
+            ": ${std.text.join(preview, ", ")}$suffix"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "terraform_drift:${e.host}:$root",
+            severity: eff_drift_sev,
+            category: "drift",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Terraform drift detected: $root ($diff_tag) on ${e.host}",
+            summary: "Terraform root '$root'$ws_tag has pending plan changes ($diff_tag)$res_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 3. Plan freshness / staleness check (independent of clean/drifted outcome).
+    if observed_at > 0 && now_secs > observed_at {
+        let age = now_secs - observed_at
+        let p_max = json_i64(e.payload_json, "max_age_secs", 0)
+        let p_crit = json_i64(e.payload_json, "critical_age_secs", 0)
+        let eff_max = if p_max > 0 { p_max } else { cfg.terraform_max_age_secs }
+        let eff_crit = if p_crit > 0 {
+            p_crit
+        } else if p_max > 0 {
+            p_max * 2
+        } else {
+            cfg.terraform_critical_age_secs
+        }
+        let stale_sev = if eff_crit > 0 && age >= eff_crit {
+            "critical"
+        } else if eff_max > 0 && age > eff_max {
+            "warn"
+        } else {
+            ""
+        }
+        if !stale_sev.is_empty() {
+            let age_str = format_duration_compact(age)
+            let at_tag = if observed_str.is_empty() { "" } else { " (last plan $observed_str)" }
+            out.push(AnomalyFinding {
+                dedup_key: "terraform_stale:${e.host}:$root",
+                severity: stale_sev,
+                category: "drift",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Terraform plan stale: $root ($age_str) on ${e.host}",
+                summary: "Terraform root '$root'$ws_tag plan summary is $age_str old$at_tag (max ${format_duration_compact(eff_max)})",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+}
+
+priv fn static_expiry_category(item_kind: str) -> str {
+    let low = std.text.ascii_lower_str(item_kind.trim())
+    match low {
+        "pat" | "api_key" | "token" | "secret" | "credential" | "cert" | "ssh_key" => "security",
+        _ => "budget",
+    }
+}
+
+priv fn eval_static_expiry(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let item_kind = json_str(e.payload_json, "item_kind", "expiry")
+    let provider = json_str(e.payload_json, "provider", "")
+    let auto_renew = json_bool(e.payload_json, "auto_renew", false)
+    let raw_sev = json_str(e.payload_json, "severity", "").trim()
+    let warn_tier_sev = if !raw_sev.is_empty() { normalize_severity(raw_sev) } else { "warn" }
+    let err = json_str(e.payload_json, "error", "")
+    let cat = static_expiry_category(item_kind)
+    let prov_tag = if provider.is_empty() { "" } else { " [$provider]" }
+    let renew_tag = if auto_renew { " (auto-renew enabled)" } else { "" }
+
+    if !err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "static_expiry_error:${e.host}:$name",
+            severity: "warn",
+            category: cat.clone(),
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Static expiry probe error ($item_kind): $name on ${e.host}",
+            summary: "Calendar entry '$name'$prov_tag failed evaluation: $err",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 1. Date-based expiry / renewal check.
+    let has_expiry = json_bool(e.payload_json, "has_expiry", false)
+    if has_expiry {
+        let expires_at = json_str(e.payload_json, "expires_at", "")
+        let expires_ts = json_i64(e.payload_json, "expires_ts", 0)
+        let days_rem = json_i64(e.payload_json, "days_remaining", 0)
+        let p_warn = json_i64(e.payload_json, "warn_days", 0)
+        let p_crit = json_i64(e.payload_json, "critical_days", 0)
+        let warn_days = if p_warn > 0 { p_warn } else { cfg.probe_expiry_warn_days }
+        let crit_days = if p_crit > 0 { p_crit } else { cfg.probe_expiry_critical_days }
+        let exp_tag = if expires_at.is_empty() { "" } else { " (due=$expires_at)" }
+
+        let rem_secs: i64 = if expires_ts > 0 && now_secs > 0 {
+            expires_ts - now_secs
+        } else {
+            days_rem * 86_400
+        }
+
+        if rem_secs <= 0 {
+            let overdue = format_days_or_hours(-rem_secs)
+            out.push(AnomalyFinding {
+                dedup_key: "static_expiry:${e.host}:$name",
+                severity: "critical",
+                category: cat.clone(),
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Expired ($item_kind): $name on ${e.host}",
+                summary: "Calendar item '$name'$prov_tag ($item_kind) expired $overdue ago$exp_tag$renew_tag",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else {
+            let exp_sev = if crit_days > 0 && rem_secs <= crit_days * 86_400 {
+                "critical"
+            } else if warn_days > 0 && rem_secs <= warn_days * 86_400 {
+                warn_tier_sev.clone()
+            } else {
+                ""
+            }
+            if !exp_sev.is_empty() {
+                let rem_str = format_days_or_hours(rem_secs)
+                out.push(AnomalyFinding {
+                    dedup_key: "static_expiry:${e.host}:$name",
+                    severity: exp_sev,
+                    category: cat.clone(),
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Expiring soon ($item_kind): $name ($rem_str) on ${e.host}",
+                    summary: "Calendar item '$name'$prov_tag ($item_kind) due in $rem_str$exp_tag$renew_tag (warn <= ${warn_days}d, critical <= ${crit_days}d)",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+
+    // 2. Percentage-based monthly bandwidth / traffic / quota cap check.
+    let has_usage = json_bool(e.payload_json, "has_usage", false)
+    if has_usage {
+        let used = json_i64(e.payload_json, "used", 0)
+        let limit = json_i64(e.payload_json, "limit", 0)
+        let unit = json_str(e.payload_json, "unit", "GB")
+        let raw_pct = json_i64(e.payload_json, "used_pct", -1)
+        let eff_pct = if raw_pct >= 0 {
+            raw_pct
+        } else if limit > 0 && used >= 0 {
+            safe_ratio_x100(used, limit)
+        } else {
+            -1
+        }
+        let p_wp = json_i64(e.payload_json, "warn_pct", 0)
+        let p_cp = json_i64(e.payload_json, "critical_pct", 0)
+        let warn_pct = if p_wp > 0 { p_wp } else { cfg.probe_expiry_usage_warn_pct }
+        let crit_pct = if p_cp > 0 { p_cp } else { cfg.probe_expiry_usage_critical_pct }
+
+        if eff_pct >= 0 {
+            let u_sev = if crit_pct > 0 && eff_pct >= crit_pct {
+                "critical"
+            } else if warn_pct > 0 && eff_pct >= warn_pct {
+                warn_tier_sev.clone()
+            } else {
+                ""
+            }
+            if !u_sev.is_empty() {
+                let cap_tag = if limit > 0 { " ($used/$limit $unit)" } else { "" }
+                out.push(AnomalyFinding {
+                    dedup_key: "static_usage_cap:${e.host}:$name",
+                    severity: u_sev,
+                    category: "budget",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Traffic/quota cap pressure ($item_kind): $name (${eff_pct}%) on ${e.host}",
+                    summary: "Quota '$name'$prov_tag reached ${eff_pct}%$cap_tag (warn >= ${warn_pct}%, critical >= ${crit_pct}%)",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+
+        let obs = json_i64(e.payload_json, "usage_observed_at", 0)
+        let max_age = json_i64(e.payload_json, "usage_max_age_secs", 0)
+        if max_age > 0 && obs > 0 && now_secs > obs && (now_secs - obs) > max_age {
+            let age_str = format_duration_compact(now_secs - obs)
+            out.push(AnomalyFinding {
+                dedup_key: "static_usage_stale:${e.host}:$name",
+                severity: "warn",
+                category: "budget",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Traffic/quota counter stale ($item_kind): $name ($age_str) on ${e.host}",
+                summary: "Usage counter for '$name'$prov_tag is $age_str old (max ${format_duration_compact(max_age)})",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+}
+
 priv fn eval_security_advisory(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
     if json_bool(e.payload_json, "gated", false) {
         return
@@ -4341,6 +4851,9 @@ pub fn evaluate_anomalies(
             "cert_expiry" => eval_cert_expiry(e, now_secs, cfg, mut out),
             "auth_probe" => eval_auth_probe(e, now_secs, cfg, mut out),
             "secret_delivery" => eval_secret_delivery(e, now_secs, cfg, mut out),
+            "postgres_health" => eval_postgres_health(e, now_secs, cfg, mut out),
+            "terraform_drift" => eval_terraform_drift(e, now_secs, cfg, mut out),
+            "static_expiry" => eval_static_expiry(e, now_secs, cfg, mut out),
             "meta_process_compliance" => eval_meta_process_compliance_with_boards(e, board_map, cfg, mut out),
             _ => (),
         }
