@@ -1636,7 +1636,8 @@ priv fn has_time_dependent_entities(mut store: HubStore) -> bool needs { std.sys
             'postgres_health',
             'static_expiry',
             'domain_expiry',
-            'agent_board_device'
+            'agent_board_device',
+            'macos_security_posture'
         )
         LIMIT 1
         """,
