@@ -995,3 +995,115 @@ test "detect_semantic_warnings ignores negated 'No ... findings' summaries while
     let findings = evaluate_anomalies([], entities.view_of(), now_secs, default_thresholds())
     assert findings.is_empty()
 }
+
+test "glob_match_name and glob/prefix worktree_roots discover ad-hoc worktrees beside main repos" {
+    assert glob_match_name("*-wt-*", "app-wt-fix")
+    assert glob_match_name("*-wt-*", "fleet-hub-wt-123")
+    assert !glob_match_name("*-wt-*", "fleet-hub")
+    assert glob_match_name("wt-*", "wt-alpha")
+    assert !glob_match_name("wt-*", "my-wt-alpha")
+    assert glob_match_name("app-wt-?", "app-wt-1")
+    assert !glob_match_name("app-wt-?", "app-wt-12")
+    assert glob_match_name("*", "anything")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-wt-glob-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let home_dir = tmp.path()
+        let dev_dir = tmp.join("dev")?
+        std.sys.Fs.make_dir_all(dev_dir)?
+
+        // Main repo checkout under ~/dev/app (must NOT match *-wt-*).
+        let main_repo = std.path.join(dev_dir, "app")
+        std.sys.Fs.make_dir_all(main_repo)?
+        assert run_cmd_exec("git", ["-C", main_repo.clone(), "init", "-q"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", main_repo.clone(), "config", "user.email", "test@example.com"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", main_repo.clone(), "config", "user.name", "Test Bot"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(main_repo, "README.md"), "hello\n")?
+        assert run_cmd_exec("git", ["-C", main_repo.clone(), "add", "README.md"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", main_repo.clone(), "commit", "-q", "-m", "init"]) is CmdExecResult.Ok { .. }
+
+        // Real ad-hoc linked worktree beside main repo: ~/dev/app-wt-feat (dirty).
+        let adhoc_wt = std.path.join(dev_dir, "app-wt-feat")
+        assert run_cmd_exec("git", ["-C", main_repo.clone(), "worktree", "add", "-q", "-b", "feat/adhoc", adhoc_wt.clone()]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(adhoc_wt, "scratch.txt"), "wip\n")?
+
+        // Broken ad-hoc worktree matching *-wt-*.
+        let broken_wt = std.path.join(dev_dir, "svc-wt-orphan")
+        std.sys.Fs.make_dir_all(broken_wt)?
+        std.sys.write_text(std.path.join(broken_wt, ".git"), "gitdir: /nonexistent/svc/.git/worktrees/svc-wt-orphan\n")?
+
+        // Excluded ad-hoc worktree matching ~/dev/archived-wt-*.
+        let excluded_wt = std.path.join(dev_dir, "archived-wt-old")
+        std.sys.Fs.make_dir_all(excluded_wt)?
+        std.sys.write_text(std.path.join(excluded_wt, ".git"), "gitdir: /nonexistent/arch/.git/worktrees/archived-wt-old\n")?
+
+        // Prefix-matched ad-hoc worktree: ~/dev/wt-hotfix.
+        let prefix_wt = std.path.join(dev_dir, "wt-hotfix")
+        std.sys.Fs.make_dir_all(prefix_wt)?
+        std.sys.write_text(std.path.join(prefix_wt, ".git"), "gitdir: /nonexistent/hotfix/.git/worktrees/wt-hotfix\n")?
+
+        // Multi-segment container glob: ~/work/*/worktrees/<wt>.
+        let nested_wt = tmp.join("work/team-a/worktrees/run-nested")?
+        std.sys.Fs.make_dir_all(nested_wt)?
+        std.sys.write_text(std.path.join(nested_wt, ".git"), "gitdir: /nonexistent/nested/.git/worktrees/run-nested\n")?
+
+        // 1. Infix glob `~/dev/*-wt-*` with `~/dev/archived-wt-*` excluded finds app-wt-feat + svc-wt-orphan only.
+        let excludes = ["~/dev/archived-wt-*"]
+        let found_infix = scan_worktree_root_with_home("~/dev/*-wt-*", home_dir, 50, excludes)
+        assert found_infix.len() == 2
+        assert found_infix[0].name == "app-wt-feat"
+        assert found_infix[0].branch == "feat/adhoc"
+        assert found_infix[0].gitdir_missing == false
+        assert found_infix[0].porcelain.contains("scratch.txt")
+        assert found_infix[1].name == "svc-wt-orphan"
+        assert found_infix[1].gitdir_missing == true
+
+        // Verify stale evaluation flags both the real ad-hoc worktree and the broken one as stranded.
+        let future_now = found_infix[0].last_activity_ts + 200_000
+        let wfacts = build_worktree_facts("node-b", 1, found_infix.view_of(), future_now, 86_400)
+        // 2 stranded worktree alert facts + 1 summary fact = 3
+        assert wfacts.len() == 3
+        assert wfacts[0].payload_json.contains("\"reason\":\"stale_dirty_or_unpushed\"")
+        assert wfacts[1].payload_json.contains("\"reason\":\"broken_gitdir\"")
+
+        // 2. Prefix glob `~/dev/wt-*` discovers wt-hotfix only.
+        let found_prefix = scan_worktree_root_with_home("~/dev/wt-*", home_dir, 50, [])
+        assert found_prefix.len() == 1
+        assert found_prefix[0].name == "wt-hotfix"
+
+        // 3. Multi-segment container glob `~/work/*/worktrees` discovers nested worktrees inside matched containers.
+        let found_nested = scan_worktree_root_with_home("~/work/*/worktrees", home_dir, 50, [])
+        assert found_nested.len() == 1
+        assert found_nested[0].name == "team-a/worktrees/run-nested"
+
+        // 4. Direct scan_worktree_root works with absolute glob pattern and run_collect_cockpit deduplicates overlapping globs.
+        let abs_glob = "$dev_dir/*-wt-*"
+        let direct = scan_worktree_root(abs_glob, 50, [excluded_wt.clone()])
+        assert direct.len() == 2
+
+        let ck_cfg = CockpitCollectConfig {
+            host: "node-b",
+            worktree_roots: [abs_glob.clone(), "$dev_dir/app-wt-*"].to_vec(),
+            exclude_paths: [excluded_wt].to_vec(),
+            worktree_stale_secs: 86_400,
+            check_session_search: false,
+            check_orca: false,
+            check_worktrees: true,
+            check_schedule: false,
+        }
+        let env_out = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_cockpit(ck_cfg, "", true)
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        // 2 unique worktrees (app-wt-feat deduplicated across overlapping globs, svc-wt-orphan stranded).
+        assert env_out.contains("\"worktrees_total\":2")
+        assert env_out.contains("\"stranded_count\":1")
+        assert env_out.contains("svc-wt-orphan")
+    }
+}

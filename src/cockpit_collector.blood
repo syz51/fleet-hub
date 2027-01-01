@@ -338,6 +338,9 @@ pub fn is_offlimits_cockpit_path(path: str, extra_excludes: [str]) -> bool {
         if low == ex_low || low.starts_with("$ex_low/") {
             return true
         }
+        if ck_has_glob(ex_low) && glob_match_name(ex_low, low) {
+            return true
+        }
     }
     false
 }
@@ -3581,20 +3584,239 @@ priv fn ck_skip_dir_name(name: str) -> bool {
     name.starts_with(".") || name == "node_modules" || name == "target" || name == "vendor"
 }
 
-/// Scan a worktree root directory (up to 2 levels deep to handle both `<root>/<wt>` and
-/// `<root>/<repo-slug>/<wt>` layouts) and inspect each git worktree safely.
-pub fn scan_worktree_root(
-    root: str,
-    max_entries: u64,
+/// Iterative filename glob matcher supporting `*` (0+ bytes) and `?` (single byte).
+pub fn glob_match_name(pattern: str, text: str) -> bool {
+    let p_len = pattern.len()
+    let t_len = text.len()
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: Option<u64> = .None
+    let star_ti: u64 = 0
+
+    while ti < t_len {
+        if pi < p_len && (pattern.byte(pi) == text.byte(ti) || pattern.byte(pi) == '?') {
+            pi += 1
+            ti += 1
+        } else if pi < p_len && pattern.byte(pi) == '*' {
+            star_pi = .Some(pi)
+            pi += 1
+            star_ti = ti
+        } else if star_pi is .Some(sp) {
+            pi = sp + 1
+            star_ti += 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < p_len && pattern.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == p_len
+}
+
+priv fn ck_has_glob(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '?' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ck_expand_home(raw: str, home_dir: str) -> str {
+    let norm = ck_normalize_slashes(raw)
+    if norm.is_empty() {
+        return ""
+    }
+    let home_norm = ck_normalize_slashes(home_dir)
+    if home_norm.is_empty() {
+        return norm
+    }
+    if norm == "~" {
+        return home_norm
+    }
+    if norm.starts_with("~/") {
+        let rest = norm[2..norm.len()].clone()
+        if home_norm == "/" {
+            return "/$rest"
+        }
+        return "$home_norm/$rest"
+    }
+    norm
+}
+
+priv fn ck_expand_excludes(extra_excludes: [str], home_dir: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(extra_excludes.len)
+    for i in 0..extra_excludes.len {
+        let ex = ck_expand_home(extra_excludes[i], home_dir)
+        if !ex.is_empty() {
+            out.push(ex)
+        }
+    }
+    out
+}
+
+priv fn ck_list_dir_sorted(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return Vec.new<std.sys.DirEntry>(),
+    }
+    entries.sort_by { a, b =>
+        if a.name < b.name {
+            Ordering.Less
+        } else if a.name > b.name {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    entries
+}
+
+priv fn ck_rel_from_prefix(prefix: str, full_path: str) -> str {
+    let p_norm = ck_normalize_slashes(prefix)
+    let f_norm = ck_normalize_slashes(full_path)
+    if p_norm == "/" && f_norm.starts_with("/") && f_norm.len() > 1 {
+        return f_norm[1..f_norm.len()].clone()
+    }
+    let with_slash = "$p_norm/"
+    if f_norm.starts_with(with_slash) && f_norm.len() > with_slash.len() {
+        return f_norm[with_slash.len()..f_norm.len()].clone()
+    }
+    basename_of(f_norm)
+}
+
+/// Expand a worktree root path or glob/prefix pattern (e.g. `~/dev/*-wt-*`, `~/dev/wt-*`,
+/// or `~/work/*/worktrees`) into `(static_prefix, matched_directories)`.
+/// Skips symlinks, hidden/ignored directories (unless the glob segment starts with `.`),
+/// and off-limits/excluded paths.
+pub fn expand_worktree_root_pattern(
+    raw_pattern: str,
+    home_dir: str,
     extra_excludes: [str],
-) -> Vec<WorktreeInspectInfo> needs { std.sys.Fs, std.sys.Process } {
-    let out = Vec.new<WorktreeInspectInfo>()
-    if is_offlimits_cockpit_path(root, extra_excludes) {
-        return out
+    max_matches: u64,
+) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let expanded = ck_expand_home(raw_pattern, home_dir)
+    if expanded.is_empty() || max_matches == 0 {
+        return ("", Vec.new<str>())
     }
-    let level1 = std.sys.Fs.list(root) catch {
-        std.sys.IoError { .. } => return out,
+    let eff_excludes = ck_expand_excludes(extra_excludes, home_dir)
+    if !ck_has_glob(expanded) {
+        if is_offlimits_cockpit_path(expanded, eff_excludes.view_of()) {
+            return (expanded, Vec.new<str>())
+        }
+        return (expanded.clone(), [expanded].to_vec())
     }
+
+    let is_abs = expanded.starts_with("/")
+    let raw_segs = expanded.split("/")
+    let segs = Vec.new<str>()
+    for i in 0..raw_segs.len() {
+        if !raw_segs[i].is_empty() {
+            segs.push(raw_segs[i].clone())
+        }
+    }
+
+    let first_glob: u64 = segs.len()
+    for i in 0..segs.len() {
+        if ck_has_glob(segs[i]) {
+            first_glob = i
+            break
+        }
+    }
+
+    let static_prefix = if first_glob == 0 {
+        if is_abs { "/" } else { "." }
+    } else {
+        let prefix_segs = Vec.with_capacity<str>(first_glob)
+        for i in 0..first_glob {
+            prefix_segs.push(segs[i].clone())
+        }
+        let joined = std.text.join(prefix_segs, "/")
+        if is_abs { "/$joined" } else { joined }
+    }
+
+    if is_offlimits_cockpit_path(static_prefix, eff_excludes.view_of()) {
+        return (static_prefix, Vec.new<str>())
+    }
+
+    let candidates = Vec.new<str>()
+    candidates.push(static_prefix.clone())
+
+    for si in first_glob..segs.len() {
+        let seg = segs[si]
+        let next = Vec.new<str>()
+        if ck_has_glob(seg) {
+            for ci in 0..candidates.len() {
+                if next.len() >= max_matches {
+                    break
+                }
+                let base = candidates[ci]
+                if is_offlimits_cockpit_path(base, eff_excludes.view_of()) {
+                    continue
+                }
+                let entries = ck_list_dir_sorted(base)
+                for ei in 0..entries.len() {
+                    if next.len() >= max_matches {
+                        break
+                    }
+                    let d = entries[ei]
+                    if d.kind != std.sys.FileKind.Dir {
+                        continue
+                    }
+                    if !seg.starts_with(".") && ck_skip_dir_name(d.name) {
+                        continue
+                    }
+                    if !glob_match_name(seg, d.name) {
+                        continue
+                    }
+                    let p = if base == "." { d.name.clone() } else { std.path.join(base, d.name) }
+                    if is_offlimits_cockpit_path(p, eff_excludes.view_of()) {
+                        continue
+                    }
+                    next.push(p)
+                }
+            }
+        } else {
+            for ci in 0..candidates.len() {
+                if next.len() >= max_matches {
+                    break
+                }
+                let base = candidates[ci]
+                let p = if base == "." { seg.clone() } else { std.path.join(base, seg) }
+                if is_offlimits_cockpit_path(p, eff_excludes.view_of()) {
+                    continue
+                }
+                if (try std.sys.Fs.lstat(p)) is .Ok(st) {
+                    if st.kind == std.sys.FileKind.Dir {
+                        next.push(p)
+                    }
+                }
+            }
+        }
+        candidates = move next
+        if candidates.is_empty() {
+            break
+        }
+    }
+
+    candidates.sort()
+    (static_prefix, candidates)
+}
+
+priv fn ck_scan_concrete_worktree_root(
+    root: str,
+    root_label: str,
+    name_prefix: str,
+    max_entries: u64,
+    eff_excludes: [str],
+    mut out: Vec<WorktreeInspectInfo>,
+) needs { std.sys.Fs, std.sys.Process } {
+    if is_offlimits_cockpit_path(root, eff_excludes) {
+        return
+    }
+    let level1 = ck_list_dir_sorted(root)
     for i in 0..level1.len() {
         if out.len() >= max_entries {
             break
@@ -3604,18 +3826,17 @@ pub fn scan_worktree_root(
             continue
         }
         let p1 = std.path.join(root, d1.name)
-        if is_offlimits_cockpit_path(p1, extra_excludes) {
+        if is_offlimits_cockpit_path(p1, eff_excludes) {
             continue
         }
+        let n1 = if name_prefix.is_empty() { d1.name.clone() } else { "$name_prefix/${d1.name}" }
         let git1 = std.path.join(p1, ".git")
         let has_git1 = std.sys.Fs.exists(git1) catch { std.sys.IoError { .. } => false }
         if has_git1 {
-            out.push(ck_inspect_one_worktree(root, d1.name, p1, extra_excludes))
+            out.push(ck_inspect_one_worktree(root_label, n1, p1, eff_excludes))
             continue
         }
-        let level2 = std.sys.Fs.list(p1) catch {
-            std.sys.IoError { .. } => continue,
-        }
+        let level2 = ck_list_dir_sorted(p1)
         for j in 0..level2.len() {
             if out.len() >= max_entries {
                 break
@@ -3625,17 +3846,74 @@ pub fn scan_worktree_root(
                 continue
             }
             let p2 = std.path.join(p1, d2.name)
-            if is_offlimits_cockpit_path(p2, extra_excludes) {
+            if is_offlimits_cockpit_path(p2, eff_excludes) {
                 continue
             }
             let git2 = std.path.join(p2, ".git")
             let has_git2 = std.sys.Fs.exists(git2) catch { std.sys.IoError { .. } => false }
             if has_git2 {
-                out.push(ck_inspect_one_worktree(root, "${d1.name}/${d2.name}", p2, extra_excludes))
+                out.push(ck_inspect_one_worktree(root_label, "$n1/${d2.name}", p2, eff_excludes))
             }
         }
     }
+}
+
+/// Scan a worktree root directory or glob/prefix pattern (expanding leading `~/` against
+/// `home_dir`). Plain directories scan up to 2 levels deep (`<root>/<wt>` and
+/// `<root>/<repo-slug>/<wt>`). Glob patterns (e.g. `~/dev/*-wt-*` or `~/work/*/worktrees`)
+/// inspect matched git worktree directories directly and scan matched container directories
+/// up to 2 levels deep.
+pub fn scan_worktree_root_with_home(
+    root: str,
+    home_dir: str,
+    max_entries: u64,
+    extra_excludes: [str],
+) -> Vec<WorktreeInspectInfo> needs { std.sys.Fs, std.sys.Process } {
+    let out = Vec.new<WorktreeInspectInfo>()
+    if max_entries == 0 {
+        return out
+    }
+    let expanded = ck_expand_home(root, home_dir)
+    if expanded.is_empty() {
+        return out
+    }
+    let eff_excludes = ck_expand_excludes(extra_excludes, home_dir)
+
+    if !ck_has_glob(expanded) {
+        ck_scan_concrete_worktree_root(expanded, expanded, "", max_entries, eff_excludes.view_of(), mut out)
+        return out
+    }
+
+    let (static_prefix, matched) = expand_worktree_root_pattern(root, home_dir, extra_excludes, max_entries)
+    for i in 0..matched.len() {
+        if out.len() >= max_entries {
+            break
+        }
+        let m = matched[i]
+        if is_offlimits_cockpit_path(m, eff_excludes.view_of()) {
+            continue
+        }
+        let rel_name = ck_rel_from_prefix(static_prefix, m)
+        let git_entry = std.path.join(m, ".git")
+        let has_git = std.sys.Fs.exists(git_entry) catch { std.sys.IoError { .. } => false }
+        if has_git {
+            out.push(ck_inspect_one_worktree(expanded, rel_name, m, eff_excludes.view_of()))
+        } else {
+            ck_scan_concrete_worktree_root(m, expanded, rel_name, max_entries, eff_excludes.view_of(), mut out)
+        }
+    }
     out
+}
+
+/// Scan a worktree root directory or glob/prefix pattern (expanding leading `~/` against
+/// `$HOME`) and inspect each git worktree safely.
+pub fn scan_worktree_root(
+    root: str,
+    max_entries: u64,
+    extra_excludes: [str],
+) -> Vec<WorktreeInspectInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home_dir = std.sys.Env.var("HOME") ?? ""
+    scan_worktree_root_with_home(root, home_dir, max_entries, extra_excludes)
 }
 
 priv fn ck_append_facts(mut dst: Vec<FactInput>, move src: Vec<FactInput>) {
@@ -3936,9 +4214,14 @@ pub fn run_collect_cockpit(
             ck_default_worktree_roots()
         }
         let all_wts = Vec.new<WorktreeInspectInfo>()
+        let seen_paths = Set.new<str>()
         for ri in 0..roots.len() {
             let scanned = scan_worktree_root(roots[ri], cfg.max_worktrees_per_root, cfg.exclude_paths.view_of())
             for wi in 0..scanned.len() {
+                let norm_p = ck_normalize_slashes(scanned[wi].path)
+                if !seen_paths.insert(move norm_p) {
+                    continue
+                }
                 all_wts.push(WorktreeInspectInfo {
                     root: scanned[wi].root.clone(),
                     name: scanned[wi].name.clone(),
