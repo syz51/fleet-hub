@@ -5245,6 +5245,8 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     if hw_cfg.diagnostic_reports_dir.is_empty() && !opts.diagnostic_reports_dir.is_empty() {
         hw_cfg.diagnostic_reports_dir = opts.diagnostic_reports_dir.clone()
     }
+    if hw_cfg.panic_burst_warn < 0 { hw_cfg.panic_burst_warn = opts.panic_burst_warn }
+    if hw_cfg.panic_burst_critical < 0 { hw_cfg.panic_burst_critical = opts.panic_burst_critical }
     let next_hw_state = if hardware_health_any_enabled(hw_cfg) {
         let (hw_st, hw_failed) = probe_hardware_health_facts(
             opts.host,

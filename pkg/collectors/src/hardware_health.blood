@@ -69,6 +69,8 @@ pub struct HardwareHealthCollectConfig {
     pub check_kernel_health: bool = false,
     pub reboot_required_path: str = "/var/run/reboot-required",
     pub diagnostic_reports_dir: str = "",
+    pub panic_burst_warn: i64 = -1,
+    pub panic_burst_critical: i64 = -1,
     pub check_kernel_errors: bool = false,
     pub kernel_error_burst_warn: i64 = -1,
     pub kernel_error_burst_critical: i64 = -1,
@@ -2270,6 +2272,12 @@ pub fn build_kernel_health_fact(
     move payload: KernelHealthPayload,
     cfg: HardwareHealthCollectConfig,
 ) -> fleet_core.FactInput {
+    if cfg.panic_burst_warn >= 0 {
+        payload.panic_burst_warn = cfg.panic_burst_warn
+    }
+    if cfg.panic_burst_critical >= 0 {
+        payload.panic_burst_critical = cfg.panic_burst_critical
+    }
     payload.error_burst_warn = cfg.kernel_error_burst_warn
     payload.error_burst_critical = cfg.kernel_error_burst_critical
     fleet_core.FactInput {
@@ -2601,6 +2609,9 @@ pub fn validate_hardware_health_config(cfg: HardwareHealthCollectConfig) fails {
     if cfg.ntp_warn_ms > 0 && cfg.ntp_critical_ms > 0 && cfg.ntp_warn_ms > cfg.ntp_critical_ms {
         fail fleet_core.ConfigError { message: "hardware.ntp_warn_ms (${cfg.ntp_warn_ms}) must not exceed ntp_critical_ms (${cfg.ntp_critical_ms})" }
     }
+    if cfg.panic_burst_warn > 0 && cfg.panic_burst_critical > 0 && cfg.panic_burst_warn > cfg.panic_burst_critical {
+        fail fleet_core.ConfigError { message: "hardware.panic_burst_warn (${cfg.panic_burst_warn}) must not exceed panic_burst_critical (${cfg.panic_burst_critical})" }
+    }
     if cfg.kernel_error_burst_warn > 0 && cfg.kernel_error_burst_critical > 0 && cfg.kernel_error_burst_warn > cfg.kernel_error_burst_critical {
         fail fleet_core.ConfigError { message: "hardware.kernel_error_burst_warn (${cfg.kernel_error_burst_warn}) must not exceed kernel_error_burst_critical (${cfg.kernel_error_burst_critical})" }
     }
@@ -2690,6 +2701,14 @@ pub fn parse_hardware_health_toml(doc: toml.Value) -> HardwareHealthCollectConfi
         }
         if hw_toml_opt_str(hw_val, "hardware", "diagnostic_reports_dir")? is .Some(v) {
             if !v.trim().is_empty() { cfg.diagnostic_reports_dir = v.trim() }
+        }
+        if hw_toml_opt_i64(hw_val, "hardware", "panic_burst_warn")? is .Some(v) {
+            if v < 0 || v > 1_000_000 { fail fleet_core.ConfigError { message: "collector config 'hardware.panic_burst_warn' must be 0..1000000 (got $v)" } }
+            cfg.panic_burst_warn = v
+        }
+        if hw_toml_opt_i64(hw_val, "hardware", "panic_burst_critical")? is .Some(v) {
+            if v < 0 || v > 1_000_000 { fail fleet_core.ConfigError { message: "collector config 'hardware.panic_burst_critical' must be 0..1000000 (got $v)" } }
+            cfg.panic_burst_critical = v
         }
         if hw_toml_opt_bool(hw_val, "hardware", "check_kernel_errors")? is .Some(v) { cfg.check_kernel_errors = v }
         if hw_toml_opt_i64(hw_val, "hardware", "kernel_error_burst_warn")? is .Some(v) {
@@ -2846,6 +2865,8 @@ pub fn merge_hardware_cli_overrides(
     if !cli.diagnostic_reports_dir.is_empty() {
         base.diagnostic_reports_dir = cli.diagnostic_reports_dir.clone()
     }
+    if cli.panic_burst_warn >= 0 { base.panic_burst_warn = cli.panic_burst_warn }
+    if cli.panic_burst_critical >= 0 { base.panic_burst_critical = cli.panic_burst_critical }
     if cli.check_kernel_errors { base.check_kernel_errors = true }
     if cli.kernel_error_burst_warn >= 0 { base.kernel_error_burst_warn = cli.kernel_error_burst_warn }
     if cli.kernel_error_burst_critical >= 0 { base.kernel_error_burst_critical = cli.kernel_error_burst_critical }
