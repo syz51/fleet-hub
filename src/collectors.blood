@@ -192,6 +192,9 @@ pub struct HostCollectorState {
     pub linux_coredump_ids: Vec<str> = [],
     pub has_linux_pstore: bool = false,
     pub linux_pstore_entries: Vec<str> = [],
+    pub has_kernel_errors: bool = false,
+    pub kernel_error_ids: Vec<str> = [],
+    pub smart_unsafe_shutdowns: Vec<SmartDeviceCounterState> = [],
 }
 
 priv fn split_ws(s: str) -> Vec<str> {
@@ -4004,6 +4007,7 @@ pub struct HostCollectOptions {
     pub crash_burst_critical: i64 = -1,
     pub diagnostic_reports_dir: str = "",
     pub pstore_dir: str = "",
+    pub hardware: HardwareHealthCollectConfig = HardwareHealthCollectConfig {},
     pub dry_run: bool = false,
 }
 
@@ -5104,6 +5108,28 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         any_probe_failed = true
     }
 
+    let prev_hw_state = HardwareHealthState {
+        has_kernel_errors: prev_state.has_kernel_errors,
+        kernel_error_ids: prev_state.kernel_error_ids,
+        smart_unsafe_shutdowns: prev_state.smart_unsafe_shutdowns,
+    }
+    let next_hw_state = if hardware_health_any_enabled(opts.hardware) {
+        let (hw_st, hw_failed) = probe_hardware_health_facts(
+            opts.host,
+            os_family,
+            opts.hardware,
+            prev_hw_state,
+            true,
+            mut facts,
+        )
+        if hw_failed {
+            any_probe_failed = true
+        }
+        hw_st
+    } else {
+        prev_hw_state
+    }
+
     // Only replace full source snapshot when every installed probe succeeded so a failed daemon
     // never silently prunes tracked service entities and clears active outage anomalies.
     let envelope = build_ingest_json("host-snapshot@${opts.host}", opts.host, opts.interval_secs, now_secs, !any_probe_failed, facts.view_of())
@@ -5135,6 +5161,9 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         linux_coredump_ids: next_linux_coredumps,
         has_linux_pstore: next_has_linux_pstore,
         linux_pstore_entries: next_linux_pstore,
+        has_kernel_errors: next_hw_state.has_kernel_errors,
+        kernel_error_ids: next_hw_state.kernel_error_ids,
+        smart_unsafe_shutdowns: next_hw_state.smart_unsafe_shutdowns,
     })
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,
