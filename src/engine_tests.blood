@@ -1791,3 +1791,120 @@ test "security-posture rules evaluate Homebrew, macOS posture/TCC, config integr
     assert med_res[1].dedup_key == "config_integrity:node-a:sudoers"
     assert med_res[1].severity == "warn"
 }
+
+test "docker_disk_usage, journald_usage, and state_dir size rules evaluate configurable thresholds" {
+    let sources = Vec.new<SourceRecord>()
+    let now_secs: i64 = 1_765_100_000
+    let cfg = default_thresholds()
+
+    // 1. Healthy baseline (below default 5120 MiB Docker reclaimable and 1024 MiB journald) -> 0 anomalies.
+    let ok_entities = [
+        mk_entity("node-a", "host/docker_df", "docker_disk_usage",
+            "{\"images_reclaimable_bytes\":1073741824,\"containers_reclaimable_bytes\":0,\"volumes_reclaimable_bytes\":536870912,\"build_cache_reclaimable_bytes\":536870912,\"total_reclaimable_bytes\":2147483648,\"total_reclaimable_mb\":2048}"),
+        mk_entity("node-a", "host/journald", "journald_usage",
+            "{\"used_bytes\":268435456,\"used_mb\":256}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), ok_entities, now_secs, cfg).len() == 0
+
+    // 2. Warn thresholds (Docker 6 GiB >= 5 GiB warn; journald 1.5 GiB >= 1 GiB warn).
+    let warn_entities = [
+        mk_entity("node-a", "host/docker_df", "docker_disk_usage",
+            "{\"images_reclaimable_bytes\":4294967296,\"containers_reclaimable_bytes\":268435456,\"volumes_reclaimable_bytes\":805306368,\"build_cache_reclaimable_bytes\":1073741824,\"total_reclaimable_bytes\":6442450944,\"total_reclaimable_mb\":6144}"),
+        mk_entity("node-a", "host/journald", "journald_usage",
+            "{\"used_bytes\":1610612736,\"used_mb\":1536}"),
+    ]
+    let w_res = evaluate_anomalies(sources.view_of(), warn_entities, now_secs, cfg)
+    assert w_res.len() == 2
+    assert w_res[0].dedup_key == "resource_pressure:node-a:docker_reclaimable"
+    assert w_res[0].severity == "warn"
+    assert w_res[0].category == "resource"
+    assert w_res[0].summary.contains("total=6144 MiB >= warn 5120 MiB")
+    assert w_res[0].summary.contains("images=4096 MiB")
+    assert w_res[0].summary.contains("build_cache=1024 MiB")
+    assert w_res[1].dedup_key == "resource_pressure:node-a:journald_usage"
+    assert w_res[1].severity == "warn"
+    assert w_res[1].category == "resource"
+    assert w_res[1].summary.contains("1536 MiB")
+
+    // 3. Critical thresholds (Docker 24 GiB >= 20 GiB critical; journald 5 GiB >= 4 GiB critical).
+    let crit_entities = [
+        mk_entity("node-a", "host/docker_df", "docker_disk_usage",
+            "{\"images_reclaimable_bytes\":10737418240,\"containers_reclaimable_bytes\":0,\"volumes_reclaimable_bytes\":4294967296,\"build_cache_reclaimable_bytes\":10737418240,\"total_reclaimable_bytes\":25769803776,\"total_reclaimable_mb\":24576}"),
+        mk_entity("node-a", "host/journald", "journald_usage",
+            "{\"used_bytes\":5368709120,\"used_mb\":5120}"),
+    ]
+    let c_res = evaluate_anomalies(sources.view_of(), crit_entities, now_secs, cfg)
+    assert c_res.len() == 2
+    assert c_res[0].severity == "critical"
+    assert c_res[1].severity == "critical"
+
+    // 4. Per-category Docker build-cache threshold triggers even when total is below global warn,
+    // and global [drift] state_dir_size_warn_mb/state_dir_size_critical_mb applies to state_dir.
+    let parsed_cfg = parse_config_toml("""
+        [thresholds]
+        docker_reclaimable_warn_mb = 10240
+        docker_reclaimable_critical_mb = 40960
+        docker_images_reclaimable_warn_mb = 4096
+        docker_images_reclaimable_critical_mb = 8192
+        docker_containers_reclaimable_warn_mb = 512
+        docker_containers_reclaimable_critical_mb = 2048
+        docker_volumes_reclaimable_warn_mb = 2048
+        docker_volumes_reclaimable_critical_mb = 8192
+        docker_build_cache_reclaimable_warn_mb = 1024
+        docker_build_cache_reclaimable_critical_mb = 2048
+        journald_warn_mb = 512
+        journald_critical_mb = 2048
+
+        [drift]
+        state_dir_size_warn_mb = 1024
+        state_dir_size_critical_mb = 4096
+    """)?
+    assert parsed_cfg.thresholds.docker_reclaimable_warn_mb == 10240
+    assert parsed_cfg.thresholds.docker_build_cache_reclaimable_critical_mb == 2048
+    assert parsed_cfg.thresholds.journald_warn_mb == 512
+    assert parsed_cfg.thresholds.state_dir_size_warn_mb == 1024
+    assert parsed_cfg.thresholds.state_dir_size_critical_mb == 4096
+
+    let cat_entities = [
+        mk_entity("node-b", "host/docker_df", "docker_disk_usage",
+            "{\"images_reclaimable_bytes\":536870912,\"containers_reclaimable_bytes\":0,\"volumes_reclaimable_bytes\":0,\"build_cache_reclaimable_bytes\":2684354560,\"total_reclaimable_bytes\":3221225472,\"total_reclaimable_mb\":3072}"),
+        mk_entity("node-b", "state/dir:worktrees", "state_dir",
+            "{\"name\":\"worktrees\",\"path\":\"/var/lib/worktrees\",\"exists\":true,\"entry_count\":4,\"total_bytes\":5368709120,\"total_mb\":5120,\"truncated\":true}"),
+    ]
+    let cat_res = evaluate_anomalies(sources.view_of(), cat_entities, now_secs, parsed_cfg.thresholds)
+    assert cat_res.len() == 2
+    assert cat_res[0].dedup_key == "resource_pressure:node-b:docker_reclaimable"
+    assert cat_res[0].severity == "critical"
+    assert cat_res[0].summary.contains("build_cache=2560 MiB >= critical 2048 MiB")
+    assert cat_res[1].dedup_key == "state_bloat:node-b:dir:worktrees"
+    assert cat_res[1].severity == "critical"
+    assert cat_res[1].summary.contains("size=5120 MiB >= critical 4096 MiB")
+    assert cat_res[1].summary.contains("(walk truncated)")
+
+    // 5. Validation rejects warn > critical for Docker, journald, and state_dir_size thresholds.
+    assert (try parse_config_toml("[thresholds]\ndocker_reclaimable_warn_mb = 5000\ndocker_reclaimable_critical_mb = 1000\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ndocker_build_cache_reclaimable_warn_mb = 500\ndocker_build_cache_reclaimable_critical_mb = 100\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\njournald_warn_mb = 2048\njournald_critical_mb = 512\n")).is_err()
+    assert (try parse_config_toml("[drift]\nstate_dir_size_warn_mb = 2048\nstate_dir_size_critical_mb = 512\n")).is_err()
+
+    // 6. Disabling thresholds with 0 suppresses anomalies cleanly.
+    let disabled_cfg = parse_config_toml("""
+        [thresholds]
+        docker_reclaimable_warn_mb = 0
+        docker_reclaimable_critical_mb = 0
+        journald_warn_mb = 0
+        journald_critical_mb = 0
+    """)?
+    assert evaluate_anomalies(sources.view_of(), crit_entities, now_secs, disabled_cfg.thresholds).len() == 0
+
+    // 7. config.example.toml parses cleanly with all new defaults.
+    provide { std.sys.Host } {
+        let example = load_config_file("config.example.toml")?
+        assert example.thresholds.docker_reclaimable_warn_mb == 5120
+        assert example.thresholds.docker_reclaimable_critical_mb == 20480
+        assert example.thresholds.journald_warn_mb == 1024
+        assert example.thresholds.journald_critical_mb == 4096
+        assert example.thresholds.state_dir_size_warn_mb == 0
+        assert example.thresholds.state_dir_size_critical_mb == 0
+    }
+}
