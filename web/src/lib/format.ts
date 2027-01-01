@@ -10,11 +10,47 @@ export function formatAge(epochSecs: number, nowSecs = Math.floor(Date.now() / 1
 }
 
 export function formatDuration(secs: number): string {
-  if (!secs || secs <= 0) return "0s";
-  if (secs < 60) return `${secs}s`;
-  if (secs < 3600) return `${Math.floor(secs / 60)}m`;
-  if (secs < 86400) return `${Math.floor(secs / 3600)}h`;
-  return `${Math.floor(secs / 86400)}d`;
+  if (!Number.isFinite(secs) || secs <= 0) return "0s";
+  const total = Math.floor(secs);
+  if (total < 60) return `${secs < 1 ? secs : total}s`;
+  if (total < 3600) {
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return s > 0 ? `${m}m ${s}s` : `${m}m`;
+  }
+  if (total < 86400) {
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  }
+  const d = Math.floor(total / 86400);
+  const h = Math.floor((total % 86400) / 3600);
+  return h > 0 ? `${d}d ${h}h` : `${d}d`;
+}
+
+export function formatCents(cents: number, currency = "USD"): string {
+  if (!Number.isFinite(cents)) return "$0.00";
+  const rounded = Math.round(cents);
+  const neg = rounded < 0;
+  const abs = Math.abs(rounded);
+  const whole = Math.floor(abs / 100);
+  const frac = String(abs % 100).padStart(2, "0");
+  const sign = neg ? "-" : "";
+  const cur = currency.trim().toUpperCase();
+  if (!cur || cur === "USD") {
+    return `${sign}$${whole}.${frac}`;
+  }
+  return `${cur} ${sign}${whole}.${frac}`;
+}
+
+export function formatRatioX100(ratioX100: number): string {
+  if (!Number.isFinite(ratioX100)) return "0.00x";
+  return `${(ratioX100 / 100).toFixed(2)}x`;
+}
+
+export function formatMs(ms: number): string {
+  if (!Number.isFinite(ms)) return "0 ms";
+  return `${Number.isInteger(ms) ? ms : Number(ms.toFixed(1))} ms`;
 }
 
 export function formatExactTime(epochSecs: number): string {
