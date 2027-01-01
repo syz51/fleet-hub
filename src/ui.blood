@@ -817,6 +817,7 @@ const state = {
   allAnomalies: [],
   entitySources: new Map(),
   entitiesByKey: new Map(),
+  entitiesCacheTruncated: false,
   sources: [],
   selectedSourceId: "",
   selectedSourceHost: "",
@@ -1193,6 +1194,7 @@ function clearAuthLockedView(status) {
   state.allAnomalies = [];
   state.entitySources = new Map();
   state.entitiesByKey = new Map();
+  state.entitiesCacheTruncated = false;
   state.sources = [];
   state.selectedSourceId = "";
   state.selectedSourceHost = "";
@@ -1260,16 +1262,17 @@ function indexLoadedEntities(entities, entitySources, entitiesByKey) {
 }
 
 function uniqueEntityByKey(key) {
-  if (!key) return null;
+  if (!key || state.entitiesCacheTruncated) return null;
   const matches = state.entitiesByKey.get(key);
   if (!matches || matches.length !== 1) return null;
   return matches[0];
 }
 
-function resolveEntityTarget(host, key, sourceId) {
+function resolveEntityTarget(host, key, sourceId, opts) {
   const reqHost = String(host || "");
   const reqKey = String(key || "");
   const reqSource = String(sourceId || "");
+  const allowCrossHost = !(opts && opts.allowCrossHost === false);
   if (!reqKey) {
     return { mode: "entity", host: reqHost, key: reqKey, sourceId: reqSource, resolvedFromHost: "" };
   }
@@ -1297,7 +1300,7 @@ function resolveEntityTarget(host, key, sourceId) {
       resolvedFromHost: "",
     };
   }
-  if (byKey.length === 1) {
+  if (allowCrossHost && !state.entitiesCacheTruncated && byKey.length === 1) {
     const unique = byKey[0];
     return {
       mode: "entity",
@@ -1335,7 +1338,7 @@ function anomalySourceId(a) {
   if (a.entity_key && a.entity_key.startsWith("source/")) {
     return a.entity_key.slice(7);
   }
-  if (a.host !== "fleet") {
+  if (a.host !== "fleet" && !state.entitiesCacheTruncated) {
     const unique = uniqueEntityByKey(a.entity_key);
     if (unique && unique.source_id) return unique.source_id;
   }
@@ -1830,21 +1833,28 @@ async function refresh() {
 
     const entitySources = new Map();
     const entitiesByKey = new Map();
+    const entitiesCount = Number(health.entities_count) || 0;
+    let entitiesCacheTruncated = entitiesCount > 0;
     if (combinedAnomalies.length > 0) {
       try {
         const entities = await api("/v1/entities?limit=1000");
         if (seq !== state.refreshSeq) return;
         indexLoadedEntities(entities, entitySources, entitiesByKey);
-      } catch (_) {}
+        const loadedCount = Array.isArray(entities) ? entities.length : 0;
+        entitiesCacheTruncated = loadedCount < entitiesCount || loadedCount >= 1000;
+      } catch (_) {
+        entitiesCacheTruncated = entitiesCount > 0;
+      }
     }
 
     state.sourcesCount = Number(health.sources_count) || 0;
-    state.entitiesCount = Number(health.entities_count) || 0;
+    state.entitiesCount = entitiesCount;
     state.healthActiveAnomalies = Number(health.active_anomalies) || 0;
     state.healthCriticalAnomalies = Number(health.critical_anomalies) || 0;
     state.allAnomalies = combinedAnomalies;
     state.entitySources = entitySources;
     state.entitiesByKey = entitiesByKey;
+    state.entitiesCacheTruncated = entitiesCacheTruncated;
     state.loaded = true;
 
     document.getElementById("sources-pill").textContent = state.sourcesCount + " sources";
@@ -1931,10 +1941,11 @@ async function loadInspector() {
   }
 }
 
-async function inspectEntity(host, key, sourceId) {
+async function inspectEntity(host, key, sourceId, opts) {
   const seq = ++state.inspectSeq;
   const wasOpen = state.inspector;
-  const target = resolveEntityTarget(host, key, sourceId);
+  const allowCrossHost = !(opts && opts.allowCrossHost === false);
+  const target = resolveEntityTarget(host, key, sourceId, opts);
 
   state.inspector = true;
   if (target.mode === "source") {
@@ -2024,7 +2035,7 @@ async function inspectEntity(host, key, sourceId) {
         let fallbackTarget = null;
         if (sameHost.length === 1 && (sameHost[0].source_id || "") !== (target.sourceId || "")) {
           fallbackTarget = sameHost[0];
-        } else if (exactMatches.length === 1) {
+        } else if (allowCrossHost && exactMatches.length === 1) {
           fallbackTarget = exactMatches[0];
         }
         if (fallbackTarget) {
@@ -2035,7 +2046,7 @@ async function inspectEntity(host, key, sourceId) {
           if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
           return;
         }
-        if (exactMatches.length > 1) {
+        if (allowCrossHost && exactMatches.length > 1) {
           if (searchInput) searchInput.value = target.key;
           await loadInspector();
           if (seq !== state.inspectSeq) return;
@@ -2245,7 +2256,7 @@ document.addEventListener("click", async (ev) => {
 
   const row = ev.target.closest("[data-inspect-host]");
   if (row) {
-    await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || "");
+    await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || "", { allowCrossHost: false });
     return;
   }
 
@@ -2273,6 +2284,10 @@ document.getElementById("token-btn").addEventListener("click", () => {
 setToken(getToken());
 document.getElementById("toggle-inspector").addEventListener("click", async () => {
   state.inspector = !state.inspector;
+  if (!state.inspector) {
+    state.selectedSourceId = "";
+    state.selectedSourceHost = "";
+  }
   document.getElementById("inspector-view").classList.toggle("open", state.inspector);
   document.getElementById("anomalies-view").style.display = state.inspector ? "none" : "block";
   document.getElementById("toggle-inspector").classList.toggle("active", state.inspector);

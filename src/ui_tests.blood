@@ -320,8 +320,8 @@ test "render_ui_html uses /v1/entities?limit=1000, indicates Inspector truncatio
     assert card_fn.contains("a.state !== \"resolved\" && a.state !== \"suppressed\"")
     assert card_fn.contains(r#"data-source-id="${esc(srcId)}""#)
 
-    // inspectEntity(host, key, sourceId) passes &source_id=... when present.
-    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId)", "document.addEventListener(\"click\"") catch {
+    // inspectEntity(host, key, sourceId, opts) passes &source_id=... when present.
+    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
         NotFound => {
             assert false
             ""
@@ -337,7 +337,7 @@ test "render_ui_html uses /v1/entities?limit=1000, indicates Inspector truncatio
         }
     }
     assert click_fn.contains("inspectEntity(btn.dataset.host, btn.dataset.key, btn.dataset.sourceId || \"\")")
-    assert click_fn.contains("inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || \"\")")
+    assert click_fn.contains("inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || \"\", { allowCrossHost: false })")
 }
 
 test "render_ui_html wires lazy Inspector Recent Diffs without touching default anomaly-only refresh" {
@@ -425,7 +425,7 @@ test "render_ui_html renders field-level prev_payload_json diffs with initial tr
     assert diff_helpers.contains("prettyJson(t.prev_payload_json)")
     assert diff_helpers.contains("prettyJson(t.next_payload_json)")
 
-    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId)", "document.addEventListener(\"click\"") catch {
+    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
         NotFound => {
             assert false
             ""
@@ -557,13 +557,14 @@ test "render_ui_html indexes entities by entity_key for cross-host source attrib
         }
     }
     assert resolve_block.contains("function uniqueEntityByKey(key)")
+    assert resolve_block.contains("if (!key || state.entitiesCacheTruncated) return null;")
     assert resolve_block.contains("if (!matches || matches.length !== 1) return null;")
-    assert resolve_block.contains("function resolveEntityTarget(host, key, sourceId)")
+    assert resolve_block.contains("function resolveEntityTarget(host, key, sourceId, opts)")
     assert resolve_block.contains("if (reqKey.startsWith(\"source/\"))")
     assert resolve_block.contains("mode: \"source\"")
     assert resolve_block.contains("if (reqHost === \"fleet\")")
     assert resolve_block.contains("mode: \"fleet\"")
-    assert resolve_block.contains("if (byKey.length === 1)")
+    assert resolve_block.contains("if (allowCrossHost && !state.entitiesCacheTruncated && byKey.length === 1)")
     assert resolve_block.contains("resolvedFromHost: unique.host !== reqHost ? reqHost : \"\"")
 
     let src_id_fn = slice_between(html, "function anomalySourceId(a)", "function anomalySourceFamily(") catch {
@@ -572,7 +573,7 @@ test "render_ui_html indexes entities by entity_key for cross-host source attrib
             ""
         }
     }
-    assert src_id_fn.contains("if (a.host !== \"fleet\")")
+    assert src_id_fn.contains("if (a.host !== \"fleet\" && !state.entitiesCacheTruncated)")
     assert src_id_fn.contains("const unique = uniqueEntityByKey(a.entity_key);")
     assert src_id_fn.contains("if (unique && unique.source_id) return unique.source_id;")
 }
@@ -592,14 +593,14 @@ test "render_ui_html handles source/*, synthetic fleet, and cross-host 404 fallb
     assert insp_fn.contains(r#"data-source-host="${esc(s.host)}""#)
     assert insp_fn.contains("data-selected=\"true\"")
 
-    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId)", "document.addEventListener(\"click\"") catch {
+    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
         NotFound => {
             assert false
             ""
         }
     }
     // 1. source/* anomalies highlight the matching collector source and fetch /v1/entities?source_id= without /v1/entity.
-    assert detail_fn.contains("const target = resolveEntityTarget(host, key, sourceId);")
+    assert detail_fn.contains("const target = resolveEntityTarget(host, key, sourceId, opts);")
     assert detail_fn.contains("if (target.mode === \"source\")")
     assert detail_fn.contains("api(\"/v1/entities?source_id=\" + encodeURIComponent(matched.source_id) + \"&limit=200\")")
     assert detail_fn.contains("renderSourceDetailHtml(target.sourceId, target.host, matched, sourceEntities)")
@@ -797,4 +798,92 @@ test "Web UI Inspect resolution endpoints serve cross-host agent_board/profiler,
         assert src_ents.contains("\"entity_key\":\"tool/blood\"")
         assert !src_ents.contains("\"host\":\"node-a\"")
     }
+}
+
+test "render_ui_html guards cross-host resolution against truncated /v1/entities cache and resets selection on #toggle-inspector" {
+    let html = render_ui_html()
+
+    // State initializes and auth-lock clears entitiesCacheTruncated.
+    assert html.contains("entitiesCacheTruncated: false,")
+    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert clear_fn.contains("state.entitiesCacheTruncated = false;")
+
+    // refresh() tracks whether /v1/entities?limit=1000 is truncated against entities_count or the 1000-row cap.
+    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert refresh_fn.contains("let entitiesCacheTruncated = entitiesCount > 0;")
+    assert refresh_fn.contains("entitiesCacheTruncated = loadedCount < entitiesCount || loadedCount >= 1000;")
+    assert refresh_fn.contains("state.entitiesCacheTruncated = entitiesCacheTruncated;")
+
+    // uniqueEntityByKey(), resolveEntityTarget(), and anomalySourceId() skip speculative cross-host rewriting
+    // when the cache is truncated or when allowCrossHost is false (explicit Inspector rows).
+    let unique_fn = slice_between(html, "function uniqueEntityByKey(key)", "function resolveEntityTarget(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert unique_fn.contains("if (!key || state.entitiesCacheTruncated) return null;")
+
+    let resolve_fn = slice_between(html, "function resolveEntityTarget(host, key, sourceId, opts)", "function matchesSourceSearch(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert resolve_fn.contains("const allowCrossHost = !(opts && opts.allowCrossHost === false);")
+    assert resolve_fn.contains("if (allowCrossHost && !state.entitiesCacheTruncated && byKey.length === 1)")
+
+    let src_id_fn = slice_between(html, "function anomalySourceId(a)", "function anomalySourceFamily(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert src_id_fn.contains("if (a.host !== \"fleet\" && !state.entitiesCacheTruncated)")
+
+    // inspectEntity() propagates allowCrossHost to both resolveEntityTarget() and the 404 fallback,
+    // and explicit Inspector rows disable speculative cross-host rewriting.
+    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert detail_fn.contains("const allowCrossHost = !(opts && opts.allowCrossHost === false);")
+    assert detail_fn.contains("const target = resolveEntityTarget(host, key, sourceId, opts);")
+    assert detail_fn.contains("else if (allowCrossHost && exactMatches.length === 1)")
+    assert detail_fn.contains("if (allowCrossHost && exactMatches.length > 1)")
+
+    let click_fn = slice_between(html, "document.addEventListener(\"click\"", "window.addEventListener(\"popstate\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert click_fn.contains("inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || \"\", { allowCrossHost: false })")
+
+    // Closing the Inspector via #toggle-inspector resets selectedSourceId/selectedSourceHost just like #close-inspector.
+    let toggle_fn = slice_between(
+        html,
+        "document.getElementById(\"toggle-inspector\").addEventListener(\"click\"",
+        "document.getElementById(\"close-inspector\").addEventListener(\"click\"",
+    ) catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert toggle_fn.contains("if (!state.inspector)")
+    assert toggle_fn.contains("state.selectedSourceId = \"\";")
+    assert toggle_fn.contains("state.selectedSourceHost = \"\";")
 }
