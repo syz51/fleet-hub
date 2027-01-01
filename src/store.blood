@@ -1633,6 +1633,7 @@ priv fn has_time_dependent_entities(mut store: HubStore) -> bool needs { std.sys
             'secret_delivery',
             'postgres_health',
             'static_expiry',
+            'domain_expiry',
             'agent_board_device'
         )
         LIMIT 1

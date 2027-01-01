@@ -4593,6 +4593,305 @@ priv fn eval_static_expiry(
     }
 }
 
+priv fn eval_domain_expiry(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let domain = json_str(e.payload_json, "domain", name)
+    let valid = json_bool(e.payload_json, "valid", true)
+    let expired = json_bool(e.payload_json, "expired", false)
+    let expires_at = json_str(e.payload_json, "expires_at", "")
+    let expires_ts = json_i64(e.payload_json, "expires_ts", 0)
+    let days_rem = json_i64(e.payload_json, "days_remaining", 0)
+    let registrar = json_str(e.payload_json, "registrar", "")
+    let req_lock = json_bool(e.payload_json, "require_client_transfer_prohibited", false)
+    let lock_ok = json_bool(e.payload_json, "transfer_lock_ok", true)
+    let p_warn = json_i64(e.payload_json, "warn_days", 0)
+    let p_crit = json_i64(e.payload_json, "critical_days", 0)
+    let warn_days = if p_warn > 0 { p_warn } else { cfg.probe_domain_warn_days }
+    let crit_days = if p_crit > 0 { p_crit } else { cfg.probe_domain_critical_days }
+    let err = json_str(e.payload_json, "error", "")
+
+    if !valid || !err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "domain_expiry:${e.host}:$name",
+            severity: "warn",
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "RDAP domain probe failed: $domain on ${e.host}",
+            summary: if !err.is_empty() {
+                "RDAP lookup failed for '$domain': $err"
+            } else {
+                "RDAP lookup for '$domain' returned invalid domain data"
+            },
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    let reg_tag = if registrar.is_empty() { "" } else { " (registrar=$registrar)" }
+    let exp_tag = if expires_at.is_empty() { "" } else { " (expires=$expires_at)" }
+    if expired || (expires_ts > 0 && now_secs > 0 && now_secs >= expires_ts) || (expires_ts <= 0 && days_rem <= 0) {
+        out.push(AnomalyFinding {
+            dedup_key: "domain_expiry:${e.host}:$name",
+            severity: "critical",
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Domain registration expired: $domain on ${e.host}",
+            summary: "Domain '$domain'$reg_tag has expired$exp_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    } else {
+        let rem_secs: i64 = if expires_ts > 0 && now_secs > 0 {
+            expires_ts - now_secs
+        } else {
+            days_rem * 86_400
+        }
+        let sev = if crit_days > 0 && rem_secs <= crit_days * 86_400 {
+            "critical"
+        } else if warn_days > 0 && rem_secs <= warn_days * 86_400 {
+            "warn"
+        } else {
+            ""
+        }
+        if !sev.is_empty() {
+            let rem_str = format_days_or_hours(rem_secs)
+            out.push(AnomalyFinding {
+                dedup_key: "domain_expiry:${e.host}:$name",
+                severity: sev,
+                category: "availability",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Domain registration expiring soon: $domain ($rem_str) on ${e.host}",
+                summary: "Domain '$domain'$reg_tag expires in $rem_str$exp_tag (warn <= ${warn_days}d, critical <= ${crit_days}d)",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+
+    if req_lock && !lock_ok {
+        out.push(AnomalyFinding {
+            dedup_key: "domain_transfer_lock:${e.host}:$name",
+            severity: "warn",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Domain missing transfer lock: $domain on ${e.host}",
+            summary: "Domain '$domain'$reg_tag does not report clientTransferProhibited/serverTransferProhibited in RDAP status",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_dns_probe(
+    e: EntityRecord,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let domain = json_str(e.payload_json, "domain", name)
+    let rtype = json_str(e.payload_json, "record_type", "A")
+    let resolver = json_str(e.payload_json, "resolver", "")
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let rcode = json_str(e.payload_json, "rcode", "NOERROR")
+    let err = json_str(e.payload_json, "error", "")
+    let sev = normalize_severity(json_str(e.payload_json, "severity", "critical"))
+
+    if !healthy || !err.is_empty() {
+        let res_tag = if resolver.is_empty() { "" } else { " via @$resolver" }
+        let title = if !rcode.is_empty() && rcode != "NOERROR" {
+            "DNS probe failed ($rcode): $domain ($rtype) on ${e.host}"
+        } else {
+            "DNS record mismatch: $domain ($rtype) on ${e.host}"
+        }
+        let summary = if !err.is_empty() {
+            "DNS probe '$name' ($domain $rtype$res_tag) failed: $err"
+        } else {
+            "DNS probe '$name' ($domain $rtype$res_tag) did not match expected records"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "dns_probe:${e.host}:$name",
+            severity: sev,
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_cloudflared_probe(
+    e: EntityRecord,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let reachable = json_bool(e.payload_json, "metrics_reachable", true)
+    let ha_conns = json_i64(e.payload_json, "ha_connections", 0)
+    let p_min_ha = json_i64(e.payload_json, "min_ha_connections", 0)
+    let min_ha = if p_min_ha > 0 { p_min_ha } else { cfg.probe_cloudflared_min_ha_connections }
+    let crit_ha = json_i64(e.payload_json, "critical_ha_connections", 1)
+    let protocol = json_str(e.payload_json, "protocol", "unknown")
+    let quic_active = json_bool(e.payload_json, "quic_active", false)
+    let req_quic = json_bool(e.payload_json, "require_quic", true)
+    let pq_active = json_bool(e.payload_json, "post_quantum_active", false)
+    let pq_status = json_str(e.payload_json, "post_quantum_status", "unknown")
+    let req_pq = json_bool(e.payload_json, "require_post_quantum", false)
+    let err = json_str(e.payload_json, "error", "")
+    let sev = normalize_severity(json_str(e.payload_json, "severity", "critical"))
+
+    if !reachable || !err.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "cloudflared_probe:${e.host}:$name",
+            severity: sev,
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cloudflared connector probe failed: $name on ${e.host}",
+            summary: if !err.is_empty() { err } else { "Cloudflared metrics endpoint unreachable for '$name'" },
+            evidence_json: e.payload_json.clone(),
+        })
+        return
+    }
+
+    if min_ha > 0 && ha_conns < min_ha {
+        let ha_sev = if ha_conns < crit_ha { "critical" } else { "warn" }
+        let title = if ha_conns <= 0 {
+            "Cloudflared tunnel disconnected (0 HA connections): $name on ${e.host}"
+        } else {
+            "Cloudflared tunnel HA degraded ($ha_conns/$min_ha): $name on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "cloudflared_ha:${e.host}:$name",
+            severity: ha_sev,
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary: "Cloudflared connector '$name' has $ha_conns active HA edge connection(s) (expected >= $min_ha, critical < $crit_ha)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if req_quic && !quic_active {
+        out.push(AnomalyFinding {
+            dedup_key: "cloudflared_protocol:${e.host}:$name",
+            severity: "warn",
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cloudflared not using QUIC ($protocol): $name on ${e.host}",
+            summary: "Cloudflared connector '$name' reported protocol='$protocol' instead of active QUIC transport",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if req_pq && !pq_active {
+        out.push(AnomalyFinding {
+            dedup_key: "cloudflared_pq:${e.host}:$name",
+            severity: "warn",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cloudflared post-quantum QUIC inactive ($pq_status): $name on ${e.host}",
+            summary: "Cloudflared connector '$name' requires post-quantum QUIC but status is '$pq_status'",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_proxy_probe(
+    e: EntityRecord,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let proxy_url = json_str(e.payload_json, "proxy_url", "")
+    let target_url = json_str(e.payload_json, "target_url", "")
+    let egress_ok = json_bool(e.payload_json, "egress_ok", true)
+    let timed_out = json_bool(e.payload_json, "timed_out", false)
+    let status_code = json_i64(e.payload_json, "status_code", 0)
+    let latency_ms = json_i64(e.payload_json, "latency_ms", 0)
+    let p_warn_ms = json_i64(e.payload_json, "latency_warn_ms", 0)
+    let warn_ms = if p_warn_ms > 0 { p_warn_ms } else { cfg.probe_proxy_latency_warn_ms }
+    let crit_ms = json_i64(e.payload_json, "latency_critical_ms", 0)
+    let fw_checked = json_bool(e.payload_json, "firewall_checked", false)
+    let fw_backend = json_str(e.payload_json, "firewall_backend", "")
+    let fw_anchor = json_str(e.payload_json, "firewall_anchor", "")
+    let fw_ok = json_bool(e.payload_json, "firewall_ok", true)
+    let fw_err = json_str(e.payload_json, "firewall_error", "")
+    let err = json_str(e.payload_json, "error", "")
+    let sev = normalize_severity(json_str(e.payload_json, "severity", "critical"))
+
+    let via_tag = if proxy_url.is_empty() { "" } else { " via $proxy_url" }
+    if !egress_ok || timed_out || !err.is_empty() {
+        let title = if timed_out {
+            "Proxy egress timed out: $name on ${e.host}"
+        } else if status_code > 0 && (status_code < 200 || status_code >= 300) {
+            "Proxy egress failed ($status_code): $name on ${e.host}"
+        } else {
+            "Proxy egress failed: $name on ${e.host}"
+        }
+        let summary = if !err.is_empty() {
+            "Proxy '$name'$via_tag -> $target_url failed: $err"
+        } else {
+            "Proxy '$name'$via_tag -> $target_url returned HTTP $status_code"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "proxy_probe_egress:${e.host}:$name",
+            severity: sev,
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary,
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if crit_ms > 0 && latency_ms >= crit_ms {
+        out.push(AnomalyFinding {
+            dedup_key: "proxy_probe_latency:${e.host}:$name",
+            severity: "critical",
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Proxy egress critical latency: $name (${latency_ms}ms) on ${e.host}",
+            summary: "Proxy '$name'$via_tag -> $target_url took ${latency_ms}ms (>= critical ${crit_ms}ms)",
+            evidence_json: e.payload_json.clone(),
+        })
+    } else if warn_ms > 0 && latency_ms >= warn_ms {
+        out.push(AnomalyFinding {
+            dedup_key: "proxy_probe_latency:${e.host}:$name",
+            severity: "warn",
+            category: "availability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Proxy egress high latency: $name (${latency_ms}ms) on ${e.host}",
+            summary: "Proxy '$name'$via_tag -> $target_url took ${latency_ms}ms (>= warn ${warn_ms}ms)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    if fw_checked && !fw_ok {
+        let anchor_tag = if fw_anchor.is_empty() { fw_backend } else { "$fw_backend:$fw_anchor" }
+        out.push(AnomalyFinding {
+            dedup_key: "proxy_probe_firewall:${e.host}:$name",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Proxy firewall anchor check failed ($anchor_tag): $name on ${e.host}",
+            summary: if !fw_err.is_empty() { fw_err } else { "OS firewall anchor/rule hook '$anchor_tag' failed for proxy '$name'" },
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 priv fn eval_security_advisory(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
     if json_bool(e.payload_json, "gated", false) {
         return
@@ -5336,6 +5635,10 @@ pub fn evaluate_anomalies(
             "postgres_health" => eval_postgres_health(e, now_secs, cfg, mut out),
             "terraform_drift" => eval_terraform_drift(e, now_secs, cfg, mut out),
             "static_expiry" => eval_static_expiry(e, now_secs, cfg, mut out),
+            "domain_expiry" => eval_domain_expiry(e, now_secs, cfg, mut out),
+            "dns_probe" => eval_dns_probe(e, mut out),
+            "cloudflared_probe" => eval_cloudflared_probe(e, cfg, mut out),
+            "proxy_probe" => eval_proxy_probe(e, cfg, mut out),
             "meta_process_compliance" => eval_meta_process_compliance_with_boards(e, board_map, cfg, mut out),
             _ => (),
         }

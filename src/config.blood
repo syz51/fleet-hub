@@ -308,6 +308,10 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let probe_expiry_critical_days: i64 = 3
     let probe_expiry_usage_warn_pct: i64 = 80
     let probe_expiry_usage_critical_pct: i64 = 95
+    let probe_domain_warn_days: i64 = 30
+    let probe_domain_critical_days: i64 = 14
+    let probe_cloudflared_min_ha_connections: i64 = 4
+    let probe_proxy_latency_warn_ms: i64 = 0
     let meta_process_mode = "enforce_autopilot"
     let meta_process_warn_only_severity = "info"
     let meta_process_enforce_severity = "warn"
@@ -990,6 +994,18 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_i64_field(prb, "probe", "expiry_usage_critical_pct")? is .Some(v) {
             probe_expiry_usage_critical_pct = validate_range("probe", "expiry_usage_critical_pct", v, 0, 100)?
         }
+        if opt_i64_field(prb, "probe", "domain_warn_days")? is .Some(v) {
+            probe_domain_warn_days = validate_range("probe", "domain_warn_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "domain_critical_days")? is .Some(v) {
+            probe_domain_critical_days = validate_range("probe", "domain_critical_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "cloudflared_min_ha_connections")? is .Some(v) {
+            probe_cloudflared_min_ha_connections = validate_range("probe", "cloudflared_min_ha_connections", v, 0, 64)?
+        }
+        if opt_i64_field(prb, "probe", "proxy_latency_warn_ms")? is .Some(v) {
+            probe_proxy_latency_warn_ms = validate_range("probe", "proxy_latency_warn_ms", v, 0, 600_000)?
+        }
     }
     if probe_cert_warn_days > 0 && probe_cert_critical_days > probe_cert_warn_days {
         fail ConfigError { message: "probe.cert_critical_days ($probe_cert_critical_days) must not exceed probe.cert_warn_days ($probe_cert_warn_days)" }
@@ -1020,6 +1036,9 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     }
     if probe_expiry_usage_warn_pct > 0 && probe_expiry_usage_critical_pct > 0 && probe_expiry_usage_warn_pct > probe_expiry_usage_critical_pct {
         fail ConfigError { message: "probe.expiry_usage_warn_pct ($probe_expiry_usage_warn_pct) must not exceed probe.expiry_usage_critical_pct ($probe_expiry_usage_critical_pct)" }
+    }
+    if probe_domain_warn_days > 0 && probe_domain_critical_days > probe_domain_warn_days {
+        fail ConfigError { message: "probe.domain_critical_days ($probe_domain_critical_days) must not exceed probe.domain_warn_days ($probe_domain_warn_days)" }
     }
 
     if opt_table_field(doc, "root", "meta_process")? is .Some(mp) {
@@ -1515,6 +1534,10 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             probe_expiry_critical_days,
             probe_expiry_usage_warn_pct,
             probe_expiry_usage_critical_pct,
+            probe_domain_warn_days,
+            probe_domain_critical_days,
+            probe_cloudflared_min_ha_connections,
+            probe_proxy_latency_warn_ms,
             meta_process_mode,
             meta_process_warn_only_severity,
             meta_process_enforce_severity,

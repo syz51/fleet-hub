@@ -1,0 +1,2174 @@
+namespace fleet_hub
+
+priv const NET_PROBE_CURL_SENTINEL: str = "__FLEET_HUB_PROBE_CURL__"
+
+// ============================================================================
+// Network, Edge & Domain Lifecycle Probes
+//   1. RDAP Domain Registration Expiry (`[[probe.domain]]`, kind: "domain_expiry")
+//   2. DNS Expected-Record / Resolution (`[[probe.dns]]`, kind: "dns_probe")
+//   3. Cloudflared Tunnel HA / Post-Quantum QUIC (`[[probe.cloudflared]]`, kind: "cloudflared_probe")
+//   4. Local HTTP/SOCKS Proxy Egress + Firewall Hook (`[[probe.proxy]]`, kind: "proxy_probe")
+// ============================================================================
+
+// ----------------------------------------------------------------------------
+// 1. RDAP Domain Registration Expiry Probe
+// ----------------------------------------------------------------------------
+
+/// Configured RDAP domain registration expiry probe (`[[probe.domain]]` / `[[domain]]`).
+pub struct DomainProbeSpec {
+    pub name: str = "",
+    pub domain: str = "",
+    pub rdap_url: str = "",
+    pub response_file: str = "",
+    pub timeout_secs: i64 = 15,
+    pub warn_days: i64 = 0,
+    pub critical_days: i64 = 0,
+    pub require_client_transfer_prohibited: bool = false,
+}
+
+/// Normalized RDAP domain registration expiry snapshot (`kind: "domain_expiry"`).
+@derive(std.Json)
+pub struct DomainExpiryPayload {
+    pub name: str = "",
+    pub domain: str = "",
+    pub rdap_url: str = "",
+    pub valid: bool = false,
+    pub expired: bool = false,
+    pub expires_at: str = "",
+    pub expires_ts: i64 = 0,
+    pub days_remaining: i64 = 0,
+    pub registrar: str = "",
+    pub statuses: Vec<str> = [],
+    pub require_client_transfer_prohibited: bool = false,
+    pub transfer_lock_ok: bool = true,
+    pub warn_days: i64 = 30,
+    pub critical_days: i64 = 14,
+    pub error: str = "",
+}
+
+/// Parsed RDAP domain object extracted from RFC 9083 JSON.
+pub struct ParsedRdapDomain {
+    pub valid: bool = false,
+    pub ldh_name: str = "",
+    pub expired: bool = false,
+    pub expires_at: str = "",
+    pub expires_ts: i64 = 0,
+    pub days_remaining: i64 = 0,
+    pub registrar: str = "",
+    pub statuses: Vec<str> = [],
+    pub error: str = "",
+}
+
+priv fn net_normalize_domain(raw: str) -> str {
+    let d = std.text.ascii_lower_str(raw.trim())
+    while d.ends_with(".") && d.len() > 1 {
+        d = d[0..(d.len() - 1)].clone()
+    }
+    d
+}
+
+priv fn net_is_valid_domain_label_chars(domain: str) -> bool {
+    if domain.is_empty() || domain.len() > 253 || !domain.contains(".") {
+        return false
+    }
+    for i in 0..domain.len() {
+        let b = domain.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn net_parse_rdap_date_secs(raw: str) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() {
+        return 0
+    }
+    let direct = parse_openssl_date_secs(t)
+    if direct > 0 {
+        return direct
+    }
+    // Handle `YYYY-MM-DDTHH:MM:SS` without timezone suffix (treat as UTC).
+    if t.len() == 19 && t.byte(4) == '-' && t.byte(7) == '-' && (t.byte(10) == 'T' || t.byte(10) == 't') {
+        let ts = parse_timestamp_secs("${t}Z")
+        if ts > 0 {
+            return ts
+        }
+    }
+    // Handle `+0000` / `-0000` without colon (convert to `+00:00`).
+    if t.len() >= 24 {
+        let sign_idx = t.len() - 5
+        let sb = t.byte(sign_idx)
+        if sb == '+' || sb == '-' {
+            let fixed = "${t[0..(sign_idx + 3)]}:${t[(sign_idx + 3)..t.len()]}"
+            let ts = parse_timestamp_secs(fixed)
+            if ts > 0 {
+                return ts
+            }
+        }
+    }
+    0
+}
+
+priv fn net_json_opt_str(obj: std.json.Cursor, key: str) -> Option<str> {
+    let f = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(c) = f else { return .None }
+    let s = c.as_str() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(s)
+}
+
+priv fn net_json_opt_i64(obj: std.json.Cursor, key: str) -> Option<i64> {
+    let f = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(c) = f else { return .None }
+    let n = c.as_i64() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(n)
+}
+
+priv fn net_json_opt_bool(obj: std.json.Cursor, key: str) -> Option<bool> {
+    let f = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(c) = f else { return .None }
+    let b = c.as_bool() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(b)
+}
+
+priv fn net_str_list_contains_ci(items: [str], needle: str) -> bool {
+    let low_n = std.text.ascii_lower_str(needle)
+    for i in 0..items.len {
+        if std.text.ascii_lower_str(items[i]) == low_n {
+            return true
+        }
+    }
+    false
+}
+
+priv fn net_extract_vcard_fn(vcard_cur: std.json.Cursor) -> str {
+    // RDAP vcardArray format: ["vcard", [ ["version", {}, "text", "4.0"], ["fn", {}, "text", "Registrar Name"], ... ]]
+    if !((try vcard_cur.kind()) is .Ok(std.json.Kind.Array)) {
+        return ""
+    }
+    let it = vcard_cur
+    let .Ok(.Some(_)) = (try it.next_elem()) else { return "" }
+    let props_res = try it.next_elem()
+    let .Ok(.Some(props)) = props_res else { return "" }
+    if !((try props.kind()) is .Ok(std.json.Kind.Array)) {
+        return ""
+    }
+    let pit = props
+    loop {
+        let .Ok(.Some(prop)) = (try pit.next_elem()) else { break }
+        if !((try prop.kind()) is .Ok(std.json.Kind.Array)) {
+            continue
+        }
+        let eit = prop
+        let .Ok(.Some(name_c)) = (try eit.next_elem()) else { continue }
+        let prop_name = (try name_c.as_str()).ok() ?? ""
+        if std.text.ascii_lower_str(prop_name.trim()) != "fn" {
+            continue
+        }
+        let .Ok(.Some(_)) = (try eit.next_elem()) else { continue }
+        let .Ok(.Some(_)) = (try eit.next_elem()) else { continue }
+        let .Ok(.Some(val_c)) = (try eit.next_elem()) else { continue }
+        if (try val_c.as_str()) is .Ok(fn_val) {
+            let trimmed = redact_probe_text(fn_val, 120)
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+    }
+    ""
+}
+
+priv fn net_extract_rdap_registrar(root: std.json.Cursor) -> str {
+    let ent_opt = root.opt_field("entities") catch {
+        std.json.Bad { .. } => return "",
+    }
+    let .Some(ent_arr) = ent_opt else { return "" }
+    if !((try ent_arr.kind()) is .Ok(std.json.Kind.Array)) {
+        return ""
+    }
+    let it = ent_arr
+    loop {
+        let .Ok(.Some(ent)) = (try it.next_elem()) else { break }
+        if !((try ent.kind()) is .Ok(std.json.Kind.Object)) {
+            continue
+        }
+        let is_registrar = false
+        if (try ent.opt_field("roles")) is .Ok(.Some(roles_c)) {
+            if (try roles_c.kind()) is .Ok(std.json.Kind.Array) {
+                let rit = roles_c
+                loop {
+                    let .Ok(.Some(rc)) = (try rit.next_elem()) else { break }
+                    if (try rc.as_str()) is .Ok(role_s) {
+                        if std.text.ascii_lower_str(role_s.trim()) == "registrar" {
+                            is_registrar = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !is_registrar {
+            continue
+        }
+        if (try ent.opt_field("vcardArray")) is .Ok(.Some(vc)) {
+            let fn_name = net_extract_vcard_fn(vc)
+            if !fn_name.is_empty() {
+                return fn_name
+            }
+        }
+        if net_json_opt_str(ent, "handle") is .Some(h) {
+            let clean = redact_probe_text(h, 80)
+            if !clean.is_empty() {
+                return clean
+            }
+        }
+    }
+    ""
+}
+
+/// Parse an RFC 9083 RDAP domain JSON document into registration expiry and lifecycle fields.
+pub fn parse_rdap_domain_json(raw_json: str, now_secs: i64) -> ParsedRdapDomain {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return ParsedRdapDomain { valid: false, error: "RDAP response is empty" }
+    }
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let validator = std.json.Cursor.new(raw_bytes.view_of())
+    if !((try validator.skip_value()).is_ok() && validator.at_end()) {
+        return ParsedRdapDomain { valid: false, error: "RDAP response is malformed JSON" }
+    }
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    if !((try cur.kind()) is .Ok(std.json.Kind.Object)) {
+        return ParsedRdapDomain { valid: false, error: "RDAP response must be a JSON object" }
+    }
+
+    // Detect RDAP error responses (`{"errorCode": 404, "title": "Not Found"}`).
+    if net_json_opt_i64(cur, "errorCode") is .Some(err_code) {
+        if err_code >= 400 {
+            let title = net_json_opt_str(cur, "title") ?? "RDAP error"
+            return ParsedRdapDomain {
+                valid: false,
+                error: "RDAP error $err_code: ${redact_probe_text(title, 120)}",
+            }
+        }
+    }
+
+    let ldh_name = net_normalize_domain(net_json_opt_str(cur, "ldhName") ?? (net_json_opt_str(cur, "unicodeName") ?? ""))
+
+    let statuses = Vec.new<str>()
+    if (try cur.opt_field("status")) is .Ok(.Some(st_c)) {
+        if (try st_c.kind()) is .Ok(std.json.Kind.Array) {
+            let sit = st_c
+            loop {
+                let .Ok(.Some(sc)) = (try sit.next_elem()) else { break }
+                if (try sc.as_str()) is .Ok(s) {
+                    let clean = std.text.ascii_lower_str(s.trim())
+                    if !clean.is_empty() && !net_str_list_contains_ci(statuses.view_of(), clean) {
+                        statuses.push(clean)
+                    }
+                }
+            }
+        }
+    }
+
+    let registrar = net_extract_rdap_registrar(cur)
+
+    let primary_exp_ts: i64 = 0
+    let fallback_exp_ts: i64 = 0
+    if (try cur.opt_field("events")) is .Ok(.Some(ev_c)) {
+        if (try ev_c.kind()) is .Ok(std.json.Kind.Array) {
+            let eit = ev_c
+            loop {
+                let .Ok(.Some(ev)) = (try eit.next_elem()) else { break }
+                if !((try ev.kind()) is .Ok(std.json.Kind.Object)) {
+                    continue
+                }
+                let action = std.text.ascii_lower_str((net_json_opt_str(ev, "eventAction") ?? "").trim())
+                let date_str = (net_json_opt_str(ev, "eventDate") ?? "").trim()
+                if action == "expiration" {
+                    let ts = net_parse_rdap_date_secs(date_str)
+                    if ts > 0 {
+                        primary_exp_ts = ts
+                    }
+                } else if action == "registrar expiration" || action == "soft expiration" {
+                    let ts = net_parse_rdap_date_secs(date_str)
+                    if ts > 0 && fallback_exp_ts == 0 {
+                        fallback_exp_ts = ts
+                    }
+                }
+            }
+        }
+    }
+
+    let exp_ts = if primary_exp_ts > 0 { primary_exp_ts } else { fallback_exp_ts }
+    if exp_ts <= 0 {
+        return ParsedRdapDomain {
+            valid: false,
+            ldh_name,
+            registrar,
+            statuses,
+            error: "RDAP response missing parseable 'expiration' eventDate",
+        }
+    }
+
+    let expires_at = std.time.format_rfc3339(std.time.Timestamp { ns: exp_ts * 1_000_000_000 })
+    let days_remaining = if now_secs > 0 { floor_days_remaining(now_secs, exp_ts) } else { 0 }
+    let expired = now_secs > 0 && exp_ts <= now_secs
+
+    ParsedRdapDomain {
+        valid: true,
+        ldh_name,
+        expired,
+        expires_at,
+        expires_ts: exp_ts,
+        days_remaining,
+        registrar,
+        statuses,
+        error: "",
+    }
+}
+
+priv fn net_has_transfer_lock(statuses: [str]) -> bool {
+    for i in 0..statuses.len {
+        let low = std.text.ascii_lower_str(statuses[i]).replace(" ", "").replace("_", "").replace("-", "")
+        if low == "clienttransferprohibited" || low == "servertransferprohibited" {
+            return true
+        }
+    }
+    false
+}
+
+/// Build the RDAP endpoint URL for a domain spec (defaults to `https://rdap.org/domain/<domain>`).
+pub fn resolve_rdap_domain_url(domain: str, override_url: str) -> str {
+    let norm = net_normalize_domain(domain)
+    let ov = override_url.trim()
+    if ov.is_empty() {
+        return "https://rdap.org/domain/$norm"
+    }
+    if ov.contains("{domain}") {
+        return ov.replace("{domain}", norm)
+    }
+    if ov.ends_with("/domain/") {
+        return "$ov$norm"
+    }
+    if ov.ends_with("/domain") {
+        return "$ov/$norm"
+    }
+    // If override already looks like a full domain path (contains `/domain/`), use as-is.
+    if ov.contains("/domain/") {
+        return ov
+    }
+    let trimmed = if ov.ends_with("/") { ov[0..(ov.len() - 1)].clone() } else { ov }
+    "$trimmed/domain/$norm"
+}
+
+/// Build a `domain_expiry` fact from parsed RDAP data (pure, testable).
+pub fn build_domain_expiry_fact(
+    spec: DomainProbeSpec,
+    parsed: ParsedRdapDomain,
+    effective_url: str,
+    default_warn_days: i64,
+    default_crit_days: i64,
+) -> (FactInput, bool) {
+    let domain = net_normalize_domain(if !spec.domain.trim().is_empty() { spec.domain } else { parsed.ldh_name })
+    let name = if spec.name.trim().is_empty() { domain.clone() } else { spec.name.trim() }
+    let eff_warn = if spec.warn_days > 0 { spec.warn_days } else { default_warn_days }
+    let eff_crit = if spec.critical_days > 0 { spec.critical_days } else { default_crit_days }
+    let lock_ok = !spec.require_client_transfer_prohibited || (parsed.valid && net_has_transfer_lock(parsed.statuses.view_of()))
+    let failed = !parsed.valid || parsed.expired || !lock_ok
+
+    let fact = FactInput {
+        entity_key: "probe/domain:${sanitize_entity_segment(name)}",
+        kind: "domain_expiry",
+        payload_json: std.json.encode(DomainExpiryPayload {
+            name,
+            domain,
+            rdap_url: sanitize_probe_url(effective_url),
+            valid: parsed.valid,
+            expired: parsed.expired,
+            expires_at: parsed.expires_at.clone(),
+            expires_ts: parsed.expires_ts,
+            days_remaining: parsed.days_remaining,
+            registrar: parsed.registrar.clone(),
+            statuses: parsed.statuses.clone(),
+            require_client_transfer_prohibited: spec.require_client_transfer_prohibited,
+            transfer_lock_ok: lock_ok,
+            warn_days: eff_warn,
+            critical_days: eff_crit,
+            error: redact_probe_text(parsed.error, MAX_PROBE_SUMMARY_LEN),
+        }),
+    }
+    (fact, failed)
+}
+
+/// Execute an RDAP domain registration expiry probe (fixture file or live HTTP/RDAP via `curl`).
+pub fn probe_domain_target(
+    spec: DomainProbeSpec,
+    now_secs: i64,
+    default_warn_days: i64,
+    default_crit_days: i64,
+) -> (FactInput, bool) needs { std.sys.Fs, std.sys.Process } {
+    let domain = net_normalize_domain(spec.domain)
+    let url = resolve_rdap_domain_url(domain, spec.rdap_url)
+
+    if !spec.response_file.trim().is_empty() {
+        let raw = read_security_file_isolated(spec.response_file, MAX_PROBE_INPUT_BYTES) catch {
+            e => {
+                let err_p = ParsedRdapDomain { valid: false, error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN) }
+                return build_domain_expiry_fact(spec, err_p, url, default_warn_days, default_crit_days)
+            },
+        }
+        let parsed = parse_rdap_domain_json(raw, now_secs)
+        return build_domain_expiry_fact(spec, parsed, url, default_warn_days, default_crit_days)
+    }
+
+    if !net_is_valid_domain_label_chars(domain) {
+        let err_p = ParsedRdapDomain { valid: false, error: "invalid domain name '$domain'" }
+        return build_domain_expiry_fact(spec, err_p, url, default_warn_days, default_crit_days)
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        let err_p = ParsedRdapDomain { valid: false, error: "invalid rdap_url (expected http:// or https://)" }
+        return build_domain_expiry_fact(spec, err_p, url, default_warn_days, default_crit_days)
+    }
+
+    let timeout = if spec.timeout_secs < 1 { 1 } else if spec.timeout_secs > 60 { 60 } else { spec.timeout_secs }
+    let args = [
+        "-sSL",
+        "--max-redirs", "5",
+        "--connect-timeout", "$timeout",
+        "--max-time", "$timeout",
+        "-H", "Accept: application/rdap+json, application/json",
+        "-w", "\n${NET_PROBE_CURL_SENTINEL}\n%{http_code}\n",
+        url.clone(),
+    ]
+    match run_cmd_exec("curl", args) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let body = stdout.clone()
+            let code: i64 = 0
+            if (try stdout.find(NET_PROBE_CURL_SENTINEL)) is .Ok(idx) {
+                body = stdout[0..idx].trim()
+                let tail = stdout[(idx + NET_PROBE_CURL_SENTINEL.len())..stdout.len()].trim()
+                code = std.num.parse_i64(tail) catch {
+                    std.Malformed { .. } | std.Overflow => 0,
+                }
+            }
+            if code != 200 {
+                let err_p = ParsedRdapDomain {
+                    valid: false,
+                    error: "RDAP lookup returned HTTP $code",
+                }
+                return build_domain_expiry_fact(spec, err_p, url, default_warn_days, default_crit_days)
+            }
+            let parsed = parse_rdap_domain_json(body, now_secs)
+            build_domain_expiry_fact(spec, parsed, url, default_warn_days, default_crit_days)
+        },
+        CmdExecResult.Nonzero { exit_code, stderr, .. } => {
+            let msg = if exit_code == 28 {
+                "RDAP lookup timed out after ${timeout}s"
+            } else {
+                "RDAP curl exit $exit_code: ${redact_probe_text(stderr, 160)}"
+            }
+            let err_p = ParsedRdapDomain { valid: false, error: msg }
+            build_domain_expiry_fact(spec, err_p, url, default_warn_days, default_crit_days)
+        },
+        CmdExecResult.Missing => {
+            let err_p = ParsedRdapDomain { valid: false, error: "curl binary not found" }
+            build_domain_expiry_fact(spec, err_p, url, default_warn_days, default_crit_days)
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 2. DNS Expected-Record / Resolution Probe
+// ----------------------------------------------------------------------------
+
+/// Configured DNS expected-record / resolution probe (`[[probe.dns]]` / `[[dns]]`).
+pub struct DnsProbeSpec {
+    pub name: str = "",
+    pub domain: str = "",
+    pub record_type: str = "A",
+    pub resolver: str = "",
+    pub expected: Vec<str> = [],
+    pub match_mode: str = "all",
+    pub allow_empty: bool = false,
+    pub timeout_secs: i64 = 5,
+    pub response_file: str = "",
+    pub severity: str = "critical",
+}
+
+/// DNS expected-record resolution snapshot (`kind: "dns_probe"`).
+@derive(std.Json)
+pub struct DnsProbePayload {
+    pub name: str = "",
+    pub domain: str = "",
+    pub record_type: str = "A",
+    pub resolver: str = "",
+    pub match_mode: str = "all",
+    pub healthy: bool = true,
+    pub rcode: str = "NOERROR",
+    pub latency_ms: i64 = 0,
+    pub resolved_records: Vec<str> = [],
+    pub expected_records: Vec<str> = [],
+    pub missing_expected: Vec<str> = [],
+    pub unexpected_records: Vec<str> = [],
+    pub severity: str = "critical",
+    pub error: str = "",
+}
+
+/// Parsed DNS lookup result before expectation matching.
+pub struct ParsedDnsResult {
+    pub ok: bool = true,
+    pub rcode: str = "NOERROR",
+    pub latency_ms: i64 = 0,
+    pub records: Vec<str> = [],
+    pub error: str = "",
+}
+
+priv fn dns_split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: i64 = -1
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\r' || b == '\n'
+        if is_ws {
+            if start >= 0 {
+                out.push(s[start.to_u64()..i].clone())
+                start = -1
+            }
+        } else if start < 0 {
+            start = i.to_i64()
+        }
+    }
+    if start >= 0 {
+        out.push(s[start.to_u64()..s.len()].clone())
+    }
+    out
+}
+
+priv fn dns_unquote_txt(raw: str) -> str {
+    let t = raw.trim()
+    if !t.contains("\"") {
+        return t
+    }
+    // RFC 1035 / dig TXT records may consist of multiple quoted segments: `"v=spf1 " "include:example.com ~all"`.
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let in_quote = false
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == '"' {
+            in_quote = !in_quote
+            i += 1
+            continue
+        }
+        if b == '\\' && in_quote && i + 1 < t.len() {
+            let nxt = t.byte(i + 1)
+            if nxt == '"' || nxt == '\\' {
+                out.push_byte(nxt)
+                i += 2
+                continue
+            }
+        }
+        if in_quote {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    let decoded = out.to_str() catch {
+        std.Malformed { .. } => t,
+    }
+    decoded.trim()
+}
+
+/// Normalize a single DNS rdata value according to record type for deterministic comparison.
+pub fn normalize_dns_record(record_type: str, raw: str) -> str {
+    let rtype = std.text.ascii_lower_str(record_type.trim())
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    if rtype == "txt" {
+        return dns_unquote_txt(t)
+    }
+    if rtype == "cname" || rtype == "ns" || rtype == "ptr" {
+        let low = std.text.ascii_lower_str(t)
+        while low.ends_with(".") && low.len() > 1 {
+            low = low[0..(low.len() - 1)].clone()
+        }
+        return low
+    }
+    if rtype == "aaaa" {
+        return std.text.ascii_lower_str(t)
+    }
+    if rtype == "mx" {
+        let low = std.text.ascii_lower_str(t)
+        while low.ends_with(".") && low.len() > 1 {
+            low = low[0..(low.len() - 1)].clone()
+        }
+        return low
+    }
+    t
+}
+
+priv fn dns_push_unique(mut records: Vec<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    for i in 0..records.len() {
+        if records[i] == val {
+            return
+        }
+    }
+    records.push(val.clone())
+}
+
+priv fn dns_extract_after_token(line: str, token: str) -> str {
+    let idx = line.find(token) catch {
+        NotFound => return "",
+    }
+    let rest = line[(idx + token.len())..line.len()].trim()
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == ',' || b == ';' || b == ' ' || b == '\t' {
+            end = i
+            break
+        }
+    }
+    rest[0..end].trim()
+}
+
+priv fn dns_parse_json_fixture(raw: str, record_type: str) -> ParsedDnsResult {
+    let raw_bytes = std.bytes.of_str(raw)
+    let v = std.json.Cursor.new(raw_bytes.view_of())
+    if !((try v.skip_value()).is_ok() && v.at_end()) {
+        return ParsedDnsResult { ok: false, rcode: "ERROR", error: "malformed DNS JSON fixture" }
+    }
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    if !((try cur.kind()) is .Ok(std.json.Kind.Object)) {
+        return ParsedDnsResult { ok: false, rcode: "ERROR", error: "DNS JSON fixture must be an object" }
+    }
+    let rcode = (net_json_opt_str(cur, "rcode") ?? (net_json_opt_str(cur, "status") ?? "NOERROR")).trim()
+    let latency_ms = net_json_opt_i64(cur, "latency_ms") ?? 0
+    let err = net_json_opt_str(cur, "error") ?? ""
+    let records = Vec.new<str>()
+    let rec_field: Option<std.json.Cursor> = match try cur.opt_field("records") {
+        .Ok(.Some(c)) => .Some(c),
+        _ => match try cur.opt_field("answers") {
+            .Ok(.Some(c2)) => .Some(c2),
+            _ => .None,
+        },
+    }
+    if rec_field is .Some(rc) {
+        if (try rc.kind()) is .Ok(std.json.Kind.Array) {
+            let it = rc
+            loop {
+                let .Ok(.Some(elem)) = (try it.next_elem()) else { break }
+                if (try elem.as_str()) is .Ok(s) {
+                    dns_push_unique(mut records, normalize_dns_record(record_type, s))
+                }
+            }
+        }
+    }
+    let rcode_up = std.text.ascii_lower_str(rcode)
+    let ok = err.is_empty() && (rcode_up == "noerror" || rcode_up == "ok" || rcode_up.is_empty())
+    ParsedDnsResult {
+        ok,
+        rcode: if rcode.is_empty() { "NOERROR" } else { rcode },
+        latency_ms,
+        records,
+        error: redact_probe_text(err, MAX_PROBE_SUMMARY_LEN),
+    }
+}
+
+/// Parse DNS resolution output from `dig` (full or `+short`), `host`, or JSON fixture into normalized records.
+pub fn parse_dns_lookup_output(raw: str, record_type: str) -> ParsedDnsResult {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ParsedDnsResult { ok: true, rcode: "NOERROR", records: [] }
+    }
+    if trimmed.starts_with("{") {
+        return dns_parse_json_fixture(trimmed, record_type)
+    }
+
+    let want_type = std.text.ascii_lower_str(record_type.trim())
+    let rcode = "NOERROR"
+    let latency_ms: i64 = 0
+    let records = Vec.new<str>()
+    let saw_dig_headers = false
+    let in_section = ""
+
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with(";;") {
+            saw_dig_headers = true
+            let low = std.text.ascii_lower_str(line)
+            if low.contains("connection timed out") || low.contains("no servers could be reached") {
+                return ParsedDnsResult {
+                    ok: false,
+                    rcode: "TIMEOUT",
+                    error: redact_probe_text(line, MAX_PROBE_SUMMARY_LEN),
+                }
+            }
+            if low.contains("status:") {
+                let st = dns_extract_after_token(line, "status:")
+                if !st.is_empty() {
+                    rcode = st
+                }
+            }
+            if low.starts_with(";; query time:") {
+                let toks = dns_split_ws(line)
+                if toks.len() >= 4 {
+                    latency_ms = std.num.parse_i64(toks[3]) catch {
+                        std.Malformed { .. } | std.Overflow => latency_ms,
+                    }
+                }
+            }
+            if low.contains("answer section:") {
+                in_section = "answer"
+            } else if low.contains("question section:") || low.contains("authority section:") || low.contains("additional section:") || low.contains("opt pseudosection:") {
+                in_section = "other"
+            }
+            continue
+        }
+        if line.starts_with(";") {
+            saw_dig_headers = true
+            continue
+        }
+
+        // Skip non-answer sections when full dig output includes AUTHORITY / ADDITIONAL sections.
+        if in_section == "other" {
+            continue
+        }
+
+        // Support `host -t TYPE` output lines (e.g. `example.com has address 192.0.2.1`, `has IPv6 address`, `is an alias for`, `descriptive text "..."`).
+        let low_line = std.text.ascii_lower_str(line)
+        if low_line.contains("not found: 3(nxdomain)") {
+            rcode = "NXDOMAIN"
+            continue
+        }
+        if low_line.contains("has address ") {
+            if want_type == "a" {
+                let idx = low_line.find("has address ") catch { NotFound => 0 }
+                dns_push_unique(mut records, normalize_dns_record(record_type, line[(idx + 12)..line.len()]))
+            }
+            continue
+        }
+        if low_line.contains("has ipv6 address ") {
+            if want_type == "aaaa" {
+                let idx = low_line.find("has ipv6 address ") catch { NotFound => 0 }
+                dns_push_unique(mut records, normalize_dns_record(record_type, line[(idx + 17)..line.len()]))
+            }
+            continue
+        }
+        if low_line.contains("is an alias for ") {
+            if want_type == "cname" {
+                let idx = low_line.find("is an alias for ") catch { NotFound => 0 }
+                dns_push_unique(mut records, normalize_dns_record(record_type, line[(idx + 16)..line.len()]))
+            }
+            continue
+        }
+        if low_line.contains("descriptive text ") {
+            if want_type == "txt" {
+                let idx = low_line.find("descriptive text ") catch { NotFound => 0 }
+                dns_push_unique(mut records, normalize_dns_record(record_type, line[(idx + 17)..line.len()]))
+            }
+            continue
+        }
+
+        // Standard dig resource record format: `<owner> <ttl> <class> <type> <rdata...>`
+        let toks = dns_split_ws(line)
+        if toks.len() >= 5 && std.text.ascii_lower_str(toks[2]) == "in" {
+            let rr_type = std.text.ascii_lower_str(toks[3])
+            if rr_type == want_type {
+                // Reconstruct rdata preserving spaces inside TXT records.
+                let rdata_parts = Vec.with_capacity<str>(toks.len() - 4)
+                for k in 4..toks.len() {
+                    rdata_parts.push(toks[k].clone())
+                }
+                let rdata = std.text.join(rdata_parts, " ")
+                dns_push_unique(mut records, normalize_dns_record(record_type, rdata))
+            }
+            continue
+        }
+
+        // Fallback: `dig +short` plain line-per-record output (when not inside a full dig dump).
+        if !saw_dig_headers {
+            dns_push_unique(mut records, normalize_dns_record(record_type, line))
+        }
+    }
+
+    let rcode_low = std.text.ascii_lower_str(rcode)
+    let ok = rcode_low == "noerror"
+    let err = if ok { "" } else { "DNS query returned $rcode" }
+    ParsedDnsResult {
+        ok,
+        rcode,
+        latency_ms,
+        records,
+        error: err,
+    }
+}
+
+priv fn dns_type_is_ci(record_type: str) -> bool {
+    let rtype = std.text.ascii_lower_str(record_type.trim())
+    rtype == "cname" || rtype == "aaaa" || rtype == "ns" || rtype == "ptr" || rtype == "mx"
+}
+
+priv fn dns_record_matches(expected_norm: str, resolved_norm: str, contains_mode: bool, case_insensitive: bool) -> bool {
+    if contains_mode {
+        if case_insensitive {
+            return std.text.ascii_lower_str(resolved_norm).contains(std.text.ascii_lower_str(expected_norm))
+        }
+        return resolved_norm.contains(expected_norm)
+    }
+    resolved_norm == expected_norm
+}
+
+/// Evaluate parsed DNS resolution records against `DnsProbeSpec` expectations and emit a `dns_probe` fact.
+pub fn build_dns_probe_fact(
+    spec: DnsProbeSpec,
+    parsed: ParsedDnsResult,
+) -> (FactInput, bool) {
+    let domain = net_normalize_domain(spec.domain)
+    let rtype = if spec.record_type.trim().is_empty() { "A" } else { spec.record_type.trim() }
+    let name = if spec.name.trim().is_empty() { "${domain}:$rtype" } else { spec.name.trim() }
+    let mode = if spec.match_mode.trim().is_empty() { "all" } else { std.text.ascii_lower_str(spec.match_mode.trim()) }
+    let sev = if spec.severity.trim().is_empty() { "critical" } else { spec.severity.trim() }
+    let ci_type = dns_type_is_ci(rtype)
+    let is_contains = mode == "contains"
+
+    let norm_expected = Vec.with_capacity<str>(spec.expected.len())
+    for i in 0..spec.expected.len() {
+        let n = normalize_dns_record(rtype, spec.expected[i])
+        if !n.is_empty() {
+            norm_expected.push(n)
+        }
+    }
+
+    let missing = Vec.new<str>()
+    let unexpected = Vec.new<str>()
+    let healthy = parsed.ok
+    let err = parsed.error.clone()
+
+    if healthy {
+        if norm_expected.is_empty() {
+            if parsed.records.is_empty() && !spec.allow_empty {
+                healthy = false
+                err = "no $rtype records resolved for '$domain'"
+            }
+        } else if mode == "any" {
+            let any_hit = for i in 0..norm_expected.len() {
+                let exp = norm_expected[i]
+                let matched_one = for j in 0..parsed.records.len() {
+                    if dns_record_matches(exp, parsed.records[j], false, ci_type) {
+                        break true
+                    }
+                } else { false }
+                if matched_one { break true }
+            } else { false }
+            if !any_hit {
+                healthy = false
+                for i in 0..norm_expected.len() {
+                    missing.push(norm_expected[i].clone())
+                }
+                err = "none of expected $rtype records matched for '$domain'"
+            }
+        } else {
+            // "all", "exact", or "contains"
+            for i in 0..norm_expected.len() {
+                let exp = norm_expected[i]
+                let found = for j in 0..parsed.records.len() {
+                    if dns_record_matches(exp, parsed.records[j], is_contains, ci_type) {
+                        break true
+                    }
+                } else { false }
+                if !found {
+                    missing.push(exp.clone())
+                }
+            }
+            if mode == "exact" {
+                for j in 0..parsed.records.len() {
+                    let rec = parsed.records[j]
+                    let expected_hit = for i in 0..norm_expected.len() {
+                        if norm_expected[i] == rec {
+                            break true
+                        }
+                    } else { false }
+                    if !expected_hit {
+                        unexpected.push(rec.clone())
+                    }
+                }
+            }
+            if !missing.is_empty() || !unexpected.is_empty() {
+                healthy = false
+                if !missing.is_empty() && !unexpected.is_empty() {
+                    err = "DNS $rtype mismatch: missing [${std.text.join(missing, ", ")}], unexpected [${std.text.join(unexpected, ", ")}]"
+                } else if !missing.is_empty() {
+                    err = "DNS $rtype missing expected target(s): ${std.text.join(missing, ", ")}"
+                } else {
+                    err = "DNS $rtype returned unexpected record(s): ${std.text.join(unexpected, ", ")}"
+                }
+            }
+        }
+    }
+
+    let fact = FactInput {
+        entity_key: "probe/dns:${sanitize_entity_segment(name)}",
+        kind: "dns_probe",
+        payload_json: std.json.encode(DnsProbePayload {
+            name,
+            domain,
+            record_type: rtype,
+            resolver: spec.resolver.trim(),
+            match_mode: mode,
+            healthy,
+            rcode: parsed.rcode.clone(),
+            latency_ms: parsed.latency_ms,
+            resolved_records: parsed.records.clone(),
+            expected_records: norm_expected,
+            missing_expected: missing,
+            unexpected_records: unexpected,
+            severity: sev,
+            error: redact_probe_text(err, MAX_PROBE_SUMMARY_LEN),
+        }),
+    }
+    (fact, !healthy)
+}
+
+/// Execute a DNS expected-record probe via fixture file, `dig`, or `host` fallback.
+pub fn probe_dns_target(
+    spec: DnsProbeSpec,
+) -> (FactInput, bool) needs { std.sys.Fs, std.sys.Process } {
+    let domain = net_normalize_domain(spec.domain)
+    let rtype = if spec.record_type.trim().is_empty() { "A" } else { spec.record_type.trim() }
+
+    if !spec.response_file.trim().is_empty() {
+        let raw = read_security_file_isolated(spec.response_file, MAX_PROBE_INPUT_BYTES) catch {
+            e => {
+                let err_r = ParsedDnsResult { ok: false, rcode: "ERROR", error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN) }
+                return build_dns_probe_fact(spec, err_r)
+            },
+        }
+        let parsed = parse_dns_lookup_output(raw, rtype)
+        return build_dns_probe_fact(spec, parsed)
+    }
+
+    if !net_is_valid_domain_label_chars(domain) {
+        let err_r = ParsedDnsResult { ok: false, rcode: "ERROR", error: "invalid DNS domain '$domain'" }
+        return build_dns_probe_fact(spec, err_r)
+    }
+
+    let timeout = if spec.timeout_secs < 1 { 1 } else if spec.timeout_secs > 30 { 30 } else { spec.timeout_secs }
+    let dig_args = Vec.new<str>()
+    dig_args.push("+tries=1")
+    dig_args.push("+time=$timeout")
+    dig_args.push("+noall")
+    dig_args.push("+comments")
+    dig_args.push("+answer")
+    dig_args.push("+stats")
+    if !spec.resolver.trim().is_empty() {
+        dig_args.push("@${spec.resolver.trim()}")
+    }
+    dig_args.push(domain.clone())
+    dig_args.push(rtype.clone())
+
+    match run_cmd_exec("dig", dig_args.view_of()) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let parsed = parse_dns_lookup_output(stdout, rtype)
+            return build_dns_probe_fact(spec, parsed)
+        },
+        CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+            let msg = if !stderr.trim().is_empty() {
+                "dig exited $exit_code: ${redact_probe_text(stderr, 160)}"
+            } else if !stdout.trim().is_empty() {
+                "dig exited $exit_code: ${redact_probe_text(stdout, 160)}"
+            } else {
+                "dig exited $exit_code"
+            }
+            let err_r = ParsedDnsResult { ok: false, rcode: "ERROR", error: msg }
+            return build_dns_probe_fact(spec, err_r)
+        },
+        CmdExecResult.Missing => (),
+    }
+
+    // Fallback to `host -W <timeout> -t <TYPE> <domain> [resolver]` when `dig` is absent.
+    let host_args = Vec.new<str>()
+    host_args.push("-W")
+    host_args.push("$timeout")
+    host_args.push("-t")
+    host_args.push(rtype.clone())
+    host_args.push(domain)
+    if !spec.resolver.trim().is_empty() {
+        host_args.push(spec.resolver.trim())
+    }
+    match run_cmd_exec("host", host_args.view_of()) {
+        CmdExecResult.Ok { stdout, .. } => {
+            let parsed = parse_dns_lookup_output(stdout, rtype)
+            build_dns_probe_fact(spec, parsed)
+        },
+        CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+            let comb = if !stdout.trim().is_empty() { stdout } else { stderr }
+            if std.text.ascii_lower_str(comb).contains("nxdomain") {
+                let nx = ParsedDnsResult { ok: false, rcode: "NXDOMAIN", error: "DNS query returned NXDOMAIN" }
+                return build_dns_probe_fact(spec, nx)
+            }
+            let err_r = ParsedDnsResult {
+                ok: false,
+                rcode: "ERROR",
+                error: "host exited $exit_code: ${redact_probe_text(comb, 160)}",
+            }
+            build_dns_probe_fact(spec, err_r)
+        },
+        CmdExecResult.Missing => {
+            let err_r = ParsedDnsResult { ok: false, rcode: "ERROR", error: "neither dig nor host binary found on PATH" }
+            build_dns_probe_fact(spec, err_r)
+        },
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. Cloudflared Tunnel Connector HA & Post-Quantum QUIC Health Probe
+// ----------------------------------------------------------------------------
+
+/// Configured cloudflared tunnel connector probe (`[[probe.cloudflared]]` / `[[cloudflared]]`).
+pub struct CloudflaredProbeSpec {
+    pub name: str = "cloudflared",
+    pub metrics_url: str = "",
+    pub metrics_file: str = "",
+    pub log_file: str = "",
+    pub log_command: Vec<str> = [],
+    pub min_ha_connections: i64 = 0,
+    pub critical_ha_connections: i64 = 1,
+    pub require_quic: bool = true,
+    pub require_post_quantum: bool = false,
+    pub timeout_secs: i64 = 5,
+    pub severity: str = "critical",
+}
+
+/// Cloudflared connector HA edge connection and post-quantum QUIC snapshot (`kind: "cloudflared_probe"`).
+@derive(std.Json)
+pub struct CloudflaredProbePayload {
+    pub name: str = "cloudflared",
+    pub metrics_url: str = "",
+    pub healthy: bool = true,
+    pub metrics_reachable: bool = true,
+    pub ha_connections: i64 = 0,
+    pub min_ha_connections: i64 = 4,
+    pub critical_ha_connections: i64 = 1,
+    pub protocol: str = "unknown",
+    pub quic_active: bool = false,
+    pub require_quic: bool = true,
+    pub post_quantum_active: bool = false,
+    pub post_quantum_status: str = "unknown",
+    pub require_post_quantum: bool = false,
+    pub edge_locations: Vec<str> = [],
+    pub severity: str = "critical",
+    pub error: str = "",
+}
+
+/// Parsed Prometheus metrics from `cloudflared` `/metrics`.
+pub struct ParsedCloudflaredMetrics {
+    pub ok: bool = true,
+    pub has_ha_connections: bool = false,
+    pub ha_connections: i64 = 0,
+    pub protocol: str = "",
+    pub quic_metrics_present: bool = false,
+    pub has_post_quantum: bool = false,
+    pub post_quantum_active: bool = false,
+    pub edge_locations: Vec<str> = [],
+    pub error: str = "",
+}
+
+/// Parsed log-derived connection & post-quantum QUIC status from `cloudflared` logs.
+pub struct ParsedCloudflaredLogs {
+    pub parsed_any: bool = false,
+    pub active_connections: i64 = 0,
+    pub protocol: str = "",
+    pub quic_active: bool = false,
+    pub http2_fallback: bool = false,
+    pub post_quantum_status: str = "unknown",
+    pub post_quantum_active: bool = false,
+    pub edge_locations: Vec<str> = [],
+    pub error: str = "",
+}
+
+priv fn prom_extract_label(labels_str: str, key: str) -> str {
+    let needle = "$key=\""
+    let idx = labels_str.find(needle) catch {
+        NotFound => return "",
+    }
+    let start = idx + needle.len()
+    let end = labels_str.find_from("\"", start) catch {
+        NotFound => return "",
+    }
+    labels_str[start..end].trim()
+}
+
+priv fn prom_parse_sample_f64(val_str: str) -> Option<f64> {
+    let toks = dns_split_ws(val_str)
+    if toks.is_empty() {
+        return .None
+    }
+    let f = std.num.parse_f64(toks[0]) catch {
+        std.Malformed { .. } => return .None,
+    }
+    if f != f {
+        return .None
+    }
+    .Some(f)
+}
+
+priv fn cfd_push_location(mut locs: Vec<str>, loc: str) {
+    let clean = std.text.ascii_lower_str(loc.trim())
+    if clean.is_empty() {
+        return
+    }
+    for i in 0..locs.len() {
+        if locs[i] == clean {
+            return
+        }
+    }
+    locs.push(clean)
+}
+
+/// Parse `cloudflared` Prometheus `/metrics` text exposition output for HA connections, edge locations, QUIC, and PQ status.
+pub fn parse_cloudflared_metrics(raw: str) -> ParsedCloudflaredMetrics {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ParsedCloudflaredMetrics { ok: false, error: "cloudflared metrics output is empty" }
+    }
+    let has_ha = false
+    let ha_conns: i64 = 0
+    let protocol = ""
+    let quic_present = false
+    let has_pq = false
+    let pq_active = false
+    let locs = Vec.new<str>()
+    let any_metric = false
+
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        // Split `<metric_name>[{<labels>}] <value> [timestamp]`
+        let metric_name = ""
+        let labels = ""
+        let val_part = ""
+        if (try line.find("{")) is .Ok(lb) {
+            let rb = line.find_from("}", lb) catch {
+                NotFound => continue,
+            }
+            metric_name = line[0..lb].trim()
+            labels = line[(lb + 1)..rb].clone()
+            val_part = line[(rb + 1)..line.len()].trim()
+        } else {
+            let sp = line.find(" ") catch {
+                NotFound => line.find("\t") catch {
+                    NotFound => continue,
+                },
+            }
+            metric_name = line[0..sp].trim()
+            val_part = line[(sp + 1)..line.len()].trim()
+        }
+        let .Some(fv) = prom_parse_sample_f64(val_part) else { continue }
+        any_metric = true
+
+        if metric_name == "cloudflared_tunnel_ha_connections" {
+            has_ha = true
+            ha_conns = (fv + 0.5).to_i64()
+        } else if metric_name == "cloudflared_tunnel_server_locations" {
+            if fv > 0.0 {
+                let loc = prom_extract_label(labels, "edge_location")
+                let eff_loc = if loc.is_empty() { prom_extract_label(labels, "location") } else { loc }
+                cfd_push_location(mut locs, eff_loc)
+            }
+        } else if metric_name == "cloudflared_tunnel_post_quantum" || metric_name == "cloudflared_tunnel_pq_enabled" {
+            has_pq = true
+            pq_active = fv >= 0.5
+        } else if metric_name.starts_with("quic_client_") || metric_name.starts_with("cloudflared_tunnel_quic_") {
+            if fv > 0.0 || metric_name == "quic_client_total_connections" || metric_name == "quic_client_latest_rtt" {
+                quic_present = true
+            }
+        }
+
+        if !labels.is_empty() && fv > 0.0 {
+            let proto = std.text.ascii_lower_str(prom_extract_label(labels, "protocol"))
+            if proto == "quic" || proto == "http2" || proto == "h2mux" {
+                protocol = proto
+            }
+            let pq_lbl = std.text.ascii_lower_str(prom_extract_label(labels, "post_quantum"))
+            if pq_lbl == "true" || pq_lbl == "1" || pq_lbl == "enabled" {
+                has_pq = true
+                pq_active = true
+            } else if pq_lbl == "false" || pq_lbl == "0" || pq_lbl == "disabled" {
+                has_pq = true
+                pq_active = false
+            }
+        }
+    }
+
+    if !any_metric {
+        return ParsedCloudflaredMetrics { ok: false, error: "no valid Prometheus metrics found in cloudflared output" }
+    }
+    if protocol.is_empty() && quic_present {
+        protocol = "quic"
+    }
+    ParsedCloudflaredMetrics {
+        ok: true,
+        has_ha_connections: has_ha,
+        ha_connections: ha_conns,
+        protocol,
+        quic_metrics_present: quic_present,
+        has_post_quantum: has_pq,
+        post_quantum_active: pq_active,
+        edge_locations: locs,
+        error: "",
+    }
+}
+
+priv fn cfd_extract_kv(line: str, key: str) -> str {
+    let needle = "$key="
+    let low = std.text.ascii_lower_str(line)
+    let low_n = std.text.ascii_lower_str(needle)
+    let idx = low.find(low_n) catch {
+        NotFound => return "",
+    }
+    let start = idx + needle.len()
+    if start >= line.len() {
+        return ""
+    }
+    if line.byte(start) == '"' {
+        let end = line.find_from("\"", start + 1) catch {
+            NotFound => return "",
+        }
+        return line[(start + 1)..end].trim()
+    }
+    let end = start
+    while end < line.len() {
+        let b = line.byte(end)
+        if b == ' ' || b == '\t' || b == ',' || b == '}' || b == ')' {
+            break
+        }
+        end += 1
+    }
+    line[start..end].trim()
+}
+
+priv struct CfdConnSlot {
+    pub conn_index: str,
+    pub active: bool,
+    pub protocol: str,
+    pub location: str,
+}
+
+priv fn cfd_upsert_slot(mut slots: Vec<CfdConnSlot>, idx: str, active: bool, proto: str, loc: str) {
+    for i in 0..slots.len() {
+        if slots[i].conn_index == idx {
+            slots[i].active = active
+            if !proto.is_empty() {
+                slots[i].protocol = proto.clone()
+            }
+            if !loc.is_empty() {
+                slots[i].location = loc.clone()
+            }
+            return
+        }
+    }
+    slots.push(CfdConnSlot {
+        conn_index: idx.clone(),
+        active,
+        protocol: proto.clone(),
+        location: loc.clone(),
+    })
+}
+
+/// Parse `cloudflared` plaintext or JSONL logs for active registered HA connections, QUIC vs HTTP/2 protocol, and post-quantum status.
+pub fn parse_cloudflared_logs(raw: str) -> ParsedCloudflaredLogs {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ParsedCloudflaredLogs {}
+    }
+
+    let slots = Vec.new<CfdConnSlot>()
+    let latest_protocol = ""
+    let http2_fallback = false
+    let pq_status = "unknown"
+    let pq_active = false
+    let parsed_any = false
+
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+
+        // Extract fields either from JSONL or plaintext `key=value` log line.
+        let msg = low.clone()
+        let conn_idx = ""
+        let proto = ""
+        let loc = ""
+        let saw_json_pq = false
+
+        if line.starts_with("{") {
+            let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+            if (try cur.kind()) is .Ok(std.json.Kind.Object) {
+                if net_json_opt_str(cur, "message") is .Some(m) {
+                    msg = std.text.ascii_lower_str(m)
+                }
+                if net_json_opt_i64(cur, "connIndex") is .Some(ci) {
+                    conn_idx = "$ci"
+                } else if net_json_opt_str(cur, "connIndex") is .Some(cs) {
+                    conn_idx = cs.trim()
+                }
+                if net_json_opt_str(cur, "protocol") is .Some(p) {
+                    proto = std.text.ascii_lower_str(p.trim())
+                }
+                if net_json_opt_str(cur, "location") is .Some(l) {
+                    loc = std.text.ascii_lower_str(l.trim())
+                }
+                if net_json_opt_bool(cur, "post_quantum") is .Some(b) {
+                    pq_active = b
+                    pq_status = if b { "enabled" } else { "disabled" }
+                    saw_json_pq = true
+                    parsed_any = true
+                } else if net_json_opt_bool(cur, "postQuantum") is .Some(b2) {
+                    pq_active = b2
+                    pq_status = if b2 { "enabled" } else { "disabled" }
+                    saw_json_pq = true
+                    parsed_any = true
+                }
+            }
+        } else {
+            conn_idx = cfd_extract_kv(line, "connIndex")
+            proto = std.text.ascii_lower_str(cfd_extract_kv(line, "protocol"))
+            loc = std.text.ascii_lower_str(cfd_extract_kv(line, "location"))
+        }
+
+        // Detect post-quantum indicators in log lines (when not already parsed from structured JSON boolean).
+        if !saw_json_pq {
+            let has_pq_mention = low.contains("post-quantum") || low.contains("post_quantum") ||
+                low.contains("postquantum") || low.contains("x25519mlkem768") ||
+                low.contains("x25519kyber768") || low.contains("mlkem768") || low.contains("kyber768")
+            if has_pq_mention {
+                parsed_any = true
+                let neg = low.contains("post-quantum=false") || low.contains("post_quantum=false") ||
+                    low.contains("postquantum=false") || low.contains("post-quantum disabled") ||
+                    low.contains("disabling post-quantum") || low.contains("post-quantum failed") ||
+                    low.contains("without post-quantum")
+                if neg {
+                    pq_active = false
+                    pq_status = "disabled"
+                } else {
+                    pq_active = true
+                    pq_status = "enabled"
+                }
+            }
+        }
+
+        // Detect QUIC -> HTTP/2 fallback messages.
+        if msg.contains("falling back to http2") || msg.contains("switching to protocol http2") {
+            latest_protocol = "http2"
+            http2_fallback = true
+            parsed_any = true
+        } else if msg.contains("initial protocol quic") {
+            latest_protocol = "quic"
+            parsed_any = true
+        } else if msg.contains("initial protocol http2") {
+            latest_protocol = "http2"
+            parsed_any = true
+        }
+
+        // Track HA tunnel connection registrations and unregistrations.
+        if msg.contains("unregistered tunnel connection") {
+            parsed_any = true
+            let slot_id = if conn_idx.is_empty() { "default" } else { conn_idx }
+            cfd_upsert_slot(mut slots, slot_id, false, proto, loc)
+        } else if msg.contains("registered tunnel connection") {
+            parsed_any = true
+            let slot_id = if conn_idx.is_empty() { "conn-${slots.len()}" } else { conn_idx }
+            cfd_upsert_slot(mut slots, slot_id, true, proto, loc)
+            if !proto.is_empty() {
+                latest_protocol = proto.clone()
+                if proto == "quic" {
+                    http2_fallback = false
+                } else if proto == "http2" {
+                    http2_fallback = true
+                }
+            }
+        } else if !proto.is_empty() && (proto == "quic" || proto == "http2") {
+            parsed_any = true
+            latest_protocol = proto
+        }
+    }
+
+    let active_count: i64 = 0
+    let locs = Vec.new<str>()
+    let active_proto = ""
+    for i in 0..slots.len() {
+        if slots[i].active {
+            active_count += 1
+            cfd_push_location(mut locs, slots[i].location)
+            if !slots[i].protocol.is_empty() {
+                active_proto = slots[i].protocol.clone()
+            }
+        }
+    }
+    let eff_proto = if !active_proto.is_empty() { active_proto } else { latest_protocol }
+    let quic_active = eff_proto == "quic" && !http2_fallback
+
+    ParsedCloudflaredLogs {
+        parsed_any,
+        active_connections: active_count,
+        protocol: eff_proto,
+        quic_active,
+        http2_fallback,
+        post_quantum_status: pq_status,
+        post_quantum_active: pq_active,
+        edge_locations: locs,
+    }
+}
+
+/// Assemble a `cloudflared_probe` fact from parsed Prometheus metrics and/or logs (pure, testable).
+pub fn build_cloudflared_probe_fact(
+    spec: CloudflaredProbeSpec,
+    metrics_opt: Option<ParsedCloudflaredMetrics>,
+    logs_opt: Option<ParsedCloudflaredLogs>,
+    default_min_ha: i64,
+) -> (FactInput, bool) {
+    let name = if spec.name.trim().is_empty() { "cloudflared" } else { spec.name.trim() }
+    let min_ha = if spec.min_ha_connections > 0 { spec.min_ha_connections } else { default_min_ha }
+    let crit_ha = if spec.critical_ha_connections >= 0 { spec.critical_ha_connections } else { 1 }
+    let sev = if spec.severity.trim().is_empty() { "critical" } else { spec.severity.trim() }
+
+    let metrics_reachable = true
+    let ha_conns: i64 = 0
+    let has_ha = false
+    let protocol = ""
+    let quic_active = false
+    let pq_active = false
+    let pq_status = "unknown"
+    let locs = Vec.new<str>()
+    let err = ""
+
+    if metrics_opt is .Some(m) {
+        if !m.ok {
+            metrics_reachable = false
+            err = m.error.clone()
+        } else {
+            if m.has_ha_connections {
+                has_ha = true
+                ha_conns = m.ha_connections
+            }
+            if !m.protocol.is_empty() {
+                protocol = m.protocol.clone()
+            }
+            if m.quic_metrics_present {
+                quic_active = true
+            }
+            if m.has_post_quantum {
+                pq_active = m.post_quantum_active
+                pq_status = if m.post_quantum_active { "enabled" } else { "disabled" }
+            }
+            for i in 0..m.edge_locations.len() {
+                cfd_push_location(mut locs, m.edge_locations[i])
+            }
+        }
+    }
+
+    if logs_opt is .Some(l) {
+        if !l.error.is_empty() && err.is_empty() {
+            err = l.error.clone()
+        }
+        if l.parsed_any {
+            if !has_ha {
+                has_ha = true
+                ha_conns = l.active_connections
+            }
+            if !l.protocol.is_empty() {
+                protocol = l.protocol.clone()
+                quic_active = l.quic_active
+            } else if l.http2_fallback {
+                protocol = "http2"
+                quic_active = false
+            }
+            if l.post_quantum_status != "unknown" {
+                pq_status = l.post_quantum_status.clone()
+                pq_active = l.post_quantum_active
+            }
+            for i in 0..l.edge_locations.len() {
+                cfd_push_location(mut locs, l.edge_locations[i])
+            }
+        }
+    }
+
+    if protocol.is_empty() {
+        protocol = if quic_active { "quic" } else { "unknown" }
+    } else if protocol == "quic" {
+        quic_active = true
+    } else {
+        quic_active = false
+    }
+
+    if !has_ha && err.is_empty() {
+        err = "unable to determine active cloudflared HA connection count from metrics or logs"
+    }
+
+    let ha_ok = has_ha && ha_conns >= min_ha
+    let quic_ok = !spec.require_quic || quic_active
+    let pq_ok = !spec.require_post_quantum || pq_active
+    let healthy = metrics_reachable && err.is_empty() && ha_ok && quic_ok && pq_ok
+
+    let fact = FactInput {
+        entity_key: "probe/cloudflared:${sanitize_entity_segment(name)}",
+        kind: "cloudflared_probe",
+        payload_json: std.json.encode(CloudflaredProbePayload {
+            name,
+            metrics_url: sanitize_probe_url(spec.metrics_url),
+            healthy,
+            metrics_reachable,
+            ha_connections: ha_conns,
+            min_ha_connections: min_ha,
+            critical_ha_connections: crit_ha,
+            protocol,
+            quic_active,
+            require_quic: spec.require_quic,
+            post_quantum_active: pq_active,
+            post_quantum_status: pq_status,
+            require_post_quantum: spec.require_post_quantum,
+            edge_locations: locs,
+            severity: sev,
+            error: redact_probe_text(err, MAX_PROBE_SUMMARY_LEN),
+        }),
+    }
+    (fact, !healthy)
+}
+
+/// Execute a live/fixture `cloudflared` tunnel connector probe (metrics endpoint/file + optional logs).
+pub fn probe_cloudflared_target(
+    spec: CloudflaredProbeSpec,
+    default_min_ha: i64,
+) -> (FactInput, bool) needs { std.sys.Fs, std.sys.Process } {
+    let metrics_opt: Option<ParsedCloudflaredMetrics> = .None
+    if !spec.metrics_file.trim().is_empty() {
+        let m = match try read_security_file_isolated(spec.metrics_file, MAX_PROBE_INPUT_BYTES) {
+            .Ok(raw) => parse_cloudflared_metrics(raw),
+            .Err(e) => ParsedCloudflaredMetrics { ok: false, error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN) },
+        }
+        metrics_opt = .Some(m)
+    } else if !spec.metrics_url.trim().is_empty() {
+        let url = spec.metrics_url.trim()
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            metrics_opt = .Some(ParsedCloudflaredMetrics { ok: false, error: "invalid cloudflared metrics_url" })
+        } else {
+            let timeout = if spec.timeout_secs < 1 { 1 } else if spec.timeout_secs > 30 { 30 } else { spec.timeout_secs }
+            let args = [
+                "-sS",
+                "--connect-timeout", "$timeout",
+                "--max-time", "$timeout",
+                "-w", "\n${NET_PROBE_CURL_SENTINEL}\n%{http_code}\n",
+                url.clone(),
+            ]
+            let m = match run_cmd_exec("curl", args) {
+                CmdExecResult.Ok { stdout, .. } => {
+                    let body = stdout.clone()
+                    let code: i64 = 0
+                    if (try stdout.find(NET_PROBE_CURL_SENTINEL)) is .Ok(idx) {
+                        body = stdout[0..idx].trim()
+                        let tail = stdout[(idx + NET_PROBE_CURL_SENTINEL.len())..stdout.len()].trim()
+                        code = std.num.parse_i64(tail) catch {
+                            std.Malformed { .. } | std.Overflow => 0,
+                        }
+                    }
+                    if code != 200 {
+                        ParsedCloudflaredMetrics { ok: false, error: "cloudflared metrics returned HTTP $code" }
+                    } else {
+                        parse_cloudflared_metrics(body)
+                    }
+                },
+                CmdExecResult.Nonzero { exit_code, stderr, .. } => ParsedCloudflaredMetrics {
+                    ok: false,
+                    error: if exit_code == 28 {
+                        "cloudflared metrics timed out after ${timeout}s"
+                    } else {
+                        "cloudflared metrics curl exit $exit_code: ${redact_probe_text(stderr, 160)}"
+                    },
+                },
+                CmdExecResult.Missing => ParsedCloudflaredMetrics { ok: false, error: "curl binary not found" },
+            }
+            metrics_opt = .Some(m)
+        }
+    }
+
+    let logs_opt: Option<ParsedCloudflaredLogs> = .None
+    if !spec.log_file.trim().is_empty() {
+        let l = match try read_security_file_isolated(spec.log_file, MAX_PROBE_INPUT_BYTES) {
+            .Ok(raw_log) => parse_cloudflared_logs(raw_log),
+            .Err(e) => ParsedCloudflaredLogs { error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN) },
+        }
+        logs_opt = .Some(l)
+    } else if !spec.log_command.is_empty() {
+        let prog = spec.log_command[0]
+        let args = Vec.new<str>()
+        for i in 1..spec.log_command.len() {
+            args.push(spec.log_command[i].clone())
+        }
+        match run_cmd_exec(prog, args.view_of()) {
+            CmdExecResult.Ok { stdout, stderr } => {
+                let comb = if !stdout.trim().is_empty() { stdout } else { stderr }
+                logs_opt = .Some(parse_cloudflared_logs(comb))
+            },
+            CmdExecResult.Nonzero { exit_code, stderr, .. } => {
+                logs_opt = .Some(ParsedCloudflaredLogs {
+                    error: "cloudflared log_command exited $exit_code: ${redact_probe_text(stderr, 160)}",
+                })
+            },
+            CmdExecResult.Missing => {
+                logs_opt = .Some(ParsedCloudflaredLogs {
+                    error: "cloudflared log_command '$prog' not found",
+                })
+            },
+        }
+    }
+
+    build_cloudflared_probe_fact(spec, metrics_opt, logs_opt, default_min_ha)
+}
+
+// ----------------------------------------------------------------------------
+// 4. Generic Local HTTP/SOCKS Proxy Egress & OS Firewall Anchor/Rule Hook Probe
+// ----------------------------------------------------------------------------
+
+/// Configured local HTTP/SOCKS proxy egress and optional OS firewall anchor/rule hook (`[[probe.proxy]]` / `[[proxy]]`).
+pub struct ProxyProbeSpec {
+    pub name: str = "",
+    pub proxy_url: str = "",
+    pub target_url: str = "https://example.com",
+    pub method: str = "HEAD",
+    pub expected_statuses: Vec<i64> = [],
+    pub expect_body_substring: str = "",
+    pub timeout_secs: i64 = 10,
+    pub latency_warn_ms: i64 = 0,
+    pub latency_critical_ms: i64 = 0,
+    pub insecure_skip_verify: bool = false,
+    pub response_file: str = "",
+    pub firewall_backend: str = "",
+    pub firewall_anchor: str = "",
+    pub firewall_expect_rules: Vec<str> = [],
+    pub firewall_command: Vec<str> = [],
+    pub firewall_status_file: str = "",
+    pub severity: str = "critical",
+}
+
+/// Proxy egress reachability, latency, and optional firewall anchor/rule verification snapshot (`kind: "proxy_probe"`).
+@derive(std.Json)
+pub struct ProxyProbePayload {
+    pub name: str = "",
+    pub proxy_url: str = "",
+    pub proxy_scheme: str = "",
+    pub target_url: str = "",
+    pub healthy: bool = true,
+    pub egress_ok: bool = true,
+    pub timed_out: bool = false,
+    pub status_code: i64 = 0,
+    pub latency_ms: i64 = 0,
+    pub latency_warn_ms: i64 = 0,
+    pub latency_critical_ms: i64 = 0,
+    pub firewall_checked: bool = false,
+    pub firewall_backend: str = "",
+    pub firewall_anchor: str = "",
+    pub firewall_ok: bool = true,
+    pub firewall_rule_count: i64 = 0,
+    pub firewall_missing_rules: Vec<str> = [],
+    pub firewall_error: str = "",
+    pub severity: str = "critical",
+    pub error: str = "",
+}
+
+/// Pure result of evaluating an OS firewall anchor/rule dump (pf, nft, iptables, or custom command).
+pub struct FirewallHookResult {
+    pub healthy: bool = true,
+    pub rule_count: i64 = 0,
+    pub missing_rules: Vec<str> = [],
+    pub error: str = "",
+}
+
+/// Validate supported proxy URL schemes (`http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`).
+pub fn extract_proxy_scheme(raw_url: str) -> str {
+    let low = std.text.ascii_lower_str(raw_url.trim())
+    if low.starts_with("http://") { return "http" }
+    if low.starts_with("https://") { return "https" }
+    if low.starts_with("socks5h://") { return "socks5h" }
+    if low.starts_with("socks5://") { return "socks5" }
+    if low.starts_with("socks4a://") { return "socks4a" }
+    if low.starts_with("socks4://") { return "socks4" }
+    ""
+}
+
+priv fn proxy_derive_name(proxy_url: str) -> str {
+    let clean = sanitize_probe_url(proxy_url)
+    if (try clean.find("://")) is .Ok(idx) {
+        let rest = clean[(idx + 3)..clean.len()].clone()
+        let end = rest.len()
+        for i in 0..rest.len() {
+            if rest.byte(i) == '/' {
+                end = i
+                break
+            }
+        }
+        let hostport = rest[0..end].trim()
+        if !hostport.is_empty() {
+            return hostport
+        }
+    }
+    "proxy"
+}
+
+priv fn format_curl_proxy_stdin_config(proxy_url: str) -> str fails { CollectorError } {
+    let clean = proxy_url.trim()
+    if clean.contains("\n") || clean.contains("\r") {
+        fail CollectorError { message: "proxy_url must not contain CR or LF characters" }
+    }
+    let escaped = clean.replace("\\", "\\\\").replace("\"", "\\\"")
+    "proxy = \"$escaped\"\n"
+}
+
+/// Evaluate OS firewall anchor/rule hook output (`pfctl`, `nft`, `iptables`, or custom hook).
+pub fn evaluate_firewall_hook_output(
+    raw: str,
+    exit_code: i64,
+    backend: str,
+    anchor: str,
+    expect_rules: [str],
+) -> FirewallHookResult {
+    if exit_code != 0 {
+        let clean = redact_probe_text(raw, 160)
+        return FirewallHookResult {
+            healthy: false,
+            error: if clean.is_empty() {
+                "firewall hook ($backend) exited $exit_code"
+            } else {
+                "firewall hook ($backend) exited $exit_code: $clean"
+            },
+        }
+    }
+
+    let trimmed = raw.trim()
+    let low_full = std.text.ascii_lower_str(trimmed)
+    let rule_count: i64 = 0
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        // Skip structural wrapper/header lines so `rule_count` reflects actual rules.
+        if line == "{" || line == "}" || low.starts_with("table ") || low.starts_with("chain ") ||
+            low.starts_with("type ") || low.starts_with("no altq") || low.starts_with("translation rules") {
+            continue
+        }
+        rule_count += 1
+    }
+
+    let missing = Vec.new<str>()
+    for i in 0..expect_rules.len {
+        let pat = expect_rules[i].trim()
+        if pat.is_empty() {
+            continue
+        }
+        if !low_full.contains(std.text.ascii_lower_str(pat)) {
+            missing.push(pat)
+        }
+    }
+
+    if rule_count == 0 {
+        let anchor_tag = if anchor.is_empty() { backend } else { "$backend:$anchor" }
+        return FirewallHookResult {
+            healthy: false,
+            rule_count: 0,
+            missing_rules: missing,
+            error: "firewall anchor/chain '$anchor_tag' has 0 active rules",
+        }
+    }
+    if !missing.is_empty() {
+        return FirewallHookResult {
+            healthy: false,
+            rule_count,
+            missing_rules: missing.clone(),
+            error: "firewall anchor missing expected rule(s): ${std.text.join(missing, ", ")}",
+        }
+    }
+
+    FirewallHookResult {
+        healthy: true,
+        rule_count,
+        missing_rules: [],
+        error: "",
+    }
+}
+
+/// Parse a pre-collected proxy egress fixture (either JSON or `curl` sentinel output).
+pub fn parse_proxy_response_text(
+    raw: str,
+    expected_statuses: [i64],
+    expect_body_substring: str,
+    timeout_secs: i64,
+    insecure_skip_verify: bool,
+) -> HttpCurlResult {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        let raw_bytes = std.bytes.of_str(trimmed)
+        let v = std.json.Cursor.new(raw_bytes.view_of())
+        if (try v.skip_value()).is_ok() && v.at_end() {
+            let cur = std.json.Cursor.new(raw_bytes.view_of())
+            if (try cur.kind()) is .Ok(std.json.Kind.Object) {
+                let status_code = net_json_opt_i64(cur, "status_code") ?? 0
+                let latency_ms = net_json_opt_i64(cur, "latency_ms") ?? 0
+                let timed_out = net_json_opt_bool(cur, "timed_out") ?? false
+                let err = net_json_opt_str(cur, "error") ?? ""
+                let ok_default = !timed_out && err.is_empty() && (
+                    if expected_statuses.len == 0 { status_code >= 200 && status_code < 300 } else {
+                        let m = false
+                        for i in 0..expected_statuses.len {
+                            if expected_statuses[i] == status_code { m = true }
+                        }
+                        m
+                    }
+                )
+                let healthy = net_json_opt_bool(cur, "healthy") ?? (net_json_opt_bool(cur, "egress_ok") ?? ok_default)
+                return HttpCurlResult {
+                    healthy: healthy && !timed_out && err.is_empty(),
+                    timed_out,
+                    status_code,
+                    latency_ms,
+                    ssl_verify_ok: true,
+                    body_matched: true,
+                    tls_handshake_reached: true,
+                    error: redact_probe_text(err, MAX_PROBE_SUMMARY_LEN),
+                }
+            }
+        }
+    }
+    parse_curl_probe_output(
+        raw,
+        "",
+        0,
+        expected_statuses,
+        expect_body_substring,
+        timeout_secs,
+        insecure_skip_verify,
+    )
+}
+
+/// Assemble a `proxy_probe` fact from egress curl result and optional firewall hook result (pure, testable).
+pub fn build_proxy_probe_fact(
+    spec: ProxyProbeSpec,
+    egress_res: HttpCurlResult,
+    fw_opt: Option<FirewallHookResult>,
+    default_latency_warn_ms: i64,
+) -> (FactInput, bool) {
+    let name = if spec.name.trim().is_empty() { proxy_derive_name(spec.proxy_url) } else { spec.name.trim() }
+    let scheme = extract_proxy_scheme(spec.proxy_url)
+    let eff_warn = if spec.latency_warn_ms > 0 { spec.latency_warn_ms } else { default_latency_warn_ms }
+    let eff_crit = spec.latency_critical_ms
+    let sev = if spec.severity.trim().is_empty() { "critical" } else { spec.severity.trim() }
+
+    let fw_checked = false
+    let fw_ok = true
+    let fw_count: i64 = 0
+    let fw_missing = Vec.new<str>()
+    let fw_err = ""
+    if fw_opt is .Some(fw) {
+        fw_checked = true
+        fw_ok = fw.healthy
+        fw_count = fw.rule_count
+        fw_missing = fw.missing_rules.clone()
+        fw_err = fw.error.clone()
+    }
+
+    let healthy = egress_res.healthy && (!fw_checked || fw_ok)
+    let fact = FactInput {
+        entity_key: "probe/proxy:${sanitize_entity_segment(name)}",
+        kind: "proxy_probe",
+        payload_json: std.json.encode(ProxyProbePayload {
+            name,
+            proxy_url: sanitize_probe_url(spec.proxy_url),
+            proxy_scheme: scheme,
+            target_url: sanitize_probe_url(spec.target_url),
+            healthy,
+            egress_ok: egress_res.healthy,
+            timed_out: egress_res.timed_out,
+            status_code: egress_res.status_code,
+            latency_ms: egress_res.latency_ms,
+            latency_warn_ms: eff_warn,
+            latency_critical_ms: eff_crit,
+            firewall_checked: fw_checked,
+            firewall_backend: spec.firewall_backend.trim(),
+            firewall_anchor: spec.firewall_anchor.trim(),
+            firewall_ok: fw_ok,
+            firewall_rule_count: fw_count,
+            firewall_missing_rules: fw_missing,
+            firewall_error: redact_probe_text(fw_err, MAX_PROBE_SUMMARY_LEN),
+            severity: sev,
+            error: redact_probe_text(egress_res.error, MAX_PROBE_SUMMARY_LEN),
+        }),
+    }
+    (fact, !healthy)
+}
+
+priv fn run_firewall_hook_live(
+    spec: ProxyProbeSpec,
+) -> FirewallHookResult needs { std.sys.Fs, std.sys.Process } {
+    let backend = std.text.ascii_lower_str(spec.firewall_backend.trim())
+    let anchor = spec.firewall_anchor.trim()
+
+    if !spec.firewall_status_file.trim().is_empty() {
+        let raw = read_security_file_isolated(spec.firewall_status_file, MAX_PROBE_INPUT_BYTES) catch {
+            e => return FirewallHookResult { healthy: false, error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN) },
+        }
+        let eff_b = if backend.is_empty() { "file" } else { backend }
+        return evaluate_firewall_hook_output(raw, 0, eff_b, anchor, spec.firewall_expect_rules.view_of())
+    }
+
+    if !spec.firewall_command.is_empty() {
+        let prog = spec.firewall_command[0]
+        let args = Vec.new<str>()
+        for i in 1..spec.firewall_command.len() {
+            args.push(spec.firewall_command[i].clone())
+        }
+        let eff_b = if backend.is_empty() { "command" } else { backend }
+        return match run_cmd_exec(prog, args.view_of()) {
+            CmdExecResult.Ok { stdout, .. } => evaluate_firewall_hook_output(stdout, 0, eff_b, anchor, spec.firewall_expect_rules.view_of()),
+            CmdExecResult.Nonzero { exit_code, stdout, stderr } => evaluate_firewall_hook_output(
+                if !stderr.trim().is_empty() { stderr } else { stdout },
+                exit_code,
+                eff_b,
+                anchor,
+                spec.firewall_expect_rules.view_of(),
+            ),
+            CmdExecResult.Missing => FirewallHookResult { healthy: false, error: "firewall hook command '$prog' not found" },
+        }
+    }
+
+    if backend == "pf" {
+        let args = Vec.new<str>()
+        if !anchor.is_empty() {
+            args.push("-a")
+            args.push(anchor.clone())
+        }
+        args.push("-sr")
+        return match run_cmd_exec("pfctl", args.view_of()) {
+            CmdExecResult.Ok { stdout, .. } => evaluate_firewall_hook_output(stdout, 0, "pf", anchor, spec.firewall_expect_rules.view_of()),
+            CmdExecResult.Nonzero { exit_code, stdout, stderr } => evaluate_firewall_hook_output(
+                if !stderr.trim().is_empty() { stderr } else { stdout },
+                exit_code,
+                "pf",
+                anchor,
+                spec.firewall_expect_rules.view_of(),
+            ),
+            CmdExecResult.Missing => FirewallHookResult { healthy: false, error: "pfctl binary not found" },
+        }
+    }
+
+    if backend == "nft" {
+        let args = Vec.new<str>()
+        args.push("list")
+        if anchor.is_empty() {
+            args.push("ruleset")
+        } else {
+            let parts = dns_split_ws(anchor)
+            if parts.len() >= 2 {
+                args.push("table")
+                for i in 0..parts.len() {
+                    args.push(parts[i].clone())
+                }
+            } else {
+                args.push("table")
+                args.push("inet")
+                args.push(anchor.clone())
+            }
+        }
+        return match run_cmd_exec("nft", args.view_of()) {
+            CmdExecResult.Ok { stdout, .. } => evaluate_firewall_hook_output(stdout, 0, "nft", anchor, spec.firewall_expect_rules.view_of()),
+            CmdExecResult.Nonzero { exit_code, stdout, stderr } => evaluate_firewall_hook_output(
+                if !stderr.trim().is_empty() { stderr } else { stdout },
+                exit_code,
+                "nft",
+                anchor,
+                spec.firewall_expect_rules.view_of(),
+            ),
+            CmdExecResult.Missing => FirewallHookResult { healthy: false, error: "nft binary not found" },
+        }
+    }
+
+    if backend == "iptables" {
+        let args = Vec.new<str>()
+        args.push("-S")
+        if !anchor.is_empty() {
+            args.push(anchor.clone())
+        }
+        return match run_cmd_exec("iptables", args.view_of()) {
+            CmdExecResult.Ok { stdout, .. } => evaluate_firewall_hook_output(stdout, 0, "iptables", anchor, spec.firewall_expect_rules.view_of()),
+            CmdExecResult.Nonzero { exit_code, stdout, stderr } => evaluate_firewall_hook_output(
+                if !stderr.trim().is_empty() { stderr } else { stdout },
+                exit_code,
+                "iptables",
+                anchor,
+                spec.firewall_expect_rules.view_of(),
+            ),
+            CmdExecResult.Missing => FirewallHookResult { healthy: false, error: "iptables binary not found" },
+        }
+    }
+
+    FirewallHookResult { healthy: false, error: "unsupported firewall_backend '$backend'" }
+}
+
+/// Execute a live or fixture local HTTP/SOCKS proxy egress probe plus optional OS firewall anchor/rule hook.
+pub fn probe_proxy_target(
+    spec: ProxyProbeSpec,
+    default_latency_warn_ms: i64,
+) -> (FactInput, bool) needs { std.sys.Fs, std.sys.Process } {
+    let fw_enabled = !spec.firewall_backend.trim().is_empty() ||
+        !spec.firewall_anchor.trim().is_empty() ||
+        !spec.firewall_command.is_empty() ||
+        !spec.firewall_status_file.trim().is_empty() ||
+        !spec.firewall_expect_rules.is_empty()
+    let fw_opt: Option<FirewallHookResult> = if fw_enabled {
+        .Some(run_firewall_hook_live(spec))
+    } else {
+        .None
+    }
+
+    let timeout = if spec.timeout_secs < 1 { 1 } else if spec.timeout_secs > 60 { 60 } else { spec.timeout_secs }
+    if !spec.response_file.trim().is_empty() {
+        let egress = match try read_security_file_isolated(spec.response_file, MAX_PROBE_INPUT_BYTES) {
+            .Ok(raw) => parse_proxy_response_text(
+                raw,
+                spec.expected_statuses.view_of(),
+                spec.expect_body_substring,
+                timeout,
+                spec.insecure_skip_verify,
+            ),
+            .Err(e) => HttpCurlResult { healthy: false, error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN) },
+        }
+        return build_proxy_probe_fact(spec, egress, fw_opt, default_latency_warn_ms)
+    }
+
+    let scheme = extract_proxy_scheme(spec.proxy_url)
+    if scheme.is_empty() {
+        let bad = HttpCurlResult {
+            healthy: false,
+            error: "invalid proxy_url scheme (expected http://, https://, socks4://, socks4a://, socks5://, or socks5h://)",
+        }
+        return build_proxy_probe_fact(spec, bad, fw_opt, default_latency_warn_ms)
+    }
+    let target = parse_probe_url_target(spec.target_url)
+    if !target.valid {
+        let bad = HttpCurlResult {
+            healthy: false,
+            error: "invalid proxy target_url (expected http:// or https://)",
+        }
+        return build_proxy_probe_fact(spec, bad, fw_opt, default_latency_warn_ms)
+    }
+
+    let stdin_cfg = format_curl_proxy_stdin_config(spec.proxy_url) catch {
+        e => {
+            let bad = HttpCurlResult { healthy: false, error: redact_probe_text(e.message, MAX_PROBE_SUMMARY_LEN) }
+            return build_proxy_probe_fact(spec, bad, fw_opt, default_latency_warn_ms)
+        },
+    }
+
+    let use_head = std.text.ascii_lower_str(spec.method.trim()) == "head" && spec.expect_body_substring.is_empty()
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "$timeout")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "$timeout")
+    if use_head {
+        std.sys.arg(mut cmd, "-I")
+    } else {
+        std.sys.arg(mut cmd, "-X")
+        std.sys.arg(mut cmd, "GET")
+    }
+    if spec.insecure_skip_verify {
+        std.sys.arg(mut cmd, "-k")
+    }
+    if spec.expect_body_substring.is_empty() {
+        std.sys.arg(mut cmd, "-o")
+        std.sys.arg(mut cmd, "/dev/null")
+    }
+    // Pass proxy URL via stdin `-K -` so proxy credentials never appear in process argv.
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n${NET_PROBE_CURL_SENTINEL}\n%{http_code}\n%{time_total}\n%{ssl_verify_result}\n")
+    std.sys.arg(mut cmd, spec.target_url.trim())
+
+    let exit_code: i64 = 0
+    let stdout = ""
+    let stderr = ""
+    match try std.sys.spawn_stdin(cmd) {
+        .Ok(child) => {
+            let cfg_bytes = std.bytes.of_str(stdin_cfg)
+            if (try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())) is .Err(_) {
+                std.sys.PipeChild.abort(move child)
+                exit_code = 1
+                stderr = "failed writing curl proxy config to stdin"
+            } else {
+                match try std.sys.PipeChild.close(move child) {
+                    .Ok(out) => {
+                        stdout = out.stdout
+                        stderr = out.stderr
+                        exit_code = match out.status {
+                            std.sys.Exit.Code { code } => code.to_i64(),
+                            std.sys.Exit.Signal { number } => 128 + number.to_i64(),
+                            std.sys.Exit.Unknown => 1,
+                        }
+                    },
+                    .Err(_) => {
+                        exit_code = 1
+                        stderr = "curl I/O error"
+                    },
+                }
+            }
+        },
+        .Err(_) => {
+            exit_code = 127
+            stderr = "curl binary not found"
+        },
+    }
+
+    let egress_res = parse_curl_probe_output(
+        stdout,
+        stderr,
+        exit_code,
+        spec.expected_statuses.view_of(),
+        spec.expect_body_substring,
+        timeout,
+        spec.insecure_skip_verify,
+    )
+    build_proxy_probe_fact(spec, egress_res, fw_opt, default_latency_warn_ms)
+}

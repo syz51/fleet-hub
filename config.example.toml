@@ -294,8 +294,64 @@ expiry_warn_days = 14
 expiry_critical_days = 3
 expiry_usage_warn_pct = 80
 expiry_usage_critical_pct = 95
+# RDAP domain registration expiry thresholds (days remaining; 0 disables).
+domain_warn_days = 30
+domain_critical_days = 14
+# Cloudflared tunnel connector minimum active HA edge connections (0 disables).
+cloudflared_min_ha_connections = 4
+# Optional global local proxy egress latency warning threshold (milliseconds; 0 disables unless set per target).
+proxy_latency_warn_ms = 0
 
 # Collector-side examples (used with `fleet-hub collect probe --config <path>`):
+# [[probe.domain]]
+# name = "example.com"
+# domain = "example.com"
+# # Optional explicit RDAP endpoint or base URL (defaults to https://rdap.org/domain/<domain>).
+# # rdap_url = "https://rdap.org"
+# warn_days = 30
+# critical_days = 14
+# require_client_transfer_prohibited = true
+#
+# [[probe.dns]]
+# name = "example-a"
+# domain = "example.com"
+# record_type = "A"
+# resolver = "1.1.1.1"
+# expected = ["192.0.2.10"]
+# match_mode = "all" # "all" | "any" | "exact" | "contains"
+#
+# [[probe.dns]]
+# name = "example-spf"
+# domain = "example.com"
+# record_type = "TXT"
+# expected = ["v=spf1"]
+# match_mode = "contains"
+#
+# [[probe.cloudflared]]
+# name = "edge-tunnel"
+# metrics_url = "http://127.0.0.1:20241/metrics"
+# # Optional log file or argv command (e.g. journalctl) for post-quantum QUIC & protocol confirmation:
+# # log_file = "/var/log/cloudflared.log"
+# # log_command = ["journalctl", "-u", "cloudflared", "-n", "200", "--no-pager"]
+# min_ha_connections = 4
+# critical_ha_connections = 1
+# require_quic = true
+# require_post_quantum = true
+#
+# [[probe.proxy]]
+# name = "local-egress-proxy"
+# proxy_url = "socks5h://127.0.0.1:1080"
+# target_url = "https://example.com"
+# method = "HEAD"
+# timeout_secs = 10
+# latency_warn_ms = 800
+# latency_critical_ms = 2500
+# # Optional OS firewall anchor/rule hook (backends: "pf", "nft", "iptables", "command"):
+# # firewall_backend = "pf"
+# # firewall_anchor = "com.example.proxy"
+# # firewall_expect_rules = ["rdr pass", "127.0.0.1 port 1080"]
+# # firewall_status_file = "/var/lib/fleet-hub/pf-proxy-anchor.txt"
+#
 # [[probe.postgres]]
 # name = "app-db"
 # dsn_env = "FLEET_HUB_PG_DSN"

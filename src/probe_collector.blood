@@ -108,12 +108,20 @@ pub struct ProbeCollectConfig {
     pub expiry_critical_days: i64 = 3,
     pub expiry_usage_warn_pct: i64 = 80,
     pub expiry_usage_critical_pct: i64 = 95,
+    pub domain_warn_days: i64 = 30,
+    pub domain_critical_days: i64 = 14,
+    pub cloudflared_min_ha_connections: i64 = 4,
+    pub proxy_latency_warn_ms: i64 = 0,
     pub http_targets: Vec<HttpProbeSpec> = [],
     pub cert_targets: Vec<CertExpirySpec> = [],
     pub auth_targets: Vec<AuthProbeSpec> = [],
     pub secret_delivery_targets: Vec<SecretDeliverySpec> = [],
     pub postgres_targets: Vec<PostgresProbeSpec> = [],
     pub expiry_targets: Vec<StaticExpirySpec> = [],
+    pub domain_targets: Vec<DomainProbeSpec> = [],
+    pub dns_targets: Vec<DnsProbeSpec> = [],
+    pub cloudflared_targets: Vec<CloudflaredProbeSpec> = [],
+    pub proxy_targets: Vec<ProxyProbeSpec> = [],
 }
 
 pub fn default_probe_config() -> ProbeCollectConfig {
@@ -3096,6 +3104,288 @@ priv fn parse_expiry_entries(parent: toml.Value, sec_prefix: str, key: str, mut 
     }
 }
 
+priv fn parse_domain_entries(parent: toml.Value, sec_prefix: str, key: str, mut out: Vec<DomainProbeSpec>) fails { ConfigError } {
+    let .Some(arr) = parent.get(key) else {
+        return
+    }
+    match arr {
+        toml.Value.Array { items } => {
+            for i in 0..items.len() {
+                let sec = "${sec_prefix}.${key}[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let domain = (prb_opt_str(ent, sec, "domain")? ?? "").trim()
+                let response_file = (prb_opt_str(ent, sec, "response_file")? ?? "").trim()
+                if domain.is_empty() && response_file.is_empty() {
+                    fail ConfigError { message: "config field '${sec}.domain' is required" }
+                }
+                let name = (prb_opt_str(ent, sec, "name")? ?? domain).trim()
+                let rdap_url = (prb_opt_str(ent, sec, "rdap_url")? ?? "").trim()
+                if !rdap_url.is_empty() && !rdap_url.starts_with("http://") && !rdap_url.starts_with("https://") {
+                    fail ConfigError { message: "config field '${sec}.rdap_url' must start with http:// or https://" }
+                }
+                let timeout_secs = match prb_opt_i64(ent, sec, "timeout_secs")? {
+                    .Some(v) => prb_validate_range(sec, "timeout_secs", v, 1, 60)?,
+                    .None => 15,
+                }
+                let warn_days = match prb_opt_i64(ent, sec, "warn_days")? {
+                    .Some(v) => prb_validate_range(sec, "warn_days", v, 0, 3650)?,
+                    .None => 0,
+                }
+                let critical_days = match prb_opt_i64(ent, sec, "critical_days")? {
+                    .Some(v) => prb_validate_range(sec, "critical_days", v, 0, 3650)?,
+                    .None => 0,
+                }
+                if warn_days > 0 && critical_days > warn_days {
+                    fail ConfigError { message: "${sec}.critical_days ($critical_days) must not exceed warn_days ($warn_days)" }
+                }
+                let require_lock = prb_opt_bool(ent, sec, "require_client_transfer_prohibited")? ?? false
+                out.push(DomainProbeSpec {
+                    name,
+                    domain,
+                    rdap_url,
+                    response_file,
+                    timeout_secs,
+                    warn_days,
+                    critical_days,
+                    require_client_transfer_prohibited: require_lock,
+                })
+            }
+        },
+        _ => fail ConfigError { message: "config field '${sec_prefix}.${key}' must be an array of tables" },
+    }
+}
+
+priv fn prb_validate_dns_record_type(sec: str, raw: str) -> str fails { ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "a" => "A",
+        "aaaa" => "AAAA",
+        "cname" => "CNAME",
+        "txt" => "TXT",
+        "mx" => "MX",
+        "ns" => "NS",
+        "caa" => "CAA",
+        "srv" => "SRV",
+        "ptr" => "PTR",
+        _ => fail ConfigError { message: "config field '${sec}.record_type' must be one of A, AAAA, CNAME, TXT, MX, NS, CAA, SRV, PTR (got '$raw')" },
+    }
+}
+
+priv fn parse_dns_entries(parent: toml.Value, sec_prefix: str, key: str, mut out: Vec<DnsProbeSpec>) fails { ConfigError } {
+    let .Some(arr) = parent.get(key) else {
+        return
+    }
+    match arr {
+        toml.Value.Array { items } => {
+            for i in 0..items.len() {
+                let sec = "${sec_prefix}.${key}[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let domain = (prb_opt_str(ent, sec, "domain")? ?? "").trim()
+                if domain.is_empty() {
+                    fail ConfigError { message: "config field '${sec}.domain' is required" }
+                }
+                let raw_type = (prb_opt_str(ent, sec, "record_type")? ?? (prb_opt_str(ent, sec, "type")? ?? "A")).trim()
+                let record_type = prb_validate_dns_record_type(sec, raw_type)?
+                let name = (prb_opt_str(ent, sec, "name")? ?? "${domain}:$record_type").trim()
+                let resolver = (prb_opt_str(ent, sec, "resolver")? ?? (prb_opt_str(ent, sec, "server")? ?? "")).trim()
+                let expected = prb_opt_str_list(ent, sec, "expected")? ?? Vec.new<str>()
+                let raw_mode = std.text.ascii_lower_str((prb_opt_str(ent, sec, "match_mode")? ?? "all").trim())
+                if raw_mode != "all" && raw_mode != "any" && raw_mode != "exact" && raw_mode != "contains" {
+                    fail ConfigError { message: "config field '${sec}.match_mode' must be 'all', 'any', 'exact', or 'contains' (got '$raw_mode')" }
+                }
+                let allow_empty = prb_opt_bool(ent, sec, "allow_empty")? ?? false
+                let timeout_secs = match prb_opt_i64(ent, sec, "timeout_secs")? {
+                    .Some(v) => prb_validate_range(sec, "timeout_secs", v, 1, 30)?,
+                    .None => 5,
+                }
+                let response_file = (prb_opt_str(ent, sec, "response_file")? ?? "").trim()
+                let severity = match prb_opt_str(ent, sec, "severity")? {
+                    .Some(s) => prb_validate_severity(sec, "severity", s)?,
+                    .None => "critical",
+                }
+                out.push(DnsProbeSpec {
+                    name,
+                    domain,
+                    record_type,
+                    resolver,
+                    expected,
+                    match_mode: raw_mode,
+                    allow_empty,
+                    timeout_secs,
+                    response_file,
+                    severity,
+                })
+            }
+        },
+        _ => fail ConfigError { message: "config field '${sec_prefix}.${key}' must be an array of tables" },
+    }
+}
+
+priv fn parse_cloudflared_entries(parent: toml.Value, sec_prefix: str, key: str, mut out: Vec<CloudflaredProbeSpec>) fails { ConfigError } {
+    let .Some(arr) = parent.get(key) else {
+        return
+    }
+    match arr {
+        toml.Value.Array { items } => {
+            for i in 0..items.len() {
+                let sec = "${sec_prefix}.${key}[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let name = (prb_opt_str(ent, sec, "name")? ?? "cloudflared").trim()
+                let metrics_url = (prb_opt_str(ent, sec, "metrics_url")? ?? "").trim()
+                if !metrics_url.is_empty() && !metrics_url.starts_with("http://") && !metrics_url.starts_with("https://") {
+                    fail ConfigError { message: "config field '${sec}.metrics_url' must start with http:// or https://" }
+                }
+                let metrics_file = (prb_opt_str(ent, sec, "metrics_file")? ?? "").trim()
+                let log_file = (prb_opt_str(ent, sec, "log_file")? ?? "").trim()
+                let log_command = prb_opt_str_list(ent, sec, "log_command")? ?? Vec.new<str>()
+                if metrics_url.is_empty() && metrics_file.is_empty() && log_file.is_empty() && log_command.is_empty() {
+                    fail ConfigError { message: "config section '$sec' must specify 'metrics_url', 'metrics_file', 'log_file', or 'log_command'" }
+                }
+                let min_ha_connections = match prb_opt_i64(ent, sec, "min_ha_connections")? {
+                    .Some(v) => prb_validate_range(sec, "min_ha_connections", v, 0, 64)?,
+                    .None => 0,
+                }
+                let critical_ha_connections = match prb_opt_i64(ent, sec, "critical_ha_connections")? {
+                    .Some(v) => prb_validate_range(sec, "critical_ha_connections", v, 0, 64)?,
+                    .None => 1,
+                }
+                if min_ha_connections > 0 && critical_ha_connections > min_ha_connections {
+                    fail ConfigError { message: "${sec}.critical_ha_connections ($critical_ha_connections) must not exceed min_ha_connections ($min_ha_connections)" }
+                }
+                let require_quic = prb_opt_bool(ent, sec, "require_quic")? ?? true
+                let require_post_quantum = prb_opt_bool(ent, sec, "require_post_quantum")? ?? false
+                let timeout_secs = match prb_opt_i64(ent, sec, "timeout_secs")? {
+                    .Some(v) => prb_validate_range(sec, "timeout_secs", v, 1, 30)?,
+                    .None => 5,
+                }
+                let severity = match prb_opt_str(ent, sec, "severity")? {
+                    .Some(s) => prb_validate_severity(sec, "severity", s)?,
+                    .None => "critical",
+                }
+                out.push(CloudflaredProbeSpec {
+                    name,
+                    metrics_url,
+                    metrics_file,
+                    log_file,
+                    log_command,
+                    min_ha_connections,
+                    critical_ha_connections,
+                    require_quic,
+                    require_post_quantum,
+                    timeout_secs,
+                    severity,
+                })
+            }
+        },
+        _ => fail ConfigError { message: "config field '${sec_prefix}.${key}' must be an array of tables" },
+    }
+}
+
+priv fn parse_proxy_entries(parent: toml.Value, sec_prefix: str, key: str, mut out: Vec<ProxyProbeSpec>) fails { ConfigError } {
+    let .Some(arr) = parent.get(key) else {
+        return
+    }
+    match arr {
+        toml.Value.Array { items } => {
+            for i in 0..items.len() {
+                let sec = "${sec_prefix}.${key}[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let proxy_url = (prb_opt_str(ent, sec, "proxy_url")? ?? "").trim()
+                let response_file = (prb_opt_str(ent, sec, "response_file")? ?? "").trim()
+                if proxy_url.is_empty() && response_file.is_empty() {
+                    fail ConfigError { message: "config section '$sec' must specify 'proxy_url' or 'response_file'" }
+                }
+                if !proxy_url.is_empty() && extract_proxy_scheme(proxy_url).is_empty() {
+                    fail ConfigError { message: "config field '${sec}.proxy_url' must start with http://, https://, socks4://, socks4a://, socks5://, or socks5h://" }
+                }
+                let target_url = (prb_opt_str(ent, sec, "target_url")? ?? "https://example.com").trim()
+                if !target_url.starts_with("http://") && !target_url.starts_with("https://") {
+                    fail ConfigError { message: "config field '${sec}.target_url' must start with http:// or https://" }
+                }
+                let name = (prb_opt_str(ent, sec, "name")? ?? "").trim()
+                let method = match prb_opt_str(ent, sec, "method")? {
+                    .Some(s) => {
+                        let low = std.text.ascii_lower_str(s.trim())
+                        if low != "get" && low != "head" {
+                            fail ConfigError { message: "config field '${sec}.method' must be 'GET' or 'HEAD' (got '$s')" }
+                        }
+                        if low == "get" { "GET" } else { "HEAD" }
+                    },
+                    .None => "HEAD",
+                }
+                let expected_statuses = match prb_opt_i64_list(ent, sec, "expected_statuses")? {
+                    .Some(l) => l,
+                    .None => Vec.new<i64>(),
+                }
+                for s_idx in 0..expected_statuses.len() {
+                    let _ = prb_validate_range(sec, "expected_statuses", expected_statuses[s_idx], 100, 599)?
+                }
+                let expect_body_substring = prb_opt_str(ent, sec, "expect_body_substring")? ?? ""
+                let timeout_secs = match prb_opt_i64(ent, sec, "timeout_secs")? {
+                    .Some(v) => prb_validate_range(sec, "timeout_secs", v, 1, 60)?,
+                    .None => 10,
+                }
+                let latency_warn_ms = match prb_opt_i64(ent, sec, "latency_warn_ms")? {
+                    .Some(v) => prb_validate_range(sec, "latency_warn_ms", v, 0, 600_000)?,
+                    .None => 0,
+                }
+                let latency_critical_ms = match prb_opt_i64(ent, sec, "latency_critical_ms")? {
+                    .Some(v) => prb_validate_range(sec, "latency_critical_ms", v, 0, 600_000)?,
+                    .None => 0,
+                }
+                if latency_warn_ms > 0 && latency_critical_ms > 0 && latency_warn_ms > latency_critical_ms {
+                    fail ConfigError { message: "${sec}.latency_warn_ms ($latency_warn_ms) must not exceed latency_critical_ms ($latency_critical_ms)" }
+                }
+                let insecure_skip_verify = prb_opt_bool(ent, sec, "insecure_skip_verify")? ?? false
+                let firewall_backend = std.text.ascii_lower_str((prb_opt_str(ent, sec, "firewall_backend")? ?? "").trim())
+                if !firewall_backend.is_empty() && firewall_backend != "pf" && firewall_backend != "nft" && firewall_backend != "iptables" && firewall_backend != "command" {
+                    fail ConfigError { message: "config field '${sec}.firewall_backend' must be 'pf', 'nft', 'iptables', or 'command' (got '$firewall_backend')" }
+                }
+                let firewall_anchor = (prb_opt_str(ent, sec, "firewall_anchor")? ?? "").trim()
+                let firewall_expect_rules = prb_opt_str_list(ent, sec, "firewall_expect_rules")? ?? Vec.new<str>()
+                let firewall_command = prb_opt_str_list(ent, sec, "firewall_command")? ?? Vec.new<str>()
+                let firewall_status_file = (prb_opt_str(ent, sec, "firewall_status_file")? ?? "").trim()
+                let severity = match prb_opt_str(ent, sec, "severity")? {
+                    .Some(s) => prb_validate_severity(sec, "severity", s)?,
+                    .None => "critical",
+                }
+                out.push(ProxyProbeSpec {
+                    name,
+                    proxy_url,
+                    target_url,
+                    method,
+                    expected_statuses,
+                    expect_body_substring,
+                    timeout_secs,
+                    latency_warn_ms,
+                    latency_critical_ms,
+                    insecure_skip_verify,
+                    response_file,
+                    firewall_backend,
+                    firewall_anchor,
+                    firewall_expect_rules,
+                    firewall_command,
+                    firewall_status_file,
+                    severity,
+                })
+            }
+        },
+        _ => fail ConfigError { message: "config field '${sec_prefix}.${key}' must be an array of tables" },
+    }
+}
+
 /// Parse a `fleet-hub collect probe` TOML configuration document.
 pub fn parse_probe_collector_toml(raw_toml: str) -> ProbeCollectConfig fails { ConfigError } {
     let doc = toml.parse(raw_toml) catch {
@@ -3180,21 +3470,41 @@ pub fn parse_probe_collector_toml(raw_toml: str) -> ProbeCollectConfig fails { C
         if prb_opt_i64(prb, "probe", "expiry_usage_critical_pct")? is .Some(v) {
             cfg.expiry_usage_critical_pct = prb_validate_range("probe", "expiry_usage_critical_pct", v, 0, 100)?
         }
+        if prb_opt_i64(prb, "probe", "domain_warn_days")? is .Some(v) {
+            cfg.domain_warn_days = prb_validate_range("probe", "domain_warn_days", v, 0, 3650)?
+        }
+        if prb_opt_i64(prb, "probe", "domain_critical_days")? is .Some(v) {
+            cfg.domain_critical_days = prb_validate_range("probe", "domain_critical_days", v, 0, 3650)?
+        }
+        if prb_opt_i64(prb, "probe", "cloudflared_min_ha_connections")? is .Some(v) {
+            cfg.cloudflared_min_ha_connections = prb_validate_range("probe", "cloudflared_min_ha_connections", v, 0, 64)?
+        }
+        if prb_opt_i64(prb, "probe", "proxy_latency_warn_ms")? is .Some(v) {
+            cfg.proxy_latency_warn_ms = prb_validate_range("probe", "proxy_latency_warn_ms", v, 0, 600_000)?
+        }
         parse_http_entries(prb, "probe", "http", mut cfg.http_targets)?
         parse_cert_entries(prb, "probe", "certs", mut cfg.cert_targets)?
         parse_auth_entries(prb, "probe", "auth", mut cfg.auth_targets)?
         parse_secret_delivery_entries(prb, "probe", "secret_delivery", mut cfg.secret_delivery_targets)?
         parse_postgres_entries(prb, "probe", "postgres", mut cfg.postgres_targets)?
         parse_expiry_entries(prb, "probe", "expiry", mut cfg.expiry_targets)?
+        parse_domain_entries(prb, "probe", "domain", mut cfg.domain_targets)?
+        parse_dns_entries(prb, "probe", "dns", mut cfg.dns_targets)?
+        parse_cloudflared_entries(prb, "probe", "cloudflared", mut cfg.cloudflared_targets)?
+        parse_proxy_entries(prb, "probe", "proxy", mut cfg.proxy_targets)?
     }
 
-    // Also allow top-level array tables (`[[http]]`, `[[certs]]`, `[[auth]]`, `[[secret_delivery]]`, `[[postgres]]`, `[[expiry]]`).
+    // Also allow top-level array tables (`[[http]]`, `[[certs]]`, `[[auth]]`, `[[secret_delivery]]`, `[[postgres]]`, `[[expiry]]`, `[[domain]]`, `[[dns]]`, `[[cloudflared]]`, `[[proxy]]`).
     parse_http_entries(doc, "root", "http", mut cfg.http_targets)?
     parse_cert_entries(doc, "root", "certs", mut cfg.cert_targets)?
     parse_auth_entries(doc, "root", "auth", mut cfg.auth_targets)?
     parse_secret_delivery_entries(doc, "root", "secret_delivery", mut cfg.secret_delivery_targets)?
     parse_postgres_entries(doc, "root", "postgres", mut cfg.postgres_targets)?
     parse_expiry_entries(doc, "root", "expiry", mut cfg.expiry_targets)?
+    parse_domain_entries(doc, "root", "domain", mut cfg.domain_targets)?
+    parse_dns_entries(doc, "root", "dns", mut cfg.dns_targets)?
+    parse_cloudflared_entries(doc, "root", "cloudflared", mut cfg.cloudflared_targets)?
+    parse_proxy_entries(doc, "root", "proxy", mut cfg.proxy_targets)?
 
     if cfg.cert_warn_days > 0 && cfg.cert_critical_days > cfg.cert_warn_days {
         fail ConfigError { message: "probe.cert_critical_days (${cfg.cert_critical_days}) must not exceed probe.cert_warn_days (${cfg.cert_warn_days})" }
@@ -3225,6 +3535,9 @@ pub fn parse_probe_collector_toml(raw_toml: str) -> ProbeCollectConfig fails { C
     }
     if cfg.expiry_usage_warn_pct > 0 && cfg.expiry_usage_critical_pct > 0 && cfg.expiry_usage_warn_pct > cfg.expiry_usage_critical_pct {
         fail ConfigError { message: "probe.expiry_usage_warn_pct (${cfg.expiry_usage_warn_pct}) must not exceed expiry_usage_critical_pct (${cfg.expiry_usage_critical_pct})" }
+    }
+    if cfg.domain_warn_days > 0 && cfg.domain_critical_days > cfg.domain_warn_days {
+        fail ConfigError { message: "probe.domain_critical_days (${cfg.domain_critical_days}) must not exceed domain_warn_days (${cfg.domain_warn_days})" }
     }
     cfg
 }
@@ -3267,11 +3580,18 @@ pub fn build_probe_collect_config(
     let cli_tpl_crit: Option<i64> = .None
     let cli_expiry_warn: Option<i64> = .None
     let cli_expiry_crit: Option<i64> = .None
+    let cli_domain_warn: Option<i64> = .None
+    let cli_domain_crit: Option<i64> = .None
     let cli_http = Vec.new<HttpProbeSpec>()
     let cli_certs = Vec.new<CertExpirySpec>()
     let cli_auth = Vec.new<AuthProbeSpec>()
     let cli_postgres = Vec.new<PostgresProbeSpec>()
     let cli_expiry = Vec.new<StaticExpirySpec>()
+    let cli_domain = Vec.new<DomainProbeSpec>()
+    let cli_dns = Vec.new<DnsProbeSpec>()
+    let cli_cloudflared = Vec.new<CloudflaredProbeSpec>()
+    let cli_proxy = Vec.new<ProxyProbeSpec>()
+    let cli_proxy_target = "https://example.com"
     let cli_vault_addr = ""
     let cli_vault_file = ""
     let cli_agent_unit = ""
@@ -3483,6 +3803,115 @@ pub fn build_probe_collect_config(
             }
             cli_expiry_crit = .Some(prb_validate_range("cli", "expiry-critical-days", n, 0, 3650)?)
             i += 2
+        } else if a == "--domain" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--domain requires [NAME=]DOMAIN" } }
+            let (name, dom) = split_name_value_cli(probe_args[i + 1])
+            if dom.is_empty() { fail ConfigError { message: "--domain must not be empty" } }
+            cli_domain.push(DomainProbeSpec {
+                name: if name.is_empty() { dom.clone() } else { name },
+                domain: dom,
+            })
+            i += 2
+        } else if a == "--domain-file" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--domain-file requires [NAME=]PATH" } }
+            let (name, path) = split_name_value_cli(probe_args[i + 1])
+            if path.is_empty() { fail ConfigError { message: "--domain-file path must not be empty" } }
+            cli_domain.push(DomainProbeSpec {
+                name: if name.is_empty() { prb_basename(path) } else { name.clone() },
+                domain: name,
+                response_file: path,
+            })
+            i += 2
+        } else if a == "--domain-warn-days" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--domain-warn-days requires an integer" } }
+            let n = std.num.parse_i64(probe_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --domain-warn-days '${probe_args[i + 1]}'" },
+            }
+            cli_domain_warn = .Some(prb_validate_range("cli", "domain-warn-days", n, 0, 3650)?)
+            i += 2
+        } else if a == "--domain-critical-days" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--domain-critical-days requires an integer" } }
+            let n = std.num.parse_i64(probe_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --domain-critical-days '${probe_args[i + 1]}'" },
+            }
+            cli_domain_crit = .Some(prb_validate_range("cli", "domain-critical-days", n, 0, 3650)?)
+            i += 2
+        } else if a == "--dns" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--dns requires [NAME=]DOMAIN[:TYPE[:EXPECTED]]" } }
+            let (name, spec_rhs) = split_name_value_cli(probe_args[i + 1])
+            let dom = spec_rhs.clone()
+            let rtype = "A"
+            let expected = Vec.new<str>()
+            if (try spec_rhs.find(":")) is .Ok(c1) {
+                dom = spec_rhs[0..c1].trim()
+                let rest = spec_rhs[(c1 + 1)..spec_rhs.len()].clone()
+                if (try rest.find(":")) is .Ok(c2) {
+                    rtype = prb_validate_dns_record_type("cli.dns", rest[0..c2])?
+                    let exp_val = rest[(c2 + 1)..rest.len()].trim()
+                    if !exp_val.is_empty() {
+                        expected.push(exp_val)
+                    }
+                } else {
+                    rtype = prb_validate_dns_record_type("cli.dns", rest)?
+                }
+            }
+            if dom.is_empty() { fail ConfigError { message: "--dns domain must not be empty" } }
+            cli_dns.push(DnsProbeSpec {
+                name: if name.is_empty() { "${dom}:$rtype" } else { name },
+                domain: dom,
+                record_type: rtype,
+                expected,
+            })
+            i += 2
+        } else if a == "--cloudflared" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--cloudflared requires [NAME=]METRICS_URL" } }
+            let (name, url) = split_name_value_cli(probe_args[i + 1])
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                fail ConfigError { message: "--cloudflared URL must start with http:// or https://" }
+            }
+            cli_cloudflared.push(CloudflaredProbeSpec {
+                name: if name.is_empty() { "cloudflared" } else { name },
+                metrics_url: url,
+            })
+            i += 2
+        } else if a == "--cloudflared-metrics-file" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--cloudflared-metrics-file requires [NAME=]PATH" } }
+            let (name, path) = split_name_value_cli(probe_args[i + 1])
+            if path.is_empty() { fail ConfigError { message: "--cloudflared-metrics-file path must not be empty" } }
+            cli_cloudflared.push(CloudflaredProbeSpec {
+                name: if name.is_empty() { "cloudflared" } else { name },
+                metrics_file: path,
+            })
+            i += 2
+        } else if a == "--cloudflared-log-file" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--cloudflared-log-file requires [NAME=]PATH" } }
+            let (name, path) = split_name_value_cli(probe_args[i + 1])
+            if path.is_empty() { fail ConfigError { message: "--cloudflared-log-file path must not be empty" } }
+            cli_cloudflared.push(CloudflaredProbeSpec {
+                name: if name.is_empty() { "cloudflared" } else { name },
+                log_file: path,
+            })
+            i += 2
+        } else if a == "--proxy-target" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--proxy-target requires an http:// or https:// URL" } }
+            let url = probe_args[i + 1].trim()
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                fail ConfigError { message: "--proxy-target must start with http:// or https://" }
+            }
+            cli_proxy_target = url
+            i += 2
+        } else if a == "--proxy" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--proxy requires [NAME=]PROXY_URL" } }
+            let (name, purl) = split_name_value_cli(probe_args[i + 1])
+            if extract_proxy_scheme(purl).is_empty() {
+                fail ConfigError { message: "--proxy URL must start with http://, https://, socks4://, socks4a://, socks5://, or socks5h://" }
+            }
+            cli_proxy.push(ProxyProbeSpec {
+                name,
+                proxy_url: purl,
+                target_url: cli_proxy_target.clone(),
+            })
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -3513,6 +3942,8 @@ pub fn build_probe_collect_config(
     if cli_tpl_crit is .Some(v) { cfg.secret_template_critical_age_secs = v }
     if cli_expiry_warn is .Some(v) { cfg.expiry_warn_days = v }
     if cli_expiry_crit is .Some(v) { cfg.expiry_critical_days = v }
+    if cli_domain_warn is .Some(v) { cfg.domain_warn_days = v }
+    if cli_domain_crit is .Some(v) { cfg.domain_critical_days = v }
 
     if cfg.cert_warn_days > 0 && cfg.cert_critical_days > cfg.cert_warn_days {
         fail ConfigError { message: "cert_critical_days (${cfg.cert_critical_days}) must not exceed cert_warn_days (${cfg.cert_warn_days})" }
@@ -3526,12 +3957,19 @@ pub fn build_probe_collect_config(
     if cfg.expiry_warn_days > 0 && cfg.expiry_critical_days > cfg.expiry_warn_days {
         fail ConfigError { message: "expiry_critical_days (${cfg.expiry_critical_days}) must not exceed expiry_warn_days (${cfg.expiry_warn_days})" }
     }
+    if cfg.domain_warn_days > 0 && cfg.domain_critical_days > cfg.domain_warn_days {
+        fail ConfigError { message: "domain_critical_days (${cfg.domain_critical_days}) must not exceed domain_warn_days (${cfg.domain_warn_days})" }
+    }
 
     for item in move cli_http { cfg.http_targets.push(move item) }
     for item in move cli_certs { cfg.cert_targets.push(move item) }
     for item in move cli_auth { cfg.auth_targets.push(move item) }
     for item in move cli_postgres { cfg.postgres_targets.push(move item) }
     for item in move cli_expiry { cfg.expiry_targets.push(move item) }
+    for item in move cli_domain { cfg.domain_targets.push(move item) }
+    for item in move cli_dns { cfg.dns_targets.push(move item) }
+    for item in move cli_cloudflared { cfg.cloudflared_targets.push(move item) }
+    for item in move cli_proxy { cfg.proxy_targets.push(move item) }
     if !cli_vault_addr.is_empty() || !cli_vault_file.is_empty() || !cli_agent_unit.is_empty() || !cli_templates.is_empty() {
         cfg.secret_delivery_targets.push(SecretDeliverySpec {
             name: "vault",
@@ -3628,6 +4066,41 @@ pub fn collect_probe_facts(
             cfg.expiry_critical_days,
             cfg.expiry_usage_warn_pct,
             cfg.expiry_usage_critical_pct,
+        )
+        if failed { any_failed = true }
+        facts.push(f)
+    }
+
+    for i in 0..cfg.domain_targets.len() {
+        let (f, failed) = probe_domain_target(
+            cfg.domain_targets[i],
+            now_secs,
+            cfg.domain_warn_days,
+            cfg.domain_critical_days,
+        )
+        if failed { any_failed = true }
+        facts.push(f)
+    }
+
+    for i in 0..cfg.dns_targets.len() {
+        let (f, failed) = probe_dns_target(cfg.dns_targets[i])
+        if failed { any_failed = true }
+        facts.push(f)
+    }
+
+    for i in 0..cfg.cloudflared_targets.len() {
+        let (f, failed) = probe_cloudflared_target(
+            cfg.cloudflared_targets[i],
+            cfg.cloudflared_min_ha_connections,
+        )
+        if failed { any_failed = true }
+        facts.push(f)
+    }
+
+    for i in 0..cfg.proxy_targets.len() {
+        let (f, failed) = probe_proxy_target(
+            cfg.proxy_targets[i],
+            cfg.proxy_latency_warn_ms,
         )
         if failed { any_failed = true }
         facts.push(f)
