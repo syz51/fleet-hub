@@ -11,6 +11,7 @@ namespace fleet_collectors
 
 priv const MAX_TRACKED_KERNEL_ERROR_IDS: u64 = 256
 priv const MAX_KERNEL_ERROR_SAMPLES: u64 = 5
+priv const MAX_MACOS_PANIC_SCAN_ENTRIES: u64 = 10_000
 
 /// Persistent per-device NVMe/SSD SMART counter state for monotonic delta calculation.
 @derive(std.Json)
@@ -64,9 +65,10 @@ pub struct HardwareHealthCollectConfig {
     pub ntp_warn_ms: i64 = -1,
     pub ntp_critical_ms: i64 = -1,
 
-    // 5. Kernel reboot-required, Arch kernel mismatch & error log bursts
+    // 5. Kernel reboot-required, Arch kernel mismatch, macOS panics/reboot & error log bursts
     pub check_kernel_health: bool = false,
     pub reboot_required_path: str = "/var/run/reboot-required",
+    pub diagnostic_reports_dir: str = "",
     pub check_kernel_errors: bool = false,
     pub kernel_error_burst_warn: i64 = -1,
     pub kernel_error_burst_critical: i64 = -1,
@@ -1922,9 +1924,10 @@ pub struct ArchKernelComparison {
     pub mismatch: bool = false,
 }
 
-/// Structured kernel reboot-required, running-vs-installed mismatch, and error burst payload (`kind: "kernel_health"`).
+/// Structured kernel reboot-required, running-vs-installed mismatch, macOS panic burst, and error burst payload (`kind: "kernel_health"`).
 @derive(std.Json)
 pub struct KernelHealthPayload {
+    pub os_family: str = "",
     pub running_kernel: str = "",
     pub installed_kernel: str = "",
     pub kernel_package: str = "",
@@ -1932,6 +1935,11 @@ pub struct KernelHealthPayload {
     pub reboot_required: bool = false,
     pub reboot_reason: str = "",
     pub reboot_packages: Vec<str> = [],
+    pub panic_count: i64 = 0,
+    pub panic_burst_delta: i64 = 0,
+    pub panic_burst_summary: str = "",
+    pub panic_burst_warn: i64 = -1,
+    pub panic_burst_critical: i64 = -1,
     pub error_log_source: str = "",
     pub error_burst_delta: i64 = 0,
     pub error_burst_summary: str = "",
@@ -2151,7 +2159,90 @@ pub fn compute_kernel_error_burst_delta(
     (delta, samples, capped_ids)
 }
 
-/// Build a `kernel_health` fact from reboot-required status, Arch kernel mismatch, and error burst deltas.
+/// Parse macOS `softwareupdate -l [--no-scan]` output and return deduplicated update labels
+/// requiring a restart or shutdown (`Action: restart`, `[restart]`, `Action: shut down`, `[shut down]`).
+pub fn parse_macos_softwareupdate_reboot(sw_out: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur_label = ""
+    let cur_restart = false
+    let has_entry = false
+
+    let lines = sw_out.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if trimmed.starts_with("* ") {
+            if has_entry && cur_restart && !cur_label.is_empty() && out.len() < 50 {
+                hw_push_unique(mut out, cur_label)
+            }
+            let rest = trimmed[2..trimmed.len()].trim()
+            let label = if rest.starts_with("Label:") {
+                rest[6..rest.len()].trim()
+            } else {
+                rest
+            }
+            cur_label = label
+            let low_line = std.text.ascii_lower_str(trimmed)
+            cur_restart = low_line.contains("[restart]") || low_line.contains("[shut down]")
+            has_entry = true
+        } else if has_entry {
+            let low = std.text.ascii_lower_str(trimmed)
+            if low.contains("action: restart") || low.contains("[restart]") ||
+                low.contains("action: shut down") || low.contains("[shut down]") {
+                cur_restart = true
+            }
+        }
+    }
+    if has_entry && cur_restart && !cur_label.is_empty() && out.len() < 50 {
+        hw_push_unique(mut out, cur_label)
+    }
+    out
+}
+
+/// Bounded, non-recursive scan of a macOS DiagnosticReports directory returning unique,
+/// sorted, normalized kernel panic report filenames (`*.panic`, `panic-*.ips`, `kernel-*.ips`),
+/// capped to `MAX_TRACKED_KERNEL_ERROR_IDS` most-recent lexical entries.
+/// Returns `.None` when `dir` does not exist or cannot be read so callers preserve prior state.
+pub fn list_macos_kernel_panic_reports_in(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let seen = Set.new<str>()
+    let limit = if entries.len() > MAX_MACOS_PANIC_SCAN_ENTRIES {
+        MAX_MACOS_PANIC_SCAN_ENTRIES
+    } else {
+        entries.len()
+    }
+    for i in 0..limit {
+        if entries[i].kind is .Dir {
+            continue
+        }
+        if classify_macos_diagnostic_report(entries[i].name) is .Some((is_panic, norm)) {
+            if is_panic {
+                let _ = seen.insert(move norm)
+            }
+        }
+    }
+    let panics = Vec.new<str>()
+    let items = seen.items_view()
+    for i in 0..items.len {
+        panics.push(items[i].clone())
+    }
+    panics.sort()
+    if panics.len() <= MAX_TRACKED_KERNEL_ERROR_IDS {
+        return .Some(panics)
+    }
+    let start = panics.len() - MAX_TRACKED_KERNEL_ERROR_IDS
+    let capped = Vec.with_capacity<str>(MAX_TRACKED_KERNEL_ERROR_IDS)
+    for i in start..panics.len() {
+        capped.push(panics[i].clone())
+    }
+    .Some(capped)
+}
+
+/// Build a `kernel_health` fact from reboot-required status, Arch kernel mismatch, macOS panics, and error burst deltas.
 pub fn build_kernel_health_fact(
     move payload: KernelHealthPayload,
     cfg: HardwareHealthCollectConfig,
@@ -2165,7 +2256,10 @@ pub fn build_kernel_health_fact(
     }
 }
 
-priv fn probe_kernel_health_fact(
+/// Probe kernel health (`hardware/kernel`) on Linux and macOS, or emit an explicit unsupported
+/// probe alert on other operating systems instead of silently returning `.None`.
+pub fn probe_kernel_health_fact(
+    host: str,
     os_family: str,
     cfg: HardwareHealthCollectConfig,
     prev_has_errors: bool,
@@ -2176,8 +2270,98 @@ priv fn probe_kernel_health_fact(
     for i in 0..prev_error_ids.len {
         next_ids.push(prev_error_ids[i].clone())
     }
+    if os_family == "macos" {
+        let running_kernel = match run_cmd_exec("uname", ["-r"]) {
+            CmdExecResult.Ok { stdout, .. } => stdout.trim(),
+            CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
+        }
+        let reboot_required = false
+        let reboot_reasons = Vec.new<str>()
+        let reboot_pkgs = Vec.new<str>()
+
+        if cfg.check_kernel_health {
+            let rr_path = if cfg.reboot_required_path.trim().is_empty() {
+                "/var/run/reboot-required"
+            } else {
+                cfg.reboot_required_path.trim()
+            }
+            let rr_exists = std.sys.Fs.exists(rr_path) catch {
+                std.sys.IoError { .. } => false,
+            }
+            if rr_exists {
+                reboot_required = true
+                reboot_reasons.push("reboot-required marker present ($rr_path)")
+                let pkgs_path = "${rr_path}.pkgs"
+                let pkgs_opt: Option<str> = try std.sys.Fs.read_text(pkgs_path)
+                if pkgs_opt is .Some(pkgs_txt) {
+                    if !pkgs_txt.is_empty() {
+                        let marker_pkgs = parse_reboot_required_pkgs(pkgs_txt)
+                        for i in 0..marker_pkgs.len() {
+                            hw_push_unique(mut reboot_pkgs, marker_pkgs[i])
+                        }
+                    }
+                }
+            }
+
+            if run_cmd_exec("softwareupdate", ["-l", "--no-scan"]) is CmdExecResult.Ok { stdout, .. } {
+                let sw_pkgs = parse_macos_softwareupdate_reboot(stdout)
+                if !sw_pkgs.is_empty() {
+                    reboot_required = true
+                    reboot_reasons.push("macOS softwareupdate requires restart")
+                    for i in 0..sw_pkgs.len() {
+                        hw_push_unique(mut reboot_pkgs, sw_pkgs[i])
+                    }
+                }
+            }
+        }
+
+        let error_source = ""
+        let panic_count: i64 = 0
+        let panic_delta: i64 = 0
+        let panic_summary = ""
+        let diag_dir = if cfg.diagnostic_reports_dir.trim().is_empty() {
+            "/Library/Logs/DiagnosticReports"
+        } else {
+            cfg.diagnostic_reports_dir.trim()
+        }
+        if list_macos_kernel_panic_reports_in(diag_dir) is .Some(panics) {
+            error_source = "DiagnosticReports"
+            panic_count = panics.len().to_i64()
+            let entries = Vec.with_capacity<(str, str)>(panics.len())
+            for i in 0..panics.len() {
+                entries.push((panics[i].clone(), panics[i].clone()))
+            }
+            let (d, samples, nids) = compute_kernel_error_burst_delta(
+                prev_has_errors,
+                prev_error_ids,
+                entries.view_of(),
+                MAX_KERNEL_ERROR_SAMPLES,
+            )
+            panic_delta = d
+            if !samples.is_empty() {
+                panic_summary = std.text.join(samples, ", ")
+            }
+            next_has = true
+            next_ids = nids
+        }
+
+        let payload = KernelHealthPayload {
+            os_family: "macos",
+            running_kernel,
+            reboot_required,
+            reboot_reason: std.text.join(reboot_reasons, "; "),
+            reboot_packages: reboot_pkgs,
+            panic_count,
+            panic_burst_delta: panic_delta,
+            panic_burst_summary: panic_summary,
+            error_log_source: error_source,
+        }
+        return (.Some(build_kernel_health_fact(move payload, cfg)), next_has, next_ids)
+    }
     if os_family != "linux" {
-        return (.None, next_has, next_ids)
+        let os_label = if os_family.trim().is_empty() { "unknown" } else { os_family.trim() }
+        let detail = "check_kernel_health/check_kernel_errors is unsupported on os_family '$os_label'"
+        return (.Some(build_probe_alert_fact("kernel-health", host, detail)), next_has, next_ids)
     }
 
     let running_kernel = match run_cmd_exec("uname", ["-r"]) {
@@ -2266,6 +2450,7 @@ priv fn probe_kernel_health_fact(
     }
 
     let payload = KernelHealthPayload {
+        os_family: "linux",
         running_kernel,
         installed_kernel,
         kernel_package,
@@ -2447,6 +2632,9 @@ pub fn parse_hardware_health_toml(doc: toml.Value) -> HardwareHealthCollectConfi
         if hw_toml_opt_str(hw_val, "hardware", "reboot_required_path")? is .Some(v) {
             if !v.trim().is_empty() { cfg.reboot_required_path = v.trim() }
         }
+        if hw_toml_opt_str(hw_val, "hardware", "diagnostic_reports_dir")? is .Some(v) {
+            if !v.trim().is_empty() { cfg.diagnostic_reports_dir = v.trim() }
+        }
         if hw_toml_opt_bool(hw_val, "hardware", "check_kernel_errors")? is .Some(v) { cfg.check_kernel_errors = v }
         if hw_toml_opt_i64(hw_val, "hardware", "kernel_error_burst_warn")? is .Some(v) {
             if v < 0 || v > 1_000_000 { fail fleet_core.ConfigError { message: "collector config 'hardware.kernel_error_burst_warn' must be 0..1000000 (got $v)" } }
@@ -2598,6 +2786,9 @@ pub fn merge_hardware_cli_overrides(
     if cli.check_kernel_health { base.check_kernel_health = true }
     if cli.reboot_required_path != "/var/run/reboot-required" && !cli.reboot_required_path.is_empty() {
         base.reboot_required_path = cli.reboot_required_path.clone()
+    }
+    if !cli.diagnostic_reports_dir.is_empty() {
+        base.diagnostic_reports_dir = cli.diagnostic_reports_dir.clone()
     }
     if cli.check_kernel_errors { base.check_kernel_errors = true }
     if cli.kernel_error_burst_warn >= 0 { base.kernel_error_burst_warn = cli.kernel_error_burst_warn }
@@ -2756,9 +2947,10 @@ pub fn probe_hardware_health_facts(
         }
     }
 
-    // 5. Kernel reboot-required, Arch kernel mismatch & error bursts
+    // 5. Kernel reboot-required, Arch kernel mismatch, macOS panics/reboot & error bursts
     if cfg.check_kernel_health || cfg.check_kernel_errors {
         let (kf_opt, nh, nids) = probe_kernel_health_fact(
+            host,
             os_family,
             cfg,
             prev_state.has_kernel_errors,

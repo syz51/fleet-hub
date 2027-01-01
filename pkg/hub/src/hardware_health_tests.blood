@@ -828,6 +828,276 @@ test "engine evaluates kernel_health reboot-required, Arch mismatch, and error b
     assert crit_res[1].severity == "critical"
 }
 
+test "parse_macos_softwareupdate_reboot extracts only restart-requiring update labels" {
+    let modern_out = """
+Software Update Tool
+
+Finding available software
+Software Update found the following new or updated software:
+* Label: macOS Sequoia 15.3.1-24D70
+	Title: macOS Sequoia 15.3.1, Version: 15.3.1, Size: 1842312KiB, Recommended: YES, Action: restart,
+* Label: Command Line Tools for Xcode-16.2
+	Title: Command Line Tools for Xcode, Version: 16.2, Size: 750123KiB, Recommended: YES,
+* Label: BridgeOS Firmware-22P100
+	Title: BridgeOS Firmware, Version: 1.0, Size: 1024KiB, Recommended: YES, Action: shut down,
+"""
+    let modern_pkgs = fleet_collectors.parse_macos_softwareupdate_reboot(modern_out)
+    assert modern_pkgs.len() == 2
+    assert modern_pkgs[0] == "macOS Sequoia 15.3.1-24D70"
+    assert modern_pkgs[1] == "BridgeOS Firmware-22P100"
+
+    let legacy_out = """
+Software Update Tool
+Finding available software
+* macOS 13.5-22G74
+	macOS 13.5 (22G74), 2500000K [recommended] [restart]
+* Safari16.5-16.5
+	Safari (16.5), 150000K [recommended]
+"""
+    let legacy_pkgs = fleet_collectors.parse_macos_softwareupdate_reboot(legacy_out)
+    assert legacy_pkgs.len() == 1
+    assert legacy_pkgs[0] == "macOS 13.5-22G74"
+
+    let clean_out = "Software Update Tool\n\nFinding available software\nNo new software available.\n"
+    assert fleet_collectors.parse_macos_softwareupdate_reboot(clean_out).is_empty()
+}
+
+test "probe_kernel_health_fact supports macOS panic baseline/deltas, reboot marker, and warns on unsupported OS" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fh-macos-kernel-") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try td.close()
+        }
+        let diag_dir = std.path.join(td.path(), "DiagnosticReports")
+        let mk_diag = try std.sys.Fs.make_dir_all(diag_dir)
+        assert mk_diag.is_ok()
+        let sub_dir = std.path.join(diag_dir, "Retired")
+        let mk_sub = try std.sys.Fs.make_dir_all(sub_dir)
+        assert mk_sub.is_ok()
+
+        // Seed initial files: 2 panics, 1 .synced duplicate, 1 userspace crash, 1 Jetsam OOM, 1 hidden file, 1 subdir file.
+        assert (try std.sys.write_text(std.path.join(diag_dir, "2026-12-29-090000.panic"), "panic1")).is_ok()
+        assert (try std.sys.write_text(std.path.join(diag_dir, "panic-full-2026-12-30-101500.0002.ips"), "panic2")).is_ok()
+        assert (try std.sys.write_text(std.path.join(diag_dir, "panic-full-2026-12-30-101500.0002.ips.synced"), "panic2-dup")).is_ok()
+        assert (try std.sys.write_text(std.path.join(diag_dir, "Worker-2026-12-30-101500.ips"), "userspace")).is_ok()
+        assert (try std.sys.write_text(std.path.join(diag_dir, "JetsamEvent-2026-12-30-101500.ips"), "oom")).is_ok()
+        assert (try std.sys.write_text(std.path.join(diag_dir, ".hidden.panic"), "hidden")).is_ok()
+        assert (try std.sys.write_text(std.path.join(sub_dir, "old-2025-01-01.panic"), "retired")).is_ok()
+
+        let rr_marker = std.path.join(td.path(), "reboot-required")
+        let hw_cfg = fleet_collectors.default_hardware_health_config()
+        hw_cfg.check_kernel_health = true
+        hw_cfg.reboot_required_path = rr_marker.clone()
+        hw_cfg.diagnostic_reports_dir = diag_dir.clone()
+
+        // Run 1: baseline observation -> emits hardware/kernel with panic_count=2, panic_burst_delta=0.
+        let facts1: Vec<fleet_core.FactInput> = []
+        let (st1, failed1) = fleet_collectors.probe_hardware_health_facts(
+            "mac-a",
+            "macos",
+            hw_cfg,
+            fleet_collectors.HardwareHealthState {},
+            false,
+            mut facts1,
+        )
+        assert !failed1
+        assert facts1.len() == 1
+        assert facts1[0].entity_key == "hardware/kernel"
+        assert facts1[0].kind == "kernel_health"
+        assert st1.has_kernel_errors
+        assert st1.kernel_error_ids.len() == 2
+        let p1 = std.json.decode<fleet_collectors.KernelHealthPayload>(facts1[0].payload_json) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert p1.os_family == "macos"
+        assert !p1.running_kernel.is_empty()
+        assert p1.error_log_source == "DiagnosticReports"
+        assert p1.panic_count == 2
+        assert p1.panic_burst_delta == 0
+        assert p1.panic_burst_summary.is_empty()
+        assert !p1.reboot_required
+
+        // Run 2: add 1 new kernel panic + reboot-required marker and .pkgs -> panic_burst_delta=1, reboot_required=true.
+        assert (try std.sys.write_text(std.path.join(diag_dir, "panic-full-2026-12-31-120000.0001.ips"), "panic3")).is_ok()
+        assert (try std.sys.write_text(rr_marker, "*** System restart required ***\n")).is_ok()
+        assert (try std.sys.write_text("${rr_marker}.pkgs", "macOS-15.3.1\n")).is_ok()
+
+        let facts2: Vec<fleet_core.FactInput> = []
+        let (st2, failed2) = fleet_collectors.probe_hardware_health_facts(
+            "mac-a",
+            "macos",
+            hw_cfg,
+            st1,
+            false,
+            mut facts2,
+        )
+        assert !failed2
+        assert facts2.len() == 1
+        assert st2.has_kernel_errors
+        assert st2.kernel_error_ids.len() == 3
+        let p2 = std.json.decode<fleet_collectors.KernelHealthPayload>(facts2[0].payload_json) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert p2.panic_count == 3
+        assert p2.panic_burst_delta == 1
+        assert p2.panic_burst_summary == "panic-full-2026-12-31-120000.0001.ips"
+        assert p2.reboot_required
+        assert p2.reboot_reason.contains("reboot-required marker present")
+        assert p2.reboot_packages.len() == 1
+        assert p2.reboot_packages[0] == "macOS-15.3.1"
+
+        // Run 3: steady-state repeat -> panic_burst_delta drops back to 0.
+        let facts3: Vec<fleet_core.FactInput> = []
+        let (st3, _) = fleet_collectors.probe_hardware_health_facts(
+            "mac-a",
+            "macos",
+            hw_cfg,
+            st2,
+            false,
+            mut facts3,
+        )
+        assert facts3.len() == 1
+        let p3 = std.json.decode<fleet_collectors.KernelHealthPayload>(facts3[0].payload_json) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert p3.panic_count == 3
+        assert p3.panic_burst_delta == 0
+        assert p3.panic_burst_summary.is_empty()
+
+        // Missing DiagnosticReports dir preserves prior baseline state and still emits hardware/kernel.
+        let missing_cfg = hw_cfg
+        missing_cfg.diagnostic_reports_dir = std.path.join(td.path(), "does-not-exist")
+        let (mf_opt, m_has, m_ids) = fleet_collectors.probe_kernel_health_fact(
+            "mac-a",
+            "macos",
+            missing_cfg,
+            st3.has_kernel_errors,
+            st3.kernel_error_ids.view_of(),
+        )
+        assert mf_opt.is_some()
+        assert m_has
+        assert m_ids.len() == 3
+
+        // Unsupported non-Linux/non-macOS os_family emits an explicit probe alert instead of silent None.
+        let unsup_facts: Vec<fleet_core.FactInput> = []
+        let (_, _) = fleet_collectors.probe_hardware_health_facts(
+            "bsd-a",
+            "freebsd",
+            hw_cfg,
+            fleet_collectors.HardwareHealthState {},
+            false,
+            mut unsup_facts,
+        )
+        assert unsup_facts.len() == 1
+        assert unsup_facts[0].entity_key == "probe/kernel-health"
+        assert unsup_facts[0].kind == "alert"
+        assert unsup_facts[0].payload_json.contains("unsupported on os_family 'freebsd'")
+        let unsup_res = evaluate_anomalies([], [hw_test_entity("bsd-a", unsup_facts[0])], 2000, fleet_core.default_thresholds())
+        assert unsup_res.len() == 1
+        assert unsup_res[0].severity == "warn"
+        assert unsup_res[0].summary.contains("unsupported on os_family 'freebsd'")
+    }
+}
+
+test "engine evaluates macOS kernel_health panic bursts and pending softwareupdate restart" {
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let cfg = fleet_core.default_thresholds()
+    let hw_cfg = fleet_collectors.default_hardware_health_config()
+
+    // Healthy macOS host with historical panics only (delta=0) -> 0 findings.
+    let ok_mac = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_count: 2,
+        panic_burst_delta: 0,
+        error_log_source: "DiagnosticReports",
+    }, hw_cfg)
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", ok_mac)], 2000, cfg).len() == 0
+
+    // 1 new kernel panic + macOS softwareupdate pending restart -> warn reboot + warn panic burst.
+    let warn_mac = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        reboot_required: true,
+        reboot_reason: "macOS softwareupdate requires restart",
+        reboot_packages: ["macOS Sequoia 15.3.1-24D70"],
+        panic_count: 3,
+        panic_burst_delta: 1,
+        panic_burst_summary: "panic-full-2026-12-31-120000.0001.ips",
+        error_log_source: "DiagnosticReports",
+    }, hw_cfg)
+    let warn_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", warn_mac)], 2000, cfg)
+    assert warn_res.len() == 2
+    assert warn_res[0].dedup_key == "kernel_reboot_required:mac-a"
+    assert warn_res[0].severity == "warn"
+    assert warn_res[0].summary.contains("macOS Sequoia 15.3.1-24D70")
+    assert warn_res[1].dedup_key == "kernel_panic_burst:mac-a"
+    assert warn_res[1].category == "stability"
+    assert warn_res[1].severity == "warn"
+    assert warn_res[1].summary.contains("panic-full-2026-12-31-120000.0001.ips")
+
+    // 3 new kernel panics -> critical kernel_panic_burst.
+    let crit_mac = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_count: 5,
+        panic_burst_delta: 3,
+        panic_burst_summary: "p1.panic, p2.panic, p3.panic",
+        error_log_source: "DiagnosticReports",
+    }, hw_cfg)
+    let crit_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-b", crit_mac)], 2000, cfg)
+    assert crit_res.len() == 1
+    assert crit_res[0].dedup_key == "kernel_panic_burst:mac-b"
+    assert crit_res[0].severity == "critical"
+
+    // Explicit payload override panic_burst_warn=0, panic_burst_critical=0 disables panic burst alert.
+    let muted_mac = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_burst_delta: 4,
+        panic_burst_warn: 0,
+        panic_burst_critical: 0,
+    }, hw_cfg)
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-c", muted_mac)], 2000, cfg).len() == 0
+
+    // Custom hub stability_panic_burst_critical=2 escalates delta=2 to critical.
+    let custom_cfg = fleet_core.default_thresholds()
+    custom_cfg.stability_panic_burst_warn = 1
+    custom_cfg.stability_panic_burst_critical = 2
+    let two_panics = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_burst_delta: 2,
+    }, hw_cfg)
+    let custom_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-d", two_panics)], 2000, custom_cfg)
+    assert custom_res.len() == 1
+    assert custom_res[0].severity == "critical"
+    assert custom_res[0].title.contains("via DiagnosticReports")
+
+    // Warn-only payload override above default critical (warn=5, crit=-1) must not invert to critical at delta=3.
+    let warn_only = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_burst_delta: 3,
+        panic_burst_warn: 5,
+    }, hw_cfg)
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-e", warn_only)], 2000, cfg).len() == 0
+}
+
 // ============================================================================
 // 6. Config Thresholds, Collector TOML & CLI Flags
 // ============================================================================
@@ -908,6 +1178,7 @@ snapper_configs = ["root"]
 check_ntp = true
 ntp_server = "time.cloudflare.com"
 check_kernel_health = true
+diagnostic_reports_dir = "/tmp/diag-reports"
 check_kernel_errors = true
 """
     let ws_cfg = fleet_collectors.parse_workstation_collector_toml(ws_toml) catch {
@@ -925,6 +1196,7 @@ check_kernel_errors = true
     assert ws_cfg.hardware.check_ntp
     assert ws_cfg.hardware.ntp_server == "time.cloudflare.com"
     assert ws_cfg.hardware.check_kernel_health
+    assert ws_cfg.hardware.diagnostic_reports_dir == "/tmp/diag-reports"
     assert ws_cfg.hardware.check_kernel_errors
 
     provide { std.sys.Host } {
