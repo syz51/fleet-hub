@@ -1622,6 +1622,7 @@ priv fn has_time_dependent_entities(mut store: HubStore) -> bool needs { std.sys
             'ai_quota',
             'ci_quota',
             'cloud_budget',
+            'cloud_spend',
             'tailscale_peer',
             'backup_status',
             'storage_pool',

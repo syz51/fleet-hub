@@ -1163,6 +1163,51 @@ test "run_maintenance_tick bounds time-dependent entity re-evaluation to 60s cad
     }
 }
 
+test "run_maintenance_tick surfaces and escalates budget_telemetry_stale for a cloud_spend-only store" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t0: i64 = 30_000_000
+        let cfg = fleet_core.ThresholdsConfig {
+            budget_telemetry_max_age_secs: 3600,
+            compaction_interval_secs: 0,
+        }
+
+        // Low-frequency collector stays fresh across the whole test window.
+        upsert_source(mut store, "budget@node-a", "node-a", 604_800, t0, "ok", "{}")?
+
+        // Store contains ONLY a cloud_spend entity (no other time-dependent entities).
+        let _ = upsert_entity(mut store, "node-a", "budget@node-a", fleet_core.FactInput {
+            entity_key: "cloud_spend/aws-prod",
+            kind: "cloud_spend",
+            payload_json: "{\"provider\":\"aws\",\"account\":\"prod\",\"period\":\"monthly\",\"currency\":\"USD\",\"amount_cents\":1200,\"ceiling_cents\":10000,\"observed_at\":$t0}",
+        }, t0)?
+
+        // At t0 telemetry is fresh and spend is well below ceiling: 0 anomalies.
+        let t_init = run_maintenance_tick(mut store, t0, cfg)?
+        assert t_init.stale_findings == 0
+        assert list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?.len() == 0
+
+        // At t0 + 3601s (> 3600s max age, < 3x critical threshold): opens warn budget_telemetry_stale without new ingests.
+        let t_warn = run_maintenance_tick(mut store, t0 + 3601, cfg)?
+        assert t_warn.stale_findings == 0
+        let active_warn = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?
+        assert active_warn.len() == 1
+        assert active_warn[0].dedup_key == "budget_telemetry_stale:node-a:cloud_spend/aws-prod"
+        assert active_warn[0].severity == "warn"
+        assert active_warn[0].category == "budget"
+
+        // At t0 + 10_800s (>= 3x max age): escalates to critical without new ingests.
+        let t_crit = run_maintenance_tick(mut store, t0 + 10_800, cfg)?
+        assert t_crit.stale_findings == 0
+        let active_crit = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?
+        assert active_crit.len() == 1
+        assert active_crit[0].dedup_key == "budget_telemetry_stale:node-a:cloud_spend/aws-prod"
+        assert active_crit[0].severity == "critical"
+    }
+}
+
 test "reopening resolved anomaly resets first_seen_at and digest_notified_mask while preserving id" {
     provide { std.sys.Host } {
         let store = open_memory_store()?
