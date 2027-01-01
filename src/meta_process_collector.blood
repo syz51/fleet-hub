@@ -466,32 +466,6 @@ priv fn mp_cur_bool(obj: std.json.Cursor, key: str, fallback: bool) -> bool {
     if v is .Some(b) { b } else { fallback }
 }
 
-priv fn mp_cur_has_nonempty_timestamp(obj: std.json.Cursor, key: str) -> bool {
-    let f_opt = obj.opt_field(key) catch {
-        std.json.Bad { .. } => return false,
-    }
-    let .Some(fc) = f_opt else {
-        return false
-    }
-    let k = fc.kind() catch {
-        std.json.Bad { .. } => return false,
-    }
-    match k {
-        std.json.Kind.Str => {
-            let s = ((try fc.as_str()).ok() ?? "").trim()
-            !s.is_empty() && s != "0"
-        },
-        std.json.Kind.Number => {
-            if (try fc.as_i64()) is .Ok(n) {
-                n > 0
-            } else {
-                false
-            }
-        },
-        _ => false,
-    }
-}
-
 priv fn mp_parse_one_board(obj: std.json.Cursor) -> Option<MetaProcessBoardEntry> {
     let k = obj.kind() catch {
         std.json.Bad { .. } => return .None,
@@ -505,24 +479,17 @@ priv fn mp_parse_one_board(obj: std.json.Cursor) -> Option<MetaProcessBoardEntry
         return .None
     }
     let paused_at = mp_cur_str(obj, "paused_at", "").trim()
-    let has_closed_at = mp_cur_has_nonempty_timestamp(obj, "closed_at")
+    let has_closed_at = ab_cur_has_nonempty_timestamp(obj, "closed_at")
     let is_closed = mp_cur_bool(obj, "closed", false) || has_closed_at
     let is_retired = mp_cur_bool(obj, "retired", false)
     let is_archived = mp_cur_bool(obj, "archived", false)
-    let raw_status = std.text.ascii_lower_str(mp_cur_str(obj, "status", "").trim())
-    let status = if !raw_status.is_empty() && raw_status != "active" {
-        raw_status
-    } else if is_closed {
-        "closed"
-    } else if is_retired {
-        "retired"
-    } else if is_archived {
-        "archived"
-    } else if !paused_at.is_empty() {
-        "paused"
-    } else {
-        "active"
-    }
+    let status = ab_normalize_board_status(
+        mp_cur_str(obj, "status", ""),
+        is_closed,
+        is_retired,
+        is_archived,
+        paused_at,
+    )
     let autopilot = mp_cur_bool(obj, "autopilot", false)
     let raw_kind = std.text.ascii_lower_str(mp_cur_str(obj, "kind", "project").trim())
     let bkind = if raw_kind.is_empty() { "project" } else { raw_kind }
