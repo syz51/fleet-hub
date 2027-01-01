@@ -920,7 +920,7 @@ Finding available software
     assert fleet_collectors.parse_macos_softwareupdate_reboot(clean_out).is_empty()
 }
 
-test "probe_kernel_health_fact supports macOS panic baseline/deltas, reboot marker, and warns on unsupported OS" {
+test "probe_kernel_health_fact supports macOS panic baseline/deltas, reboot marker, softwareupdate restart, and warns on unsupported OS" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("fh-macos-kernel-") catch {
             _ => {
@@ -953,55 +953,80 @@ test "probe_kernel_health_fact supports macOS panic baseline/deltas, reboot mark
         hw_cfg.reboot_required_path = rr_marker.clone()
         hw_cfg.diagnostic_reports_dir = diag_dir.clone()
 
-        // Run 1: baseline observation -> emits hardware/kernel with panic_count=2, panic_burst_delta=0.
-        let facts1: Vec<fleet_core.FactInput> = []
-        let (st1, failed1) = fleet_collectors.probe_hardware_health_facts(
-            "mac-a",
-            "macos",
+        let sw_clean = "Software Update Tool\n\nFinding available software\nNo new software available.\n"
+        let sw_restart = """
+Software Update Tool
+
+Finding available software
+Software Update found the following new or updated software:
+* Label: macOS Sequoia 15.3.1-24D70
+	Title: macOS Sequoia 15.3.1, Version: 15.3.1, Size: 1842312KiB, Recommended: YES, Action: restart,
+* Label: Command Line Tools for Xcode-16.2
+	Title: Command Line Tools for Xcode, Version: 16.2, Size: 750123KiB, Recommended: YES,
+"""
+
+        // Run 1: deterministic baseline observation -> emits hardware/kernel with panic_count=2, panic_burst_delta=0, reboot_required=false.
+        let (f1, has1, ids1) = fleet_collectors.probe_macos_kernel_health_fact_with_outputs(
             hw_cfg,
-            fleet_collectors.HardwareHealthState {},
             false,
-            mut facts1,
+            [],
+            "24.3.0\n",
+            .Some(sw_clean),
         )
-        assert !failed1
-        assert facts1.len() == 1
-        assert facts1[0].entity_key == "hardware/kernel"
-        assert facts1[0].kind == "kernel_health"
-        assert st1.has_kernel_errors
-        assert st1.kernel_error_ids.len() == 2
-        let p1 = std.json.decode<fleet_collectors.KernelHealthPayload>(facts1[0].payload_json) catch {
+        assert f1.entity_key == "hardware/kernel"
+        assert f1.kind == "kernel_health"
+        assert has1
+        assert ids1.len() == 2
+        let p1 = std.json.decode<fleet_collectors.KernelHealthPayload>(f1.payload_json) catch {
             _ => {
                 assert false
                 return
             },
         }
         assert p1.os_family == "macos"
-        assert !p1.running_kernel.is_empty()
+        assert p1.running_kernel == "24.3.0"
         assert p1.error_log_source == "DiagnosticReports"
         assert p1.panic_count == 2
         assert p1.panic_burst_delta == 0
         assert p1.panic_burst_summary.is_empty()
         assert !p1.reboot_required
+        assert p1.reboot_packages.is_empty()
 
-        // Run 2: add 1 new kernel panic + reboot-required marker and .pkgs -> panic_burst_delta=1, reboot_required=true.
+        // Run 2: pending softwareupdate restart alone (no reboot-required marker) sets reboot_required=true.
+        let (f_sw, _, _) = fleet_collectors.probe_macos_kernel_health_fact_with_outputs(
+            hw_cfg,
+            has1,
+            ids1.view_of(),
+            "24.3.0",
+            .Some(sw_restart.clone()),
+        )
+        let p_sw = std.json.decode<fleet_collectors.KernelHealthPayload>(f_sw.payload_json) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert p_sw.reboot_required
+        assert p_sw.reboot_reason == "macOS softwareupdate requires restart"
+        assert p_sw.reboot_packages.len() == 1
+        assert p_sw.reboot_packages[0] == "macOS Sequoia 15.3.1-24D70"
+        assert p_sw.panic_burst_delta == 0
+
+        // Run 3: add 1 new kernel panic + reboot-required marker and .pkgs (with clean softwareupdate) -> panic_burst_delta=1, reboot_required=true.
         assert (try std.sys.write_text(std.path.join(diag_dir, "panic-full-2026-12-31-120000.0001.ips"), "panic3")).is_ok()
         assert (try std.sys.write_text(rr_marker, "*** System restart required ***\n")).is_ok()
         assert (try std.sys.write_text("${rr_marker}.pkgs", "macOS-15.3.1\n")).is_ok()
 
-        let facts2: Vec<fleet_core.FactInput> = []
-        let (st2, failed2) = fleet_collectors.probe_hardware_health_facts(
-            "mac-a",
-            "macos",
+        let (f2, has2, ids2) = fleet_collectors.probe_macos_kernel_health_fact_with_outputs(
             hw_cfg,
-            st1,
-            false,
-            mut facts2,
+            has1,
+            ids1.view_of(),
+            "24.3.0",
+            .None,
         )
-        assert !failed2
-        assert facts2.len() == 1
-        assert st2.has_kernel_errors
-        assert st2.kernel_error_ids.len() == 3
-        let p2 = std.json.decode<fleet_collectors.KernelHealthPayload>(facts2[0].payload_json) catch {
+        assert has2
+        assert ids2.len() == 3
+        let p2 = std.json.decode<fleet_collectors.KernelHealthPayload>(f2.payload_json) catch {
             _ => {
                 assert false
                 return
@@ -1015,18 +1040,17 @@ test "probe_kernel_health_fact supports macOS panic baseline/deltas, reboot mark
         assert p2.reboot_packages.len() == 1
         assert p2.reboot_packages[0] == "macOS-15.3.1"
 
-        // Run 3: steady-state repeat -> panic_burst_delta drops back to 0.
-        let facts3: Vec<fleet_core.FactInput> = []
-        let (st3, _) = fleet_collectors.probe_hardware_health_facts(
-            "mac-a",
-            "macos",
+        // Run 4: steady-state repeat with both marker and softwareupdate restart -> panic_burst_delta drops to 0, both reboot reasons and packages merged.
+        let (f3, has3, ids3) = fleet_collectors.probe_macos_kernel_health_fact_with_outputs(
             hw_cfg,
-            st2,
-            false,
-            mut facts3,
+            has2,
+            ids2.view_of(),
+            "24.3.0",
+            .Some(sw_restart),
         )
-        assert facts3.len() == 1
-        let p3 = std.json.decode<fleet_collectors.KernelHealthPayload>(facts3[0].payload_json) catch {
+        assert has3
+        assert ids3.len() == 3
+        let p3 = std.json.decode<fleet_collectors.KernelHealthPayload>(f3.payload_json) catch {
             _ => {
                 assert false
                 return
@@ -1035,20 +1059,61 @@ test "probe_kernel_health_fact supports macOS panic baseline/deltas, reboot mark
         assert p3.panic_count == 3
         assert p3.panic_burst_delta == 0
         assert p3.panic_burst_summary.is_empty()
+        assert p3.reboot_required
+        assert p3.reboot_reason.contains("reboot-required marker present")
+        assert p3.reboot_reason.contains("macOS softwareupdate requires restart")
+        assert p3.reboot_packages.len() == 2
+        assert p3.reboot_packages[0] == "macOS-15.3.1"
+        assert p3.reboot_packages[1] == "macOS Sequoia 15.3.1-24D70"
 
         // Missing DiagnosticReports dir preserves prior baseline state and still emits hardware/kernel.
         let missing_cfg = hw_cfg
         missing_cfg.diagnostic_reports_dir = std.path.join(td.path(), "does-not-exist")
-        let (mf_opt, m_has, m_ids) = fleet_collectors.probe_kernel_health_fact(
-            "mac-a",
-            "macos",
+        let (mf, m_has, m_ids) = fleet_collectors.probe_macos_kernel_health_fact_with_outputs(
             missing_cfg,
-            st3.has_kernel_errors,
-            st3.kernel_error_ids.view_of(),
+            has3,
+            ids3.view_of(),
+            "24.3.0",
+            .None,
         )
-        assert mf_opt.is_some()
+        assert mf.entity_key == "hardware/kernel"
         assert m_has
         assert m_ids.len() == 3
+
+        // Integration wiring: probe_hardware_health_facts dispatches macOS kernel probing cleanly without live softwareupdate assertions.
+        let integ_cfg = fleet_collectors.default_hardware_health_config()
+        integ_cfg.check_kernel_errors = true
+        integ_cfg.diagnostic_reports_dir = diag_dir.clone()
+        let integ_facts: Vec<fleet_core.FactInput> = []
+        let (integ_st, integ_failed) = fleet_collectors.probe_hardware_health_facts(
+            "mac-a",
+            "macos",
+            integ_cfg,
+            fleet_collectors.HardwareHealthState {
+                has_kernel_errors: has3,
+                kernel_error_ids: ids3,
+            },
+            false,
+            mut integ_facts,
+        )
+        assert !integ_failed
+        assert integ_facts.len() == 1
+        assert integ_facts[0].entity_key == "hardware/kernel"
+        assert integ_facts[0].kind == "kernel_health"
+        assert integ_st.has_kernel_errors
+        assert integ_st.kernel_error_ids.len() == 3
+        let p_integ = std.json.decode<fleet_collectors.KernelHealthPayload>(integ_facts[0].payload_json) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert p_integ.os_family == "macos"
+        assert !p_integ.running_kernel.is_empty()
+        assert p_integ.error_log_source == "DiagnosticReports"
+        assert p_integ.panic_count == 3
+        assert p_integ.panic_burst_delta == 0
+        assert !p_integ.reboot_required
 
         // Unsupported non-Linux/non-macOS os_family emits an explicit probe alert instead of silent None.
         let unsup_facts: Vec<fleet_core.FactInput> = []

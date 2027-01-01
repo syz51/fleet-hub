@@ -2279,6 +2279,105 @@ pub fn build_kernel_health_fact(
     }
 }
 
+/// Deterministic macOS kernel health probe accepting pre-collected `running_kernel`
+/// and optional `softwareupdate -l --no-scan` stdout so unit tests do not depend on
+/// live host `uname` or `softwareupdate` state.
+pub fn probe_macos_kernel_health_fact_with_outputs(
+    cfg: HardwareHealthCollectConfig,
+    prev_has_errors: bool,
+    prev_error_ids: [str],
+    running_kernel: str,
+    softwareupdate_out: Option<str>,
+) -> (fleet_core.FactInput, bool, Vec<str>) needs { std.sys.Fs } {
+    let next_has = prev_has_errors
+    let next_ids = Vec.with_capacity<str>(prev_error_ids.len)
+    for i in 0..prev_error_ids.len {
+        next_ids.push(prev_error_ids[i].clone())
+    }
+    let reboot_required = false
+    let reboot_reasons = Vec.new<str>()
+    let reboot_pkgs = Vec.new<str>()
+
+    if cfg.check_kernel_health {
+        let rr_path = if cfg.reboot_required_path.trim().is_empty() {
+            "/var/run/reboot-required"
+        } else {
+            cfg.reboot_required_path.trim()
+        }
+        let rr_exists = std.sys.Fs.exists(rr_path) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if rr_exists {
+            reboot_required = true
+            reboot_reasons.push("reboot-required marker present ($rr_path)")
+            let pkgs_path = "${rr_path}.pkgs"
+            let pkgs_opt: Option<str> = try std.sys.Fs.read_text(pkgs_path)
+            if pkgs_opt is .Some(pkgs_txt) {
+                if !pkgs_txt.is_empty() {
+                    let marker_pkgs = parse_reboot_required_pkgs(pkgs_txt)
+                    for i in 0..marker_pkgs.len() {
+                        hw_push_unique(mut reboot_pkgs, marker_pkgs[i])
+                    }
+                }
+            }
+        }
+
+        if softwareupdate_out is .Some(sw_stdout) {
+            let sw_pkgs = parse_macos_softwareupdate_reboot(sw_stdout)
+            if !sw_pkgs.is_empty() {
+                reboot_required = true
+                reboot_reasons.push("macOS softwareupdate requires restart")
+                for i in 0..sw_pkgs.len() {
+                    hw_push_unique(mut reboot_pkgs, sw_pkgs[i])
+                }
+            }
+        }
+    }
+
+    let error_source = ""
+    let panic_count: i64 = 0
+    let panic_delta: i64 = 0
+    let panic_summary = ""
+    let diag_dir = if cfg.diagnostic_reports_dir.trim().is_empty() {
+        "/Library/Logs/DiagnosticReports"
+    } else {
+        cfg.diagnostic_reports_dir.trim()
+    }
+    if list_macos_kernel_panic_reports_in(diag_dir) is .Some(panics) {
+        error_source = "DiagnosticReports"
+        panic_count = panics.len().to_i64()
+        let entries = Vec.with_capacity<(str, str)>(panics.len())
+        for i in 0..panics.len() {
+            entries.push((panics[i].clone(), panics[i].clone()))
+        }
+        let (d, samples, nids) = compute_kernel_error_burst_delta(
+            prev_has_errors,
+            prev_error_ids,
+            entries.view_of(),
+            MAX_KERNEL_ERROR_SAMPLES,
+        )
+        panic_delta = d
+        if !samples.is_empty() {
+            panic_summary = std.text.join(samples, ", ")
+        }
+        next_has = true
+        next_ids = nids
+    }
+
+    let payload = KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: running_kernel.trim(),
+        reboot_required,
+        reboot_reason: std.text.join(reboot_reasons, "; "),
+        reboot_packages: reboot_pkgs,
+        panic_count,
+        panic_burst_delta: panic_delta,
+        panic_burst_summary: panic_summary,
+        error_log_source: error_source,
+    }
+    (build_kernel_health_fact(move payload, cfg), next_has, next_ids)
+}
+
 /// Probe kernel health (`hardware/kernel`) on Linux and macOS, or emit an explicit unsupported
 /// probe alert on other operating systems instead of silently returning `.None`.
 pub fn probe_kernel_health_fact(
@@ -2298,88 +2397,22 @@ pub fn probe_kernel_health_fact(
             CmdExecResult.Ok { stdout, .. } => stdout.trim(),
             CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
         }
-        let reboot_required = false
-        let reboot_reasons = Vec.new<str>()
-        let reboot_pkgs = Vec.new<str>()
-
-        if cfg.check_kernel_health {
-            let rr_path = if cfg.reboot_required_path.trim().is_empty() {
-                "/var/run/reboot-required"
-            } else {
-                cfg.reboot_required_path.trim()
+        let sw_out: Option<str> = if cfg.check_kernel_health {
+            match run_cmd_exec("softwareupdate", ["-l", "--no-scan"]) {
+                CmdExecResult.Ok { stdout, .. } => .Some(stdout),
+                CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => .None,
             }
-            let rr_exists = std.sys.Fs.exists(rr_path) catch {
-                std.sys.IoError { .. } => false,
-            }
-            if rr_exists {
-                reboot_required = true
-                reboot_reasons.push("reboot-required marker present ($rr_path)")
-                let pkgs_path = "${rr_path}.pkgs"
-                let pkgs_opt: Option<str> = try std.sys.Fs.read_text(pkgs_path)
-                if pkgs_opt is .Some(pkgs_txt) {
-                    if !pkgs_txt.is_empty() {
-                        let marker_pkgs = parse_reboot_required_pkgs(pkgs_txt)
-                        for i in 0..marker_pkgs.len() {
-                            hw_push_unique(mut reboot_pkgs, marker_pkgs[i])
-                        }
-                    }
-                }
-            }
-
-            if run_cmd_exec("softwareupdate", ["-l", "--no-scan"]) is CmdExecResult.Ok { stdout, .. } {
-                let sw_pkgs = parse_macos_softwareupdate_reboot(stdout)
-                if !sw_pkgs.is_empty() {
-                    reboot_required = true
-                    reboot_reasons.push("macOS softwareupdate requires restart")
-                    for i in 0..sw_pkgs.len() {
-                        hw_push_unique(mut reboot_pkgs, sw_pkgs[i])
-                    }
-                }
-            }
-        }
-
-        let error_source = ""
-        let panic_count: i64 = 0
-        let panic_delta: i64 = 0
-        let panic_summary = ""
-        let diag_dir = if cfg.diagnostic_reports_dir.trim().is_empty() {
-            "/Library/Logs/DiagnosticReports"
         } else {
-            cfg.diagnostic_reports_dir.trim()
+            .None
         }
-        if list_macos_kernel_panic_reports_in(diag_dir) is .Some(panics) {
-            error_source = "DiagnosticReports"
-            panic_count = panics.len().to_i64()
-            let entries = Vec.with_capacity<(str, str)>(panics.len())
-            for i in 0..panics.len() {
-                entries.push((panics[i].clone(), panics[i].clone()))
-            }
-            let (d, samples, nids) = compute_kernel_error_burst_delta(
-                prev_has_errors,
-                prev_error_ids,
-                entries.view_of(),
-                MAX_KERNEL_ERROR_SAMPLES,
-            )
-            panic_delta = d
-            if !samples.is_empty() {
-                panic_summary = std.text.join(samples, ", ")
-            }
-            next_has = true
-            next_ids = nids
-        }
-
-        let payload = KernelHealthPayload {
-            os_family: "macos",
+        let (fact, nh, nids) = probe_macos_kernel_health_fact_with_outputs(
+            cfg,
+            prev_has_errors,
+            prev_error_ids,
             running_kernel,
-            reboot_required,
-            reboot_reason: std.text.join(reboot_reasons, "; "),
-            reboot_packages: reboot_pkgs,
-            panic_count,
-            panic_burst_delta: panic_delta,
-            panic_burst_summary: panic_summary,
-            error_log_source: error_source,
-        }
-        return (.Some(build_kernel_health_fact(move payload, cfg)), next_has, next_ids)
+            sw_out,
+        )
+        return (.Some(fact), nh, nids)
     }
     if os_family != "linux" {
         let os_label = if os_family.trim().is_empty() { "unknown" } else { os_family.trim() }
