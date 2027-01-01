@@ -6,6 +6,7 @@ import {
 } from "@tanstack/solid-router";
 import { Shell } from "../components/Shell";
 import { TriagePage, type TriageSearch } from "./TriagePage";
+import type { DiffsSearch } from "./DiffsPage";
 import { VALID_STATES, type AnomalyState } from "../lib/types";
 
 const rootRoute = createRootRoute({
@@ -47,6 +48,12 @@ const entitiesRoute = createRoute({
 const diffsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/diffs",
+  validateSearch: (raw: Record<string, unknown>): DiffsSearch => {
+    const out: DiffsSearch = {};
+    if (typeof raw.host === "string" && raw.host.trim()) out.host = raw.host.trim();
+    if (typeof raw.kind === "string" && raw.kind.trim()) out.kind = raw.kind.trim();
+    return out;
+  },
   component: lazyRouteComponent(() => import("./DiffsPage"), "DiffsPage"),
 });
 
