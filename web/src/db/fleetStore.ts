@@ -148,7 +148,9 @@ const [authDialogOpen, setAuthDialogOpen] = createSignal<boolean>(false);
 const [commandOpen, setCommandOpen] = createSignal<boolean>(false);
 const [nowSecs, setNowSecs] = createSignal<number>(Math.floor(Date.now() / 1000));
 const [bootLoading, setBootLoading] = createSignal<boolean>(true);
+const [coreLoaded, setCoreLoaded] = createSignal<boolean>(false);
 const [refreshing, setRefreshing] = createSignal<boolean>(false);
+const [openAnomaliesTruncated, setOpenAnomaliesTruncated] = createSignal<boolean>(false);
 const [entitiesLoaded, setEntitiesLoaded] = createSignal<boolean>(false);
 const [diffsLoaded, setDiffsLoaded] = createSignal<boolean>(false);
 const [suppressedLoaded, setSuppressedLoaded] = createSignal<boolean>(false);
@@ -211,6 +213,36 @@ export interface InspectorTarget {
 const [inspectorTarget, setInspectorTarget] = createSignal<InspectorTarget | null>(null);
 
 export const CLOCK_TICK_MS = 5_000;
+export const OPEN_ANOMALIES_LIMIT = 1000;
+
+/**
+ * Returns true only when active anomalies themselves filled the open-anomalies
+ * page cap (`limit`) and `/v1/healthz` reports additional active anomalies
+ * beyond those loaded. Because `/v1/anomalies?state=open` orders `active` rows
+ * strictly before `acked`/`snoozed`, any `loadedActiveCount < limit` means all
+ * active anomalies fit on the page and any mismatch with `/v1/healthz` is a
+ * transient straddle rather than truncation.
+ */
+export function isOpenAnomaliesTruncated(
+  openFetchedCount: number,
+  loadedActiveCount: number,
+  healthActiveCount: number,
+  limit = OPEN_ANOMALIES_LIMIT,
+): boolean {
+  return (
+    openFetchedCount >= limit &&
+    loadedActiveCount >= limit &&
+    healthActiveCount > loadedActiveCount
+  );
+}
+
+function countLoadedActiveAnomalies(): number {
+  let count = 0;
+  for (const a of anomaliesCollection.toArray) {
+    if (a.state === "active") count += 1;
+  }
+  return count;
+}
 
 export function computeStaleSourceKey(
   sources: readonly SourceKeyedRecord[],
@@ -251,11 +283,16 @@ export function isHeartbeatOnlyIngest(
   ev: SseDeltaEvent,
   prevHealth: HealthResponse | null,
   hasKnownSource: boolean,
+  loadedActiveCount?: number,
+  truncated = false,
 ): boolean {
   if (ev.kind !== "ingest") return false;
   if ((ev.transitions ?? 0) > 0) return false;
   if (!prevHealth) return false;
   if (!ev.host || !ev.source_id || !hasKnownSource) return false;
+  if (loadedActiveCount !== undefined && !truncated && loadedActiveCount !== ev.active_anomalies) {
+    return false;
+  }
   return (
     ev.active_anomalies === prevHealth.active_anomalies &&
     ev.critical_anomalies === prevHealth.critical_anomalies &&
@@ -268,6 +305,7 @@ let sseHandle: { stop: () => void; reconnectNow: () => void } | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let deltaDebounce: ReturnType<typeof setTimeout> | null = null;
+let straddleResyncTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingDeltaHasTransitions = false;
 let visibilityHandler: (() => void) | null = null;
 let initialized = false;
@@ -279,6 +317,8 @@ function clearAllCachedFleetData(): void {
   syncCollection(sourcesCollection, [], (s) => s._pk);
   syncCollection(entitiesCollection, [], (e) => e._pk);
   syncCollection(diffsCollection, [], (t) => t.id);
+  setOpenAnomaliesTruncated(false);
+  setCoreLoaded(false);
   setEntitiesLoaded(false);
   setDiffsLoaded(false);
   setSuppressedLoaded(false);
@@ -286,6 +326,10 @@ function clearAllCachedFleetData(): void {
   setSuppressedLoading(false);
   setResolvedLoading(false);
   pendingDeltaHasTransitions = false;
+  if (straddleResyncTimer !== null) {
+    clearTimeout(straddleResyncTimer);
+    straddleResyncTimer = null;
+  }
   for (const k of ["entities", "diffs", "suppressed", "resolved"] as const) {
     staleResources[k] = false;
     resourceVersion[k] += 1;
@@ -368,18 +412,22 @@ export async function ensureAnomalyStateLoaded(
   }
 }
 
-export async function refreshCore(): Promise<void> {
+export async function refreshCore(reconcileAttempt = 0): Promise<void> {
   const epoch = authEpoch;
   const reqSeq = ++coreRefreshSeq;
   const fetchSuppressed = activeViewCounts.suppressed > 0;
   const fetchResolved = activeViewCounts.resolved > 0;
   const startSupVer = resourceVersion.suppressed;
   const startResVer = resourceVersion.resolved;
+  if (straddleResyncTimer !== null) {
+    clearTimeout(straddleResyncTimer);
+    straddleResyncTimer = null;
+  }
   setRefreshing(true);
   try {
     const [hz, openList, srcList, suppressedList, resolvedList] = await Promise.all([
       fleetApi.healthz(),
-      fleetApi.anomalies("open", 1000),
+      fleetApi.anomalies("open", OPEN_ANOMALIES_LIMIT),
       fleetApi.sources(),
       fetchSuppressed ? fleetApi.anomalies("suppressed", 200) : Promise.resolve<AnomalyRecord[] | null>(null),
       fetchResolved ? fleetApi.anomalies("resolved", 200) : Promise.resolve<AnomalyRecord[] | null>(null),
@@ -387,7 +435,35 @@ export async function refreshCore(): Promise<void> {
     // Discard stale responses superseded by a newer refresh or token change.
     if (epoch !== authEpoch || reqSeq !== coreRefreshSeq) return;
 
-    setHealth(hz);
+    let openActiveCount = 0;
+    let openCriticalCount = 0;
+    for (const a of openList) {
+      if (a.state === "active") {
+        openActiveCount += 1;
+        if (a.severity === "critical") openCriticalCount += 1;
+      }
+    }
+    const truncated = isOpenAnomaliesTruncated(
+      openList.length,
+      openActiveCount,
+      hz.active_anomalies,
+      OPEN_ANOMALIES_LIMIT,
+    );
+    const straddled = !truncated && (
+      hz.active_anomalies !== openActiveCount ||
+      hz.critical_anomalies !== openCriticalCount
+    );
+
+    setOpenAnomaliesTruncated(truncated);
+    setHealth(
+      straddled
+        ? {
+            ...hz,
+            active_anomalies: openActiveCount,
+            critical_anomalies: openCriticalCount,
+          }
+        : hz,
+    );
     setAuthStatus("ok");
     setErrorMessage("");
 
@@ -424,7 +500,19 @@ export async function refreshCore(): Promise<void> {
       srcList.map((s) => ({ ...s, _pk: `${s.host}::${s.source_id}` })),
       (s) => s._pk,
     );
+    setCoreLoaded(true);
     setLastSyncAt(Math.floor(Date.now() / 1000));
+
+    // If /v1/healthz and /v1/anomalies straddled a live ingest transaction,
+    // schedule one bounded follow-up sync so counts and cards converge cleanly.
+    if (straddled && reconcileAttempt < 2) {
+      straddleResyncTimer = setTimeout(() => {
+        straddleResyncTimer = null;
+        if (epoch === authEpoch && reqSeq === coreRefreshSeq) {
+          void refreshCore(reconcileAttempt + 1);
+        }
+      }, 250);
+    }
   } catch (err) {
     if (epoch !== authEpoch || reqSeq !== coreRefreshSeq) return;
     if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -592,30 +680,50 @@ export function initFleetStore(): void {
     },
     onHello(ev) {
       setLastEventSeq(ev.seq);
-      setHealth({
-        ok: true,
-        version: ev.version,
-        sources_count: ev.sources_count,
-        entities_count: ev.entities_count,
-        active_anomalies: ev.active_anomalies,
-        critical_anomalies: ev.critical_anomalies,
-      });
+      const prev = health();
+      if (bootLoading() && !coreLoaded()) {
+        setHealth({
+          ok: true,
+          version: ev.version,
+          sources_count: ev.sources_count,
+          entities_count: ev.entities_count,
+          active_anomalies: ev.active_anomalies,
+          critical_anomalies: ev.critical_anomalies,
+        });
+        return;
+      }
+      const healthChanged =
+        !prev ||
+        prev.version !== ev.version ||
+        prev.sources_count !== ev.sources_count ||
+        prev.entities_count !== ev.entities_count ||
+        prev.active_anomalies !== ev.active_anomalies ||
+        prev.critical_anomalies !== ev.critical_anomalies;
+      if (
+        !coreLoaded() ||
+        openAnomaliesTruncated() ||
+        healthChanged ||
+        countLoadedActiveAnomalies() !== ev.active_anomalies
+      ) {
+        scheduleDeltaRefresh(false);
+      }
     },
     onDelta(ev) {
       const prevHealth = health();
       setLastEventSeq(ev.seq);
-      setHealth((prev) => ({
-        ok: true,
-        version: prev?.version ?? "0.3.0",
-        sources_count: ev.sources_count,
-        entities_count: ev.entities_count,
-        active_anomalies: ev.active_anomalies,
-        critical_anomalies: ev.critical_anomalies,
-      }));
 
       const srcPk = ev.host && ev.source_id ? `${ev.host}::${ev.source_id}` : "";
       const existingSource = srcPk ? sourcesCollection.get(srcPk) : undefined;
-      if (isHeartbeatOnlyIngest(ev, prevHealth, existingSource !== undefined)) {
+      if (
+        coreLoaded() &&
+        isHeartbeatOnlyIngest(
+          ev,
+          prevHealth,
+          existingSource !== undefined,
+          countLoadedActiveAnomalies(),
+          openAnomaliesTruncated(),
+        )
+      ) {
         if (existingSource && ev.ts > existingSource.last_seen_at) {
           sourcesCollection.update(srcPk, (draft) => {
             draft.last_seen_at = ev.ts;
@@ -625,6 +733,8 @@ export function initFleetStore(): void {
         return;
       }
 
+      // Defer updating health() anomaly counts until refreshCore() lands so the
+      // Active pill count and anomaly cards stay atomically consistent.
       scheduleDeltaRefresh((ev.transitions ?? 0) > 0);
     },
     onAuthError(status) {
@@ -673,6 +783,10 @@ export function disposeFleetStore(): void {
     clearTimeout(deltaDebounce);
     deltaDebounce = null;
   }
+  if (straddleResyncTimer !== null) {
+    clearTimeout(straddleResyncTimer);
+    straddleResyncTimer = null;
+  }
   if (visibilityHandler !== null && typeof document !== "undefined") {
     document.removeEventListener("visibilitychange", visibilityHandler);
     visibilityHandler = null;
@@ -696,7 +810,9 @@ export const fleetStore = {
   setCommandOpen,
   nowSecs,
   bootLoading,
+  coreLoaded,
   refreshing,
+  openAnomaliesTruncated,
   entitiesLoaded,
   diffsLoaded,
   suppressedLoaded,
