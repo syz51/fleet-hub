@@ -266,6 +266,24 @@ ai_quota_critical_pct = 95
 # CI quota remaining headroom floors (% remaining for GitHub Actions minutes / CircleCI credits).
 ci_remaining_warn_pct = 20
 ci_remaining_critical_pct = 10
+# CI velocity & queue-wait summary thresholds across providers (GitHub Actions, CircleCI, third-party runners).
+# Fail-rate thresholds (% of runs failed; 0 disables) gated by `ci_min_runs` sample floor.
+ci_fail_rate_warn_pct = 20
+ci_fail_rate_critical_pct = 40
+ci_min_runs = 3
+# CI queue-wait p90/max thresholds (seconds; 0 disables).
+ci_queue_wait_p90_warn_secs = 300
+ci_queue_wait_p90_critical_secs = 900
+ci_queue_wait_max_warn_secs = 600
+ci_queue_wait_max_critical_secs = 1800
+# CI run duration p90/max thresholds (seconds; 0 disables).
+ci_duration_p90_warn_secs = 1200
+ci_duration_p90_critical_secs = 2400
+ci_duration_max_warn_secs = 1800
+ci_duration_max_critical_secs = 3600
+# Optional 24h merged PR velocity minimum floors (0 disables by default).
+ci_merged_prs_24h_warn_min = 0
+ci_merged_prs_24h_critical_min = 0
 # Cloud storage/egress/upload quota ceilings (%, e.g. COS egress or Google Drive 750 GB/day cap).
 cloud_warn_pct = 80
 cloud_critical_pct = 95
@@ -295,6 +313,26 @@ telemetry_max_age_secs = 86400
 # Tailscale node key expiry warning/critical thresholds (days remaining; 0 disables).
 key_expiry_warn_days = 14
 key_expiry_critical_days = 3
+# Tailscale peer sustained high-RTT thresholds (milliseconds; 0 disables) and consecutive-sample streak requirement.
+peer_rtt_warn_ms = 150
+peer_rtt_critical_ms = 350
+peer_rtt_sustained_samples = 3
+# Tailscale peer frequent DERP relay fallback rate thresholds (% of rolling observations; 0 disables) and sample floor.
+derp_fallback_warn_pct = 25
+derp_fallback_critical_pct = 60
+derp_fallback_min_samples = 4
+
+# Collector-side mesh-storage Tailscale RTT & DERP fallback tracking example (`fleet-agent collect mesh-storage --config <path>`):
+# [tailscale]
+# enabled = true
+# always_on_peers = ["node-b", "node-c"]
+# probe_rtt = true
+# rtt_ping_count = 3
+# rtt_ping_timeout_secs = 5
+# state_file = "/var/lib/fleet-hub/mesh-storage-state.json"
+# derp_window_samples = 10
+# # Or ingest pre-collected RTT/DERP telemetry JSON instead of live `tailscale ping`:
+# # rtt_file = "/var/lib/fleet-hub/tailscale-rtt.json"
 
 # Collector-side Tailscale key-expiry-only peer example (`fleet-agent collect mesh-storage --config <path>`):
 # [tailscale]

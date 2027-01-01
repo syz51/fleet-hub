@@ -294,6 +294,19 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
     let budget_ai_quota_critical_pct: i64 = 95
     let budget_ci_remaining_warn_pct: i64 = 20
     let budget_ci_remaining_critical_pct: i64 = 10
+    let budget_ci_fail_rate_warn_pct: i64 = 20
+    let budget_ci_fail_rate_critical_pct: i64 = 40
+    let budget_ci_min_runs: i64 = 3
+    let budget_ci_queue_wait_p90_warn_secs: i64 = 300
+    let budget_ci_queue_wait_p90_critical_secs: i64 = 900
+    let budget_ci_queue_wait_max_warn_secs: i64 = 600
+    let budget_ci_queue_wait_max_critical_secs: i64 = 1800
+    let budget_ci_duration_p90_warn_secs: i64 = 1200
+    let budget_ci_duration_p90_critical_secs: i64 = 2400
+    let budget_ci_duration_max_warn_secs: i64 = 1800
+    let budget_ci_duration_max_critical_secs: i64 = 3600
+    let budget_ci_merged_prs_24h_warn_min: i64 = 0
+    let budget_ci_merged_prs_24h_critical_min: i64 = 0
     let budget_cloud_warn_pct: i64 = 80
     let budget_cloud_critical_pct: i64 = 95
     let budget_cloud_noncurrent_warn_pct: i64 = 30
@@ -306,6 +319,12 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
     let budget_telemetry_max_age_secs: i64 = 86_400
     let mesh_key_expiry_warn_days: i64 = 14
     let mesh_key_expiry_critical_days: i64 = 3
+    let mesh_peer_rtt_warn_ms: i64 = 150
+    let mesh_peer_rtt_critical_ms: i64 = 350
+    let mesh_peer_rtt_sustained_samples: i64 = 3
+    let mesh_derp_fallback_warn_pct: i64 = 25
+    let mesh_derp_fallback_critical_pct: i64 = 60
+    let mesh_derp_fallback_min_samples: i64 = 4
     let link_wifi_rssi_warn_dbm: i64 = -75
     let link_wifi_rssi_critical_dbm: i64 = -85
     let link_wifi_signal_warn_pct: i64 = 35
@@ -1030,9 +1049,33 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
         if fleet_core.opt_i64_field(msh, "mesh", "key_expiry_critical_days")? is .Some(v) {
             mesh_key_expiry_critical_days = fleet_core.validate_range("mesh", "key_expiry_critical_days", v, 0, 3650)?
         }
+        if fleet_core.opt_i64_field(msh, "mesh", "peer_rtt_warn_ms")? is .Some(v) {
+            mesh_peer_rtt_warn_ms = fleet_core.validate_range("mesh", "peer_rtt_warn_ms", v, 0, 60_000)?
+        }
+        if fleet_core.opt_i64_field(msh, "mesh", "peer_rtt_critical_ms")? is .Some(v) {
+            mesh_peer_rtt_critical_ms = fleet_core.validate_range("mesh", "peer_rtt_critical_ms", v, 0, 60_000)?
+        }
+        if fleet_core.opt_i64_field(msh, "mesh", "peer_rtt_sustained_samples")? is .Some(v) {
+            mesh_peer_rtt_sustained_samples = fleet_core.validate_range("mesh", "peer_rtt_sustained_samples", v, 1, 100)?
+        }
+        if fleet_core.opt_i64_field(msh, "mesh", "derp_fallback_warn_pct")? is .Some(v) {
+            mesh_derp_fallback_warn_pct = fleet_core.validate_range("mesh", "derp_fallback_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(msh, "mesh", "derp_fallback_critical_pct")? is .Some(v) {
+            mesh_derp_fallback_critical_pct = fleet_core.validate_range("mesh", "derp_fallback_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(msh, "mesh", "derp_fallback_min_samples")? is .Some(v) {
+            mesh_derp_fallback_min_samples = fleet_core.validate_range("mesh", "derp_fallback_min_samples", v, 1, 100)?
+        }
     }
     if mesh_key_expiry_warn_days > 0 && mesh_key_expiry_critical_days > mesh_key_expiry_warn_days {
         fail fleet_core.ConfigError { message: "mesh.key_expiry_critical_days ($mesh_key_expiry_critical_days) must not exceed mesh.key_expiry_warn_days ($mesh_key_expiry_warn_days)" }
+    }
+    if mesh_peer_rtt_warn_ms > 0 && mesh_peer_rtt_critical_ms > 0 && mesh_peer_rtt_warn_ms > mesh_peer_rtt_critical_ms {
+        fail fleet_core.ConfigError { message: "mesh.peer_rtt_warn_ms ($mesh_peer_rtt_warn_ms) must not exceed mesh.peer_rtt_critical_ms ($mesh_peer_rtt_critical_ms)" }
+    }
+    if mesh_derp_fallback_warn_pct > 0 && mesh_derp_fallback_critical_pct > 0 && mesh_derp_fallback_warn_pct > mesh_derp_fallback_critical_pct {
+        fail fleet_core.ConfigError { message: "mesh.derp_fallback_warn_pct ($mesh_derp_fallback_warn_pct) must not exceed mesh.derp_fallback_critical_pct ($mesh_derp_fallback_critical_pct)" }
     }
 
     if fleet_core.opt_table_field(doc, "root", "link")? is .Some(lnk) {
@@ -1348,6 +1391,45 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
         if fleet_core.opt_i64_field(bdg, "budget", "ci_remaining_critical_pct")? is .Some(v) {
             budget_ci_remaining_critical_pct = fleet_core.validate_range("budget", "ci_remaining_critical_pct", v, 0, 100)?
         }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_fail_rate_warn_pct")? is .Some(v) {
+            budget_ci_fail_rate_warn_pct = fleet_core.validate_range("budget", "ci_fail_rate_warn_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_fail_rate_critical_pct")? is .Some(v) {
+            budget_ci_fail_rate_critical_pct = fleet_core.validate_range("budget", "ci_fail_rate_critical_pct", v, 0, 100)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_min_runs")? is .Some(v) {
+            budget_ci_min_runs = fleet_core.validate_range("budget", "ci_min_runs", v, 1, 10_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_queue_wait_p90_warn_secs")? is .Some(v) {
+            budget_ci_queue_wait_p90_warn_secs = fleet_core.validate_range("budget", "ci_queue_wait_p90_warn_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_queue_wait_p90_critical_secs")? is .Some(v) {
+            budget_ci_queue_wait_p90_critical_secs = fleet_core.validate_range("budget", "ci_queue_wait_p90_critical_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_queue_wait_max_warn_secs")? is .Some(v) {
+            budget_ci_queue_wait_max_warn_secs = fleet_core.validate_range("budget", "ci_queue_wait_max_warn_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_queue_wait_max_critical_secs")? is .Some(v) {
+            budget_ci_queue_wait_max_critical_secs = fleet_core.validate_range("budget", "ci_queue_wait_max_critical_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_duration_p90_warn_secs")? is .Some(v) {
+            budget_ci_duration_p90_warn_secs = fleet_core.validate_range("budget", "ci_duration_p90_warn_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_duration_p90_critical_secs")? is .Some(v) {
+            budget_ci_duration_p90_critical_secs = fleet_core.validate_range("budget", "ci_duration_p90_critical_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_duration_max_warn_secs")? is .Some(v) {
+            budget_ci_duration_max_warn_secs = fleet_core.validate_range("budget", "ci_duration_max_warn_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_duration_max_critical_secs")? is .Some(v) {
+            budget_ci_duration_max_critical_secs = fleet_core.validate_range("budget", "ci_duration_max_critical_secs", v, 0, 86_400)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_merged_prs_24h_warn_min")? is .Some(v) {
+            budget_ci_merged_prs_24h_warn_min = fleet_core.validate_range("budget", "ci_merged_prs_24h_warn_min", v, 0, 10_000)?
+        }
+        if fleet_core.opt_i64_field(bdg, "budget", "ci_merged_prs_24h_critical_min")? is .Some(v) {
+            budget_ci_merged_prs_24h_critical_min = fleet_core.validate_range("budget", "ci_merged_prs_24h_critical_min", v, 0, 10_000)?
+        }
         if fleet_core.opt_i64_field(bdg, "budget", "cloud_warn_pct")? is .Some(v) {
             budget_cloud_warn_pct = fleet_core.validate_range("budget", "cloud_warn_pct", v, 0, 100)?
         }
@@ -1404,6 +1486,24 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
     }
     if budget_ci_remaining_warn_pct > 0 && budget_ci_remaining_critical_pct > budget_ci_remaining_warn_pct {
         fail fleet_core.ConfigError { message: "budget.ci_remaining_critical_pct ($budget_ci_remaining_critical_pct) must not exceed budget.ci_remaining_warn_pct ($budget_ci_remaining_warn_pct)" }
+    }
+    if budget_ci_fail_rate_warn_pct > 0 && budget_ci_fail_rate_critical_pct > 0 && budget_ci_fail_rate_warn_pct > budget_ci_fail_rate_critical_pct {
+        fail fleet_core.ConfigError { message: "budget.ci_fail_rate_warn_pct ($budget_ci_fail_rate_warn_pct) must not exceed budget.ci_fail_rate_critical_pct ($budget_ci_fail_rate_critical_pct)" }
+    }
+    if budget_ci_queue_wait_p90_warn_secs > 0 && budget_ci_queue_wait_p90_critical_secs > 0 && budget_ci_queue_wait_p90_warn_secs > budget_ci_queue_wait_p90_critical_secs {
+        fail fleet_core.ConfigError { message: "budget.ci_queue_wait_p90_warn_secs ($budget_ci_queue_wait_p90_warn_secs) must not exceed budget.ci_queue_wait_p90_critical_secs ($budget_ci_queue_wait_p90_critical_secs)" }
+    }
+    if budget_ci_queue_wait_max_warn_secs > 0 && budget_ci_queue_wait_max_critical_secs > 0 && budget_ci_queue_wait_max_warn_secs > budget_ci_queue_wait_max_critical_secs {
+        fail fleet_core.ConfigError { message: "budget.ci_queue_wait_max_warn_secs ($budget_ci_queue_wait_max_warn_secs) must not exceed budget.ci_queue_wait_max_critical_secs ($budget_ci_queue_wait_max_critical_secs)" }
+    }
+    if budget_ci_duration_p90_warn_secs > 0 && budget_ci_duration_p90_critical_secs > 0 && budget_ci_duration_p90_warn_secs > budget_ci_duration_p90_critical_secs {
+        fail fleet_core.ConfigError { message: "budget.ci_duration_p90_warn_secs ($budget_ci_duration_p90_warn_secs) must not exceed budget.ci_duration_p90_critical_secs ($budget_ci_duration_p90_critical_secs)" }
+    }
+    if budget_ci_duration_max_warn_secs > 0 && budget_ci_duration_max_critical_secs > 0 && budget_ci_duration_max_warn_secs > budget_ci_duration_max_critical_secs {
+        fail fleet_core.ConfigError { message: "budget.ci_duration_max_warn_secs ($budget_ci_duration_max_warn_secs) must not exceed budget.ci_duration_max_critical_secs ($budget_ci_duration_max_critical_secs)" }
+    }
+    if budget_ci_merged_prs_24h_warn_min > 0 && budget_ci_merged_prs_24h_critical_min > budget_ci_merged_prs_24h_warn_min {
+        fail fleet_core.ConfigError { message: "budget.ci_merged_prs_24h_critical_min ($budget_ci_merged_prs_24h_critical_min) must not exceed budget.ci_merged_prs_24h_warn_min ($budget_ci_merged_prs_24h_warn_min)" }
     }
     if budget_cloud_warn_pct > 0 && budget_cloud_critical_pct > 0 && budget_cloud_warn_pct > budget_cloud_critical_pct {
         fail fleet_core.ConfigError { message: "budget.cloud_warn_pct ($budget_cloud_warn_pct) must not exceed budget.cloud_critical_pct ($budget_cloud_critical_pct)" }
@@ -1798,6 +1898,19 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
             budget_ai_quota_critical_pct,
             budget_ci_remaining_warn_pct,
             budget_ci_remaining_critical_pct,
+            budget_ci_fail_rate_warn_pct,
+            budget_ci_fail_rate_critical_pct,
+            budget_ci_min_runs,
+            budget_ci_queue_wait_p90_warn_secs,
+            budget_ci_queue_wait_p90_critical_secs,
+            budget_ci_queue_wait_max_warn_secs,
+            budget_ci_queue_wait_max_critical_secs,
+            budget_ci_duration_p90_warn_secs,
+            budget_ci_duration_p90_critical_secs,
+            budget_ci_duration_max_warn_secs,
+            budget_ci_duration_max_critical_secs,
+            budget_ci_merged_prs_24h_warn_min,
+            budget_ci_merged_prs_24h_critical_min,
             budget_cloud_warn_pct,
             budget_cloud_critical_pct,
             budget_cloud_noncurrent_warn_pct,
@@ -1810,6 +1923,12 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { fleet_core.Conf
             budget_telemetry_max_age_secs,
             mesh_key_expiry_warn_days,
             mesh_key_expiry_critical_days,
+            mesh_peer_rtt_warn_ms,
+            mesh_peer_rtt_critical_ms,
+            mesh_peer_rtt_sustained_samples,
+            mesh_derp_fallback_warn_pct,
+            mesh_derp_fallback_critical_pct,
+            mesh_derp_fallback_min_samples,
             link_wifi_rssi_warn_dbm,
             link_wifi_rssi_critical_dbm,
             link_wifi_signal_warn_pct,

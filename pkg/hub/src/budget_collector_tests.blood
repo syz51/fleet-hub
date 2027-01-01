@@ -551,3 +551,224 @@ test "budget TOML and CLI accept cloud_spend sources and --cloud-spend-json" {
         assert cfg.sources[2].kind == "cloud_spend"
     }
 }
+
+test "parse_ci_velocity_json normalizes GitHub Actions, CircleCI, and third-party runner metrics" {
+    let raw = """
+        {
+          "updated_at": 1760000000,
+          "ci_velocity": [
+            {
+              "provider": "github-actions",
+              "repo": "example/app",
+              "merged_prs_24h": 14,
+              "runs_total": 40,
+              "runs_passed": 32,
+              "runs_failed": 8,
+              "queue_wait_p50_secs": 18,
+              "queue_wait_p90_secs": 340,
+              "queue_wait_max_secs": 680,
+              "duration_p50_secs": 210,
+              "duration_p90_secs": 540,
+              "duration_max_secs": 920
+            },
+            {
+              "provider": "circleci",
+              "org": "example-org",
+              "merged_prs_24h": 6,
+              "runs_passed": 9,
+              "runs_failed": 6,
+              "queue_wait_secs": { "p50": 45, "p90": 120, "max": 290 },
+              "duration": { "p50_secs": 300, "p90_secs": 1400, "max_secs": 2100 }
+            },
+            {
+              "provider": "buildkite",
+              "runner_pool": "macos-arm64",
+              "merged_prs_24h": 3,
+              "fail_rate": 0.15,
+              "queue_wait_p50_ms": 12000,
+              "queue_wait_p90_ms": 95000,
+              "queue_wait_max_ms": 210000,
+              "duration_p50_ms": 180000,
+              "duration_p90_ms": 480000,
+              "duration_max_ms": 720000
+            }
+          ]
+        }
+    """
+    let spec = fleet_collectors.BudgetSourceSpec { kind: "ci_velocity", path: "/var/lib/telemetry/ci-velocity.json" }
+    let facts = fleet_collectors.parse_ci_velocity_json(raw, spec, 3600)
+    assert facts.len() == 3
+
+    assert facts[0].kind == "ci_velocity"
+    assert facts[0].entity_key == "budget/ci_velocity:github_actions:example-app"
+    let gh = std.json.decode<fleet_collectors.CiVelocityPayload>(facts[0].payload_json)?
+    assert gh.provider == "github_actions"
+    assert gh.scope == "example/app"
+    assert gh.merged_prs_24h == 14
+    assert gh.runs_total == 40
+    assert gh.runs_passed == 32
+    assert gh.runs_failed == 8
+    assert gh.pass_rate_pct == 80
+    assert gh.fail_rate_pct == 20
+    assert gh.queue_wait_p50_secs == 18
+    assert gh.queue_wait_p90_secs == 340
+    assert gh.queue_wait_max_secs == 680
+    assert gh.duration_p50_secs == 210
+    assert gh.duration_p90_secs == 540
+    assert gh.duration_max_secs == 920
+    assert gh.observed_at == 1_760_000_000
+    assert gh.max_age_secs == 3600
+
+    assert facts[1].entity_key == "budget/ci_velocity:circleci:example-org"
+    let cc = std.json.decode<fleet_collectors.CiVelocityPayload>(facts[1].payload_json)?
+    assert cc.provider == "circleci"
+    assert cc.runs_total == 15
+    assert cc.pass_rate_pct == 60
+    assert cc.fail_rate_pct == 40
+    assert cc.queue_wait_p50_secs == 45
+    assert cc.queue_wait_p90_secs == 120
+    assert cc.queue_wait_max_secs == 290
+    assert cc.duration_p50_secs == 300
+    assert cc.duration_p90_secs == 1400
+    assert cc.duration_max_secs == 2100
+
+    assert facts[2].entity_key == "budget/ci_velocity:buildkite:macos-arm64"
+    let bk = std.json.decode<fleet_collectors.CiVelocityPayload>(facts[2].payload_json)?
+    assert bk.provider == "buildkite"
+    assert bk.scope == "macos-arm64"
+    assert bk.fail_rate_pct == 15
+    assert bk.pass_rate_pct == 85
+    assert bk.queue_wait_p50_secs == 12
+    assert bk.queue_wait_p90_secs == 95
+    assert bk.queue_wait_max_secs == 210
+    assert bk.duration_p50_secs == 180
+    assert bk.duration_p90_secs == 480
+    assert bk.duration_max_secs == 720
+
+    // Malformed / empty JSON emits missing telemetry fact.
+    let bad = fleet_collectors.parse_ci_velocity_json("{broken", spec, -1)
+    assert bad.len() == 1
+    assert bad[0].kind == "ci_velocity"
+    let bad_p = std.json.decode<fleet_collectors.CiVelocityPayload>(bad[0].payload_json)?
+    assert bad_p.telemetry_missing == true
+    assert bad_p.telemetry_error.contains("malformed")
+}
+
+test "budget collector ingests ci_velocity via unified JSON, TOML, CLI, and store lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ci-vel-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let now: i64 = 1_760_000_000
+        let unified_path = tmp.join("unified.json")?
+        let vel_path = tmp.join("ci-vel.json")?
+        let cfg_path = tmp.join("budget.toml")?
+        let db_path = tmp.join("ci-vel.db")?
+
+        std.sys.write_text(unified_path, """
+            {
+              "observed_at": ${now - 60},
+              "ci_velocity": [
+                {
+                  "provider": "gha",
+                  "repo": "example/core",
+                  "merged_prs_24h": 9,
+                  "runs_total": 20,
+                  "runs_passed": 10,
+                  "runs_failed": 10,
+                  "queue_wait_p50_secs": 30,
+                  "queue_wait_p90_secs": 950,
+                  "queue_wait_max_secs": 1900,
+                  "duration_p50_secs": 240,
+                  "duration_p90_secs": 600,
+                  "duration_max_secs": 1100
+                }
+              ]
+            }
+        """)?
+        std.sys.write_text(vel_path, """
+            {
+              "provider": "self-hosted",
+              "runner_pool": "linux-x64",
+              "merged_prs_24h": 4,
+              "runs_total": 10,
+              "runs_passed": 10,
+              "runs_failed": 0,
+              "queue_wait_p50_secs": 10,
+              "queue_wait_p90_secs": 40,
+              "queue_wait_max_secs": 80,
+              "duration_p50_secs": 120,
+              "duration_p90_secs": 300,
+              "duration_max_secs": 500,
+              "observed_at": ${now - 60}
+            }
+        """)?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            ci_velocity_inputs = ["$vel_path"]
+
+            [[sources]]
+            kind = "ci_velocity"
+            path = "$vel_path"
+            provider = "self-hosted"
+            account = "linux-x64"
+            fail_rate_warn_pct = 15
+            fail_rate_critical_pct = 35
+            queue_wait_p90_warn_secs = 200
+            queue_wait_p90_critical_secs = 600
+        """)?
+
+        let (cfg, dry) = fleet_collectors.build_budget_collect_config([
+            "--config", cfg_path,
+            "--input", unified_path.clone(),
+            "--ci-velocity-json", vel_path,
+            "--dry-run",
+        ])?
+        assert dry
+        assert cfg.sources.len() == 4
+        assert cfg.sources[0].kind == "ci_velocity"
+        assert cfg.sources[1].kind == "ci_velocity"
+        assert cfg.sources[1].fail_rate_warn_pct == 15
+        assert cfg.sources[1].queue_wait_p90_warn_secs == 200
+        assert cfg.sources[2].kind == "unified"
+        assert cfg.sources[3].kind == "ci_velocity"
+
+        let facts = fleet_collectors.collect_budget_facts_from_disk(fleet_collectors.BudgetCollectConfig {
+            host: "node-a",
+            sources: [fleet_collectors.BudgetSourceSpec { kind: "unified", path: unified_path.clone() }],
+        })
+        assert facts.len() == 1
+        assert facts[0].kind == "ci_velocity"
+
+        let store = init_store(db_path)?
+        defer { close_store(move store) }
+        upsert_source(mut store, "budget@node-a", "node-a", 300, now, "ok", "{}")?
+        let _ = upsert_entity(mut store, "node-a", "budget@node-a", fleet_core.FactInput {
+            entity_key: facts[0].entity_key.clone(),
+            kind: facts[0].kind.clone(),
+            payload_json: facts[0].payload_json.clone(),
+        }, now)?
+        let findings = evaluate_anomalies(list_sources(mut store)?.view_of(), list_all_entities(mut store)?.view_of(), now, fleet_core.default_thresholds())
+        reconcile_anomalies(mut store, findings.view_of(), now)?
+        let active = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active", category: "ci" })?
+        assert active.len() == 1
+        assert active[0].dedup_key == "ci_velocity:node-a:github_actions/example/core"
+        assert active[0].severity == "critical"
+
+        // Stale ci_velocity telemetry triggers on maintenance tick (verifying store.blood time-dependent kind list).
+        let tick = run_maintenance_tick(mut store, now + 100_000, fleet_core.default_thresholds())?
+        assert tick.stale_findings >= 1
+        let stale_anoms = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active", category: "budget" })?
+        let found_stale = false
+        for i in 0..stale_anoms.len() {
+            if stale_anoms[i].dedup_key == "budget_telemetry_stale:node-a:budget/ci_velocity:github_actions:example-core" {
+                found_stale = true
+            }
+        }
+        assert found_stale
+    }
+}
