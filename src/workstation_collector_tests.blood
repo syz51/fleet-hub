@@ -1465,13 +1465,10 @@ test "Wi-Fi and LAN gateway parsers handle Linux iw/nmcli, macOS airport/wdutil/
     assert iw_devs.len() == 1
     assert iw_devs[0] == "wlan0"
 
-    let iw_ok = parse_iw_link_output("", """
-        Connected to aa:bb:cc:dd:ee:ff (on wlan0)
-        	SSID: OfficeNet
-        	freq: 5180
-        	signal: -62 dBm
-        	tx bitrate: 433.3 MBit/s
-    """)
+    let iw_ok = parse_iw_link_output(
+        "",
+        "Connected to aa:bb:cc:dd:ee:ff (on wlan0)\n\tSSID: OfficeNet\n\tfreq: 5180\n\tsignal: -62 dBm\n\ttx bitrate: 433.3 MBit/s\n",
+    )
     assert iw_ok.source == "iw"
     assert iw_ok.interface == "wlan0"
     assert iw_ok.connected == true
