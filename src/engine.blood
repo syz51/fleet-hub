@@ -680,6 +680,97 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
             evidence_json: e.payload_json.clone(),
         })
     }
+
+    // Opt-in unexpected host reboot detection (boot-id change or uptime drop)
+    let reboot_enabled = match json_opt_bool(e.payload_json, "reboot_tracking_enabled") {
+        .Some(b) => b,
+        .None => cfg.stability_unexpected_reboot_enabled,
+    }
+    let unexpected_reboot = json_bool(e.payload_json, "unexpected_reboot", false)
+    if reboot_enabled && unexpected_reboot {
+        let reboot_reason = json_str(e.payload_json, "reboot_reason", "boot_id_changed")
+        let curr_boot_id = json_str(e.payload_json, "boot_id", "")
+        let prev_boot_id = json_str(e.payload_json, "prev_boot_id", "")
+        let curr_uptime = json_i64(e.payload_json, "reboot_uptime_secs", -1)
+        let prev_uptime = json_i64(e.payload_json, "reboot_prev_uptime_secs", -1)
+        let payload_sev = std.text.ascii_lower_str(json_str(e.payload_json, "reboot_severity", "").trim())
+        let sev = if payload_sev == "info" || payload_sev == "warn" || payload_sev == "critical" {
+            payload_sev
+        } else {
+            cfg.stability_unexpected_reboot_severity
+        }
+        let details = Vec.new<str>()
+        if !reboot_reason.is_empty() {
+            details.push("reason=$reboot_reason")
+        }
+        if !prev_boot_id.is_empty() && !curr_boot_id.is_empty() && prev_boot_id != curr_boot_id {
+            let p_short = if prev_boot_id.len() > 8 { prev_boot_id[0..8].clone() } else { prev_boot_id }
+            let c_short = if curr_boot_id.len() > 8 { curr_boot_id[0..8].clone() } else { curr_boot_id }
+            details.push("boot_id $p_short -> $c_short")
+        }
+        if prev_uptime >= 0 && curr_uptime >= 0 {
+            details.push("uptime ${format_duration_compact(prev_uptime)} -> ${format_duration_compact(curr_uptime)}")
+        }
+        let detail_str = if details.is_empty() {
+            "host boot session changed unexpectedly"
+        } else {
+            std.text.join(details, ", ")
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "host_reboot:${e.host}",
+            severity: sev,
+            category: "stability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Unexpected reboot on ${e.host}",
+            summary: "Host ${e.host} rebooted unexpectedly ($detail_str)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // Opt-in kernel panic / pstore burst thresholds (macOS *.panic, Linux /sys/fs/pstore)
+    let panic_delta = json_i64(e.payload_json, "panic_burst_delta", 0)
+    let payload_panic_warn = json_i64(e.payload_json, "panic_burst_warn", -1)
+    let payload_panic_crit = json_i64(e.payload_json, "panic_burst_critical", -1)
+    let eff_panic_warn = if payload_panic_warn >= 0 { payload_panic_warn } else { cfg.stability_panic_burst_warn }
+    let eff_panic_crit = if payload_panic_crit >= 0 { payload_panic_crit } else { cfg.stability_panic_burst_critical }
+    if panic_delta > 0 && ((eff_panic_warn > 0 && panic_delta >= eff_panic_warn) || (eff_panic_crit > 0 && panic_delta >= eff_panic_crit)) {
+        let sev = if eff_panic_crit > 0 && panic_delta >= eff_panic_crit { "critical" } else { "warn" }
+        let panic_summary = json_str(e.payload_json, "panic_burst_summary", "")
+        let sample_tag = if panic_summary.is_empty() { "" } else { ": $panic_summary" }
+        out.push(AnomalyFinding {
+            dedup_key: "host_panic_burst:${e.host}",
+            severity: sev,
+            category: "stability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Kernel panic burst on ${e.host} (+$panic_delta)",
+            summary: "Detected $panic_delta new kernel panic / pstore crash entry(ies) on ${e.host} (warn >= $eff_panic_warn, critical >= $eff_panic_crit)$sample_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // Opt-in userspace crash / coredump burst thresholds (macOS DiagnosticReports *.ips, Linux coredumpctl)
+    let crash_delta = json_i64(e.payload_json, "crash_burst_delta", 0)
+    let payload_crash_warn = json_i64(e.payload_json, "crash_burst_warn", -1)
+    let payload_crash_crit = json_i64(e.payload_json, "crash_burst_critical", -1)
+    let eff_crash_warn = if payload_crash_warn >= 0 { payload_crash_warn } else { cfg.stability_crash_burst_warn }
+    let eff_crash_crit = if payload_crash_crit >= 0 { payload_crash_crit } else { cfg.stability_crash_burst_critical }
+    if crash_delta > 0 && ((eff_crash_warn > 0 && crash_delta >= eff_crash_warn) || (eff_crash_crit > 0 && crash_delta >= eff_crash_crit)) {
+        let sev = if eff_crash_crit > 0 && crash_delta >= eff_crash_crit { "critical" } else { "warn" }
+        let crash_summary = json_str(e.payload_json, "crash_burst_summary", "")
+        let sample_tag = if crash_summary.is_empty() { "" } else { ": $crash_summary" }
+        out.push(AnomalyFinding {
+            dedup_key: "host_crash_burst:${e.host}",
+            severity: sev,
+            category: "stability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Crash burst on ${e.host} (+$crash_delta)",
+            summary: "Detected $crash_delta new crash / coredump entry(ies) on ${e.host} (warn >= $eff_crash_warn, critical >= $eff_crash_crit)$sample_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
 }
 
 priv fn eval_cgroup_pressure(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
@@ -1963,6 +2054,92 @@ priv fn eval_backup_status(
                 summary: "Backup '$name' ($backend) last succeeded $age_str ago, exceeding max age $max_str$last_tag",
                 evidence_json: e.payload_json.clone(),
             })
+        }
+    }
+
+    // Optional backup integrity / restore-drill verification checks (independent of snapshot freshness
+    // so fresh-but-corrupt backups or stale verification drills surface immediately).
+    let integrity_ok_opt = json_opt_bool(e.payload_json, "integrity_ok")
+    let integrity_checked_at = json_str(e.payload_json, "integrity_checked_at", "")
+    let raw_int_ts = json_i64(e.payload_json, "integrity_checked_ts", 0)
+    let integrity_checked_ts = if raw_int_ts > 0 {
+        raw_int_ts
+    } else if !integrity_checked_at.is_empty() {
+        parse_timestamp_secs(integrity_checked_at)
+    } else {
+        0
+    }
+    let int_max_ov = json_i64(e.payload_json, "integrity_max_age_secs", 0)
+    let int_crit_ov = json_i64(e.payload_json, "integrity_critical_age_secs", 0)
+    let integrity_tool = json_str(e.payload_json, "integrity_tool", "")
+    let integrity_detail = json_str(e.payload_json, "integrity_detail", "")
+
+    let integrity_failed = if integrity_ok_opt is .Some(ok_v) { !ok_v } else { false }
+    if integrity_failed {
+        let tool_tag = if integrity_tool.is_empty() { "" } else { " via $integrity_tool" }
+        let detail_msg = if !integrity_detail.is_empty() {
+            ": $integrity_detail"
+        } else {
+            ""
+        }
+        let checked_tag = if integrity_checked_at.is_empty() { "" } else { " (checked='$integrity_checked_at')" }
+        out.push(AnomalyFinding {
+            dedup_key: "backup_integrity_failed:${e.host}:$name",
+            severity: "critical",
+            category: "backup",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Backup integrity failed: $name on ${e.host}",
+            summary: "Backup '$name' ($backend) failed integrity / restore verification$tool_tag$detail_msg$checked_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let eff_int_max = if int_max_ov > 0 { int_max_ov } else { cfg.backup_integrity_max_age_secs }
+    let eff_int_crit = if int_crit_ov > 0 {
+        int_crit_ov
+    } else if int_max_ov > 0 {
+        int_max_ov * 2
+    } else if cfg.backup_integrity_critical_age_secs > 0 {
+        cfg.backup_integrity_critical_age_secs
+    } else {
+        eff_int_max * 2
+    }
+
+    if eff_int_max > 0 {
+        if integrity_checked_ts <= 0 {
+            if !integrity_failed {
+                let max_str = format_duration_compact(eff_int_max)
+                out.push(AnomalyFinding {
+                    dedup_key: "backup_integrity_stale:${e.host}:$name",
+                    severity: "warn",
+                    category: "backup",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Backup integrity unverified: $name on ${e.host}",
+                    summary: "Backup '$name' ($backend) has no recorded integrity / restore-drill verification timestamp (max age $max_str)",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        } else if now_secs > integrity_checked_ts {
+            let int_age = now_secs - integrity_checked_ts
+            if int_age > eff_int_max {
+                let sev = if eff_int_crit > 0 && int_age >= eff_int_crit { "critical" } else { "warn" }
+                let age_str = format_duration_compact(int_age)
+                let max_str = format_duration_compact(eff_int_max)
+                let tool_tag = if integrity_tool.is_empty() { "" } else { " ($integrity_tool)" }
+                let checked_tag = if integrity_checked_at.is_empty() { "" } else { " (last='$integrity_checked_at')" }
+                out.push(AnomalyFinding {
+                    dedup_key: "backup_integrity_stale:${e.host}:$name",
+                    severity: sev,
+                    category: "backup",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Backup integrity check stale: $name on ${e.host} ($age_str)",
+                    summary: "Backup '$name' ($backend) integrity verification$tool_tag last ran $age_str ago, exceeding max age $max_str$checked_tag",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
         }
     }
 }

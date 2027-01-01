@@ -28,6 +28,26 @@ priv struct HostResourcesPayload {
     psi_io_full_pct: i64,
     psi_mem_some_pct: i64,
     psi_mem_full_pct: i64,
+    @std.Json(omit_empty)
+    boot_id: str = "",
+    reboot_tracking_enabled: bool = false,
+    unexpected_reboot: bool = false,
+    @std.Json(omit_empty)
+    reboot_reason: str = "",
+    @std.Json(omit_empty)
+    prev_boot_id: str = "",
+    reboot_uptime_secs: i64 = -1,
+    reboot_prev_uptime_secs: i64 = -1,
+    panic_burst_delta: i64 = 0,
+    @std.Json(omit_empty)
+    panic_burst_summary: str = "",
+    panic_burst_warn: i64 = -1,
+    panic_burst_critical: i64 = -1,
+    crash_burst_delta: i64 = 0,
+    @std.Json(omit_empty)
+    crash_burst_summary: str = "",
+    crash_burst_warn: i64 = -1,
+    crash_burst_critical: i64 = -1,
 }
 
 @derive(std.Json)
@@ -139,6 +159,16 @@ pub struct HostCollectorState {
     pub has_jetsam_reports: bool = false,
     pub jetsam_reports: Vec<str> = [],
     pub cgroup_counters: Vec<CgroupCounterState> = [],
+    pub has_boot_state: bool = false,
+    pub boot_id: str = "",
+    pub uptime_secs: i64 = -1,
+    pub has_crash_reports: bool = false,
+    pub macos_panic_reports: Vec<str> = [],
+    pub macos_crash_reports: Vec<str> = [],
+    pub has_linux_coredumps: bool = false,
+    pub linux_coredump_ids: Vec<str> = [],
+    pub has_linux_pstore: bool = false,
+    pub linux_pstore_entries: Vec<str> = [],
 }
 
 priv fn split_ws(s: str) -> Vec<str> {
@@ -767,6 +797,364 @@ pub fn compute_macos_jetsam_delta(
         return 0
     }
     0
+}
+
+priv const MAX_TRACKED_CRASH_ENTRIES: u64 = 500
+priv const DEFAULT_UPTIME_DROP_TOLERANCE_SECS: i64 = 5
+
+/// Normalize a boot session identifier (Linux `/proc/sys/kernel/random/boot_id` or macOS `kern.bootsessionuuid`).
+pub fn normalize_boot_id(raw: str) -> str {
+    let toks = split_ws(raw)
+    if toks.is_empty() { "" } else { toks[0].trim() }
+}
+
+/// Parse integer uptime seconds from Linux `/proc/uptime` (e.g. `"123456.78 456789.12"` -> `123456`).
+pub fn parse_proc_uptime_secs(text: str) -> Option<i64> {
+    let toks = split_ws(text)
+    if toks.is_empty() {
+        return .None
+    }
+    let first = toks[0]
+    let whole_s = if (try first.find(".")) is .Ok(dot_idx) {
+        first[0..dot_idx].clone()
+    } else {
+        first.clone()
+    }
+    if whole_s.is_empty() {
+        return .None
+    }
+    let secs = std.num.parse_i64(whole_s) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    if secs < 0 { .None } else { .Some(secs) }
+}
+
+/// Parse Unix epoch boot timestamp (`sec`) from macOS `sysctl -n kern.boottime` output
+/// (e.g. `"{ sec = 1735600000, usec = 123456 } Thu Dec 31 ..."`).
+pub fn parse_macos_boottime_secs(text: str) -> Option<i64> {
+    let idx = text.find("sec") catch {
+        NotFound => return .None,
+    }
+    let i = idx + 3
+    let n = text.len()
+    while i < n && (text.byte(i) == ' ' || text.byte(i) == '\t' || text.byte(i) == '=') {
+        i += 1
+    }
+    let start = i
+    while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        i += 1
+    }
+    if i == start {
+        return .None
+    }
+    let secs = std.num.parse_i64(text[start..i].clone()) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    if secs <= 0 { .None } else { .Some(secs) }
+}
+
+/// Compute macOS uptime seconds from `sysctl -n kern.boottime` and explicit wall clock seconds.
+pub fn compute_macos_uptime_secs(boottime_out: str, now_secs: i64) -> Option<i64> {
+    if now_secs <= 0 {
+        return .None
+    }
+    let boot_ts = parse_macos_boottime_secs(boottime_out) ?? return .None
+    if now_secs >= boot_ts {
+        .Some(now_secs - boot_ts)
+    } else {
+        .Some(0)
+    }
+}
+
+/// Result of comparing previously persisted boot-id / uptime against the current observation.
+pub struct RebootDetection {
+    pub detected: bool = false,
+    pub reason: str = "",
+    pub boot_id: str = "",
+    pub prev_boot_id: str = "",
+    pub uptime_secs: i64 = -1,
+    pub prev_uptime_secs: i64 = -1,
+}
+
+/// Detect unexpected host reboot when persisted `boot_id` changes or observed `uptime_secs`
+/// drops by more than `uptime_drop_tolerance_secs` (baseline on first observation returns `detected: false`).
+pub fn detect_unexpected_reboot(
+    has_prev: bool,
+    prev_boot_id: str,
+    prev_uptime_secs: i64,
+    curr_boot_id: str,
+    curr_uptime_secs: i64,
+    uptime_drop_tolerance_secs: i64,
+) -> RebootDetection {
+    let p_id = normalize_boot_id(prev_boot_id)
+    let c_id = normalize_boot_id(curr_boot_id)
+    let tol = if uptime_drop_tolerance_secs < 0 { 0 } else { uptime_drop_tolerance_secs }
+    if !has_prev || (p_id.is_empty() && prev_uptime_secs < 0) {
+        return RebootDetection {
+            detected: false,
+            reason: "",
+            boot_id: c_id,
+            prev_boot_id: p_id,
+            uptime_secs: curr_uptime_secs,
+            prev_uptime_secs,
+        }
+    }
+    let boot_id_changed = !p_id.is_empty() && !c_id.is_empty() && p_id != c_id
+    let uptime_dropped = prev_uptime_secs >= 0 && curr_uptime_secs >= 0 && (curr_uptime_secs + tol) < prev_uptime_secs
+    let reason = if boot_id_changed && uptime_dropped {
+        "boot_id_changed_and_uptime_dropped"
+    } else if boot_id_changed {
+        "boot_id_changed"
+    } else if uptime_dropped {
+        "uptime_dropped"
+    } else {
+        ""
+    }
+    RebootDetection {
+        detected: boot_id_changed || uptime_dropped,
+        reason,
+        boot_id: c_id,
+        prev_boot_id: p_id,
+        uptime_secs: curr_uptime_secs,
+        prev_uptime_secs,
+    }
+}
+
+/// Classify a macOS DiagnosticReports filename into `(is_panic, normalized_name)`.
+/// Strips `.synced` / `.ca.synced`, excludes `JetsamEvent*` (tracked separately as OOM),
+/// classifies `*.panic` and `panic-*`/`kernel-*` `.ips` as kernel panics, and other `*.ips` as crashes.
+pub fn classify_macos_diagnostic_report(name: str) -> Option<(bool, str)> {
+    let clean = name.trim()
+    if clean.is_empty() || clean.starts_with(".") {
+        return .None
+    }
+    let base = if clean.ends_with(".ca.synced") && clean.len() > 10 {
+        clean[0..(clean.len() - 10)].clone()
+    } else if clean.ends_with(".synced") && clean.len() > 7 {
+        clean[0..(clean.len() - 7)].clone()
+    } else {
+        clean
+    }
+    let low = std.text.ascii_lower_str(base)
+    if low.starts_with("jetsamevent") {
+        return .None
+    }
+    if low.ends_with(".panic") {
+        return .Some((true, base))
+    }
+    if low.ends_with(".ips") {
+        if low.starts_with("panic-") || low.starts_with("panic_") || low.starts_with("kernel-") || low.starts_with("kernel_") {
+            return .Some((true, base))
+        }
+        return .Some((false, base))
+    }
+    .None
+}
+
+/// Partitioned, normalized macOS DiagnosticReports snapshot (excluding JetsamEvent OOM reports).
+pub struct MacosDiagnosticReports {
+    pub panic_reports: Vec<str> = [],
+    pub crash_reports: Vec<str> = [],
+}
+
+/// Result of a rotation-safe set-delta computation across crash/panic/coredump/pstore entries.
+pub struct CrashBurstDelta {
+    pub delta: i64 = 0,
+    pub samples: Vec<str> = [],
+}
+
+priv fn cap_tail_entries(move items: Vec<str>, max_len: u64) -> Vec<str> {
+    if items.len() <= max_len {
+        return items
+    }
+    let start = items.len() - max_len
+    let out = Vec.with_capacity<str>(max_len)
+    for i in start..items.len() {
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// Compute newly added unique entries between `prev` and `current` (rotation-safe: deletions yield `0`,
+/// initial baseline `has_prev == false` yields `0`, simultaneous rotation + new entries reports exact new count).
+pub fn compute_report_set_delta(
+    has_prev: bool,
+    prev: [str],
+    current: [str],
+    max_samples: u64,
+) -> CrashBurstDelta {
+    if !has_prev {
+        return CrashBurstDelta {}
+    }
+    let prev_seen = Set.new<str>()
+    for i in 0..prev.len {
+        let item = prev[i].trim()
+        if !item.is_empty() {
+            let _ = prev_seen.insert(item)
+        }
+    }
+    let curr_seen = Set.new<str>()
+    let delta: i64 = 0
+    let samples = Vec.new<str>()
+    for i in 0..current.len {
+        let item = current[i].trim()
+        if item.is_empty() || curr_seen.contains(item) {
+            continue
+        }
+        let _ = curr_seen.insert(item.clone())
+        if !prev_seen.contains(item) {
+            delta += 1
+            if max_samples == 0 || samples.len() < max_samples {
+                samples.push(item)
+            }
+        }
+    }
+    CrashBurstDelta { delta, samples }
+}
+
+priv fn is_iso_date_token(tok: str) -> bool {
+    if tok.len() != 10 {
+        return false
+    }
+    if tok.byte(4) != '-' || tok.byte(7) != '-' {
+        return false
+    }
+    for i in 0..10 {
+        if i == 4 || i == 7 {
+            continue
+        }
+        let b = tok.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn format_coredump_sample(entry_id: str) -> str {
+    let parts = entry_id.split("|")
+    if parts.len() >= 5 {
+        let exe = basename_of(parts[4])
+        "$exe(pid=${parts[2]},${parts[3]})"
+    } else if parts.len() >= 4 {
+        let exe = basename_of(parts[3])
+        "$exe(pid=${parts[1]},${parts[2]})"
+    } else {
+        entry_id.clone()
+    }
+}
+
+/// Parse Linux `coredumpctl list --no-legend --no-pager` (or `--json=short` JSON array) into
+/// stable per-coredump identifiers suitable for rotation-safe delta tracking.
+pub fn parse_coredumpctl_entries(raw: str) -> Vec<str> {
+    let trimmed = raw.trim()
+    let out = Vec.new<str>()
+    if trimmed.is_empty() {
+        return out
+    }
+    let low_all = std.text.ascii_lower_str(trimmed)
+    if low_all.starts_with("no coredumps found") {
+        return out
+    }
+    let seen = Set.new<str>()
+
+    if trimmed.starts_with("[") {
+        let bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        loop {
+            let elem_opt = cur.next_elem() catch {
+                std.json.Bad { .. } => break,
+            }
+            let .Some(elem) = elem_opt else { break }
+            let ek = elem.kind() catch {
+                std.json.Bad { .. } => continue,
+            }
+            if ek != std.json.Kind.Object {
+                continue
+            }
+            let ts_val = elem.i64_or("time", 0) catch { std.json.Bad { .. } => 0 }
+            let pid_val = elem.i64_or("pid", 0) catch { std.json.Bad { .. } => 0 }
+            let sig_i = elem.i64_or("sig", 0) catch { std.json.Bad { .. } => 0 }
+            let sig_s = if sig_i > 0 {
+                "SIG$sig_i"
+            } else {
+                elem.str_or("sig", "unknown") catch { std.json.Bad { .. } => "unknown" }
+            }
+            let exe = (elem.str_or("exe", "") catch { std.json.Bad { .. } => "" }).trim()
+            if pid_val <= 0 && exe.is_empty() {
+                continue
+            }
+            let id = "$ts_val|$pid_val|$sig_s|${if exe.is_empty() { "unknown" } else { exe }}"
+            if !seen.contains(id) {
+                let _ = seen.insert(id.clone())
+                out.push(id)
+            }
+        }
+        return cap_tail_entries(move out, MAX_TRACKED_CRASH_ENTRIES)
+    }
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low_l = std.text.ascii_lower_str(line)
+        if low_l.starts_with("time ") || low_l.starts_with("no coredumps found") {
+            continue
+        }
+        let toks = split_ws(line)
+        if toks.len() < 7 {
+            continue
+        }
+        let date_idx_opt: Option<u64> = .None
+        for j in 0..toks.len() {
+            if is_iso_date_token(toks[j]) {
+                date_idx_opt = .Some(j)
+                break
+            }
+        }
+        let .Some(date_idx) = date_idx_opt else {
+            continue
+        }
+        if date_idx + 1 >= toks.len() {
+            continue
+        }
+        let date_tok = toks[date_idx]
+        let time_tok = toks[date_idx + 1]
+        // Find PID (first pure-digits token after time, skipping TZ token(s) such as UTC or +09).
+        let pid_idx_opt: Option<u64> = .None
+        let scan = date_idx + 2
+        let scan_end = if date_idx + 5 < toks.len() { date_idx + 5 } else { toks.len() }
+        while scan < scan_end {
+            if is_ascii_digits_str(toks[scan]) {
+                pid_idx_opt = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        let .Some(pid_idx) = pid_idx_opt else {
+            continue
+        }
+        if pid_idx + 3 >= toks.len() {
+            continue
+        }
+        let pid_tok = toks[pid_idx]
+        let sig_tok = toks[pid_idx + 3]
+        let exe_tok = if pid_idx + 5 < toks.len() {
+            toks[pid_idx + 5].clone()
+        } else if pid_idx + 4 < toks.len() {
+            toks[pid_idx + 4].clone()
+        } else {
+            "unknown"
+        }
+        let id = "$date_tok|$time_tok|$pid_tok|$sig_tok|$exe_tok"
+        if !seen.contains(id) {
+            let _ = seen.insert(id.clone())
+            out.push(id)
+        }
+    }
+    cap_tail_entries(move out, MAX_TRACKED_CRASH_ENTRIES)
 }
 
 /// Parsed 1m, 5m, and 15m load averages scaled by 100 (e.g. `150` == `1.50`).
@@ -3208,6 +3596,14 @@ pub struct HostCollectOptions {
     pub state_file: str = "",
     pub runaway_cpu_pct: i64 = 90,
     pub runaway_min_secs: i64 = 300,
+    pub detect_reboots: bool = false,
+    pub track_crashes: bool = false,
+    pub panic_burst_warn: i64 = -1,
+    pub panic_burst_critical: i64 = -1,
+    pub crash_burst_warn: i64 = -1,
+    pub crash_burst_critical: i64 = -1,
+    pub diagnostic_reports_dir: str = "",
+    pub pstore_dir: str = "",
     pub dry_run: bool = false,
 }
 
@@ -3410,6 +3806,71 @@ priv fn list_macos_jetsam_reports() -> Option<Vec<str>> needs { std.sys.Fs } {
     list_macos_jetsam_reports_in("/Library/Logs/DiagnosticReports")
 }
 
+/// List unique, sorted, normalized macOS panic (`*.panic`, `panic-*.ips`) and crash (`*.ips`)
+/// reports in `dir` (excluding `JetsamEvent*` OOM reports).
+/// Returns `.None` when the directory cannot be read so callers can preserve prior state.
+pub fn list_macos_diagnostic_reports_in(dir: str) -> Option<MacosDiagnosticReports> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let panic_seen = Set.new<str>()
+    let crash_seen = Set.new<str>()
+    for i in 0..entries.len() {
+        if entries[i].kind is .Dir {
+            continue
+        }
+        if classify_macos_diagnostic_report(entries[i].name) is .Some((is_panic, norm)) {
+            if is_panic {
+                let _ = panic_seen.insert(move norm)
+            } else {
+                let _ = crash_seen.insert(move norm)
+            }
+        }
+    }
+    let panics = Vec.new<str>()
+    let p_items = panic_seen.items_view()
+    for i in 0..p_items.len {
+        panics.push(p_items[i].clone())
+    }
+    panics.sort()
+    let crashes = Vec.new<str>()
+    let c_items = crash_seen.items_view()
+    for i in 0..c_items.len {
+        crashes.push(c_items[i].clone())
+    }
+    crashes.sort()
+    .Some(MacosDiagnosticReports {
+        panic_reports: cap_tail_entries(move panics, MAX_TRACKED_CRASH_ENTRIES),
+        crash_reports: cap_tail_entries(move crashes, MAX_TRACKED_CRASH_ENTRIES),
+    })
+}
+
+/// List regular, non-hidden crash dump entries in Linux `/sys/fs/pstore` (or an override directory).
+/// Returns `.None` when the directory does not exist or cannot be read.
+pub fn list_linux_pstore_entries_in(dir: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let seen = Set.new<str>()
+    for i in 0..entries.len() {
+        if entries[i].kind is .Dir {
+            continue
+        }
+        let name = entries[i].name.trim()
+        if name.is_empty() || name.starts_with(".") {
+            continue
+        }
+        let _ = seen.insert(name)
+    }
+    let out = Vec.new<str>()
+    let items = seen.items_view()
+    for i in 0..items.len {
+        out.push(items[i].clone())
+    }
+    out.sort()
+    .Some(cap_tail_entries(move out, MAX_TRACKED_CRASH_ENTRIES))
+}
+
 priv fn path_exists(p: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(p) catch {
         std.sys.IoError { .. } => false,
@@ -3471,15 +3932,34 @@ priv fn expected_scheduler_for(specs: [ExpectedSchedulerSpec], dev: str) -> str 
 /// Options for probing core host resource telemetry (`host/resources`).
 pub struct HostResourcesProbeOptions {
     pub host: str,
+    pub now_secs: i64 = 0,
     pub prev_oom: Option<i64> = .None,
     pub prev_has_jetsam_reports: bool = false,
     pub prev_jetsam_reports: Vec<str> = [],
     pub runaway_cpu_pct: i64 = 90,
     pub runaway_min_secs: i64 = 300,
+    pub detect_reboots: bool = false,
+    pub prev_has_boot_state: bool = false,
+    pub prev_boot_id: str = "",
+    pub prev_uptime_secs: i64 = -1,
+    pub track_crashes: bool = false,
+    pub panic_burst_warn: i64 = -1,
+    pub panic_burst_critical: i64 = -1,
+    pub crash_burst_warn: i64 = -1,
+    pub crash_burst_critical: i64 = -1,
+    pub diagnostic_reports_dir: str = "",
+    pub pstore_dir: str = "",
+    pub prev_has_crash_reports: bool = false,
+    pub prev_macos_panic_reports: Vec<str> = [],
+    pub prev_macos_crash_reports: Vec<str> = [],
+    pub prev_has_linux_coredumps: bool = false,
+    pub prev_linux_coredump_ids: Vec<str> = [],
+    pub prev_has_linux_pstore: bool = false,
+    pub prev_linux_pstore_entries: Vec<str> = [],
 }
 
 /// Metadata returned by `probe_host_resources_fact` for callers that probe extra mounts,
-/// tag tool versions with `os_family`, or persist OOM counters / macOS JetsamEvent baselines.
+/// tag tool versions with `os_family`, or persist OOM counters, boot state, and crash baselines.
 pub struct HostResourcesProbeResult {
     pub os_name: str,
     pub os_family: str,
@@ -3489,6 +3969,16 @@ pub struct HostResourcesProbeResult {
     pub oom_total: i64,
     pub has_jetsam_reports: bool,
     pub jetsam_reports: Vec<str>,
+    pub has_boot_state: bool = false,
+    pub boot_id: str = "",
+    pub uptime_secs: i64 = -1,
+    pub has_crash_reports: bool = false,
+    pub macos_panic_reports: Vec<str> = [],
+    pub macos_crash_reports: Vec<str> = [],
+    pub has_linux_coredumps: bool = false,
+    pub linux_coredump_ids: Vec<str> = [],
+    pub has_linux_pstore: bool = false,
+    pub linux_pstore_entries: Vec<str> = [],
     pub failed: bool,
 }
 
@@ -3651,6 +4141,179 @@ pub fn probe_host_resources_fact(
         }
     }
 
+    // Opt-in unexpected reboot detection (boot-id / uptime delta persisted in local state file).
+    let next_has_boot_state = opts.prev_has_boot_state
+    let next_boot_id = opts.prev_boot_id.clone()
+    let next_uptime_secs = opts.prev_uptime_secs
+    let payload_boot_id = ""
+    let unexpected_reboot = false
+    let reboot_reason = ""
+    let reboot_prev_boot_id = ""
+    let reboot_uptime_secs: i64 = -1
+    let reboot_prev_uptime_secs: i64 = -1
+    if opts.detect_reboots {
+        let obs_boot_id = if is_linux {
+            normalize_boot_id(read_optional_proc_file("/proc/sys/kernel/random/boot_id") ?? "")
+        } else if is_darwin {
+            match run_cmd_probe("sysctl", ["-n", "kern.bootsessionuuid"]) {
+                CmdProbe.Ok(s) => normalize_boot_id(s),
+                CmdProbe.Failed(_) | CmdProbe.Missing => "",
+            }
+        } else {
+            ""
+        }
+        let obs_uptime: i64 = if is_linux {
+            if read_optional_proc_file("/proc/uptime") is .Some(up_txt) {
+                parse_proc_uptime_secs(up_txt) ?? -1
+            } else {
+                -1
+            }
+        } else if is_darwin {
+            match run_cmd_probe("sysctl", ["-n", "kern.boottime"]) {
+                CmdProbe.Ok(bt_txt) => compute_macos_uptime_secs(bt_txt, opts.now_secs) ?? -1,
+                CmdProbe.Failed(_) | CmdProbe.Missing => -1,
+            }
+        } else {
+            -1
+        }
+        if !obs_boot_id.is_empty() || obs_uptime >= 0 {
+            let det = detect_unexpected_reboot(
+                opts.prev_has_boot_state,
+                opts.prev_boot_id,
+                opts.prev_uptime_secs,
+                obs_boot_id,
+                obs_uptime,
+                DEFAULT_UPTIME_DROP_TOLERANCE_SECS,
+            )
+            next_has_boot_state = true
+            next_boot_id = if !det.boot_id.is_empty() { det.boot_id.clone() } else { opts.prev_boot_id.clone() }
+            next_uptime_secs = if obs_uptime >= 0 { obs_uptime } else { opts.prev_uptime_secs }
+            payload_boot_id = det.boot_id.clone()
+            if det.detected {
+                unexpected_reboot = true
+                reboot_reason = det.reason
+                reboot_prev_boot_id = det.prev_boot_id
+                reboot_uptime_secs = det.uptime_secs
+                reboot_prev_uptime_secs = det.prev_uptime_secs
+            }
+        }
+    }
+
+    // Opt-in crash & kernel panic burst deltas (macOS DiagnosticReports, Linux coredumpctl & /sys/fs/pstore).
+    let next_has_crash_reports = opts.prev_has_crash_reports
+    let next_macos_panics = Vec.with_capacity<str>(opts.prev_macos_panic_reports.len())
+    for i in 0..opts.prev_macos_panic_reports.len() {
+        next_macos_panics.push(opts.prev_macos_panic_reports[i].clone())
+    }
+    let next_macos_crashes = Vec.with_capacity<str>(opts.prev_macos_crash_reports.len())
+    for i in 0..opts.prev_macos_crash_reports.len() {
+        next_macos_crashes.push(opts.prev_macos_crash_reports[i].clone())
+    }
+    let next_has_linux_coredumps = opts.prev_has_linux_coredumps
+    let next_linux_coredumps = Vec.with_capacity<str>(opts.prev_linux_coredump_ids.len())
+    for i in 0..opts.prev_linux_coredump_ids.len() {
+        next_linux_coredumps.push(opts.prev_linux_coredump_ids[i].clone())
+    }
+    let next_has_linux_pstore = opts.prev_has_linux_pstore
+    let next_linux_pstore = Vec.with_capacity<str>(opts.prev_linux_pstore_entries.len())
+    for i in 0..opts.prev_linux_pstore_entries.len() {
+        next_linux_pstore.push(opts.prev_linux_pstore_entries[i].clone())
+    }
+
+    let panic_burst_delta: i64 = 0
+    let panic_burst_summary = ""
+    let crash_burst_delta: i64 = 0
+    let crash_burst_summary = ""
+
+    let crashes_enabled = opts.track_crashes ||
+        opts.panic_burst_warn > 0 ||
+        opts.panic_burst_critical > 0 ||
+        opts.crash_burst_warn > 0 ||
+        opts.crash_burst_critical > 0
+    if crashes_enabled {
+        if is_darwin {
+            let diag_dir = if opts.diagnostic_reports_dir.is_empty() {
+                "/Library/Logs/DiagnosticReports"
+            } else {
+                opts.diagnostic_reports_dir.clone()
+            }
+            if list_macos_diagnostic_reports_in(diag_dir) is .Some(diag) {
+                let p_delta = compute_report_set_delta(
+                    opts.prev_has_crash_reports,
+                    opts.prev_macos_panic_reports.view_of(),
+                    diag.panic_reports.view_of(),
+                    5,
+                )
+                let c_delta = compute_report_set_delta(
+                    opts.prev_has_crash_reports,
+                    opts.prev_macos_crash_reports.view_of(),
+                    diag.crash_reports.view_of(),
+                    5,
+                )
+                panic_burst_delta = p_delta.delta
+                if !p_delta.samples.is_empty() {
+                    panic_burst_summary = std.text.join(p_delta.samples, ", ")
+                }
+                crash_burst_delta = c_delta.delta
+                if !c_delta.samples.is_empty() {
+                    crash_burst_summary = std.text.join(c_delta.samples, ", ")
+                }
+                next_has_crash_reports = true
+                next_macos_panics = diag.panic_reports
+                next_macos_crashes = diag.crash_reports
+            }
+        } else if is_linux {
+            let pstore_path = if opts.pstore_dir.is_empty() {
+                "/sys/fs/pstore"
+            } else {
+                opts.pstore_dir.clone()
+            }
+            if list_linux_pstore_entries_in(pstore_path) is .Some(p_entries) {
+                let p_delta = compute_report_set_delta(
+                    opts.prev_has_linux_pstore,
+                    opts.prev_linux_pstore_entries.view_of(),
+                    p_entries.view_of(),
+                    5,
+                )
+                panic_burst_delta = p_delta.delta
+                if !p_delta.samples.is_empty() {
+                    panic_burst_summary = "pstore: ${std.text.join(p_delta.samples, ", ")}"
+                }
+                next_has_linux_pstore = true
+                next_linux_pstore = p_entries
+            }
+            match run_cmd_exec("coredumpctl", ["list", "--no-legend", "--no-pager"]) {
+                CmdExecResult.Ok { stdout, .. } => {
+                    let cd_entries = parse_coredumpctl_entries(stdout)
+                    let c_delta = compute_report_set_delta(
+                        opts.prev_has_linux_coredumps,
+                        opts.prev_linux_coredump_ids.view_of(),
+                        cd_entries.view_of(),
+                        5,
+                    )
+                    crash_burst_delta = c_delta.delta
+                    if !c_delta.samples.is_empty() {
+                        let formatted = Vec.with_capacity<str>(c_delta.samples.len())
+                        for s_i in 0..c_delta.samples.len() {
+                            formatted.push(format_coredump_sample(c_delta.samples[s_i]))
+                        }
+                        crash_burst_summary = "coredumpctl: ${std.text.join(formatted, ", ")}"
+                    }
+                    next_has_linux_coredumps = true
+                    next_linux_coredumps = cd_entries
+                },
+                CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+                    let combined_low = std.text.ascii_lower_str("$stdout $stderr")
+                    if exit_code == 1 && combined_low.contains("no coredumps found") {
+                        next_has_linux_coredumps = true
+                        next_linux_coredumps = Vec.new<str>()
+                    }
+                },
+                CmdExecResult.Missing => (),
+            }
+        }
+    }
+
     facts.push(FactInput {
         entity_key: "host/resources",
         kind: "host_resources",
@@ -3677,6 +4340,21 @@ pub fn probe_host_resources_fact(
             psi_io_full_pct: psi_io_full,
             psi_mem_some_pct: psi_mem_some,
             psi_mem_full_pct: psi_mem_full,
+            boot_id: payload_boot_id,
+            reboot_tracking_enabled: opts.detect_reboots,
+            unexpected_reboot,
+            reboot_reason,
+            prev_boot_id: reboot_prev_boot_id,
+            reboot_uptime_secs,
+            reboot_prev_uptime_secs,
+            panic_burst_delta,
+            panic_burst_summary,
+            panic_burst_warn: opts.panic_burst_warn,
+            panic_burst_critical: opts.panic_burst_critical,
+            crash_burst_delta,
+            crash_burst_summary,
+            crash_burst_warn: opts.crash_burst_warn,
+            crash_burst_critical: opts.crash_burst_critical,
         }),
     })
 
@@ -3689,6 +4367,16 @@ pub fn probe_host_resources_fact(
         oom_total,
         has_jetsam_reports: next_has_jetsam_reports,
         jetsam_reports: next_jetsam_reports,
+        has_boot_state: next_has_boot_state,
+        boot_id: next_boot_id,
+        uptime_secs: next_uptime_secs,
+        has_crash_reports: next_has_crash_reports,
+        macos_panic_reports: next_macos_panics,
+        macos_crash_reports: next_macos_crashes,
+        has_linux_coredumps: next_has_linux_coredumps,
+        linux_coredump_ids: next_linux_coredumps,
+        has_linux_pstore: next_has_linux_pstore,
+        linux_pstore_entries: next_linux_pstore,
         failed: primary_disk.failed,
     }
 }
@@ -3750,13 +4438,48 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     for i in 0..prev_state.jetsam_reports.len() {
         prev_jetsam_reports.push(prev_state.jetsam_reports[i].clone())
     }
+    let prev_macos_panics = Vec.with_capacity<str>(prev_state.macos_panic_reports.len())
+    for i in 0..prev_state.macos_panic_reports.len() {
+        prev_macos_panics.push(prev_state.macos_panic_reports[i].clone())
+    }
+    let prev_macos_crashes = Vec.with_capacity<str>(prev_state.macos_crash_reports.len())
+    for i in 0..prev_state.macos_crash_reports.len() {
+        prev_macos_crashes.push(prev_state.macos_crash_reports[i].clone())
+    }
+    let prev_linux_coredumps = Vec.with_capacity<str>(prev_state.linux_coredump_ids.len())
+    for i in 0..prev_state.linux_coredump_ids.len() {
+        prev_linux_coredumps.push(prev_state.linux_coredump_ids[i].clone())
+    }
+    let prev_linux_pstore = Vec.with_capacity<str>(prev_state.linux_pstore_entries.len())
+    for i in 0..prev_state.linux_pstore_entries.len() {
+        prev_linux_pstore.push(prev_state.linux_pstore_entries[i].clone())
+    }
     let host_res = probe_host_resources_fact(HostResourcesProbeOptions {
         host: opts.host.clone(),
+        now_secs,
         prev_oom,
         prev_has_jetsam_reports: prev_state.has_jetsam_reports,
         prev_jetsam_reports,
         runaway_cpu_pct: opts.runaway_cpu_pct,
         runaway_min_secs: opts.runaway_min_secs,
+        detect_reboots: opts.detect_reboots,
+        prev_has_boot_state: prev_state.has_boot_state,
+        prev_boot_id: prev_state.boot_id.clone(),
+        prev_uptime_secs: prev_state.uptime_secs,
+        track_crashes: opts.track_crashes,
+        panic_burst_warn: opts.panic_burst_warn,
+        panic_burst_critical: opts.panic_burst_critical,
+        crash_burst_warn: opts.crash_burst_warn,
+        crash_burst_critical: opts.crash_burst_critical,
+        diagnostic_reports_dir: opts.diagnostic_reports_dir.clone(),
+        pstore_dir: opts.pstore_dir.clone(),
+        prev_has_crash_reports: prev_state.has_crash_reports,
+        prev_macos_panic_reports: prev_macos_panics,
+        prev_macos_crash_reports: prev_macos_crashes,
+        prev_has_linux_coredumps: prev_state.has_linux_coredumps,
+        prev_linux_coredump_ids: prev_linux_coredumps,
+        prev_has_linux_pstore: prev_state.has_linux_pstore,
+        prev_linux_pstore_entries: prev_linux_pstore,
     }, mut facts)
     if host_res.failed {
         any_probe_failed = true
@@ -3770,6 +4493,16 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
     let oom_total = host_res.oom_total
     let next_has_jetsam_reports = host_res.has_jetsam_reports
     let next_jetsam_reports = host_res.jetsam_reports
+    let next_has_boot_state = host_res.has_boot_state
+    let next_boot_id = host_res.boot_id
+    let next_uptime_secs = host_res.uptime_secs
+    let next_has_crash_reports = host_res.has_crash_reports
+    let next_macos_panics = host_res.macos_panic_reports
+    let next_macos_crashes = host_res.macos_crash_reports
+    let next_has_linux_coredumps = host_res.has_linux_coredumps
+    let next_linux_coredumps = host_res.linux_coredump_ids
+    let next_has_linux_pstore = host_res.has_linux_pstore
+    let next_linux_pstore = host_res.linux_pstore_entries
     let disk_ctx = DiskProbeContext {
         os_name: os_name.clone(),
         host: opts.host.clone(),
@@ -3988,6 +4721,16 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
         has_jetsam_reports: next_has_jetsam_reports,
         jetsam_reports: next_jetsam_reports,
         cgroup_counters: next_cgroups,
+        has_boot_state: next_has_boot_state,
+        boot_id: next_boot_id,
+        uptime_secs: next_uptime_secs,
+        has_crash_reports: next_has_crash_reports,
+        macos_panic_reports: next_macos_panics,
+        macos_crash_reports: next_macos_crashes,
+        has_linux_coredumps: next_has_linux_coredumps,
+        linux_coredump_ids: next_linux_coredumps,
+        has_linux_pstore: next_has_linux_pstore,
+        linux_pstore_entries: next_linux_pstore,
     })
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,

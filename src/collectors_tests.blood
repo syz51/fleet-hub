@@ -1090,3 +1090,175 @@ test "transient systemd-run units and ephemeral probe/acceptance containers are 
         }
     }
 }
+
+test "unexpected reboot detection parses Linux/macOS boot-id and uptime and detects changes" {
+    assert normalize_boot_id("  3f2c9a10-1111-4444-8888-abcdef012345 \n") == "3f2c9a10-1111-4444-8888-abcdef012345"
+    assert normalize_boot_id("   \n ") == ""
+
+    assert parse_proc_uptime_secs("123456.78 456789.12\n") == .Some(123_456)
+    assert parse_proc_uptime_secs("42 100") == .Some(42)
+    assert parse_proc_uptime_secs("") is .None
+    assert parse_proc_uptime_secs("-10.0 0.0") is .None
+
+    let mac_bt = "{ sec = 1798600000, usec = 543210 } Wed Dec 30 03:06:40 2026\n"
+    assert parse_macos_boottime_secs(mac_bt) == .Some(1_798_600_000)
+    assert compute_macos_uptime_secs(mac_bt, 1_798_603_600) == .Some(3600)
+    assert compute_macos_uptime_secs(mac_bt, 0) is .None
+    assert parse_macos_boottime_secs("malformed") is .None
+
+    // 1. Initial baseline -> never triggers reboot anomaly.
+    let d0 = detect_unexpected_reboot(false, "", -1, "boot-aaa", 86_400, 5)
+    assert !d0.detected
+    assert d0.boot_id == "boot-aaa"
+
+    // 2. Steady state (same boot-id, uptime increasing) -> no reboot.
+    let d1 = detect_unexpected_reboot(true, "boot-aaa", 86_400, "boot-aaa", 86_700, 5)
+    assert !d1.detected
+
+    // 3. Minor clock jitter within tolerance (5s) -> no false positive.
+    let d_jitter = detect_unexpected_reboot(true, "boot-aaa", 86_400, "boot-aaa", 86_396, 5)
+    assert !d_jitter.detected
+
+    // 4. Both boot-id changed and uptime dropped -> detected.
+    let d_both = detect_unexpected_reboot(true, "boot-aaa", 86_400, "boot-bbb", 45, 5)
+    assert d_both.detected
+    assert d_both.reason == "boot_id_changed_and_uptime_dropped"
+    assert d_both.prev_boot_id == "boot-aaa"
+    assert d_both.boot_id == "boot-bbb"
+    assert d_both.prev_uptime_secs == 86_400
+    assert d_both.uptime_secs == 45
+
+    // 5. Boot-id changed alone (e.g. uptime unavailable or longer than prev) -> detected.
+    let d_id = detect_unexpected_reboot(true, "boot-aaa", -1, "boot-ccc", -1, 5)
+    assert d_id.detected
+    assert d_id.reason == "boot_id_changed"
+
+    // 6. Uptime dropped without boot-id -> detected.
+    let d_up = detect_unexpected_reboot(true, "", 3600, "", 30, 5)
+    assert d_up.detected
+    assert d_up.reason == "uptime_dropped"
+}
+
+test "macOS DiagnosticReports and Linux coredumpctl/pstore track crash and kernel panic burst deltas safely" {
+    // 1. macOS DiagnosticReports classification (excludes JetsamEvent OOM reports, normalizes .synced/.ca.synced)
+    assert classify_macos_diagnostic_report("panic-full-2026-12-30-010000.0002.panic") == .Some((true, "panic-full-2026-12-30-010000.0002.panic"))
+    assert classify_macos_diagnostic_report("panic-full-2026-12-30-010000.0002.panic.synced") == .Some((true, "panic-full-2026-12-30-010000.0002.panic"))
+    assert classify_macos_diagnostic_report("panic-full-2026-12-30-020000.0002.ips") == .Some((true, "panic-full-2026-12-30-020000.0002.ips"))
+    assert classify_macos_diagnostic_report("Kernel-2026-12-30-030000.ips.ca.synced") == .Some((true, "Kernel-2026-12-30-030000.ips"))
+    assert classify_macos_diagnostic_report("WorkerApp-2026-12-30-040000.ips") == .Some((false, "WorkerApp-2026-12-30-040000.ips"))
+    assert classify_macos_diagnostic_report("WorkerApp-2026-12-30-040000.ips.synced") == .Some((false, "WorkerApp-2026-12-30-040000.ips"))
+    assert classify_macos_diagnostic_report("JetsamEvent-2026-12-30-050000.ips") is .None
+    assert classify_macos_diagnostic_report("WorkerApp-2026-12-30-040000.diag") is .None
+    assert classify_macos_diagnostic_report(".DS_Store") is .None
+
+    // 2. Linux coredumpctl text & JSON parsing + rotation-safe delta tracking
+    let cd_text = """
+        TIME                          PID  UID  GID SIG     COREFILE EXE               SIZE
+        Mon 2026-12-30 09:12:34 UTC  1234 1000 1000 SIGSEGV present  /usr/bin/my-app   1.2M
+        Mon 2026-12-30 09:15:01 +09  1235 1000 1000 SIGABRT missing  /usr/bin/worker   -
+    """
+    let cd_ids1 = parse_coredumpctl_entries(cd_text)
+    assert cd_ids1.len() == 2
+    assert cd_ids1[0] == "2026-12-30|09:12:34|1234|SIGSEGV|/usr/bin/my-app"
+    assert cd_ids1[1] == "2026-12-30|09:15:01|1235|SIGABRT|/usr/bin/worker"
+    assert parse_coredumpctl_entries("No coredumps found.\n").is_empty()
+
+    let cd_json = "[{\"time\":1798632000000000,\"pid\":5555,\"sig\":11,\"exe\":\"/usr/bin/daemon\"}]"
+    let cd_j = parse_coredumpctl_entries(cd_json)
+    assert cd_j.len() == 1
+    assert cd_j[0] == "1798632000000000|5555|SIG11|/usr/bin/daemon"
+
+    // Initial baseline -> 0 delta.
+    let cd_base = compute_report_set_delta(false, [], cd_ids1.view_of(), 5)
+    assert cd_base.delta == 0
+
+    // Rotate out first entry and add 2 new crashes -> exact delta = 2.
+    let cd_text2 = """
+        Mon 2026-12-30 09:15:01 +09  1235 1000 1000 SIGABRT missing  /usr/bin/worker   -
+        Mon 2026-12-30 09:20:00 UTC  1240 1000 1000 SIGSEGV present  /usr/bin/worker   2.4M
+        Mon 2026-12-30 09:21:00 UTC  1241 1000 1000 SIGBUS  present  /usr/bin/worker   2.1M
+    """
+    let cd_ids2 = parse_coredumpctl_entries(cd_text2)
+    let cd_burst = compute_report_set_delta(true, cd_ids1.view_of(), cd_ids2.view_of(), 5)
+    assert cd_burst.delta == 2
+    assert cd_burst.samples.len() == 2
+
+    // 3. Filesystem integration for macOS DiagnosticReports, Linux /sys/fs/pstore, and HostCollectorState round-trip
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-crash-state-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let mac_dir = tmp.join("DiagnosticReports")?
+        let pstore_dir = tmp.join("pstore")?
+        let state_path = tmp.join("host-state.json")?
+        std.sys.Fs.make_dir_all(mac_dir)?
+        std.sys.Fs.make_dir_all(pstore_dir)?
+
+        std.sys.write_text(std.path.join(mac_dir, "JetsamEvent-2026-12-29-010000.ips"), "{}")?
+        std.sys.write_text(std.path.join(mac_dir, "OldApp-2026-12-29-010000.ips"), "{}")?
+        std.sys.write_text(std.path.join(mac_dir, "panic-full-2026-12-29-010000.panic"), "{}")?
+        std.sys.write_text(std.path.join(mac_dir, "notes.diag"), "ignore")?
+        std.sys.Fs.make_dir_all(std.path.join(mac_dir, "Retired"))?
+
+        let mac1 = list_macos_diagnostic_reports_in(mac_dir) ?? MacosDiagnosticReports {}
+        assert mac1.panic_reports.len() == 1
+        assert mac1.crash_reports.len() == 1
+
+        let pstore1 = list_linux_pstore_entries_in(pstore_dir) ?? Vec.new<str>()
+        assert pstore1.is_empty()
+
+        // Save state including boot-id, uptime, macOS reports, Linux coredumps & pstore baseline.
+        save_host_state(state_path, HostCollectorState {
+            has_boot_state: true,
+            boot_id: "boot-uuid-1",
+            uptime_secs: 7200,
+            has_crash_reports: true,
+            macos_panic_reports: mac1.panic_reports,
+            macos_crash_reports: mac1.crash_reports,
+            has_linux_coredumps: true,
+            linux_coredump_ids: cd_ids1,
+            has_linux_pstore: true,
+            linux_pstore_entries: pstore1,
+        })
+        let loaded = load_host_state(state_path)
+        assert loaded.has_boot_state == true
+        assert loaded.boot_id == "boot-uuid-1"
+        assert loaded.uptime_secs == 7200
+        assert loaded.has_crash_reports == true
+        assert loaded.macos_panic_reports.len() == 1
+        assert loaded.macos_crash_reports.len() == 1
+        assert loaded.has_linux_coredumps == true
+        assert loaded.linux_coredump_ids.len() == 2
+        assert loaded.has_linux_pstore == true
+        assert loaded.linux_pstore_entries.is_empty()
+
+        // Rotate old macOS crash, rename old panic to .synced (0 delta), and add 1 new panic + 3 new crashes.
+        std.sys.Fs.remove(std.path.join(mac_dir, "OldApp-2026-12-29-010000.ips"))?
+        std.sys.Fs.remove(std.path.join(mac_dir, "panic-full-2026-12-29-010000.panic"))?
+        std.sys.write_text(std.path.join(mac_dir, "panic-full-2026-12-29-010000.panic.synced"), "{}")?
+        std.sys.write_text(std.path.join(mac_dir, "panic-full-2026-12-30-050000.ips"), "{}")?
+        std.sys.write_text(std.path.join(mac_dir, "CrashA-2026-12-30-050100.ips"), "{}")?
+        std.sys.write_text(std.path.join(mac_dir, "CrashB-2026-12-30-050200.ips"), "{}")?
+        std.sys.write_text(std.path.join(mac_dir, "CrashC-2026-12-30-050300.ips.ca.synced"), "{}")?
+
+        let mac2 = list_macos_diagnostic_reports_in(mac_dir) ?? MacosDiagnosticReports {}
+        let p_delta = compute_report_set_delta(loaded.has_crash_reports, loaded.macos_panic_reports.view_of(), mac2.panic_reports.view_of(), 5)
+        let c_delta = compute_report_set_delta(loaded.has_crash_reports, loaded.macos_crash_reports.view_of(), mac2.crash_reports.view_of(), 5)
+        assert p_delta.delta == 1
+        assert c_delta.delta == 3
+
+        // Linux pstore receives 2 new crash dump files after a kernel panic.
+        std.sys.write_text(std.path.join(pstore_dir, "dmesg-efi-179863200001"), "Oops")?
+        std.sys.write_text(std.path.join(pstore_dir, "console-ramoops-0"), "panic")?
+        let pstore2 = list_linux_pstore_entries_in(pstore_dir) ?? Vec.new<str>()
+        let ps_delta = compute_report_set_delta(loaded.has_linux_pstore, loaded.linux_pstore_entries.view_of(), pstore2.view_of(), 5)
+        assert ps_delta.delta == 2
+
+        // Missing directories return .None cleanly.
+        assert list_macos_diagnostic_reports_in(tmp.join("no-such-diag")?) is .None
+        assert list_linux_pstore_entries_in(tmp.join("no-such-pstore")?) is .None
+    }
+}

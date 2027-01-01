@@ -167,6 +167,14 @@ pub struct WorkstationCollectConfig {
     pub state_file: str = "",
     pub runaway_cpu_pct: i64 = 90,
     pub runaway_min_secs: i64 = 300,
+    pub detect_reboots: bool = false,
+    pub track_crashes: bool = false,
+    pub panic_burst_warn: i64 = -1,
+    pub panic_burst_critical: i64 = -1,
+    pub crash_burst_warn: i64 = -1,
+    pub crash_burst_critical: i64 = -1,
+    pub diagnostic_reports_dir: str = "",
+    pub pstore_dir: str = "",
     pub vms: Vec<VmWatchSpec> = [],
     pub hooks: Vec<HealthHookSpec> = [],
 }
@@ -1507,6 +1515,90 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
             }
             cfg.runaway_min_secs = v
         }
+        if ws_opt_bool(col_val, "collector", "detect_reboots")? is .Some(v) {
+            cfg.detect_reboots = v
+        }
+        if ws_opt_bool(col_val, "collector", "track_crashes")? is .Some(v) {
+            cfg.track_crashes = v
+        }
+        if ws_opt_i64(col_val, "collector", "panic_burst_warn")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'collector.panic_burst_warn' must be 0..1000000 (got $v)" }
+            }
+            cfg.panic_burst_warn = v
+        }
+        if ws_opt_i64(col_val, "collector", "panic_burst_critical")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'collector.panic_burst_critical' must be 0..1000000 (got $v)" }
+            }
+            cfg.panic_burst_critical = v
+        }
+        if ws_opt_i64(col_val, "collector", "crash_burst_warn")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'collector.crash_burst_warn' must be 0..1000000 (got $v)" }
+            }
+            cfg.crash_burst_warn = v
+        }
+        if ws_opt_i64(col_val, "collector", "crash_burst_critical")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'collector.crash_burst_critical' must be 0..1000000 (got $v)" }
+            }
+            cfg.crash_burst_critical = v
+        }
+        if ws_opt_str(col_val, "collector", "diagnostic_reports_dir")? is .Some(v) {
+            cfg.diagnostic_reports_dir = v.trim()
+        }
+        if ws_opt_str(col_val, "collector", "pstore_dir")? is .Some(v) {
+            cfg.pstore_dir = v.trim()
+        }
+    }
+
+    if doc.get("stability") is .Some(stb_val) {
+        if !(stb_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "collector config 'stability' must be a table" }
+        }
+        if ws_opt_bool(stb_val, "stability", "detect_reboots")? is .Some(v) {
+            cfg.detect_reboots = v
+        }
+        if ws_opt_bool(stb_val, "stability", "track_crashes")? is .Some(v) {
+            cfg.track_crashes = v
+        }
+        if ws_opt_i64(stb_val, "stability", "panic_burst_warn")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'stability.panic_burst_warn' must be 0..1000000 (got $v)" }
+            }
+            cfg.panic_burst_warn = v
+        }
+        if ws_opt_i64(stb_val, "stability", "panic_burst_critical")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'stability.panic_burst_critical' must be 0..1000000 (got $v)" }
+            }
+            cfg.panic_burst_critical = v
+        }
+        if ws_opt_i64(stb_val, "stability", "crash_burst_warn")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'stability.crash_burst_warn' must be 0..1000000 (got $v)" }
+            }
+            cfg.crash_burst_warn = v
+        }
+        if ws_opt_i64(stb_val, "stability", "crash_burst_critical")? is .Some(v) {
+            if v < 0 || v > 1_000_000 {
+                fail ConfigError { message: "collector config 'stability.crash_burst_critical' must be 0..1000000 (got $v)" }
+            }
+            cfg.crash_burst_critical = v
+        }
+        if ws_opt_str(stb_val, "stability", "diagnostic_reports_dir")? is .Some(v) {
+            cfg.diagnostic_reports_dir = v.trim()
+        }
+        if ws_opt_str(stb_val, "stability", "pstore_dir")? is .Some(v) {
+            cfg.pstore_dir = v.trim()
+        }
+    }
+    if cfg.panic_burst_warn > 0 && cfg.panic_burst_critical > 0 && cfg.panic_burst_warn > cfg.panic_burst_critical {
+        fail ConfigError { message: "collector config panic_burst_warn (${cfg.panic_burst_warn}) must not exceed panic_burst_critical (${cfg.panic_burst_critical})" }
+    }
+    if cfg.crash_burst_warn > 0 && cfg.crash_burst_critical > 0 && cfg.crash_burst_warn > cfg.crash_burst_critical {
+        fail ConfigError { message: "collector config crash_burst_warn (${cfg.crash_burst_warn}) must not exceed crash_burst_critical (${cfg.crash_burst_critical})" }
     }
 
     if doc.get("power") is .Some(pwr_val) {
@@ -2212,11 +2304,30 @@ pub fn collect_workstation_facts(
 
     let host_res = probe_host_resources_fact(HostResourcesProbeOptions {
         host: cfg.host.clone(),
+        now_secs,
         prev_oom,
         prev_has_jetsam_reports: prev_state.has_jetsam_reports,
         prev_jetsam_reports: prev_state.jetsam_reports,
         runaway_cpu_pct: cfg.runaway_cpu_pct,
         runaway_min_secs: cfg.runaway_min_secs,
+        detect_reboots: cfg.detect_reboots,
+        prev_has_boot_state: prev_state.has_boot_state,
+        prev_boot_id: prev_state.boot_id,
+        prev_uptime_secs: prev_state.uptime_secs,
+        track_crashes: cfg.track_crashes,
+        panic_burst_warn: cfg.panic_burst_warn,
+        panic_burst_critical: cfg.panic_burst_critical,
+        crash_burst_warn: cfg.crash_burst_warn,
+        crash_burst_critical: cfg.crash_burst_critical,
+        diagnostic_reports_dir: cfg.diagnostic_reports_dir.clone(),
+        pstore_dir: cfg.pstore_dir.clone(),
+        prev_has_crash_reports: prev_state.has_crash_reports,
+        prev_macos_panic_reports: prev_state.macos_panic_reports,
+        prev_macos_crash_reports: prev_state.macos_crash_reports,
+        prev_has_linux_coredumps: prev_state.has_linux_coredumps,
+        prev_linux_coredump_ids: prev_state.linux_coredump_ids,
+        prev_has_linux_pstore: prev_state.has_linux_pstore,
+        prev_linux_pstore_entries: prev_state.linux_pstore_entries,
     }, mut facts)
     if host_res.failed {
         any_probe_failed = true
@@ -2333,6 +2444,16 @@ pub fn collect_workstation_facts(
         has_jetsam_reports: host_res.has_jetsam_reports,
         jetsam_reports: host_res.jetsam_reports,
         cgroup_counters: Vec.new<CgroupCounterState>(),
+        has_boot_state: host_res.has_boot_state,
+        boot_id: host_res.boot_id,
+        uptime_secs: host_res.uptime_secs,
+        has_crash_reports: host_res.has_crash_reports,
+        macos_panic_reports: host_res.macos_panic_reports,
+        macos_crash_reports: host_res.macos_crash_reports,
+        has_linux_coredumps: host_res.has_linux_coredumps,
+        linux_coredump_ids: host_res.linux_coredump_ids,
+        has_linux_pstore: host_res.has_linux_pstore,
+        linux_pstore_entries: host_res.linux_pstore_entries,
     }
     (facts, next_state, any_probe_failed)
 }
