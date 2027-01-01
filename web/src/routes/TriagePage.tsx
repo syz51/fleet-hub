@@ -135,9 +135,12 @@ export function TriagePage() {
 
   const loadedActiveCount = () => stateCounts().active;
   const effectiveActiveCount = () =>
-    Math.max(loadedActiveCount(), fleetStore.health()?.active_anomalies ?? 0);
-  const isActiveTruncated = () =>
-    (fleetStore.health()?.active_anomalies ?? 0) > loadedActiveCount();
+    fleetStore.openAnomaliesTruncated()
+      ? Math.max(loadedActiveCount(), fleetStore.health()?.active_anomalies ?? 0)
+      : fleetStore.bootLoading()
+        ? (fleetStore.health()?.active_anomalies ?? loadedActiveCount())
+        : loadedActiveCount();
+  const isActiveTruncated = () => fleetStore.openAnomaliesTruncated();
 
   // Items matching the current state tab
   const stateRows = createMemo(() => {
