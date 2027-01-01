@@ -2150,3 +2150,76 @@ test "evaluate_anomalies deduplicates macOS host_panic_burst and kernel_panic_bu
     assert f_lin[0].dedup_key == "host_panic_burst:lin-a"
     assert f_lin[1].dedup_key == "kernel_error_burst:lin-a"
 }
+
+test "eval_repo_state honors ThresholdsConfig.pr_stalled_hours with open_pr_updated_at and legacy fallback" {
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let now: i64 = 1_800_000_000
+    let pr_10h = now - (10 * 3600)
+    let pr_36h = now - (36 * 3600)
+    let pr_60h = now - (60 * 3600)
+    let pr_future = now + 600
+
+    // Modern payload with 4 open PRs: 60h old, 36h old, 10h old, and future-skewed.
+    // Collector-computed stalled_prs=0 intentionally disagrees with hub thresholds to prove hub re-evaluates.
+    let modern = mk_entity(
+        "node-a",
+        "repo/example/app",
+        "repo_state",
+        "{\"repo\":\"example/app\",\"open_prs\":4,\"stalled_prs\":0,\"open_pr_updated_at\":[$pr_60h,$pr_36h,$pr_10h,$pr_future],\"failing_ci\":1,\"dirty_main\":true,\"stranded_worktrees\":0}",
+    )
+    // Legacy payload without open_pr_updated_at relies on stalled_prs.
+    let legacy = mk_entity(
+        "node-a",
+        "repo/example/legacy",
+        "repo_state",
+        "{\"repo\":\"example/legacy\",\"open_prs\":2,\"stalled_prs\":2,\"failing_ci\":0,\"dirty_main\":false,\"stranded_worktrees\":0}",
+    )
+
+    // 1. Default 24h threshold: modern counts 2 PRs (60h, 36h); legacy falls back to stalled_prs=2.
+    let cfg_24 = fleet_core.default_thresholds()
+    let f24 = evaluate_anomalies(sources.view_of(), [modern.clone(), legacy.clone()], now, cfg_24)
+    // modern: ci_failing + pr_stalled + worktree_hygiene (3); legacy: pr_stalled (1) => 4 total.
+    assert f24.len() == 4
+    assert f24[0].dedup_key == "ci_failing:example/app"
+    assert f24[1].dedup_key == "pr_stalled:example/app"
+    assert f24[1].title == "Stalled PRs on example/app (2)"
+    assert f24[1].summary.contains("24h stall threshold")
+    assert f24[2].dedup_key == "worktree_hygiene:node-a:example/app"
+    assert f24[3].dedup_key == "pr_stalled:example/legacy"
+    assert f24[3].title == "Stalled PRs on example/legacy (2)"
+
+    // 2. Custom 48h threshold: only the 60h PR qualifies on modern (1); legacy still falls back to 2.
+    let cfg_48 = fleet_core.ThresholdsConfig { pr_stalled_hours: 48 }
+    let f48 = evaluate_anomalies(sources.view_of(), [modern.clone(), legacy.clone()], now, cfg_48)
+    assert f48.len() == 4
+    assert f48[1].dedup_key == "pr_stalled:example/app"
+    assert f48[1].title == "Stalled PRs on example/app (1)"
+    assert f48[1].summary.contains("48h stall threshold")
+    assert f48[3].dedup_key == "pr_stalled:example/legacy"
+
+    // 3. Custom 72h threshold: 0 PRs qualify on modern (suppresses pr_stalled even if collector had stalled_prs > 0).
+    let modern_high_legacy = mk_entity(
+        "node-a",
+        "repo/example/app",
+        "repo_state",
+        "{\"repo\":\"example/app\",\"open_prs\":2,\"stalled_prs\":2,\"open_pr_updated_at\":[$pr_60h,$pr_36h],\"failing_ci\":0,\"dirty_main\":false,\"stranded_worktrees\":0}",
+    )
+    let cfg_72 = fleet_core.ThresholdsConfig { pr_stalled_hours: 72 }
+    let f72 = evaluate_anomalies(sources.view_of(), [modern_high_legacy.clone()], now, cfg_72)
+    assert f72.len() == 0
+
+    // Exact boundary check: 60h old PR meets pr_stalled_hours=60, not 61.
+    let cfg_60 = fleet_core.ThresholdsConfig { pr_stalled_hours: 60 }
+    let f60 = evaluate_anomalies(sources.view_of(), [modern_high_legacy.clone()], now, cfg_60)
+    assert f60.len() == 1
+    assert f60[0].title == "Stalled PRs on example/app (1)"
+    assert f60[0].summary.contains("60h stall threshold")
+
+    // 4. pr_stalled_hours = 0 disables pr_stalled for BOTH modern and legacy payloads,
+    //    without touching ci_failing or worktree_hygiene.
+    let cfg_off = fleet_core.ThresholdsConfig { pr_stalled_hours: 0 }
+    let f_off = evaluate_anomalies(sources.view_of(), [modern, legacy], now, cfg_off)
+    assert f_off.len() == 2
+    assert f_off[0].dedup_key == "ci_failing:example/app"
+    assert f_off[1].dedup_key == "worktree_hygiene:node-a:example/app"
+}

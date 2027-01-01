@@ -1659,3 +1659,151 @@ test "run_collect_repo --local-only and --scan-dir scan boarded and unboarded lo
         assert saw_dirty && saw_unpushed && saw_stale
     }
 }
+
+test "collect repo pr_stalled_hours parsing, sorted open_pr_updated_at stability, and hub re-evaluation" {
+    provide { std.sys.Host } {
+        // 1. summarize_prs_json sorts open_pr_updated_at regardless of PR order and honors custom stall_hours.
+        let now_2026_12_30: i64 = 1_798_610_400 // 2026-12-30T06:00:00Z
+        let prs_order_a = "[{\"number\":10,\"updatedAt\":\"2026-12-30T04:00:00Z\"},{\"number\":11,\"updatedAt\":\"2026-12-28T00:00:00Z\"},{\"number\":12,\"updatedAt\":\"2026-12-29T00:00:00Z\"}]"
+        let prs_order_b = "[{\"number\":12,\"updatedAt\":\"2026-12-29T00:00:00Z\"},{\"number\":11,\"updatedAt\":\"2026-12-28T00:00:00Z\"},{\"number\":10,\"updatedAt\":\"2026-12-30T04:00:00Z\"}]"
+
+        let sum_a = fleet_collectors.summarize_prs_json(prs_order_a, now_2026_12_30, 24)
+        let sum_b = fleet_collectors.summarize_prs_json(prs_order_b, now_2026_12_30, 24)
+        assert sum_a.open_prs == 3
+        assert sum_a.stalled_prs == 2 // 54h and 30h are >= 24h; 2h is not
+        assert sum_a.open_pr_updated_at.len() == 3
+        assert sum_a.open_pr_updated_at[0] < sum_a.open_pr_updated_at[1]
+        assert sum_a.open_pr_updated_at[1] < sum_a.open_pr_updated_at[2]
+        assert sum_a.open_pr_updated_at[0] == sum_b.open_pr_updated_at[0]
+        assert sum_a.open_pr_updated_at[1] == sum_b.open_pr_updated_at[1]
+        assert sum_a.open_pr_updated_at[2] == sum_b.open_pr_updated_at[2]
+
+        // 48h threshold: only the 54h PR is stalled; 0 disables collector-side stalled count while preserving epochs.
+        let sum_48 = fleet_collectors.summarize_prs_json(prs_order_a, now_2026_12_30, 48)
+        assert sum_48.open_prs == 3
+        assert sum_48.stalled_prs == 1
+        assert sum_48.open_pr_updated_at.len() == 3
+
+        let sum_off = fleet_collectors.summarize_prs_json(prs_order_a, now_2026_12_30, 0)
+        assert sum_off.open_prs == 3
+        assert sum_off.stalled_prs == 0
+        assert sum_off.open_pr_updated_at.len() == 3
+
+        // Payload hash is identical regardless of input PR order or unsorted RepoStateSpec.open_pr_updated_at.
+        let fact_a = fleet_collectors.build_repo_state_fact(move fleet_collectors.RepoStateSpec {
+            repo: "example/service",
+            default_sha: "abc1234",
+            open_prs: sum_a.open_prs,
+            stalled_prs: sum_a.stalled_prs,
+            open_pr_updated_at: sum_a.open_pr_updated_at,
+        })
+        let fact_b = fleet_collectors.build_repo_state_fact(move fleet_collectors.RepoStateSpec {
+            repo: "example/service",
+            default_sha: "abc1234",
+            open_prs: sum_b.open_prs,
+            stalled_prs: sum_b.stalled_prs,
+            open_pr_updated_at: [sum_b.open_pr_updated_at[2], sum_b.open_pr_updated_at[0], sum_b.open_pr_updated_at[1]].to_vec(),
+        })
+        assert fact_a.payload_json == fact_b.payload_json
+        assert fleet_core.hash_payload(fact_a.payload_json) == fleet_core.hash_payload(fact_b.payload_json)
+        assert fact_a.payload_json.contains("\"open_pr_updated_at\":[")
+
+        // Empty open_pr_updated_at is omitted via @std.Json(omit_empty).
+        let fact_empty = fleet_collectors.build_repo_state_fact(move fleet_collectors.RepoStateSpec {
+            repo: "example/empty",
+            default_sha: "abc1234",
+        })
+        assert !fact_empty.payload_json.contains("open_pr_updated_at")
+
+        // 2. TOML + CLI option parsing and range validation (0..8760) for pr_stalled_hours.
+        let parsed_toml = fleet_collectors.parse_repo_collector_toml("""
+            [collector]
+            host = "node-a"
+            repo = "example/service"
+            pr_stalled_hours = 72
+        """)?
+        assert parsed_toml.pr_stalled_hours == 72
+
+        let parsed_zero = fleet_collectors.parse_repo_collector_toml("""
+            [collector]
+            pr_stalled_hours = 0
+        """)?
+        assert parsed_zero.pr_stalled_hours == 0
+
+        assert (try fleet_collectors.parse_repo_collector_toml("[collector]\npr_stalled_hours = -1\n")).is_err()
+        assert (try fleet_collectors.parse_repo_collector_toml("[collector]\npr_stalled_hours = 8761\n")).is_err()
+
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-repo-pr-stall-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("repo.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            repo = "example/service"
+            pr_stalled_hours = 48
+        """)?
+        let from_toml = fleet_collectors.build_repo_collect_options(["--config", cfg_path.clone()], "")?
+        assert from_toml.pr_stalled_hours == 48
+
+        let cli_override = fleet_collectors.build_repo_collect_options([
+            "--config", cfg_path,
+            "--pr-stalled-hours", "72",
+        ], "")?
+        assert cli_override.pr_stalled_hours == 72
+
+        let cli_zero = fleet_collectors.build_repo_collect_options(["--pr-stalled-hours", "0"], "")?
+        assert cli_zero.pr_stalled_hours == 0
+
+        assert (try fleet_collectors.build_repo_collect_options(["--pr-stalled-hours"], "")).is_err()
+        assert (try fleet_collectors.build_repo_collect_options(["--pr-stalled-hours", "abc"], "")).is_err()
+        assert (try fleet_collectors.build_repo_collect_options(["--pr-stalled-hours", "-1"], "")).is_err()
+        assert (try fleet_collectors.build_repo_collect_options(["--pr-stalled-hours", "8761"], "")).is_err()
+
+        // 3. End-to-end hub ingest: collector with --pr-stalled-hours 0 emits open_pr_updated_at,
+        //    and hub configured with pr_stalled_hours=48 still detects the 54h PR.
+        let fact_collector_off = fleet_collectors.build_repo_state_fact(move fleet_collectors.RepoStateSpec {
+            repo: "example/service",
+            default_sha: "abc1234",
+            open_prs: sum_off.open_prs,
+            stalled_prs: sum_off.stalled_prs,
+            open_pr_updated_at: sum_off.open_pr_updated_at,
+        })
+        let envelope = fleet_core.build_ingest_json(
+            "repo-drift@node-a",
+            "node-a",
+            900,
+            now_2026_12_30,
+            true,
+            [fact_collector_off],
+        )
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let hub_cfg_48 = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: fleet_core.ThresholdsConfig { pr_stalled_hours: 48 },
+        }
+        let resp = resp_body_str(move dispatch_request(
+            mut store,
+            hub_cfg_48,
+            http.Method.Post,
+            "/v1/ingest",
+            "",
+            .None,
+            envelope,
+            now_2026_12_30,
+        ))?
+        assert resp.starts_with("HTTP/1.1 200 ")
+        assert resp.contains("\"active_anomalies\":1")
+        let anoms = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?
+        assert anoms.len() == 1
+        assert anoms[0].dedup_key == "pr_stalled:example/service"
+        assert anoms[0].title == "Stalled PRs on example/service (1)"
+        assert anoms[0].summary.contains("48h stall threshold")
+    }
+}
