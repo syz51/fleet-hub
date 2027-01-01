@@ -1,24 +1,44 @@
 import { For, createMemo, createSignal } from "solid-js";
 import { Dialog } from "@kobalte/core/dialog";
-import { fleetStore, retireSourceAction, sourcesCollection, type SourceKeyedRecord } from "../db/fleetStore";
+import {
+  computeStaleSourceKey,
+  fleetStore,
+  retireSourceAction,
+  sortSourceKeys,
+  sourcesCollection,
+  type SourceKeyedRecord,
+} from "../db/fleetStore";
 import { useCollectionRows } from "../db/useLiveQuery";
 import { Icon } from "../components/Icon";
 import { formatAge, formatDuration, formatExactTime } from "../lib/format";
+
+function shallowArrayEq<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!Object.is(a[i], b[i])) return false;
+  }
+  return true;
+}
 
 export function SourcesPage() {
   const sources = useCollectionRows(sourcesCollection);
   const [retireTarget, setRetireTarget] = createSignal<SourceKeyedRecord | null>(null);
   const [busy, setBusy] = createSignal(false);
 
-  const sorted = createMemo(() => {
-    const now = fleetStore.nowSecs();
-    return [...sources()].sort((a, b) => {
-      const aStale = now - a.last_seen_at > a.expected_interval_secs + 30 ? 1 : 0;
-      const bStale = now - b.last_seen_at > b.expected_interval_secs + 30 ? 1 : 0;
-      if (aStale !== bStale) return bStale - aStale;
-      return a.host.localeCompare(b.host) || a.source_id.localeCompare(b.source_id);
-    });
+  const sourceByPk = createMemo(() => {
+    const map = new Map<string, SourceKeyedRecord>();
+    for (const s of sources()) map.set(s._pk, s);
+    return map;
   });
+
+  // Memoize only the set of currently stale source keys so `sortedKeys` never
+  // re-sorts on clock ticks when staleness membership has not changed.
+  const stalePksKey = createMemo(() => computeStaleSourceKey(sources(), fleetStore.nowSecs()));
+
+  const sortedKeys = createMemo(
+    () => sortSourceKeys(sources(), stalePksKey()),
+    { equals: shallowArrayEq },
+  );
 
   const confirmRetire = async () => {
     const target = retireTarget();
@@ -62,17 +82,28 @@ export function SourcesPage() {
             </tr>
           </thead>
           <tbody>
-            <For each={sorted()}>
-              {(src) => {
-                const ageSecs = () => Math.max(0, fleetStore.nowSecs() - src.last_seen_at);
-                const stale = () => ageSecs() > src.expected_interval_secs + 30;
-                const pct = () =>
-                  Math.min(100, Math.round((ageSecs() / Math.max(1, src.expected_interval_secs)) * 100));
+            <For each={sortedKeys()}>
+              {(pk) => {
+                const src = createMemo<SourceKeyedRecord | undefined>(
+                  (prev) => sourceByPk().get(pk) ?? prev,
+                );
+                const ageSecs = createMemo(() =>
+                  Math.max(0, fleetStore.nowSecs() - (src()?.last_seen_at ?? 0)),
+                );
+                const stale = createMemo(
+                  () => ageSecs() > (src()?.expected_interval_secs ?? 0) + 30,
+                );
+                const pct = createMemo(() =>
+                  Math.min(
+                    100,
+                    Math.round((ageSecs() / Math.max(1, src()?.expected_interval_secs ?? 1)) * 100),
+                  ),
+                );
                 return (
                   <tr class="border-b last:border-b-0 hover:bg-[var(--surface-subtle)]" style={{ "border-color": "var(--border)" }}>
-                    <td class="px-4 py-3 font-mono font-medium">{src.host}</td>
+                    <td class="px-4 py-3 font-mono font-medium">{src()?.host ?? ""}</td>
                     <td class="px-4 py-3 font-mono" style={{ color: "var(--text-secondary)" }}>
-                      {src.source_id}
+                      {src()?.source_id ?? ""}
                     </td>
                     <td class="px-4 py-3">
                       <div class="flex items-center gap-2.5">
@@ -88,14 +119,14 @@ export function SourcesPage() {
                         <time
                           class="font-mono text-[11px] tabular-nums"
                           style={{ color: stale() ? "var(--crit-text)" : "var(--text-muted)" }}
-                          title={formatExactTime(src.last_seen_at)}
+                          title={formatExactTime(src()?.last_seen_at ?? 0)}
                         >
-                          {formatAge(src.last_seen_at, fleetStore.nowSecs())}
+                          {formatAge(src()?.last_seen_at ?? 0, fleetStore.nowSecs())}
                         </time>
                       </div>
                     </td>
                     <td class="px-4 py-3 font-mono tabular-nums" style={{ color: "var(--text-muted)" }}>
-                      {formatDuration(src.expected_interval_secs)}
+                      {formatDuration(src()?.expected_interval_secs ?? 0)}
                     </td>
                     <td class="px-4 py-3">
                       <span
@@ -105,13 +136,16 @@ export function SourcesPage() {
                           color: stale() ? "var(--crit-text)" : "var(--ok-text)",
                         }}
                       >
-                        {stale() ? "stale" : src.last_status || "ok"}
+                        {stale() ? "stale" : src()?.last_status || "ok"}
                       </span>
                     </td>
                     <td class="px-4 py-3 text-right">
                       <button
                         type="button"
-                        onClick={() => setRetireTarget(src)}
+                        onClick={() => {
+                          const current = src();
+                          if (current) setRetireTarget(current);
+                        }}
                         class="inline-flex min-h-8 items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors hover:border-[var(--crit)]"
                         style={{
                           background: "var(--surface-elevated)",
