@@ -152,13 +152,14 @@ export function SourcesPage() {
                 <code class="font-mono font-semibold">{retireTarget()?.host}</code>, prunes its tracked entities, and resolves its open anomalies.
               </Dialog.Description>
               <div class="mt-4 flex justify-end gap-2">
-                <Dialog.CloseButton
+                <button
                   type="button"
+                  onClick={() => setRetireTarget(null)}
                   class="rounded-lg border px-3 py-1.5 text-xs font-medium"
                   style={{ background: "var(--surface-elevated)", "border-color": "var(--border)", color: "var(--text)" }}
                 >
                   Cancel
-                </Dialog.CloseButton>
+                </button>
                 <button
                   type="button"
                   disabled={busy()}

@@ -505,6 +505,35 @@ proxy_latency_warn_ms = 0
 # root = "prod-network"
 # status_file = "/var/lib/fleet-hub/terraform/prod-network-plan.json"
 # max_age_secs = 86400
+#
+# Collector-side cockpit example (used with `fleet-hub collect cockpit --config <path>`):
+# `worktree_roots` accepts both plain directories and glob/prefix patterns (supporting `~/`, `*`, `?`)
+# so ad-hoc worktrees created beside main repo checkouts are detected as stranded when stale.
+# [collector]
+# host = "node-b"
+# hub_url = "http://127.0.0.1:9490"
+# interval_secs = 300
+# worktree_roots = [
+#   "~/.local/share/agent-board/worktrees",
+#   "~/dev/*-wt-*",
+#   "~/work/*/worktrees",
+# ]
+# worktree_stale_secs = 86400
+# exclude_paths = ["~/dev/archived-wt-*"]
+#
+# Collector-side local-only repo hygiene scan example (used with `fleet-hub collect repo --config <path>`,
+# or via CLI `fleet-hub collect repo --host node-b --local-only --scan-dir ~/dev`):
+# Reports dirty default branches, unpushed commits, and stale non-default branches across
+# boarded and unboarded local git repos without duplicating GitHub API calls.
+# [collector]
+# host = "node-b"
+# source_id = "repo-local@node-b"
+# hub_url = "http://127.0.0.1:9490"
+# interval_secs = 900
+# local_only = true
+# scan_dirs = ["~/dev", "~/work"]
+# exclude_dirs = ["archive-*"]
+# stale_branch_days = 14
 
 [meta_process]
 # Fleet-wide meta-process compliance mode across active board-backed repositories:

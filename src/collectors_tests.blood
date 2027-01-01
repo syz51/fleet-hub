@@ -1441,3 +1441,221 @@ test "parse_human_size_bytes, parse_docker_system_df, and parse_journald_disk_us
         assert facts[0].kind == "alert"
     }
 }
+
+test "local-only repo helpers parse remotes, branches, default branch, dirty_main, and stale branches" {
+    assert parse_git_remote_repo_label("git@github.com:example/fleet-hub.git") == .Some("example/fleet-hub")
+    assert parse_git_remote_repo_label("https://github.com/example/fleet-hub.git") == .Some("example/fleet-hub")
+    assert parse_git_remote_repo_label("https://token123@github.com/example/fleet-hub/") == .Some("example/fleet-hub")
+    assert parse_git_remote_repo_label("ssh://git@github.com:22/example/fleet-hub.git") == .Some("example/fleet-hub")
+    assert parse_git_remote_repo_label("git@gitlab.com:group/sub/app.git") == .Some("gitlab.com/group/sub/app")
+    assert parse_git_remote_repo_label("https://gitlab.com/group/app.git") == .Some("gitlab.com/group/app")
+    assert parse_git_remote_repo_label("file:///srv/bare/app.git") is .None
+    assert parse_git_remote_repo_label("/srv/bare/app.git") is .None
+    assert parse_git_remote_repo_label("") is .None
+
+    let now_secs: i64 = 1_767_000_000
+    let refs_out = "main\t${now_secs - 3_000_000}\torigin/main\t\nfeat/fresh\t${now_secs - 3600}\t\t\nfeat/old\t${now_secs - 2_000_000}\torigin/feat/old\t[gone]\n"
+    let branches = parse_git_for_each_ref_branches(refs_out)
+    assert branches.len() == 3
+    assert branches[0].name == "main"
+    assert branches[2].name == "feat/old"
+    assert branches[2].upstream_track == "[gone]"
+
+    assert resolve_local_default_branch("", "origin/main", branches.view_of(), "feat/fresh") == "main"
+    assert resolve_local_default_branch("develop", "origin/main", branches.view_of(), "main") == "develop"
+    assert resolve_local_default_branch("", "", branches.view_of(), "feat/fresh") == "main"
+
+    assert is_dirty_default_branch(" M README.md\n", "main", "main") == true
+    assert is_dirty_default_branch(" M README.md\n", "feat/fresh", "main") == false
+    assert is_dirty_default_branch(" M README.md\n", "HEAD", "main") == false
+    assert is_dirty_default_branch("", "main", "main") == false
+
+    // Default branch (`main`) is never flagged stale even when old; only non-default branches past threshold are stale.
+    let stale = find_stale_branches(branches.view_of(), "main", now_secs, 14 * 86_400)
+    assert stale.len() == 1
+    assert stale[0] == "feat/old"
+    assert find_stale_branches(branches.view_of(), "main", now_secs, 0).is_empty()
+}
+
+test "run_collect_repo --local-only and --scan-dir scan boarded and unboarded local git repos without gh probes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-scan-repos-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let scan_root = tmp.join("dev")?
+        let remotes_root = tmp.join("remotes")?
+        std.sys.Fs.make_dir_all(scan_root)?
+        std.sys.Fs.make_dir_all(remotes_root)?
+
+        // 1. Clean repo pushed to a local bare remote -> 0 hygiene anomalies.
+        let bare_clean = std.path.join(remotes_root, "clean.git")
+        std.sys.Fs.make_dir_all(bare_clean)?
+        assert run_cmd_exec("git", ["-C", bare_clean.clone(), "init", "-q", "--bare"]) is CmdExecResult.Ok { .. }
+        let clean_repo = std.path.join(scan_root, "clean-repo")
+        std.sys.Fs.make_dir_all(clean_repo)?
+        assert run_cmd_exec("git", ["-C", clean_repo.clone(), "init", "-q", "-b", "main"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", clean_repo.clone(), "config", "user.email", "test@example.com"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", clean_repo.clone(), "config", "user.name", "Test Bot"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(clean_repo, "README.md"), "clean\n")?
+        assert run_cmd_exec("git", ["-C", clean_repo.clone(), "add", "README.md"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", clean_repo.clone(), "commit", "-q", "-m", "init"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", clean_repo.clone(), "remote", "add", "origin", bare_clean.clone()]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", clean_repo.clone(), "push", "-q", "-u", "origin", "main"]) is CmdExecResult.Ok { .. }
+
+        // 2. Dirty default-branch repo with a GitHub origin URL + adjacent linked worktree (must skip linked worktree & gh probes).
+        let dirty_repo = std.path.join(scan_root, "dirty-main")
+        std.sys.Fs.make_dir_all(dirty_repo)?
+        assert run_cmd_exec("git", ["-C", dirty_repo.clone(), "init", "-q", "-b", "main"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", dirty_repo.clone(), "config", "user.email", "test@example.com"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", dirty_repo.clone(), "config", "user.name", "Test Bot"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", dirty_repo.clone(), "remote", "add", "origin", "git@github.com:example/dirty-app.git"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(dirty_repo, "app.txt"), "v1\n")?
+        assert run_cmd_exec("git", ["-C", dirty_repo.clone(), "add", "app.txt"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", dirty_repo.clone(), "commit", "-q", "-m", "init"]) is CmdExecResult.Ok { .. }
+        let linked_wt = std.path.join(scan_root, "dirty-main-wt-1")
+        assert run_cmd_exec("git", ["-C", dirty_repo.clone(), "worktree", "add", "-q", "-b", "feat/wt", linked_wt.clone()]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(dirty_repo, "app.txt"), "dirty on main\n")?
+
+        // 3. Repo dirty on a feature branch (NOT on default branch `main`) -> dirty_main must be false.
+        let feat_repo = std.path.join(scan_root, "dirty-feat")
+        std.sys.Fs.make_dir_all(feat_repo)?
+        assert run_cmd_exec("git", ["-C", feat_repo.clone(), "init", "-q", "-b", "main"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", feat_repo.clone(), "config", "user.email", "test@example.com"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", feat_repo.clone(), "config", "user.name", "Test Bot"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(feat_repo, "f.txt"), "v1\n")?
+        assert run_cmd_exec("git", ["-C", feat_repo.clone(), "add", "f.txt"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", feat_repo.clone(), "commit", "-q", "-m", "init"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", feat_repo.clone(), "checkout", "-q", "-b", "feat/wip"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(feat_repo, "f.txt"), "wip on feature\n")?
+
+        // 4. Repo with 2 unpushed commits ahead of bare origin.
+        let bare_unpushed = std.path.join(remotes_root, "unpushed.git")
+        std.sys.Fs.make_dir_all(bare_unpushed)?
+        assert run_cmd_exec("git", ["-C", bare_unpushed.clone(), "init", "-q", "--bare"]) is CmdExecResult.Ok { .. }
+        let unpushed_repo = std.path.join(scan_root, "unpushed-repo")
+        std.sys.Fs.make_dir_all(unpushed_repo)?
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "init", "-q", "-b", "main"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "config", "user.email", "test@example.com"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "config", "user.name", "Test Bot"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(unpushed_repo, "u.txt"), "v1\n")?
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "add", "u.txt"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "commit", "-q", "-m", "init"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "remote", "add", "origin", bare_unpushed.clone()]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "push", "-q", "-u", "origin", "main"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(unpushed_repo, "u.txt"), "v2\n")?
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "commit", "-q", "-am", "local 1"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(unpushed_repo, "u.txt"), "v3\n")?
+        assert run_cmd_exec("git", ["-C", unpushed_repo.clone(), "commit", "-q", "-am", "local 2"]) is CmdExecResult.Ok { .. }
+
+        // 5. Nested level-2 repo with a stale non-default branch (backdated commit).
+        let stale_repo = std.path.join(std.path.join(scan_root, "org"), "stale-repo")
+        std.sys.Fs.make_dir_all(stale_repo)?
+        assert run_cmd_exec("git", ["-C", stale_repo.clone(), "init", "-q", "-b", "main"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", stale_repo.clone(), "config", "user.email", "test@example.com"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", stale_repo.clone(), "config", "user.name", "Test Bot"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(stale_repo, "s.txt"), "v1\n")?
+        assert run_cmd_exec("git", ["-C", stale_repo.clone(), "add", "s.txt"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", stale_repo.clone(), "commit", "-q", "-m", "init"]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", stale_repo.clone(), "checkout", "-q", "-b", "feat/ancient"]) is CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(stale_repo, "s.txt"), "old branch\n")?
+        assert run_cmd_exec("env", [
+            "GIT_AUTHOR_DATE=1600000000 +0000",
+            "GIT_COMMITTER_DATE=1600000000 +0000",
+            "git", "-C", stale_repo.clone(), "commit", "-q", "-am", "ancient commit",
+        ]) is CmdExecResult.Ok { .. }
+        assert run_cmd_exec("git", ["-C", stale_repo.clone(), "checkout", "-q", "main"]) is CmdExecResult.Ok { .. }
+
+        // 6. Excluded directory matching `archive-*` must be skipped.
+        let archived_repo = std.path.join(scan_root, "archive-legacy")
+        std.sys.Fs.make_dir_all(archived_repo)?
+        assert run_cmd_exec("git", ["-C", archived_repo.clone(), "init", "-q", "-b", "main"]) is CmdExecResult.Ok { .. }
+
+        // Discovery skips linked worktrees (`.git` file) and excluded dirs, finds 5 standalone repos (including depth-2 org/stale-repo).
+        let discovered = discover_local_git_repos("~/dev", tmp.path(), ["archive-*"], 50)?
+        assert discovered.len() == 5
+        for i in 0..discovered.len() {
+            assert !discovered[i].contains("dirty-main-wt-1")
+            assert !discovered[i].contains("archive-legacy")
+        }
+        assert (try discover_local_git_repos(tmp.join("does-not-exist")?, tmp.path(), [], 50)).is_err()
+
+        // Single-repo --local-only on a GitHub slug skips all gh probes.
+        let single_env = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_repo(RepoCollectOptions {
+                host: "node-b",
+                repo: "example/dirty-app",
+                checkout_path: dirty_repo.clone(),
+                local_only: true,
+                dry_run: true,
+            })
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert single_env.contains("\"local_only\":true")
+        assert single_env.contains("\"dirty_main\":true")
+        assert !single_env.contains("gh-repo-view")
+        assert !single_env.contains("gh-check-runs")
+        assert !single_env.contains("collector_probe")
+
+        // Directory-scan mode scans all 5 repos without any gh probes and ingests cleanly into the hub.
+        let scan_env = provide { std.sys.Stdio.Capture } {
+            let code = run_collect_repo(RepoCollectOptions {
+                host: "node-b",
+                scan_dirs: [scan_root].to_vec(),
+                exclude_dirs: ["archive-*"].to_vec(),
+                local_only: true,
+                stale_branch_days: 14,
+                dry_run: true,
+            })
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        assert scan_env.contains("\"source_id\":\"repo-local@node-b\"")
+        assert scan_env.contains("\"replace_source\":true")
+        assert scan_env.contains("\"repo\":\"example/dirty-app\"")
+        assert scan_env.contains("\"repo\":\"local://clean-repo\"")
+        assert scan_env.contains("\"repo\":\"local://dirty-feat\"")
+        assert scan_env.contains("\"repo\":\"local://unpushed-repo\"")
+        assert scan_env.contains("\"repo\":\"local://stale-repo\"")
+        assert scan_env.contains("\"unpushed_commits\":2")
+        assert scan_env.contains("\"stale_branches\":1")
+        assert scan_env.contains("feat/ancient")
+        assert !scan_env.contains("archive-legacy")
+        assert !scan_env.contains("dirty-main-wt-1")
+        assert !scan_env.contains("collector_probe")
+
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+        let resp = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Post, "/v1/ingest", "", .None, scan_env, 5000))?
+        assert resp.starts_with("HTTP/1.1 200 ")
+        // Exactly 3 hygiene anomalies: example/dirty-app (dirty_main), local://unpushed-repo (2 unpushed), local://stale-repo (1 stale branch).
+        // clean-repo and dirty-feat (dirty on feature branch, not default branch) produce 0 anomalies.
+        assert resp.contains("\"active_anomalies\":3")
+        let anoms = list_anomalies(mut store, AnomalyFilter { host: "node-b", state: "active" })?
+        assert anoms.len() == 3
+        let saw_dirty = false
+        let saw_unpushed = false
+        let saw_stale = false
+        for i in 0..anoms.len() {
+            if anoms[i].dedup_key == "worktree_hygiene:node-b:example/dirty-app" { saw_dirty = true }
+            if anoms[i].dedup_key == "worktree_hygiene:node-b:local://unpushed-repo" {
+                saw_unpushed = true
+                assert anoms[i].summary.contains("unpushed_commits=2")
+            }
+            if anoms[i].dedup_key == "worktree_hygiene:node-b:local://stale-repo" {
+                saw_stale = true
+                assert anoms[i].summary.contains("stale_branches=1")
+            }
+        }
+        assert saw_dirty && saw_unpushed && saw_stale
+    }
+}

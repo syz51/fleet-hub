@@ -1415,7 +1415,65 @@ test "collect --help and -h resolve collector list and per-subcommand usage" {
     assert host_help.contains("--cgroup-slice NAME")
     assert host_help.contains("--detect-reboots")
 
+    let .Some(repo_help) = collect_subcommand_usage_text("repo") else {
+        assert false
+        return
+    }
+    assert repo_help.contains("--local-only")
+    assert repo_help.contains("--scan-dir DIR")
+    assert repo_help.contains("--stale-branch-days N")
+
+    let .Some(ck_help) = collect_subcommand_usage_text("cockpit") else {
+        assert false
+        return
+    }
+    assert ck_help.contains("--worktree-root DIR|GLOB")
+
     assert collect_subcommand_usage_text("unknown").is_none()
+}
+
+test "build_repo_collect_options loads TOML and merges CLI local-only and scan-dir flags" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-repo-cfg-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("repo.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-b"
+            source_id = "repo-local@node-b"
+            interval_secs = 600
+            local_only = true
+            scan_dirs = ["~/dev"]
+            exclude_dirs = ["archive-*"]
+            stale_branch_days = 21
+        """)?
+        let opts = build_repo_collect_options([
+            "--config", cfg_path,
+            "--scan-dir", "~/work",
+            "--exclude-dir", "scratch-*",
+            "--stale-branch-days", "30",
+            "--dry-run",
+        ], "tok-1")?
+        assert opts.host == "node-b"
+        assert opts.source_id == "repo-local@node-b"
+        assert opts.interval_secs == 600
+        assert opts.local_only == true
+        assert opts.scan_dirs.len() == 2
+        assert opts.scan_dirs[0] == "~/dev"
+        assert opts.scan_dirs[1] == "~/work"
+        assert opts.exclude_dirs.len() == 2
+        assert opts.stale_branch_days == 30
+        assert opts.token == "tok-1"
+        assert opts.dry_run == true
+
+        assert (try build_repo_collect_options(["--unknown-flag"], "")).is_err()
+        assert (try build_repo_collect_options(["--stale-branch-days", "-1"], "")).is_err()
+        assert (try build_repo_collect_options(["--scan-dir"], "")).is_err()
+    }
 }
 
 test "dispatch_collect exits 0 on --help/-h for collect and all subcommands and 2 on invalid collector" {

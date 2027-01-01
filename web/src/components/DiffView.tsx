@@ -1,4 +1,4 @@
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { compactValue, computeJsonDiff, formatAge, formatExactTime, prettyJson } from "../lib/format";
 import { fleetStore } from "../db/fleetStore";
 import type { TransitionRecord } from "../lib/types";
@@ -7,6 +7,7 @@ export function DiffView(props: {
   transition: TransitionRecord;
   onInspect?: () => void;
 }) {
+  const [showRaw, setShowRaw] = createSignal(false);
   const diff = createMemo(() =>
     computeJsonDiff(props.transition.prev_payload_json, props.transition.next_payload_json),
   );
@@ -112,34 +113,39 @@ export function DiffView(props: {
         </div>
       </Show>
 
-      <details class="mt-2">
+      <details
+        class="mt-2"
+        onToggle={(e) => setShowRaw(e.currentTarget.open)}
+      >
         <summary class="cursor-pointer select-none font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
           Raw before / after JSON
         </summary>
-        <div class="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
-          <div>
-            <div class="mb-1 font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-              Previous ({props.transition.prev_hash ? props.transition.prev_hash.slice(0, 10) : "none"})
+        <Show when={showRaw()}>
+          <div class="mt-2 grid grid-cols-1 gap-2 md:grid-cols-2">
+            <div>
+              <div class="mb-1 font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                Previous ({props.transition.prev_hash ? props.transition.prev_hash.slice(0, 10) : "none"})
+              </div>
+              <pre
+                class="max-h-56 overflow-auto rounded border p-2 font-mono text-[11px]"
+                style={{ background: "var(--code-bg)", "border-color": "var(--border)", color: "var(--text-secondary)" }}
+              >
+                {prettyJson(props.transition.prev_payload_json)}
+              </pre>
             </div>
-            <pre
-              class="max-h-56 overflow-auto rounded border p-2 font-mono text-[11px]"
-              style={{ background: "var(--code-bg)", "border-color": "var(--border)", color: "var(--text-secondary)" }}
-            >
-              {prettyJson(props.transition.prev_payload_json)}
-            </pre>
-          </div>
-          <div>
-            <div class="mb-1 font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
-              Next ({props.transition.next_hash.slice(0, 10)})
+            <div>
+              <div class="mb-1 font-mono text-[10.5px]" style={{ color: "var(--text-muted)" }}>
+                Next ({props.transition.next_hash.slice(0, 10)})
+              </div>
+              <pre
+                class="max-h-56 overflow-auto rounded border p-2 font-mono text-[11px]"
+                style={{ background: "var(--code-bg)", "border-color": "var(--border)", color: "var(--text-secondary)" }}
+              >
+                {prettyJson(props.transition.next_payload_json)}
+              </pre>
             </div>
-            <pre
-              class="max-h-56 overflow-auto rounded border p-2 font-mono text-[11px]"
-              style={{ background: "var(--code-bg)", "border-color": "var(--border)", color: "var(--text-secondary)" }}
-            >
-              {prettyJson(props.transition.next_payload_json)}
-            </pre>
           </div>
-        </div>
+        </Show>
       </details>
     </div>
   );
