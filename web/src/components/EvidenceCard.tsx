@@ -49,9 +49,14 @@ function toneStyles(tone: MetricChip["tone"]): { bg: string; border: string; tex
   return { bg: "var(--surface-elevated)", border: "var(--border)", text: "var(--text)" };
 }
 
-export function extractDomainMetrics(category: string, data: Record<string, unknown>): DomainMetrics {
+export function extractDomainMetrics(
+  category: string,
+  data: Record<string, unknown>,
+  nowSecs = Math.floor(Date.now() / 1000),
+): DomainMetrics {
   const chips: MetricChip[] = [];
   let bar: MetricBar | undefined;
+  let matchedDomain = false;
 
   const num = (k: string): number | undefined => {
     const v = data[k];
@@ -123,9 +128,17 @@ export function extractDomainMetrics(category: string, data: Record<string, unkn
     });
   }
   if (num("cycle_count") !== undefined) chips.push({ label: "Cycles", value: String(num("cycle_count")) });
-  if (num("temp_c") !== undefined) {
-    const t = num("temp_c")!;
-    chips.push({ label: "Temp", value: `${t}°C`, tone: t >= 95 ? "crit" : t >= 85 ? "warn" : "normal" });
+  const tempC = nonNeg("temp_c");
+  if (tempC !== undefined) {
+    const isSmartTemp =
+      bool("health_passed") !== undefined ||
+      num("percentage_used") !== undefined ||
+      num("available_spare") !== undefined ||
+      num("smart_temp_warn_c") !== undefined ||
+      num("smart_temp_critical_c") !== undefined;
+    const tempWarn = pos("smart_temp_warn_c") ?? (isSmartTemp ? 70 : 85);
+    const tempCrit = pos("smart_temp_critical_c") ?? (isSmartTemp ? 80 : 95);
+    chips.push({ label: "Temp", value: `${tempC}°C`, tone: tempC >= tempCrit ? "crit" : tempC >= tempWarn ? "warn" : "normal" });
   }
   if (num("free_gib") !== undefined) chips.push({ label: "Free", value: `${num("free_gib")} GiB` });
   if (num("size_bytes") !== undefined) chips.push({ label: "Size", value: formatBytes(num("size_bytes")!) });
@@ -536,7 +549,559 @@ export function extractDomainMetrics(category: string, data: Record<string, unkn
     }
   }
 
-  const hasDomainMetrics = chips.length > 0 || bar !== undefined;
+  // Kernel health, reboot-required, panic burst, and kernel error burst telemetry
+  const runningKernel = str("running_kernel");
+  const installedKernel = str("installed_kernel");
+  const kernelMismatch = bool("kernel_mismatch");
+  const rebootRequired = bool("reboot_required");
+  const rebootReason = str("reboot_reason");
+  const rebootPackages = Array.isArray(data.reboot_packages)
+    ? data.reboot_packages.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+    : [];
+  const panicCount = nonNeg("panic_count");
+  const panicBurstDelta = nonNeg("panic_burst_delta");
+  const panicBurstSummary = str("panic_burst_summary");
+  const errorBurstDelta = nonNeg("error_burst_delta");
+  const errorLogSource = str("error_log_source");
+  const errorBurstSummary = str("error_burst_summary");
+  const isKernelHealth =
+    runningKernel !== undefined ||
+    installedKernel !== undefined ||
+    kernelMismatch !== undefined ||
+    rebootRequired !== undefined ||
+    num("panic_burst_delta") !== undefined ||
+    num("panic_count") !== undefined ||
+    num("error_burst_delta") !== undefined ||
+    errorLogSource !== undefined;
+
+  if (isKernelHealth) {
+    matchedDomain = true;
+    const rawPanicWarn = num("panic_burst_warn");
+    const rawPanicCrit = num("panic_burst_critical");
+    const panicWarn =
+      rawPanicWarn !== undefined && rawPanicWarn >= 0
+        ? rawPanicWarn
+        : rawPanicCrit !== undefined && rawPanicCrit >= 0
+          ? 0
+          : 1;
+    const panicCrit =
+      rawPanicCrit !== undefined && rawPanicCrit >= 0
+        ? rawPanicCrit
+        : rawPanicWarn !== undefined && rawPanicWarn >= 0
+          ? 0
+          : 3;
+    const rawErrWarn = num("error_burst_warn");
+    const rawErrCrit = num("error_burst_critical");
+    const errWarn = rawErrWarn !== undefined && rawErrWarn >= 0 ? rawErrWarn : 5;
+    const errCrit = rawErrCrit !== undefined && rawErrCrit >= 0 ? rawErrCrit : 20;
+
+    if (kernelMismatch === true || (runningKernel !== undefined && installedKernel !== undefined && runningKernel !== installedKernel)) {
+      const mismatchVal =
+        runningKernel && installedKernel
+          ? `${runningKernel} -> ${installedKernel}`
+          : runningKernel || installedKernel || "Detected";
+      chips.push({ label: "Kernel Mismatch", value: truncateText(mismatchVal, 64), tone: "warn" });
+    } else if (runningKernel) {
+      chips.push({ label: "Kernel", value: truncateText(runningKernel, 48) });
+    }
+    if (rebootRequired === true) {
+      chips.push({ label: "Reboot", value: "Required", tone: "warn" });
+    }
+    if (rebootPackages.length > 0) {
+      chips.push({
+        label: "Reboot Packages",
+        value: `${rebootPackages.length} (${truncateText(rebootPackages.join(", "), 44)})`,
+        tone: "warn",
+      });
+    }
+    if (rebootReason) {
+      chips.push({ label: "Reboot Reason", value: truncateText(rebootReason), tone: "warn" });
+    }
+    if (panicBurstDelta !== undefined && panicBurstDelta > 0) {
+      const pTone = panicCrit > 0 && panicBurstDelta >= panicCrit ? "crit" : panicWarn > 0 && panicBurstDelta >= panicWarn ? "warn" : "normal";
+      chips.push({ label: "Panic Burst", value: `+${panicBurstDelta}`, tone: pTone });
+    }
+    if (panicCount !== undefined && (panicCount > 0 || (panicBurstDelta !== undefined && panicBurstDelta > 0))) {
+      const pcTone =
+        panicBurstDelta !== undefined && panicBurstDelta > 0
+          ? panicCrit > 0 && panicBurstDelta >= panicCrit
+            ? "crit"
+            : "warn"
+          : "normal";
+      chips.push({ label: "Panics", value: String(panicCount), tone: pcTone });
+    }
+    if (panicBurstSummary) {
+      chips.push({
+        label: "Panic Summary",
+        value: truncateText(panicBurstSummary),
+        tone: panicBurstDelta !== undefined && panicCrit > 0 && panicBurstDelta >= panicCrit ? "crit" : "warn",
+      });
+    }
+    if (errorBurstDelta !== undefined && errorBurstDelta > 0) {
+      const eTone = errCrit > 0 && errorBurstDelta >= errCrit ? "crit" : errWarn > 0 && errorBurstDelta >= errWarn ? "warn" : "normal";
+      chips.push({ label: "Error Burst", value: `+${errorBurstDelta}`, tone: eTone });
+    }
+    if (errorLogSource && ((errorBurstDelta !== undefined && errorBurstDelta > 0) || (panicBurstDelta !== undefined && panicBurstDelta > 0))) {
+      chips.push({ label: "Log Source", value: errorLogSource, tone: "info" });
+    }
+    if (errorBurstSummary && errorBurstDelta !== undefined && errorBurstDelta > 0) {
+      chips.push({
+        label: "Error Summary",
+        value: truncateText(errorBurstSummary),
+        tone: errCrit > 0 && errorBurstDelta >= errCrit ? "crit" : "warn",
+      });
+    }
+  }
+
+  // macOS security & TCC posture telemetry
+  const fvChecked = bool("filevault_checked");
+  const fwChecked = bool("firewall_checked");
+  const stealthChecked = bool("firewall_stealth_checked");
+  const xpChecked = bool("xprotect_checked");
+  const rawTccFailed = nonNeg("tcc_failed_count");
+  const tccChecks = Array.isArray(data.tcc_checks) ? data.tcc_checks : undefined;
+  const isMacosSecurity =
+    fvChecked !== undefined ||
+    fwChecked !== undefined ||
+    stealthChecked !== undefined ||
+    xpChecked !== undefined ||
+    num("tcc_failed_count") !== undefined ||
+    tccChecks !== undefined;
+
+  if (isMacosSecurity) {
+    matchedDomain = true;
+    if (fvChecked === true) {
+      const fvEnabled = bool("filevault_enabled");
+      const fvStatus = str("filevault_status")?.toLowerCase();
+      const fvVal =
+        fvStatus === "encrypting"
+          ? "Encrypting"
+          : fvStatus === "decrypting"
+            ? "Decrypting"
+            : fvStatus === "unknown"
+              ? "Unknown"
+              : fvEnabled === true
+                ? "On"
+                : fvEnabled === false
+                  ? "Off"
+                  : str("filevault_status") || "Unknown";
+      const fvTone =
+        fvEnabled === true
+          ? "ok"
+          : fvStatus === "off" || fvStatus === "decrypting"
+            ? "crit"
+            : "warn";
+      chips.push({ label: "FileVault", value: fvVal, tone: fvTone });
+    }
+    if (fwChecked === true) {
+      const fwEnabled = bool("firewall_enabled");
+      const fwStatus = str("firewall_status")?.toLowerCase();
+      const fwVal =
+        fwStatus === "block_all"
+          ? "Block All"
+          : fwStatus === "unknown"
+            ? "Unknown"
+            : fwEnabled === true
+              ? "Enabled"
+              : fwEnabled === false
+                ? "Disabled"
+                : str("firewall_status") || "Unknown";
+      const fwTone =
+        fwEnabled === true
+          ? "ok"
+          : fwStatus === "disabled" || !fwStatus
+            ? "crit"
+            : "warn";
+      chips.push({ label: "Firewall", value: fwVal, tone: fwTone });
+    }
+    if (stealthChecked === true) {
+      const stealthEnabled = bool("firewall_stealth_enabled");
+      if (stealthEnabled !== undefined) {
+        chips.push({
+          label: "Stealth",
+          value: stealthEnabled ? "Enabled" : "Disabled",
+          tone: stealthEnabled ? "ok" : "normal",
+        });
+      }
+    }
+    if (xpChecked === true) {
+      const xpVer = str("xprotect_version");
+      const mrtVer = str("mrt_version");
+      const xpTs = pos("xprotect_updated_at") ?? 0;
+      const mrtTs = pos("mrt_updated_at") ?? 0;
+      const latestTs = Math.max(xpTs, mrtTs);
+      const warnDays = pos("xprotect_max_age_days") ?? 30;
+      const critDays = Math.max(60, warnDays);
+
+      if (!xpVer && !mrtVer && latestTs <= 0) {
+        chips.push({ label: "XProtect", value: "Missing", tone: "warn" });
+      } else {
+        if (xpVer) {
+          chips.push({ label: "XProtect", value: xpVer, tone: "info" });
+        } else if (mrtVer) {
+          chips.push({ label: "MRT", value: mrtVer, tone: "info" });
+        }
+        if (latestTs > 0 && nowSecs > latestTs) {
+          const ageSecs = nowSecs - latestTs;
+          const ageDays = Math.floor(ageSecs / 86400);
+          const ageTone = ageDays >= critDays ? "crit" : ageDays >= warnDays ? "warn" : "ok";
+          chips.push({
+            label: "XProtect Age",
+            value: ageDays >= 1 ? `${ageDays}d` : formatDuration(ageSecs),
+            tone: ageTone,
+          });
+        }
+      }
+    }
+    if (rawTccFailed !== undefined || (tccChecks && tccChecks.length > 0)) {
+      const failedItems = (tccChecks ?? []).filter(
+        (item): item is Record<string, unknown> =>
+          typeof item === "object" && item !== null && (item as Record<string, unknown>).granted === false,
+      );
+      const failedCount = rawTccFailed !== undefined ? rawTccFailed : failedItems.length;
+      const hasCritTcc = failedItems.some(
+        (item) => typeof item.severity === "string" && item.severity.toLowerCase() === "critical",
+      );
+      if (failedCount > 0) {
+        const tccTone = hasCritTcc ? "crit" : "warn";
+        const total = tccChecks?.length ?? 0;
+        chips.push({
+          label: "TCC Failed",
+          value: total > 0 ? `${failedCount}/${total}` : String(failedCount),
+          tone: tccTone,
+        });
+        const failedNames = failedItems
+          .map((item) => (typeof item.name === "string" ? item.name.trim() : ""))
+          .filter((n) => n.length > 0);
+        if (failedNames.length > 0) {
+          chips.push({ label: "TCC Hooks", value: truncateText(failedNames.join(", "), 56), tone: tccTone });
+        }
+      } else if (tccChecks && tccChecks.length > 0) {
+        chips.push({ label: "TCC Checks", value: `${tccChecks.length}/${tccChecks.length} ok`, tone: "ok" });
+      }
+    }
+  }
+
+  // SSD / NVMe SMART health telemetry
+  const smartHealthPassed = bool("health_passed");
+  const smartCritWarning = nonNeg("critical_warning");
+  const smartPctUsed = nonNeg("percentage_used");
+  const smartAvailSpare = nonNeg("available_spare");
+  const smartSpareThresh = pos("available_spare_threshold");
+  const smartMediaErrors = nonNeg("media_errors");
+  const smartUnsafeDelta = nonNeg("unsafe_shutdowns_delta");
+  const isDiskSmart =
+    smartHealthPassed !== undefined ||
+    num("percentage_used") !== undefined ||
+    num("available_spare") !== undefined ||
+    num("media_errors") !== undefined ||
+    num("unsafe_shutdowns_delta") !== undefined ||
+    num("critical_warning") !== undefined;
+
+  if (isDiskSmart) {
+    matchedDomain = true;
+    const wearWarn = pos("smart_wear_warn_pct") ?? 80;
+    const wearCrit = pos("smart_wear_critical_pct") ?? 95;
+    const spareWarn = pos("smart_spare_warn_pct") ?? 20;
+    const spareCrit = pos("smart_spare_critical_pct") ?? 10;
+    const usWarn = pos("smart_unsafe_shutdowns_warn") ?? 1;
+    const usCrit = pos("smart_unsafe_shutdowns_critical") ?? 5;
+
+    if (smartHealthPassed !== undefined) {
+      chips.push({
+        label: "SMART Health",
+        value: smartHealthPassed ? "Passed" : "Failed",
+        tone: smartHealthPassed ? "ok" : "crit",
+      });
+    }
+    if (smartCritWarning !== undefined && smartCritWarning > 0) {
+      chips.push({ label: "Critical Warning", value: String(smartCritWarning), tone: "crit" });
+    }
+    if (smartPctUsed !== undefined) {
+      const wearTone = smartPctUsed >= wearCrit ? "crit" : smartPctUsed >= wearWarn ? "warn" : "info";
+      setBar({ label: "SSD Wear", pct: clampPct(smartPctUsed), tone: wearTone });
+      chips.push({
+        label: "Wear",
+        value: `${smartPctUsed}%`,
+        tone: wearTone === "info" ? "normal" : wearTone,
+      });
+    }
+    if (smartAvailSpare !== undefined) {
+      const isCrit = (smartSpareThresh !== undefined && smartAvailSpare <= smartSpareThresh) || smartAvailSpare <= spareCrit;
+      const isWarn = !isCrit && smartAvailSpare <= spareWarn;
+      chips.push({
+        label: "Available Spare",
+        value: `${smartAvailSpare}%`,
+        tone: isCrit ? "crit" : isWarn ? "warn" : "ok",
+      });
+    }
+    if (smartMediaErrors !== undefined && (smartMediaErrors > 0 || smartHealthPassed === false)) {
+      chips.push({
+        label: "Media Errors",
+        value: String(smartMediaErrors),
+        tone: smartMediaErrors > 0 ? "crit" : "normal",
+      });
+    }
+    if (smartUnsafeDelta !== undefined && smartUnsafeDelta > 0) {
+      chips.push({
+        label: "Unsafe Shutdowns",
+        value: `+${smartUnsafeDelta}`,
+        tone: smartUnsafeDelta >= usCrit ? "crit" : smartUnsafeDelta >= usWarn ? "warn" : "normal",
+      });
+    }
+  }
+
+  // Btrfs integrity & Snapper snapshot telemetry
+  const btrfsWriteErrs = nonNeg("write_io_errs") ?? 0;
+  const btrfsReadErrs = nonNeg("read_io_errs") ?? 0;
+  const btrfsFlushErrs = nonNeg("flush_io_errs") ?? 0;
+  const btrfsCorrErrs = nonNeg("corruption_errs") ?? 0;
+  const btrfsGenErrs = nonNeg("generation_errs") ?? 0;
+  const rawBtrfsTotal = nonNeg("total_errs");
+  const snapperCount = nonNeg("snapper_snapshots");
+  const snapperUsedMib = nonNeg("snapper_used_mib");
+  const isBtrfsHealth =
+    num("total_errs") !== undefined ||
+    num("corruption_errs") !== undefined ||
+    num("write_io_errs") !== undefined ||
+    num("read_io_errs") !== undefined ||
+    num("flush_io_errs") !== undefined ||
+    num("generation_errs") !== undefined ||
+    num("snapper_snapshots") !== undefined ||
+    num("snapper_used_mib") !== undefined;
+
+  if (isBtrfsHealth) {
+    matchedDomain = true;
+    const sumErrs = btrfsWriteErrs + btrfsReadErrs + btrfsFlushErrs + btrfsCorrErrs + btrfsGenErrs;
+    const effTotalErrs =
+      rawBtrfsTotal !== undefined && rawBtrfsTotal > 0 ? rawBtrfsTotal : sumErrs > 0 ? sumErrs : rawBtrfsTotal;
+    const snapCntWarn = pos("snapper_warn_count") ?? 50;
+    const snapCntCrit = pos("snapper_critical_count") ?? 100;
+    const snapGibWarn = pos("snapper_warn_gib") ?? 50;
+    const snapGibCrit = pos("snapper_critical_gib") ?? 100;
+
+    if (effTotalErrs !== undefined && (effTotalErrs > 0 || (snapperCount === undefined && snapperUsedMib === undefined))) {
+      const errTone = btrfsCorrErrs > 0 || btrfsGenErrs > 0 || effTotalErrs >= 5 ? "crit" : effTotalErrs > 0 ? "warn" : "ok";
+      chips.push({ label: "Btrfs Errors", value: String(effTotalErrs), tone: errTone });
+    }
+    if (btrfsCorrErrs > 0) {
+      chips.push({ label: "Corruption Errors", value: String(btrfsCorrErrs), tone: "crit" });
+    }
+    if (btrfsGenErrs > 0) {
+      chips.push({ label: "Generation Errors", value: String(btrfsGenErrs), tone: "crit" });
+    }
+    const btrfsIoErrs = btrfsWriteErrs + btrfsReadErrs + btrfsFlushErrs;
+    if (btrfsIoErrs > 0) {
+      chips.push({ label: "I/O Errors", value: String(btrfsIoErrs), tone: btrfsIoErrs >= 5 ? "crit" : "warn" });
+    }
+    if (snapperCount !== undefined) {
+      const cntTone = snapperCount >= snapCntCrit ? "crit" : snapperCount >= snapCntWarn ? "warn" : "normal";
+      chips.push({ label: "Snapshots", value: String(snapperCount), tone: cntTone });
+    }
+    if (snapperUsedMib !== undefined) {
+      const usedTone =
+        snapperUsedMib >= snapGibCrit * 1024 ? "crit" : snapperUsedMib >= snapGibWarn * 1024 ? "warn" : "normal";
+      chips.push({ label: "Snapper Used", value: formatBytes(snapperUsedMib * 1024 * 1024), tone: usedTone });
+    }
+  }
+
+  // Clock / NTP sync drift telemetry
+  const ntpSynced = bool("synchronized");
+  const ntpActive = bool("ntp_active");
+  const rawOffsetMs = num("offset_ms");
+  const hasOffset = bool("has_offset");
+  const ntpStratum = nonNeg("stratum");
+  const isClockSync =
+    ntpSynced !== undefined ||
+    ntpActive !== undefined ||
+    rawOffsetMs !== undefined ||
+    num("stratum") !== undefined;
+
+  if (isClockSync) {
+    matchedDomain = true;
+    const warnOffsetMs = pos("warn_offset_ms") ?? 100;
+    const critOffsetMs = pos("critical_offset_ms") ?? 1000;
+
+    if (ntpSynced !== undefined) {
+      chips.push({
+        label: "NTP Sync",
+        value: ntpSynced ? "Synced" : "Unsynced",
+        tone: ntpSynced ? "ok" : "warn",
+      });
+    }
+    if (ntpActive === false) {
+      chips.push({ label: "NTP Service", value: "Inactive", tone: "warn" });
+    }
+    if (rawOffsetMs !== undefined && (hasOffset === true || (hasOffset === undefined && rawOffsetMs !== -1))) {
+      const absMs = Math.abs(rawOffsetMs);
+      const offsetTone = absMs >= critOffsetMs ? "crit" : absMs >= warnOffsetMs ? "warn" : "normal";
+      const offsetVal = rawOffsetMs > 0 ? `+${formatMs(rawOffsetMs)}` : formatMs(rawOffsetMs);
+      chips.push({ label: "Clock Offset", value: offsetVal, tone: offsetTone });
+    }
+    if (ntpStratum !== undefined) {
+      chips.push({
+        label: "Stratum",
+        value: String(ntpStratum),
+        tone: ntpStratum === 0 || ntpStratum >= 16 ? "warn" : "normal",
+      });
+    }
+    if (str("reference")) {
+      chips.push({ label: "Reference", value: truncateText(str("reference")!, 40) });
+    }
+    if (str("source")) {
+      chips.push({ label: "Source", value: str("source")!, tone: "info" });
+    }
+  }
+
+  // PostgreSQL read-only health telemetry
+  const pgReady = bool("ready");
+  const pgTotalConns = nonNeg("total_connections");
+  const pgActiveConns = nonNeg("active_connections");
+  const pgMaxConns = pos("max_connections");
+  const rawPgConnPct = nonNeg("connections_used_pct");
+  const rawPgDeadPct = nonNeg("dead_tuple_pct");
+  const pgAutovacLag = nonNeg("autovacuum_lag_secs");
+  const pgDrillChecked = bool("restore_drill_checked");
+  const pgDrillOk = bool("restore_drill_ok");
+  const rawPgDrillAge = nonNeg("restore_drill_age_secs");
+  const isPostgresHealth =
+    num("connections_used_pct") !== undefined ||
+    num("dead_tuple_pct") !== undefined ||
+    num("autovacuum_lag_secs") !== undefined ||
+    pgDrillChecked !== undefined ||
+    pgDrillOk !== undefined ||
+    num("restore_drill_age_secs") !== undefined ||
+    (pgReady !== undefined &&
+      (category === "database" ||
+        num("max_connections") !== undefined ||
+        num("total_connections") !== undefined ||
+        str("pg_version") !== undefined ||
+        str("database") !== undefined ||
+        str("ready_detail") !== undefined));
+
+  if (isPostgresHealth) {
+    matchedDomain = true;
+    const connWarn = pos("conn_warn_pct") ?? 80;
+    const connCrit = pos("conn_critical_pct") ?? 95;
+    const deadWarn = pos("dead_tuple_warn_pct") ?? 20;
+    const deadCrit = pos("dead_tuple_critical_pct") ?? 40;
+    const autovacWarn = pos("autovacuum_max_age_secs") ?? 86400;
+    const autovacCrit =
+      pos("autovacuum_critical_age_secs") ??
+      (pos("autovacuum_max_age_secs") !== undefined ? pos("autovacuum_max_age_secs")! * 3 : 259200);
+    const drillWarn = pos("restore_drill_max_age_secs") ?? 2592000;
+    const drillCrit =
+      pos("restore_drill_critical_age_secs") ??
+      (pos("restore_drill_max_age_secs") !== undefined ? pos("restore_drill_max_age_secs")! * 2 : 5184000);
+
+    if (pgReady !== undefined) {
+      chips.push({
+        label: "Ready",
+        value: pgReady ? "Ready" : "Unavailable",
+        tone: pgReady ? "ok" : "crit",
+      });
+    }
+    if (str("error")) {
+      chips.push({ label: "Error", value: truncateText(str("error")!), tone: "crit" });
+    } else if (pgReady === false && str("ready_detail")) {
+      chips.push({ label: "Detail", value: truncateText(str("ready_detail")!), tone: "crit" });
+    }
+
+    const usedConns =
+      pgTotalConns !== undefined && pgTotalConns > 0
+        ? pgTotalConns
+        : pgActiveConns !== undefined
+          ? pgActiveConns
+          : pgTotalConns;
+    const effConnPct =
+      rawPgConnPct !== undefined
+        ? clampPct(rawPgConnPct)
+        : pgMaxConns !== undefined && usedConns !== undefined
+          ? clampPct(Math.floor((usedConns * 100) / pgMaxConns))
+          : undefined;
+
+    if (effConnPct !== undefined) {
+      const connTone = effConnPct >= connCrit ? "crit" : effConnPct >= connWarn ? "warn" : "info";
+      setBar({ label: "Connections", pct: effConnPct, tone: connTone });
+      const connVal =
+        pgMaxConns !== undefined && usedConns !== undefined
+          ? `${usedConns}/${pgMaxConns} (${effConnPct}%)`
+          : `${effConnPct}%`;
+      chips.push({
+        label: "Connections",
+        value: connVal,
+        tone: connTone === "info" ? "normal" : connTone,
+      });
+      if (pgActiveConns !== undefined && pgMaxConns !== undefined) {
+        chips.push({ label: "Active Conns", value: String(pgActiveConns) });
+      }
+    }
+
+    const pgDeadTuples = nonNeg("dead_tuples");
+    const pgLiveTuples = nonNeg("live_tuples");
+    const effDeadPct =
+      rawPgDeadPct !== undefined
+        ? clampPct(rawPgDeadPct)
+        : pgDeadTuples !== undefined && pgDeadTuples > 0 && pgLiveTuples !== undefined && pgLiveTuples + pgDeadTuples > 0
+          ? clampPct(Math.floor((pgDeadTuples * 100) / (pgLiveTuples + pgDeadTuples)))
+          : undefined;
+    if (effDeadPct !== undefined) {
+      const deadTone = effDeadPct >= deadCrit ? "crit" : effDeadPct >= deadWarn ? "warn" : "normal";
+      const worstTbl = str("worst_dead_tuple_table");
+      chips.push({
+        label: "Dead Tuples",
+        value: worstTbl ? `${effDeadPct}% (${truncateText(worstTbl, 32)})` : `${effDeadPct}%`,
+        tone: deadTone,
+      });
+    }
+
+    if (pgAutovacLag !== undefined) {
+      const vacTone = pgAutovacLag >= autovacCrit ? "crit" : pgAutovacLag > autovacWarn ? "warn" : "normal";
+      chips.push({ label: "Autovacuum Lag", value: formatDuration(pgAutovacLag), tone: vacTone });
+    }
+
+    const pgDrillTs = pos("restore_drill_ts");
+    const pgDrillErr = str("restore_drill_error");
+    const showDrill =
+      pgDrillChecked === true ||
+      (pgDrillChecked === undefined &&
+        (pgDrillOk !== undefined || rawPgDrillAge !== undefined || pgDrillTs !== undefined || pgDrillErr !== undefined));
+    if (showDrill) {
+      if (pgDrillOk === false || pgDrillErr) {
+        chips.push({ label: "Restore Drill", value: "Failed", tone: "crit" });
+        if (pgDrillErr) {
+          chips.push({ label: "Drill Error", value: truncateText(pgDrillErr), tone: "crit" });
+        }
+      } else if (pgDrillOk === true) {
+        chips.push({ label: "Restore Drill", value: "OK", tone: "ok" });
+      }
+      const effDrillAge =
+        rawPgDrillAge !== undefined
+          ? rawPgDrillAge
+          : pgDrillTs !== undefined && nowSecs > pgDrillTs
+            ? nowSecs - pgDrillTs
+            : undefined;
+      if (effDrillAge !== undefined) {
+        const ageTone = effDrillAge >= drillCrit ? "crit" : effDrillAge > drillWarn ? "warn" : "normal";
+        chips.push({ label: "Restore Drill Age", value: formatDuration(effDrillAge), tone: ageTone });
+      }
+    }
+
+    const pgSizeMb = pos("db_size_mb") ?? (pos("db_size_bytes") !== undefined ? Math.floor(pos("db_size_bytes")! / 1_048_576) : undefined);
+    if (pgSizeMb !== undefined) {
+      const sizeWarn = pos("db_size_warn_mb");
+      const sizeCrit = pos("db_size_critical_mb");
+      const sizeTone =
+        sizeCrit !== undefined && pgSizeMb >= sizeCrit
+          ? "crit"
+          : sizeWarn !== undefined && pgSizeMb >= sizeWarn
+            ? "warn"
+            : "normal";
+      chips.push({ label: "DB Size", value: formatBytes(pgSizeMb * 1024 * 1024), tone: sizeTone });
+    }
+  }
+
+  const hasDomainMetrics = matchedDomain || chips.length > 0 || bar !== undefined;
   if (str("status")) {
     chips.push({ label: "Status", value: str("status")! });
   }
