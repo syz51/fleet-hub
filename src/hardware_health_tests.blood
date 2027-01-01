@@ -606,7 +606,26 @@ test "engine evaluates clock_sync drift warn, critical, and unsynchronized state
     let unsync_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-b", unsync_fact)], 2000, cfg)
     assert unsync_res.len() == 1
     assert unsync_res[0].severity == "warn"
+    assert unsync_res[0].title.starts_with("Clock/NTP unsynchronized on node-b")
     assert unsync_res[0].summary.contains("NTP service inactive")
+
+    // Critical-only drift when warn threshold is disabled (0) must still use the drift title.
+    let crit_only_hw = HardwareHealthCollectConfig {
+        ntp_warn_ms: 0,
+        ntp_critical_ms: 500,
+    }
+    let crit_only_fact = build_clock_sync_fact(ClockSyncPayload {
+        source: "chronyc",
+        synchronized: true,
+        ntp_active: true,
+        offset_ms: 750,
+        has_offset: true,
+    }, crit_only_hw)
+    let crit_only_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-c", crit_only_fact)], 2000, cfg)
+    assert crit_only_res.len() == 1
+    assert crit_only_res[0].severity == "critical"
+    assert crit_only_res[0].title.starts_with("Clock/NTP drift on node-c")
+    assert !crit_only_res[0].title.contains("unsynchronized")
 }
 
 // ============================================================================
@@ -680,6 +699,38 @@ test "parse_kernel_error_entries and compute_kernel_error_burst_delta baseline a
     let (d3, s3, _) = compute_kernel_error_burst_delta(true, ids2.view_of(), e2.view_of(), 5)
     assert d3 == 0
     assert s3.is_empty()
+
+    // >256 entries (e.g., uncapped dmesg buffer): steady-state repeat must stay delta 0,
+    // and appending 3 new entries must report delta 3 with the newest samples.
+    let big_entries = Vec.with_capacity<(str, str)>(285)
+    for idx in 0..280 {
+        let line = "2027-01-01T07:00:${idx} kernel: historical boot error #$idx"
+        big_entries.push((hash_payload(line), line))
+    }
+    let (bd1, bs1, bids1) = compute_kernel_error_burst_delta(false, [], big_entries.view_of(), 5)
+    assert bd1 == 0
+    assert bs1.is_empty()
+    assert bids1.len() == 256
+
+    let (bd2, bs2, bids2) = compute_kernel_error_burst_delta(true, bids1.view_of(), big_entries.view_of(), 5)
+    assert bd2 == 0
+    assert bs2.is_empty()
+    assert bids2.len() == 256
+
+    for idx in 280..283 {
+        let line = "2027-01-01T08:00:${idx} kernel: fresh error #$idx"
+        big_entries.push((hash_payload(line), line))
+    }
+    let (bd3, bs3, bids3) = compute_kernel_error_burst_delta(true, bids2.view_of(), big_entries.view_of(), 5)
+    assert bd3 == 3
+    assert bs3.len() == 3
+    assert bs3[0].contains("fresh error #280")
+    assert bs3[2].contains("fresh error #282")
+    assert bids3.len() == 256
+
+    let (bd4, bs4, _) = compute_kernel_error_burst_delta(true, bids3.view_of(), big_entries.view_of(), 5)
+    assert bd4 == 0
+    assert bs4.is_empty()
 
     let pkgs = parse_reboot_required_pkgs("linux-image-6.8.0-45-generic\nlibc6\nlinux-image-6.8.0-45-generic\n")
     assert pkgs.len() == 2
@@ -937,6 +988,33 @@ check_ntp = true
     assert parsed_sc.macos_charger_min_watts == 96
     assert parsed_sc.hardware.check_smart
     assert parsed_sc.hardware.check_ntp
+
+    // Inverted macos_runner battery wear/cycles thresholds must fail validation in TOML and CLI+TOML.
+    assert (try parse_schedule_collector_toml("[macos_runner]\nbattery_wear_warn_pct = 60\nbattery_wear_critical_pct = 30\n")).is_err()
+    assert (try parse_schedule_collector_toml("[macos_runner]\nbattery_cycles_warn = 1200\nbattery_cycles_critical = 800\n")).is_err()
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fh-macos-batt-") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try td.close()
+        }
+        let cfg_path = std.path.join(td.path(), "schedule.toml")
+        let wrote = try std.sys.write_text(cfg_path, "[macos_runner]\nbattery_wear_critical_pct = 30\nbattery_cycles_critical = 800\n")
+        assert wrote.is_ok()
+        assert (try build_schedule_collect_config([
+            "--config", cfg_path.clone(),
+            "--battery-wear-warn-pct", "50",
+        ])).is_err()
+        assert (try build_schedule_collect_config([
+            "--config", cfg_path,
+            "--battery-cycles-warn", "1000",
+        ])).is_err()
+    }
 }
 
 test "dmesg fixtures, empty journalctl, short sntp, and smartctl failed overall health" {

@@ -385,18 +385,6 @@ priv fn hw_kelvin_or_c(raw_temp: i64) -> i64 {
     }
 }
 
-priv fn hw_cap_tail(move items: Vec<str>, max_len: u64) -> Vec<str> {
-    if items.len() <= max_len {
-        return items
-    }
-    let start = items.len() - max_len
-    let out = Vec.with_capacity<str>(max_len)
-    for i in start..items.len() {
-        out.push(items[i].clone())
-    }
-    out
-}
-
 // ============================================================================
 // 1. macOS Battery Wear & AC Charger Info
 // ============================================================================
@@ -2126,11 +2114,15 @@ pub fn compute_kernel_error_burst_delta(
     current_entries: [(str, str)],
     max_samples: u64,
 ) -> (i64, Vec<str>, Vec<str>) {
-    let next_ids = Vec.with_capacity<str>(current_entries.len)
-    for i in 0..current_entries.len {
-        next_ids.push(current_entries[i].0.clone())
+    let window_start = if current_entries.len > MAX_TRACKED_KERNEL_ERROR_IDS {
+        current_entries.len - MAX_TRACKED_KERNEL_ERROR_IDS
+    } else {
+        0
     }
-    let capped_ids = hw_cap_tail(move next_ids, MAX_TRACKED_KERNEL_ERROR_IDS)
+    let capped_ids = Vec.with_capacity<str>(current_entries.len - window_start)
+    for i in window_start..current_entries.len {
+        capped_ids.push(current_entries[i].0.clone())
+    }
     let samples = Vec.new<str>()
     if !has_prev {
         return (0, samples, capped_ids)
@@ -2140,7 +2132,7 @@ pub fn compute_kernel_error_burst_delta(
         let _ = prev_set.insert(prev_ids[i].clone())
     }
     let delta: i64 = 0
-    for i in 0..current_entries.len {
+    for i in window_start..current_entries.len {
         if !prev_set.contains(current_entries[i].0) {
             delta += 1
             if samples.len() < max_samples {

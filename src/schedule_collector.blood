@@ -2074,6 +2074,12 @@ pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fai
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "macos_runner.battery_critical_pct (${cfg.battery_critical_pct}) must not exceed battery_warn_pct (${cfg.battery_warn_pct})" }
     }
+    if cfg.macos_battery_wear_warn_pct > 0 && cfg.macos_battery_wear_critical_pct > 0 && cfg.macos_battery_wear_warn_pct > cfg.macos_battery_wear_critical_pct {
+        fail ConfigError { message: "macos_runner.battery_wear_warn_pct (${cfg.macos_battery_wear_warn_pct}) must not exceed battery_wear_critical_pct (${cfg.macos_battery_wear_critical_pct})" }
+    }
+    if cfg.macos_battery_cycles_warn > 0 && cfg.macos_battery_cycles_critical > 0 && cfg.macos_battery_cycles_warn > cfg.macos_battery_cycles_critical {
+        fail ConfigError { message: "macos_runner.battery_cycles_warn (${cfg.macos_battery_cycles_warn}) must not exceed battery_cycles_critical (${cfg.macos_battery_cycles_critical})" }
+    }
     if cfg.linux_battery_critical_pct > cfg.linux_battery_warn_pct && cfg.linux_battery_warn_pct > 0 {
         fail ConfigError { message: "linux_power.battery_critical_pct (${cfg.linux_battery_critical_pct}) must not exceed battery_warn_pct (${cfg.linux_battery_warn_pct})" }
     }
@@ -2435,6 +2441,12 @@ pub fn build_schedule_collect_config(
 
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "--battery-critical-pct (${cfg.battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.battery_warn_pct})" }
+    }
+    if cfg.macos_battery_wear_warn_pct > 0 && cfg.macos_battery_wear_critical_pct > 0 && cfg.macos_battery_wear_warn_pct > cfg.macos_battery_wear_critical_pct {
+        fail ConfigError { message: "macos_runner.battery_wear_warn_pct (${cfg.macos_battery_wear_warn_pct}) must not exceed battery_wear_critical_pct (${cfg.macos_battery_wear_critical_pct})" }
+    }
+    if cfg.macos_battery_cycles_warn > 0 && cfg.macos_battery_cycles_critical > 0 && cfg.macos_battery_cycles_warn > cfg.macos_battery_cycles_critical {
+        fail ConfigError { message: "macos_runner.battery_cycles_warn (${cfg.macos_battery_cycles_warn}) must not exceed battery_cycles_critical (${cfg.macos_battery_cycles_critical})" }
     }
     if cfg.linux_battery_critical_pct > cfg.linux_battery_warn_pct && cfg.linux_battery_warn_pct > 0 {
         fail ConfigError { message: "--battery-critical-pct (${cfg.linux_battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.linux_battery_warn_pct})" }

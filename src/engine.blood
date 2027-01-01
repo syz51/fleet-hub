@@ -1380,7 +1380,8 @@ priv fn eval_clock_sync(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Ano
     if !sev.is_empty() && !reasons.is_empty() {
         let ref_tag = if reference.is_empty() { "" } else { ", ref=$reference" }
         let det_tag = if detail.is_empty() { "" } else { " ($detail)" }
-        let title = if has_offset && abs_ms >= warn_ms && warn_ms > 0 {
+        let offset_exceeded = has_offset && ((crit_ms > 0 && abs_ms >= crit_ms) || (warn_ms > 0 && abs_ms >= warn_ms))
+        let title = if offset_exceeded {
             "Clock/NTP drift on ${e.host} (${offset_ms}ms via $source)"
         } else {
             "Clock/NTP unsynchronized on ${e.host} ($source)"
