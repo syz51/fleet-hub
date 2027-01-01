@@ -1512,3 +1512,62 @@ test "background tick raises and auto-resolves notification_delivery self-anomal
         }
     }
 }
+
+test "notification delivery error truncation respects UTF-8 char boundaries" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let notif = NotificationsConfig {
+            digest_interval_secs: 0,
+            max_items: 20,
+            min_severity: "critical",
+            webhook: WebhookDigestConfig {
+                enabled: true,
+                url: "https://hooks.example.com/digest",
+            },
+        }
+        let srv_cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+            notifications: notif,
+        }
+
+        upsert_source(mut store, "host@node-a", "node-a", 300, 30_000, "ok", "{}")?
+        let _ = upsert_entity(mut store, "node-a", "host@node-a", FactInput {
+            entity_key: "service/systemd:api",
+            kind: "service",
+            payload_json: "{\"name\":\"api\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false}",
+        }, 30_000)?
+        run_startup_reconcile(mut store, 30_000, srv_cfg.thresholds)?
+
+        // Construct an error > 400 bytes where a 3-byte UTF-8 character ('漢') straddles byte index 400.
+        let prefix = ""
+        for _ in 0..399 {
+            prefix.push("a")
+        }
+        let utf8_err = "${prefix}漢字エラー詳細"
+        assert utf8_err.len() > 400
+        assert !utf8_err.is_char_boundary(400)
+
+        let d = dispatch_critical_digests_with_senders(
+            mut store,
+            srv_cfg.notifications,
+            30_010,
+            { _ => utf8_err.clone() },
+            { _ => "" },
+        )?
+        assert d.webhook_sent == 0
+        assert d.health_changed == true
+
+        let ent = get_entity(mut store, HUB_SELF_HOST, "hub/notification:webhook")?
+        assert ent is .Some(_)
+        if ent is .Some(e) {
+            let decoded = std.json.decode<NotificationHealthPayload>(e.payload_json)?
+            assert decoded.last_error.len() == 399
+            assert decoded.last_error == prefix
+        }
+    }
+}

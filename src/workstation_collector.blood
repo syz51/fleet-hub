@@ -2157,40 +2157,93 @@ pub fn parse_nmcli_wifi_output(raw: str, preferred_iface: str) -> Option<WifiLin
     })
 }
 
+priv fn leading_indent_cols(line: str) -> u64 {
+    let cols: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32 {
+            cols += 1
+        } else if b == 9 {
+            cols += 4
+        } else {
+            break
+        }
+    }
+    cols
+}
+
 /// Parse macOS Wi-Fi link status from `airport -I`, `wdutil info`, or `system_profiler SPAirPortDataType`.
-pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
+/// Returns `.None` for empty or unrecognized/usage output (e.g. unprivileged `wdutil info` usage text
+/// or deprecated `airport -I` warning text) so live probing can fall through to the next tool.
+pub fn parse_macos_wifi_output(iface: str, raw: str) -> Option<WifiLinkSample> {
     let eff_iface = if iface.trim().is_empty() { "en0" } else { iface.trim() }
     let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
     let low_all = std.text.ascii_lower_str(trimmed)
     let source = if low_all.contains("agrctlrssi:") || low_all.contains("airport:") {
         "macos-airport"
-    } else if low_all.contains("signal / noise:") || low_all.contains("current network information:") {
+    } else if low_all.contains("signal / noise:") || low_all.contains("current network information:") ||
+        low_all.contains("other local wi-fi networks:") || low_all.contains("card type: wi-fi") ||
+        low_all.contains("software versions:") {
         "macos-system-profiler"
     } else {
         "macos-wdutil"
     }
-    if trimmed.is_empty() || low_all.contains("airport: off") {
-        return WifiLinkSample {
+    if low_all.contains("airport: off") {
+        return .Some(WifiLinkSample {
             interface: eff_iface,
             source,
             connected: false,
-        }
+        })
     }
 
+    let recognized = false
     let connected = false
     let explicitly_disconnected = false
+    let power_off = false
     let ssid = ""
     let has_rssi = false
     let rssi_dbm: i64 = 0
     let has_noise = false
     let noise_dbm: i64 = 0
     let in_current_net = false
+    let current_net_indent: u64 = 0
+    let current_net_saw_indented = false
+    let wdutil_skip_section = false
 
-    let lines = trimmed.lines()
+    let lines = raw.lines()
     for i in 0..lines.len() {
-        let line = lines[i].trim()
+        let raw_line = lines[i]
+        let line = raw_line.trim()
         let low = std.text.ascii_lower_str(line)
         if line.is_empty() {
+            continue
+        }
+        let indent = leading_indent_cols(raw_line)
+        if in_current_net {
+            if low.starts_with("other local wi-fi networks:") || low.starts_with("other local wifi networks:") {
+                in_current_net = false
+                continue
+            }
+            if current_net_indent > 0 && indent <= current_net_indent {
+                in_current_net = false
+            } else if current_net_indent == 0 && current_net_saw_indented && indent == 0 {
+                in_current_net = false
+            } else if indent > current_net_indent {
+                current_net_saw_indented = true
+            }
+        }
+        if line == "WIFI" {
+            wdutil_skip_section = false
+            continue
+        }
+        if line == "BLUETOOTH" || line == "AWDL" || line == "NETWORK" {
+            wdutil_skip_section = true
+            continue
+        }
+        if wdutil_skip_section {
             continue
         }
         if low.starts_with("interface name") && line.contains(":") {
@@ -2203,6 +2256,7 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
         }
         if low.starts_with("agrctlrssi:") {
             if parse_leading_signed_int(line[11..line.len()]) is .Some(v) {
+                recognized = true
                 if v < 0 {
                     rssi_dbm = v
                     has_rssi = true
@@ -2213,6 +2267,7 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
         }
         if low.starts_with("agrctlnoise:") {
             if parse_leading_signed_int(line[12..line.len()]) is .Some(v) {
+                recognized = true
                 noise_dbm = v
                 has_noise = true
             }
@@ -2221,8 +2276,10 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
         if low.starts_with("state:") {
             let st = low[6..low.len()].trim()
             if st == "running" {
+                recognized = true
                 connected = true
             } else if st == "init" || st == "off" || st == "disconnected" {
+                recognized = true
                 explicitly_disconnected = true
             }
             continue
@@ -2231,21 +2288,30 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
             let idx = line.find(":") catch { NotFound => 0 }
             let val = std.text.ascii_lower_str(line[(idx + 1)..line.len()].trim())
             if val.starts_with("off") {
+                recognized = true
                 explicitly_disconnected = true
+                power_off = true
+            } else if val.starts_with("on") {
+                recognized = true
             }
             continue
         }
         if low.starts_with("status:") {
             let st = low[7..low.len()].trim()
             if st == "connected" {
+                recognized = true
                 connected = true
-            } else if st.contains("not associated") || st == "off" || st.contains("disconnected") {
+            } else if st.contains("not associated") || st == "off" || st.contains("disconnected") || st == "inactive" {
+                recognized = true
                 explicitly_disconnected = true
             }
             continue
         }
         if low.starts_with("current network information:") {
+            recognized = true
             in_current_net = true
+            current_net_indent = indent
+            current_net_saw_indented = false
             continue
         }
         if in_current_net && ssid.is_empty() && line.ends_with(":") && !low.starts_with("phy ") && !low.starts_with("channel:") {
@@ -2256,10 +2322,14 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
             continue
         }
         if low.starts_with("signal / noise:") {
+            if !in_current_net {
+                continue
+            }
             let rest = line[15..line.len()].trim()
             let parts = rest.split("/")
             if parts.len() >= 1 {
                 if parse_leading_signed_int(parts[0]) is .Some(v) {
+                    recognized = true
                     rssi_dbm = v
                     has_rssi = true
                     if v < 0 { connected = true }
@@ -2267,6 +2337,7 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
             }
             if parts.len() >= 2 {
                 if parse_leading_signed_int(parts[1]) is .Some(v) {
+                    recognized = true
                     noise_dbm = v
                     has_noise = true
                 }
@@ -2276,6 +2347,7 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
         if low.starts_with("rssi") && line.contains(":") {
             let idx = line.find(":") catch { NotFound => 0 }
             if parse_leading_signed_int(line[(idx + 1)..line.len()]) is .Some(v) {
+                recognized = true
                 if v < 0 {
                     rssi_dbm = v
                     has_rssi = true
@@ -2287,6 +2359,7 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
         if low.starts_with("noise") && line.contains(":") {
             let idx = line.find(":") catch { NotFound => 0 }
             if parse_leading_signed_int(line[(idx + 1)..line.len()]) is .Some(v) {
+                recognized = true
                 noise_dbm = v
                 has_noise = true
             }
@@ -2296,6 +2369,7 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
             let idx = line.find(":") catch { NotFound => 0 }
             let val = line[(idx + 1)..line.len()].trim()
             let val_low = std.text.ascii_lower_str(val)
+            recognized = true
             if val.is_empty() || val_low == "none" || val_low == "(null)" {
                 explicitly_disconnected = true
             } else {
@@ -2305,13 +2379,17 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
         }
     }
 
+    if !recognized {
+        return .None
+    }
+
     if explicitly_disconnected && !has_rssi {
         connected = false
-    } else if explicitly_disconnected && (low_all.contains("state: init") || low_all.contains("not associated") || low_all.contains("power") && low_all.contains(": off")) {
+    } else if explicitly_disconnected && (low_all.contains("state: init") || low_all.contains("not associated") || power_off) {
         connected = false
     }
 
-    WifiLinkSample {
+    .Some(WifiLinkSample {
         interface: eff_iface,
         source,
         connected,
@@ -2320,7 +2398,7 @@ pub fn parse_macos_wifi_output(iface: str, raw: str) -> WifiLinkSample {
         rssi_dbm,
         has_noise,
         noise_dbm,
-    }
+    })
 }
 
 /// Auto-detect and parse Linux (`iw` / `nmcli`) or macOS (`airport` / `wdutil` / `system_profiler`) Wi-Fi output.
@@ -2333,14 +2411,10 @@ pub fn parse_wifi_output_auto(iface: str, raw: str) -> Option<WifiLinkSample> {
     if low.contains("connected to ") || low.contains("not connected") {
         return .Some(parse_iw_link_output(iface, trimmed))
     }
-    if low.contains("agrctlrssi:") || low.contains("airport:") || low.contains("signal / noise:") ||
-        low.contains("current network information:") || (low.contains("rssi") && low.contains("dbm")) {
-        return .Some(parse_macos_wifi_output(iface, trimmed))
-    }
     if parse_nmcli_wifi_output(trimmed, iface) is .Some(s) {
         return .Some(s)
     }
-    .None
+    parse_macos_wifi_output(iface, raw)
 }
 
 /// Count Wi-Fi disconnect/deauth/disassoc events in a log snippet (e.g. `journalctl`, `iw event`, or `wifi.log`).
@@ -2539,6 +2613,19 @@ pub fn build_link_quality_fact(
     }
 }
 
+/// Build OS-specific `ping` arguments for LAN gateway reachability probes.
+/// macOS/FreeBSD BSD `ping` interprets `-W` in milliseconds, while Linux `iputils-ping` uses seconds.
+pub fn build_gateway_ping_args(os_family: str, gateway_ip: str, count: i64, timeout_secs: i64) -> Vec<str> {
+    let cnt = if count < 1 { 1i64 } else if count > 10 { 10i64 } else { count }
+    let tout = if timeout_secs < 1 { 1i64 } else if timeout_secs > 30 { 30i64 } else { timeout_secs }
+    let wait_val = if os_family == "macos" || os_family == "freebsd" {
+        tout * 1000
+    } else {
+        tout
+    }
+    ["-c", "$cnt", "-W", "$wait_val", gateway_ip.clone()].to_vec()
+}
+
 /// Live Wi-Fi (Linux `iw`/`nmcli`, macOS `wdutil`/`airport`/`system_profiler`) and optional LAN gateway
 /// reachability probe shared by `workstation` and `mesh-storage` collectors.
 pub fn probe_link_quality_facts(
@@ -2596,11 +2683,17 @@ pub fn probe_link_quality_facts(
             // 3. macOS `wdutil` / `airport` / `system_profiler`
             if wifi_sample.is_none() {
                 if run_cmd_exec("wdutil", ["info"]) is CmdExecResult.Ok { stdout, .. } {
-                    wifi_sample = .Some(parse_macos_wifi_output(cfg.wifi_interface, stdout))
-                } else if run_cmd_exec("/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport", ["-I"]) is CmdExecResult.Ok { stdout, .. } {
-                    wifi_sample = .Some(parse_macos_wifi_output(cfg.wifi_interface, stdout))
-                } else if run_cmd_exec("system_profiler", ["SPAirPortDataType"]) is CmdExecResult.Ok { stdout, .. } {
-                    wifi_sample = .Some(parse_macos_wifi_output(cfg.wifi_interface, stdout))
+                    wifi_sample = parse_macos_wifi_output(cfg.wifi_interface, stdout)
+                }
+            }
+            if wifi_sample.is_none() {
+                if run_cmd_exec("/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport", ["-I"]) is CmdExecResult.Ok { stdout, .. } {
+                    wifi_sample = parse_macos_wifi_output(cfg.wifi_interface, stdout)
+                }
+            }
+            if wifi_sample.is_none() {
+                if run_cmd_exec("system_profiler", ["SPAirPortDataType"]) is CmdExecResult.Ok { stdout, .. } {
+                    wifi_sample = parse_macos_wifi_output(cfg.wifi_interface, stdout)
                 }
             }
         }
@@ -2658,11 +2751,12 @@ pub fn probe_link_quality_facts(
                 error: "unable to detect default LAN gateway IP",
             })
         } else {
-            let cnt = if cfg.gateway_ping_count < 1 { 1i64 } else if cfg.gateway_ping_count > 10 { 10i64 } else { cfg.gateway_ping_count }
-            let tout = if cfg.gateway_timeout_secs < 1 { 1i64 } else if cfg.gateway_timeout_secs > 30 { 30i64 } else { cfg.gateway_timeout_secs }
-            let cnt_s = "$cnt"
-            let tout_s = "$tout"
-            match run_cmd_exec("ping", ["-c", cnt_s, "-W", tout_s, gw_ip.clone()]) {
+            let os_family = match run_cmd_exec("uname", ["-s"]) {
+                CmdExecResult.Ok { stdout, .. } => detect_os_family_from_uname(stdout),
+                CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
+            }
+            let ping_args = build_gateway_ping_args(os_family, gw_ip, cfg.gateway_ping_count, cfg.gateway_timeout_secs)
+            match run_cmd_exec("ping", ping_args.view_of()) {
                 CmdExecResult.Ok { stdout, .. } => {
                     gw_result = .Some(parse_ping_summary(gw_ip, stdout, 0))
                 },

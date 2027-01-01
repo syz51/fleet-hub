@@ -741,7 +741,12 @@ priv fn record_notification_delivery_outcome(
         ""
     } else {
         let trimmed = err_msg.trim()
-        if trimmed.len() > 400 { trimmed[0..400].clone() } else { trimmed }
+        if trimmed.len() > 400 {
+            let cut = trimmed.floor_char_boundary(400)
+            trimmed[0..cut].clone()
+        } else {
+            trimmed
+        }
     }
     let payload = NotificationHealthPayload {
         channel: channel.clone(),

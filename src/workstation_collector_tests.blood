@@ -1501,22 +1501,42 @@ test "Wi-Fi and LAN gateway parsers handle Linux iw/nmcli, macOS airport/wdutil/
     }
 
     // 3. macOS `airport -I`, `wdutil info`, and `system_profiler SPAirPortDataType`
-    let ap_ok = parse_macos_wifi_output("en0", """
+    let ap_ok_opt = parse_macos_wifi_output("en0", """
              agrCtlRSSI: -58
             agrCtlNoise: -92
                   state: running
                    SSID: StudioWiFi
     """)
-    assert ap_ok.source == "macos-airport"
-    assert ap_ok.connected == true
-    assert ap_ok.rssi_dbm == -58
-    assert ap_ok.noise_dbm == -92
-    assert ap_ok.ssid == "StudioWiFi"
+    assert ap_ok_opt is .Some(_)
+    if ap_ok_opt is .Some(ap_ok) {
+        assert ap_ok.source == "macos-airport"
+        assert ap_ok.connected == true
+        assert ap_ok.rssi_dbm == -58
+        assert ap_ok.noise_dbm == -92
+        assert ap_ok.ssid == "StudioWiFi"
+    }
 
-    let ap_off = parse_macos_wifi_output("en0", "AirPort: Off\n")
-    assert ap_off.connected == false
+    let ap_off_opt = parse_macos_wifi_output("en0", "AirPort: Off\n")
+    assert ap_off_opt is .Some(_)
+    if ap_off_opt is .Some(ap_off) {
+        assert ap_off.connected == false
+    }
 
-    let wd_ok = parse_macos_wifi_output("", """
+    // Unprivileged `wdutil info` usage text and deprecated `airport -I` warning return .None so live probing falls through.
+    let wd_usage = parse_macos_wifi_output("en0", """
+        usage: sudo wdutil diagnose [-q] [-f outputDirectoryPath]
+               sudo wdutil info
+               sudo wdutil log [{+|-} {wifi|airportd|eapol|dhcp|dns|...}]
+    """)
+    assert wd_usage.is_none()
+
+    let ap_dep = parse_macos_wifi_output(
+        "en0",
+        "WARNING: The airport command line tool is deprecated and will be removed in a future release.\n",
+    )
+    assert ap_dep.is_none()
+
+    let wd_ok_opt = parse_macos_wifi_output("", """
         WIFI
         --------------------------------------------------------------------
             Interface Name       : en0
@@ -1524,26 +1544,76 @@ test "Wi-Fi and LAN gateway parsers handle Linux iw/nmcli, macOS airport/wdutil/
             SSID                 : <redacted>
             RSSI                 : -81 dBm
             Noise                : -90 dBm
+        BLUETOOTH
+        --------------------------------------------------------------------
+            Power                : Off
     """)
-    assert wd_ok.source == "macos-wdutil"
-    assert wd_ok.interface == "en0"
-    assert wd_ok.connected == true
-    assert wd_ok.has_rssi == true
-    assert wd_ok.rssi_dbm == -81
+    assert wd_ok_opt is .Some(_)
+    if wd_ok_opt is .Some(wd_ok) {
+        assert wd_ok.source == "macos-wdutil"
+        assert wd_ok.interface == "en0"
+        assert wd_ok.connected == true
+        assert wd_ok.has_rssi == true
+        assert wd_ok.rssi_dbm == -81
+    }
 
-    let sp_ok = parse_macos_wifi_output("en0", """
+    // system_profiler with BOTH Current Network Information and Other Local Wi-Fi Networks:
+    // neighbor AP Signal / Noise must NOT overwrite connected RSSI/noise.
+    let sp_ok_opt = parse_macos_wifi_output("en0", """
         en0:
           Status: Connected
           Current Network Information:
             LabNet:
               PHY Mode: 802.11ax
               Signal / Noise: -67 dBm / -90 dBm
+          Other Local Wi-Fi Networks:
+            NeighborAP1:
+              PHY Mode: 802.11ax
+              Signal / Noise: -42 dBm / -91 dBm
+            NeighborAP2:
+              PHY Mode: 802.11ac
+              Signal / Noise: -88 dBm / -94 dBm
     """)
-    assert sp_ok.source == "macos-system-profiler"
-    assert sp_ok.connected == true
-    assert sp_ok.ssid == "LabNet"
-    assert sp_ok.rssi_dbm == -67
-    assert sp_ok.noise_dbm == -90
+    assert sp_ok_opt is .Some(_)
+    if sp_ok_opt is .Some(sp_ok) {
+        assert sp_ok.source == "macos-system-profiler"
+        assert sp_ok.connected == true
+        assert sp_ok.ssid == "LabNet"
+        assert sp_ok.rssi_dbm == -67
+        assert sp_ok.noise_dbm == -90
+    }
+
+    // Disconnected system_profiler output with neighbor APs must stay disconnected with has_rssi=false.
+    let sp_disc_opt = parse_macos_wifi_output("en0", """
+        en0:
+          Card Type: Wi-Fi
+          Status: Not Associated
+          Other Local Wi-Fi Networks:
+            NeighborAP1:
+              PHY Mode: 802.11ax
+              Signal / Noise: -45 dBm / -90 dBm
+    """)
+    assert sp_disc_opt is .Some(_)
+    if sp_disc_opt is .Some(sp_disc) {
+        assert sp_disc.source == "macos-system-profiler"
+        assert sp_disc.connected == false
+        assert sp_disc.has_rssi == false
+    }
+
+    // OS-specific gateway ping args: macOS/FreeBSD uses milliseconds for -W; Linux uses seconds.
+    let mac_ping_args = build_gateway_ping_args("macos", "198.51.100.1", 3, 2)
+    assert mac_ping_args.len() == 5
+    assert mac_ping_args[0] == "-c"
+    assert mac_ping_args[1] == "3"
+    assert mac_ping_args[2] == "-W"
+    assert mac_ping_args[3] == "2000"
+    assert mac_ping_args[4] == "198.51.100.1"
+
+    let linux_ping_args = build_gateway_ping_args("linux", "192.0.2.1", 3, 2)
+    assert linux_ping_args.len() == 5
+    assert linux_ping_args[2] == "-W"
+    assert linux_ping_args[3] == "2"
+    assert linux_ping_args[4] == "192.0.2.1"
 
     // 4. Wi-Fi disconnect log counting
     let disc_cnt = parse_wifi_disconnect_count("""
@@ -1708,5 +1778,98 @@ test "probe_link_quality_facts and eval_link_quality detect weak Wi-Fi, disconne
         assert hub_cfg.thresholds.link_wifi_rssi_critical_dbm == -82
         assert (try parse_config_toml("[link]\nwifi_rssi_warn_dbm = -85\nwifi_rssi_critical_dbm = -70\n")).is_err()
         assert (try parse_config_toml("[link]\ngateway_loss_warn_pct = 60\ngateway_loss_critical_pct = 30\n")).is_err()
+    }
+}
+
+priv layer FakeMacosLinkProbeProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let prog = cmd.program
+        let a0 = if cmd.args.len() > 0 { cmd.args[0] } else { "" }
+        if prog == "uname" && a0 == "-s" {
+            return fake_cmd_ok("Darwin\n")
+        }
+        if prog == "wdutil" && a0 == "info" {
+            // Unprivileged macOS `wdutil info` prints usage text and exits 0.
+            return fake_cmd_ok("usage: sudo wdutil diagnose [-q]\n       sudo wdutil info\n")
+        }
+        if prog.ends_with("/airport") && a0 == "-I" {
+            return fake_cmd_ok("WARNING: The airport command line tool is deprecated.\n")
+        }
+        if prog == "system_profiler" && a0 == "SPAirPortDataType" {
+            return fake_cmd_ok("""
+                Wi-Fi:
+                  Interfaces:
+                    en0:
+                      Status: Connected
+                      Current Network Information:
+                        OfficeWiFi:
+                          PHY Mode: 802.11ax
+                          Signal / Noise: -64 dBm / -91 dBm
+                      Other Local Wi-Fi Networks:
+                        NeighborNet:
+                          PHY Mode: 802.11ac
+                          Signal / Noise: -35 dBm / -90 dBm
+            """)
+        }
+        if prog == "route" && a0 == "-n" {
+            return fake_cmd_ok("   route to: default\n    gateway: 198.51.100.1\n  interface: en0\n")
+        }
+        if prog == "ping" {
+            // Verify macOS BSD ping receives -W in milliseconds (2000), not seconds (2).
+            if cmd.args.len() == 5 && cmd.args[0] == "-c" && cmd.args[1] == "3" &&
+                cmd.args[2] == "-W" && cmd.args[3] == "2000" && cmd.args[4] == "198.51.100.1" {
+                return fake_cmd_ok("3 packets transmitted, 3 packets received, 0.0% packet loss\nround-trip min/avg/max/stddev = 3.1/4.6/6.2/1.1 ms\n")
+            }
+            return fake_cmd_fail(2, "unexpected macOS ping args")
+        }
+        fail std.sys.io(std.sys.IoKind.NotFound, "command not found: $prog")
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.NotFound, "")
+    }
+
+    fn pid() -> u32 { 1 }
+
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+
+    fn ignore_sigpipe() { () }
+
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "probe_link_quality_facts falls through unprivileged macOS wdutil to system_profiler and uses ms -W for macOS ping" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeMacosLinkProbeProcess } {
+            let lcfg = LinkProbeConfig {
+                check_wifi: true,
+                expect_wifi_connected: true,
+                check_gateway: true,
+                gateway_ping_count: 3,
+                gateway_timeout_secs: 2,
+            }
+            let facts = Vec.new<FactInput>()
+            let failed = probe_link_quality_facts("mac-laptop", lcfg, mut facts)
+            assert failed == false
+            assert facts.len() == 1
+            assert facts[0].kind == "link_quality"
+            assert facts[0].entity_key == "net/link:en0"
+            assert facts[0].payload_json.contains("\"source\":\"macos-system-profiler\"")
+            assert facts[0].payload_json.contains("\"connected\":true")
+            assert facts[0].payload_json.contains("\"ssid\":\"OfficeWiFi\"")
+            assert facts[0].payload_json.contains("\"rssi_dbm\":-64")
+            assert facts[0].payload_json.contains("\"noise_dbm\":-91")
+            assert facts[0].payload_json.contains("\"gateway_ip\":\"198.51.100.1\"")
+            assert facts[0].payload_json.contains("\"gateway_reachable\":true")
+            assert facts[0].payload_json.contains("\"gateway_loss_pct\":0")
+            assert facts[0].payload_json.contains("\"gateway_rtt_ms\":5")
+        }
     }
 }
