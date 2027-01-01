@@ -127,7 +127,8 @@ export function extractDomainMetrics(
       tone: bool("ac_online") ? "ok" : "crit",
     });
   }
-  if (num("cycle_count") !== undefined) chips.push({ label: "Cycles", value: String(num("cycle_count")) });
+  const cycleCount = nonNeg("cycle_count");
+  if (cycleCount !== undefined) chips.push({ label: "Cycles", value: String(cycleCount) });
   const tempC = nonNeg("temp_c");
   if (tempC !== undefined) {
     const isSmartTemp =
@@ -140,8 +141,10 @@ export function extractDomainMetrics(
     const tempCrit = pos("smart_temp_critical_c") ?? (isSmartTemp ? 80 : 95);
     chips.push({ label: "Temp", value: `${tempC}°C`, tone: tempC >= tempCrit ? "crit" : tempC >= tempWarn ? "warn" : "normal" });
   }
-  if (num("free_gib") !== undefined) chips.push({ label: "Free", value: `${num("free_gib")} GiB` });
-  if (num("size_bytes") !== undefined) chips.push({ label: "Size", value: formatBytes(num("size_bytes")!) });
+  const freeGib = nonNeg("free_gib");
+  if (freeGib !== undefined) chips.push({ label: "Free", value: `${freeGib} GiB` });
+  const sizeBytes = nonNeg("size_bytes");
+  if (sizeBytes !== undefined) chips.push({ label: "Size", value: formatBytes(sizeBytes) });
 
   // Security & CVE Advisories
   if (str("advisory_id") || str("id")) {
@@ -178,8 +181,10 @@ export function extractDomainMetrics(
     const s = num("http_status")!;
     chips.push({ label: "HTTP", value: String(s), tone: s >= 500 || s === 0 ? "crit" : s >= 400 ? "warn" : "ok" });
   }
-  if (num("latency_ms") !== undefined) chips.push({ label: "Latency", value: formatMs(num("latency_ms")!) });
-  if (num("age_secs") !== undefined) chips.push({ label: "Age", value: formatDuration(num("age_secs")!), tone: category === "stale" ? "warn" : "normal" });
+  const latencyMs = nonNeg("latency_ms");
+  if (latencyMs !== undefined) chips.push({ label: "Latency", value: formatMs(latencyMs) });
+  const ageSecs = nonNeg("age_secs");
+  if (ageSecs !== undefined) chips.push({ label: "Age", value: formatDuration(ageSecs), tone: category === "stale" ? "warn" : "normal" });
   if (num("expected_interval_secs") !== undefined) {
     chips.push({ label: "Expected", value: formatDuration(num("expected_interval_secs")!) });
   }
@@ -1098,6 +1103,509 @@ export function extractDomainMetrics(
             ? "warn"
             : "normal";
       chips.push({ label: "DB Size", value: formatBytes(pgSizeMb * 1024 * 1024), tone: sizeTone });
+    }
+  }
+
+  // Host security logs telemetry (sshd, vault, CI guard, hub auth)
+  const isSecurityLogs =
+    num("sshd_anomalies") !== undefined ||
+    num("vault_auth_total") !== undefined ||
+    num("ci_guard_refusals") !== undefined ||
+    num("hub_auth_total") !== undefined ||
+    num("total_security_events") !== undefined ||
+    num("suppressed_noise_total") !== undefined;
+
+  if (isSecurityLogs) {
+    matchedDomain = true;
+    const sshdAnom = nonNeg("sshd_anomalies");
+    const sshdBreakin = nonNeg("sshd_breakin_warnings") ?? 0;
+    const sshdFatal = nonNeg("sshd_fatal_errors") ?? 0;
+    const sshdPwAccept = nonNeg("sshd_password_accepts") ?? 0;
+    const vault401 = nonNeg("vault_auth_denials_401");
+    const vault403 = nonNeg("vault_auth_denials_403");
+    const vaultTotal =
+      nonNeg("vault_auth_total") ??
+      (vault401 !== undefined || vault403 !== undefined ? (vault401 ?? 0) + (vault403 ?? 0) : undefined);
+    const ciGuardRefusals = nonNeg("ci_guard_refusals");
+    const hub401 = nonNeg("hub_auth_errors_401");
+    const hub403 = nonNeg("hub_auth_errors_403");
+    const hubTotal =
+      nonNeg("hub_auth_total") ??
+      (hub401 !== undefined || hub403 !== undefined ? (hub401 ?? 0) + (hub403 ?? 0) : undefined);
+    const totalSecEvents = nonNeg("total_security_events");
+    const suppressedNoise = nonNeg("suppressed_noise_total");
+
+    let anyCrit = false;
+    let anyWarn = false;
+
+    if ((sshdAnom !== undefined && sshdAnom > 0) || sshdBreakin > 0 || sshdFatal > 0 || sshdPwAccept > 0) {
+      const count = sshdAnom ?? 0;
+      const tone =
+        sshdBreakin > 0 || sshdFatal > 0 || count >= 25
+          ? "crit"
+          : sshdPwAccept > 0 || count >= 5
+            ? "warn"
+            : "normal";
+      if (tone === "crit") anyCrit = true;
+      else if (tone === "warn") anyWarn = true;
+      chips.push({ label: "sshd Anomalies", value: String(count), tone });
+    }
+    if (vaultTotal !== undefined && vaultTotal > 0) {
+      const tone = vaultTotal >= 10 ? "crit" : "warn";
+      if (tone === "crit") anyCrit = true;
+      else anyWarn = true;
+      chips.push({ label: "Vault Auth Denials", value: String(vaultTotal), tone });
+    }
+    if (ciGuardRefusals !== undefined && ciGuardRefusals > 0) {
+      const tone = ciGuardRefusals >= 10 ? "crit" : "warn";
+      if (tone === "crit") anyCrit = true;
+      else anyWarn = true;
+      chips.push({ label: "CI Guard Refusals", value: String(ciGuardRefusals), tone });
+    }
+    if (hubTotal !== undefined && hubTotal > 0) {
+      const tone = hubTotal >= 20 ? "crit" : hubTotal >= 3 ? "warn" : "normal";
+      if (tone === "crit") anyCrit = true;
+      else if (tone === "warn") anyWarn = true;
+      chips.push({ label: "Hub Auth Errors", value: String(hubTotal), tone });
+    }
+    if (totalSecEvents !== undefined) {
+      const tone = totalSecEvents === 0 ? "ok" : anyCrit ? "crit" : anyWarn ? "warn" : "normal";
+      chips.push({ label: "Security Events", value: String(totalSecEvents), tone });
+    }
+    if (suppressedNoise !== undefined && suppressedNoise > 0) {
+      chips.push({ label: "Suppressed Noise", value: String(suppressedNoise), tone: "info" });
+    }
+  }
+
+  // Firewall drop deltas & UFW status telemetry
+  const ufwChecked = bool("ufw_checked");
+  const ufwActive = bool("ufw_active");
+  const isFirewallDrops =
+    ufwChecked !== undefined ||
+    ufwActive !== undefined ||
+    num("unexpected_drop_delta_total") !== undefined ||
+    num("nft_unexpected_drop_delta") !== undefined ||
+    num("ufw_unexpected_drop_delta") !== undefined;
+
+  if (isFirewallDrops) {
+    matchedDomain = true;
+    const fwBackend = str("backend");
+    const nftDropDelta = nonNeg("nft_unexpected_drop_delta");
+    const ufwDropDelta = nonNeg("ufw_unexpected_drop_delta");
+    const rawDropTotal = nonNeg("unexpected_drop_delta_total");
+    const effDropTotal =
+      rawDropTotal !== undefined
+        ? rawDropTotal
+        : nftDropDelta !== undefined || ufwDropDelta !== undefined
+          ? (nftDropDelta ?? 0) + (ufwDropDelta ?? 0)
+          : undefined;
+    const fwNoise = pos("ufw_scanner_noise_suppressed");
+
+    if (fwBackend) {
+      chips.push({ label: "Backend", value: fwBackend, tone: "info" });
+    }
+    if (ufwChecked === true && ufwActive !== undefined) {
+      chips.push({
+        label: "UFW",
+        value: ufwActive ? "Active" : "Inactive",
+        tone: ufwActive ? "ok" : "crit",
+      });
+    }
+    if (effDropTotal !== undefined && (effDropTotal > 0 || !(ufwChecked === true && ufwActive === false))) {
+      const dropTone = effDropTotal >= 100 ? "crit" : effDropTotal >= 10 ? "warn" : effDropTotal === 0 ? "ok" : "normal";
+      chips.push({
+        label: "Unexpected Drops",
+        value: effDropTotal > 0 ? `+${effDropTotal}` : "0",
+        tone: dropTone,
+      });
+    }
+    if (nftDropDelta !== undefined && nftDropDelta > 0) {
+      chips.push({
+        label: "nft Drops",
+        value: `+${nftDropDelta}`,
+        tone: nftDropDelta >= 100 ? "crit" : nftDropDelta >= 10 ? "warn" : "normal",
+      });
+    }
+    if (ufwDropDelta !== undefined && ufwDropDelta > 0) {
+      chips.push({
+        label: "UFW Drops",
+        value: `+${ufwDropDelta}`,
+        tone: ufwDropDelta >= 100 ? "crit" : ufwDropDelta >= 10 ? "warn" : "normal",
+      });
+    }
+    if (fwNoise !== undefined) {
+      chips.push({ label: "Suppressed Noise", value: String(fwNoise), tone: "info" });
+    }
+  }
+
+  // CI quota headroom telemetry
+  const isAiQuota =
+    num("http_429_count") !== undefined ||
+    num("quota_used_pct") !== undefined ||
+    bool("exhausted") !== undefined ||
+    str("model") !== undefined;
+  const isCiQuota =
+    !isAiQuota &&
+    (num("total_quota") !== undefined ||
+      num("remaining") !== undefined ||
+      num("paid_used") !== undefined ||
+      num("remaining_warn_pct") !== undefined ||
+      num("remaining_critical_pct") !== undefined ||
+      num("remaining_warn_floor") !== undefined ||
+      num("remaining_critical_floor") !== undefined ||
+      (num("remaining_pct") !== undefined && (str("unit") !== undefined || str("period") !== undefined || str("account") !== undefined)));
+
+  if (isCiQuota) {
+    matchedDomain = true;
+    const ciProvider = str("provider");
+    const ciPeriod = str("period");
+    const ciUnit = str("unit");
+
+    if (!telemetryMissing) {
+      const totalQuota = pos("total_quota");
+      const ciUsed = nonNeg("used");
+      const rawRem = nonNeg("remaining");
+      const rawRemPct = nonNeg("remaining_pct");
+      const paidUsed = pos("paid_used");
+
+      const effRem =
+        rawRem !== undefined
+          ? rawRem
+          : totalQuota !== undefined && ciUsed !== undefined
+            ? Math.max(0, totalQuota - ciUsed)
+            : undefined;
+      const effRemPct =
+        rawRemPct !== undefined
+          ? clampPct(rawRemPct)
+          : totalQuota !== undefined && effRem !== undefined
+            ? clampPct(Math.floor((effRem * 100) / totalQuota))
+            : undefined;
+
+      const rawRemWarnPct = num("remaining_warn_pct");
+      const rawRemCritPct = num("remaining_critical_pct");
+      const remWarnPct = rawRemWarnPct !== undefined && rawRemWarnPct >= 0 ? rawRemWarnPct : 20;
+      const remCritPct = rawRemCritPct !== undefined && rawRemCritPct >= 0 ? rawRemCritPct : 10;
+      const remFloorWarn = pos("remaining_warn_floor") ?? 0;
+      const remFloorCrit = pos("remaining_critical_floor") ?? 0;
+
+      const ciExhausted = effRem === 0 && (totalQuota !== undefined || (ciUsed !== undefined && ciUsed > 0) || rawRem === 0);
+
+      if (effRemPct !== undefined) {
+        const pctTone: MetricBar["tone"] =
+          ciExhausted || (remCritPct > 0 && effRemPct <= remCritPct)
+            ? "crit"
+            : remWarnPct > 0 && effRemPct <= remWarnPct
+              ? "warn"
+              : "info";
+        setBar({ label: "CI Quota Remaining", pct: effRemPct, tone: pctTone });
+        chips.push({
+          label: "Remaining",
+          value: `${effRemPct}%`,
+          tone: pctTone === "info" ? "ok" : pctTone,
+        });
+      }
+
+      if (effRem !== undefined) {
+        const floorCrit = ciExhausted || (remFloorCrit > 0 && effRem <= remFloorCrit);
+        const floorWarn = !floorCrit && remFloorWarn > 0 && effRem <= remFloorWarn;
+        const pctCritHit = effRemPct !== undefined && remCritPct > 0 && effRemPct <= remCritPct;
+        const pctWarnHit = effRemPct !== undefined && remWarnPct > 0 && effRemPct <= remWarnPct;
+        const quotaTone = floorCrit || pctCritHit ? "crit" : floorWarn || pctWarnHit ? "warn" : "normal";
+        const remLabel = effRemPct !== undefined ? "Quota" : "Remaining";
+        const remVal =
+          totalQuota !== undefined
+            ? ciUnit
+              ? `${effRem}/${totalQuota} ${ciUnit}`
+              : `${effRem}/${totalQuota}`
+            : ciUnit
+              ? `${effRem} ${ciUnit}`
+              : String(effRem);
+        chips.push({ label: remLabel, value: remVal, tone: quotaTone });
+      } else if (totalQuota !== undefined) {
+        chips.push({ label: "Total Quota", value: ciUnit ? `${totalQuota} ${ciUnit}` : String(totalQuota) });
+      }
+
+      if (paidUsed !== undefined) {
+        chips.push({ label: "Paid Used", value: ciUnit ? `${paidUsed} ${ciUnit}` : String(paidUsed), tone: "warn" });
+      }
+    }
+
+    if (ciProvider) {
+      chips.push({ label: "Provider", value: ciProvider, tone: "info" });
+    }
+    if (ciPeriod) {
+      chips.push({ label: "Period", value: ciPeriod });
+    }
+  }
+
+  // Cgroup v2 memory & PSI pressure telemetry
+  const cgSlice = str("slice");
+  const isCgroupPressure =
+    cgSlice !== undefined ||
+    num("oom_kill_delta") !== undefined ||
+    num("high_delta") !== undefined ||
+    num("max_delta") !== undefined;
+
+  if (isCgroupPressure) {
+    matchedDomain = true;
+    const oomDelta = nonNeg("oom_kill_delta");
+    const maxDelta = nonNeg("max_delta");
+    const highDelta = nonNeg("high_delta");
+    const psiMemFull = nonNeg("psi_mem_full_pct");
+    const psiIoFull = nonNeg("psi_io_full_pct");
+
+    if (cgSlice) {
+      chips.push({ label: "Slice", value: truncateText(cgSlice, 48), tone: "info" });
+    }
+    if (oomDelta !== undefined && oomDelta > 0) {
+      chips.push({ label: "OOM Kills", value: `+${oomDelta}`, tone: "crit" });
+    }
+    if (maxDelta !== undefined && maxDelta > 0) {
+      chips.push({ label: "memory.max Hits", value: `+${maxDelta}`, tone: "warn" });
+    }
+    if (highDelta !== undefined && highDelta > 0) {
+      chips.push({ label: "memory.high Hits", value: `+${highDelta}`, tone: "warn" });
+    }
+    const noEventDeltas = (oomDelta ?? 0) === 0 && (maxDelta ?? 0) === 0 && (highDelta ?? 0) === 0;
+    if (psiMemFull !== undefined) {
+      const memTone: MetricBar["tone"] = psiMemFull >= 40 ? "crit" : psiMemFull >= 15 ? "warn" : "info";
+      if (psiMemFull > 0) {
+        setBar({ label: "Memory PSI", pct: clampPct(psiMemFull), tone: memTone });
+      }
+      if (psiMemFull > 0 || noEventDeltas) {
+        chips.push({
+          label: "Mem PSI (full)",
+          value: `${psiMemFull}%`,
+          tone: memTone === "info" ? "normal" : memTone,
+        });
+      }
+    }
+    if (psiIoFull !== undefined) {
+      const ioTone: MetricBar["tone"] = psiIoFull >= 50 ? "crit" : psiIoFull >= 20 ? "warn" : "info";
+      if (psiIoFull > 0) {
+        setBar({ label: "I/O PSI", pct: clampPct(psiIoFull), tone: ioTone });
+      }
+      if (psiIoFull > 0 || noEventDeltas) {
+        chips.push({
+          label: "I/O PSI (full)",
+          value: `${psiIoFull}%`,
+          tone: ioTone === "info" ? "normal" : ioTone,
+        });
+      }
+    }
+  }
+
+  // Docker reclaimable disk usage telemetry
+  const isDockerDiskUsage =
+    num("total_reclaimable_bytes") !== undefined ||
+    num("total_reclaimable_mb") !== undefined ||
+    num("images_reclaimable_bytes") !== undefined ||
+    num("containers_reclaimable_bytes") !== undefined ||
+    num("volumes_reclaimable_bytes") !== undefined ||
+    num("build_cache_reclaimable_bytes") !== undefined;
+
+  if (isDockerDiskUsage) {
+    matchedDomain = true;
+    const imgRec = nonNeg("images_reclaimable_bytes");
+    const cntRec = nonNeg("containers_reclaimable_bytes");
+    const volRec = nonNeg("volumes_reclaimable_bytes");
+    const bcRec = nonNeg("build_cache_reclaimable_bytes");
+    const rawTotRec = nonNeg("total_reclaimable_bytes");
+    const rawTotRecMb = pos("total_reclaimable_mb");
+    const sumRec = (imgRec ?? 0) + (cntRec ?? 0) + (volRec ?? 0) + (bcRec ?? 0);
+    const hasAnyRec =
+      rawTotRec !== undefined ||
+      rawTotRecMb !== undefined ||
+      imgRec !== undefined ||
+      cntRec !== undefined ||
+      volRec !== undefined ||
+      bcRec !== undefined;
+
+    if (hasAnyRec) {
+      const effTotRec =
+        rawTotRec !== undefined
+          ? rawTotRec
+          : rawTotRecMb !== undefined
+            ? rawTotRecMb * 1_048_576
+            : sumRec;
+      const dockerWarnBytes = (pos("warn_mb") ?? 5120) * 1_048_576;
+      const dockerCritBytes = (pos("critical_mb") ?? 20480) * 1_048_576;
+      const recTone = effTotRec >= dockerCritBytes ? "crit" : effTotRec >= dockerWarnBytes ? "warn" : "normal";
+      chips.push({ label: "Reclaimable", value: formatBytes(effTotRec), tone: recTone });
+    }
+    const dockerTotalBytes = pos("total_size_bytes");
+    if (dockerTotalBytes !== undefined) {
+      chips.push({ label: "Docker Total", value: formatBytes(dockerTotalBytes) });
+    }
+    if (imgRec !== undefined && imgRec > 0) {
+      chips.push({ label: "Images", value: formatBytes(imgRec) });
+    }
+    if (cntRec !== undefined && cntRec > 0) {
+      chips.push({ label: "Containers", value: formatBytes(cntRec) });
+    }
+    if (volRec !== undefined && volRec > 0) {
+      chips.push({ label: "Volumes", value: formatBytes(volRec) });
+    }
+    if (bcRec !== undefined && bcRec > 0) {
+      chips.push({ label: "Build Cache", value: formatBytes(bcRec) });
+    }
+  }
+
+  // systemd journald disk footprint telemetry
+  const isStoragePoolPayload =
+    num("quota_bytes") !== undefined ||
+    num("free_bytes") !== undefined ||
+    num("used_pct") !== undefined ||
+    bool("freshness_tracked") !== undefined ||
+    str("backend") !== undefined;
+  const isJournaldUsage =
+    !isStoragePoolPayload &&
+    !isDockerDiskUsage &&
+    (num("used_mb") !== undefined ||
+      (num("used_bytes") !== undefined && (category === "resource" || num("warn_mb") !== undefined || num("critical_mb") !== undefined)));
+
+  if (isJournaldUsage) {
+    matchedDomain = true;
+    const jUsedBytes = nonNeg("used_bytes");
+    const jUsedMb = nonNeg("used_mb");
+    const effUsedBytes =
+      jUsedBytes !== undefined ? jUsedBytes : jUsedMb !== undefined ? jUsedMb * 1_048_576 : undefined;
+    if (effUsedBytes !== undefined) {
+      const jWarnBytes = (pos("warn_mb") ?? 1024) * 1_048_576;
+      const jCritBytes = (pos("critical_mb") ?? 4096) * 1_048_576;
+      const jTone = effUsedBytes >= jCritBytes ? "crit" : effUsedBytes >= jWarnBytes ? "warn" : "normal";
+      chips.push({ label: "Journald Used", value: formatBytes(effUsedBytes), tone: jTone });
+    }
+  }
+
+  // Repository CI & checkout/worktree hygiene telemetry
+  const isRepoState =
+    num("failing_ci") !== undefined ||
+    num("stalled_prs") !== undefined ||
+    bool("dirty_main") !== undefined ||
+    num("stranded_worktrees") !== undefined ||
+    num("unpushed_commits") !== undefined ||
+    num("stale_branches") !== undefined;
+
+  if (isRepoState) {
+    matchedDomain = true;
+    const failingCi = nonNeg("failing_ci");
+    const failingChecks = Array.isArray(data.failing_checks)
+      ? data.failing_checks.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+      : [];
+    const openPrs = nonNeg("open_prs");
+    const rawStalledPrs = nonNeg("stalled_prs");
+    const openPrUpdatedAt = Array.isArray(data.open_pr_updated_at)
+      ? data.open_pr_updated_at.filter((x): x is number => typeof x === "number" && Number.isFinite(x) && x > 0)
+      : [];
+    const computedStalledPrs =
+      openPrUpdatedAt.length > 0 && nowSecs > 0
+        ? openPrUpdatedAt.filter((ts) => nowSecs > ts && nowSecs - ts >= 24 * 3600).length
+        : undefined;
+    const effStalledPrs =
+      rawStalledPrs !== undefined && rawStalledPrs > 0
+        ? rawStalledPrs
+        : computedStalledPrs !== undefined
+          ? computedStalledPrs
+          : rawStalledPrs;
+    const dirtyMain = bool("dirty_main");
+    const strandedWorktrees = nonNeg("stranded_worktrees");
+    const unpushedCommits = nonNeg("unpushed_commits");
+    const staleBranches = nonNeg("stale_branches");
+
+    if (failingCi !== undefined && failingCi > 0) {
+      chips.push({ label: "Failing CI", value: String(failingCi), tone: "warn" });
+    }
+    if (failingChecks.length > 0) {
+      chips.push({ label: "Failing Checks", value: truncateText(failingChecks.join(", "), 56), tone: "warn" });
+    }
+    if (effStalledPrs !== undefined && effStalledPrs > 0) {
+      chips.push({
+        label: "Stalled PRs",
+        value: openPrs !== undefined && openPrs > 0 ? `${effStalledPrs}/${openPrs}` : String(effStalledPrs),
+        tone: "warn",
+      });
+    }
+    if (dirtyMain === true) {
+      chips.push({ label: "Main Branch", value: "Dirty", tone: "warn" });
+    }
+    if (strandedWorktrees !== undefined && strandedWorktrees > 0) {
+      chips.push({ label: "Stranded Worktrees", value: String(strandedWorktrees), tone: "warn" });
+    }
+    if (unpushedCommits !== undefined && unpushedCommits > 0) {
+      chips.push({ label: "Unpushed Commits", value: String(unpushedCommits), tone: "warn" });
+    }
+    if (staleBranches !== undefined && staleBranches > 0) {
+      chips.push({ label: "Stale Branches", value: String(staleBranches), tone: "warn" });
+    }
+    const repoBranch = str("default_branch") || str("current_branch");
+    if (repoBranch && chips.length < 6) {
+      chips.push({ label: "Branch", value: truncateText(repoBranch, 40) });
+    }
+  }
+
+  // On-demand VM / KVM runtime, NoCoW, and eval license telemetry
+  const vmNocowChecked = bool("nocow_checked");
+  const vmEvalLicChecked = bool("eval_license_checked");
+  const isVmState =
+    num("running_secs") !== undefined ||
+    num("max_running_secs") !== undefined ||
+    vmNocowChecked !== undefined ||
+    vmEvalLicChecked !== undefined ||
+    (bool("running") !== undefined && str("runtime") !== undefined);
+
+  if (isVmState) {
+    matchedDomain = true;
+    const vmRuntime = str("runtime");
+    const vmRunning = bool("running");
+    const vmRunningSecs = nonNeg("running_secs");
+    const vmMaxSecs = pos("max_running_secs") ?? 14400;
+    const vmNocowOk = bool("nocow_ok");
+    const vmEvalDays = num("eval_license_days_left");
+    const vmEvalWarn = pos("eval_license_warn_days") ?? 14;
+
+    if (vmRuntime) {
+      chips.push({ label: "Runtime", value: vmRuntime, tone: "info" });
+    }
+    if (vmRunning !== undefined) {
+      const stateTone =
+        vmRunning && vmRunningSecs !== undefined && vmRunningSecs >= vmMaxSecs * 2
+          ? "crit"
+          : vmRunning && vmRunningSecs !== undefined && vmRunningSecs >= vmMaxSecs
+            ? "warn"
+            : vmRunning
+              ? "info"
+              : "normal";
+      chips.push({ label: "VM State", value: vmRunning ? "Running" : "Stopped", tone: stateTone });
+    }
+    if (vmRunning === true && vmRunningSecs !== undefined && vmRunningSecs > 0) {
+      const runPct = Math.floor((vmRunningSecs * 100) / vmMaxSecs);
+      const runTone: MetricBar["tone"] =
+        vmRunningSecs >= vmMaxSecs * 2 ? "crit" : vmRunningSecs >= vmMaxSecs ? "warn" : "info";
+      setBar({ label: "VM Runtime Limit", pct: Math.max(0, runPct), tone: runTone });
+      chips.push({
+        label: "Running",
+        value: `${formatDuration(vmRunningSecs)} / ${formatDuration(vmMaxSecs)}`,
+        tone: runTone === "info" ? "normal" : runTone,
+      });
+    }
+    if (vmNocowChecked === true && vmNocowOk !== undefined) {
+      chips.push({
+        label: "NoCoW (+C)",
+        value: vmNocowOk ? "OK" : "Missing",
+        tone: vmNocowOk ? "ok" : "warn",
+      });
+      if (!vmNocowOk && str("nocow_detail")) {
+        chips.push({ label: "NoCoW Detail", value: truncateText(str("nocow_detail")!, 56), tone: "warn" });
+      }
+    }
+    if (vmEvalLicChecked === true && vmEvalDays !== undefined) {
+      const licTone = vmEvalDays <= 0 ? "crit" : vmEvalDays <= vmEvalWarn ? "warn" : "ok";
+      chips.push({
+        label: "Eval License",
+        value: vmEvalDays <= 0 ? "Expired" : `${vmEvalDays}d left`,
+        tone: licTone,
+      });
     }
   }
 
