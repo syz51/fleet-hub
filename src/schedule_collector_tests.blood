@@ -1002,3 +1002,115 @@ test "schedule collector skips transient systemd-run units and Transient=yes sho
     assert watched_facts.len() == 1
     assert watched_facts[0].entity_key == "service/systemd:custom-transient.service"
 }
+
+test "schedule collector [linux_power] TOML parsing, probe_linux_power_supply_facts, and steady-state store stability" {
+    let raw = """
+        [collector]
+        host = "linux-runner-b"
+        interval_secs = 180
+
+        [linux_power]
+        enabled = true
+        power_supply_dir = "/sys/class/power_supply"
+        require_ac_power = true
+        battery_warn_pct = 40
+        battery_critical_pct = 15
+        battery_wear_warn_pct = 28
+        battery_wear_critical_pct = 48
+        battery_cycles_warn = 700
+        battery_cycles_critical = 1000
+    """
+    let cfg = parse_schedule_collector_toml(raw)?
+    assert cfg.linux_power_enabled == true
+    assert cfg.linux_require_ac_power == true
+    assert cfg.linux_battery_warn_pct == 40
+    assert cfg.linux_battery_critical_pct == 15
+    assert cfg.linux_battery_wear_warn_pct == 28
+    assert cfg.linux_battery_wear_critical_pct == 48
+    assert cfg.linux_battery_cycles_warn == 700
+    assert cfg.linux_battery_cycles_critical == 1000
+
+    assert (try parse_schedule_collector_toml("[linux_power]\nbattery_warn_pct = 10\nbattery_critical_pct = 25\n")).is_err()
+    assert (try parse_schedule_collector_toml("[linux_power]\nbattery_wear_warn_pct = 55\nbattery_wear_critical_pct = 35\n")).is_err()
+    assert (try parse_schedule_collector_toml("[linux_power]\nbattery_cycles_warn = 1200\nbattery_cycles_critical = 800\n")).is_err()
+
+    provide { std.sys.Host } {
+        let fact1: Option<FactInput> = .None
+        let fact2: Option<FactInput> = .None
+        let missing_failed = false
+        let missing_alert_key = ""
+
+        provide { std.sys.MemFs() } {
+            std.sys.Fs.make_dir_all("/sys/class/power_supply/AC")?
+            std.sys.Fs.make_dir_all("/sys/class/power_supply/BAT0")?
+            std.sys.write_text("/sys/class/power_supply/AC/type", "Mains\n")?
+            std.sys.write_text("/sys/class/power_supply/AC/online", "1\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/type", "Battery\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/present", "1\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/status", "Not charging\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/capacity", "80\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/cycle_count", "210\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/health", "Good\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/energy_full", "68000000\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/energy_full_design", "85000000\n")?
+            std.sys.write_text("/sys/class/power_supply/BAT0/voltage_now", "12100000\n")?
+
+            let facts_a = Vec.new<FactInput>()
+            let failed_a = probe_linux_power_supply_facts(cfg, mut facts_a)
+            assert failed_a == false
+            assert facts_a.len() == 1
+            assert facts_a[0].entity_key == "host/power-supply"
+            assert facts_a[0].kind == "host_resources"
+            assert facts_a[0].payload_json.contains("\"battery_wear_pct\":20")
+            fact1 = .Some(FactInput {
+                entity_key: facts_a[0].entity_key.clone(),
+                kind: facts_a[0].kind.clone(),
+                payload_json: facts_a[0].payload_json.clone(),
+            })
+
+            // Change volatile voltage_now only; steady-state payload must not churn.
+            std.sys.write_text("/sys/class/power_supply/BAT0/voltage_now", "11950000\n")?
+            let facts_b = Vec.new<FactInput>()
+            let failed_b = probe_linux_power_supply_facts(cfg, mut facts_b)
+            assert failed_b == false
+            assert facts_b.len() == 1
+            fact2 = .Some(FactInput {
+                entity_key: facts_b[0].entity_key.clone(),
+                kind: facts_b[0].kind.clone(),
+                payload_json: facts_b[0].payload_json.clone(),
+            })
+
+            // Missing directory when explicitly enabled emits probe alert.
+            let missing_cfg = ScheduleCollectConfig {
+                host: "linux-runner-empty",
+                linux_power_enabled: true,
+                linux_power_supply_dir: "/sys/class/nonexistent_power_supply",
+            }
+            let facts_m = Vec.new<FactInput>()
+            missing_failed = probe_linux_power_supply_facts(missing_cfg, mut facts_m)
+            assert facts_m.len() == 1
+            missing_alert_key = facts_m[0].entity_key.clone()
+        }
+
+        assert missing_failed == true
+        assert missing_alert_key == "probe/linux-power-supply"
+
+        // Verify zero transition churn in real SQLite store.
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-linux-pwr-store-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("sched-pwr.db")?
+        let store = open_store(db_path)?
+        defer { close_store(move store) }
+
+        let .Some(f1) = fact1 else { assert false; return }
+        let .Some(f2) = fact2 else { assert false; return }
+        assert upsert_entity(mut store, "linux-runner-b", "schedule-health@linux-runner-b", f1, 1000)? == true
+        assert upsert_entity(mut store, "linux-runner-b", "schedule-health@linux-runner-b", f2, 1300)? == false
+        let transitions = list_transitions(mut store, "linux-runner-b", "host/power-supply", 10)?
+        assert transitions.len() == 1
+    }
+}
