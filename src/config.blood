@@ -209,6 +209,10 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let thermal_warn_c: i64 = 85
     let thermal_critical_c: i64 = 95
     let cpu_speed_limit_warn_pct: i64 = 95
+    let power_battery_wear_warn_pct: i64 = 30
+    let power_battery_wear_critical_pct: i64 = 50
+    let power_battery_cycles_warn: i64 = 0
+    let power_battery_cycles_critical: i64 = 0
     let security_sshd_warn: i64 = 5
     let security_sshd_critical: i64 = 25
     let security_vault_denials_warn: i64 = 1
@@ -665,6 +669,27 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
 
     if thermal_warn_c > thermal_critical_c {
         fail ConfigError { message: "thermal.warn_c ($thermal_warn_c) must not exceed thermal.critical_c ($thermal_critical_c)" }
+    }
+
+    if opt_table_field(doc, "root", "power")? is .Some(pwr) {
+        if opt_i64_field(pwr, "power", "battery_wear_warn_pct")? is .Some(v) {
+            power_battery_wear_warn_pct = validate_range("power", "battery_wear_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(pwr, "power", "battery_wear_critical_pct")? is .Some(v) {
+            power_battery_wear_critical_pct = validate_range("power", "battery_wear_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(pwr, "power", "battery_cycles_warn")? is .Some(v) {
+            power_battery_cycles_warn = validate_range("power", "battery_cycles_warn", v, 0, 100_000)?
+        }
+        if opt_i64_field(pwr, "power", "battery_cycles_critical")? is .Some(v) {
+            power_battery_cycles_critical = validate_range("power", "battery_cycles_critical", v, 0, 100_000)?
+        }
+    }
+    if power_battery_wear_warn_pct > 0 && power_battery_wear_critical_pct > 0 && power_battery_wear_warn_pct > power_battery_wear_critical_pct {
+        fail ConfigError { message: "power.battery_wear_warn_pct ($power_battery_wear_warn_pct) must not exceed power.battery_wear_critical_pct ($power_battery_wear_critical_pct)" }
+    }
+    if power_battery_cycles_warn > 0 && power_battery_cycles_critical > 0 && power_battery_cycles_warn > power_battery_cycles_critical {
+        fail ConfigError { message: "power.battery_cycles_warn ($power_battery_cycles_warn) must not exceed power.battery_cycles_critical ($power_battery_cycles_critical)" }
     }
 
     if opt_table_field(doc, "root", "security")? is .Some(sec) {
@@ -1317,6 +1342,10 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             thermal_warn_c,
             thermal_critical_c,
             cpu_speed_limit_warn_pct,
+            power_battery_wear_warn_pct,
+            power_battery_wear_critical_pct,
+            power_battery_cycles_warn,
+            power_battery_cycles_critical,
             security_sshd_warn,
             security_sshd_critical,
             security_vault_denials_warn,

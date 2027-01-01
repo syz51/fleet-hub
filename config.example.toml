@@ -137,6 +137,14 @@ warn_c = 85
 critical_c = 95
 cpu_speed_limit_warn_pct = 95
 
+[power]
+# Battery wear thresholds (% lost vs design full capacity; e.g. 30 = <=70% design capacity remaining; 0 disables).
+battery_wear_warn_pct = 30
+battery_wear_critical_pct = 50
+# Optional battery cycle count warning/critical thresholds (0 disables by default).
+battery_cycles_warn = 0
+battery_cycles_critical = 0
+
 [security]
 # Host security log and firewall drop-delta thresholds (0 disables a signal threshold).
 sshd_warn = 5

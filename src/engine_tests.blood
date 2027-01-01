@@ -1482,3 +1482,103 @@ test "build_board_state_map prioritizes closed/retired/archived flags and paused
     }
     assert saw_ask_9 && saw_ask_10 && saw_ask_11 && saw_bb_9 && saw_bb_10 && saw_bb_11 && saw_mp_active
 }
+
+test "eval_host_resources evaluates Linux power_supply AC power, low/critical battery, wear, health faults, and cycle thresholds" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    assert cfg.power_battery_wear_warn_pct == 30
+    assert cfg.power_battery_wear_critical_pct == 50
+    assert cfg.power_battery_cycles_warn == 0
+
+    // 1. Healthy plugged-in Linux runner with 24% wear (76% capacity), 204 cycles -> 0 anomalies.
+    let ok_entities = [
+        mk_entity("linux-ok", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":true,\"power_source\":\"ac\",\"ac_power\":true,\"has_battery\":true,\"battery_pct\":80,\"battery_state\":\"not_charging\",\"battery_health\":\"good\",\"battery_cycle_count\":204,\"battery_health_pct\":76,\"battery_wear_pct\":24,\"battery_warn_pct\":50,\"battery_critical_pct\":20,\"battery_wear_warn_pct\":-1,\"battery_wear_critical_pct\":-1,\"battery_cycles_warn\":-1,\"battery_cycles_critical\":-1}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), ok_entities, 2000, cfg).len() == 0
+
+    // 2. Always-on Linux runner unplugged at 45% (warn) + 35% wear (warn via hub default 30%) -> 2 independent anomalies!
+    let warn_entities = [
+        mk_entity("linux-warn", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":true,\"power_source\":\"battery\",\"ac_power\":false,\"has_battery\":true,\"battery_pct\":45,\"battery_state\":\"discharging\",\"battery_health\":\"good\",\"battery_cycle_count\":420,\"battery_health_pct\":65,\"battery_wear_pct\":35,\"battery_warn_pct\":50,\"battery_critical_pct\":20,\"battery_wear_warn_pct\":-1,\"battery_wear_critical_pct\":-1,\"battery_cycles_warn\":-1,\"battery_cycles_critical\":-1}"),
+    ]
+    let warn_res = evaluate_anomalies(sources.view_of(), warn_entities, 2000, cfg)
+    assert warn_res.len() == 2
+    assert warn_res[0].dedup_key == "runner_power:linux-warn"
+    assert warn_res[0].severity == "warn"
+    assert warn_res[0].category == "hardware"
+    assert warn_res[0].title.starts_with("Host unplugged on linux-warn")
+    assert !warn_res[0].title.contains("Runner Mac")
+    assert warn_res[0].summary.contains("discharging")
+
+    assert warn_res[1].dedup_key == "battery_wear:linux-warn"
+    assert warn_res[1].severity == "warn"
+    assert warn_res[1].category == "hardware"
+    assert warn_res[1].title.contains("35% worn")
+    assert warn_res[1].title.contains("65% capacity")
+    assert warn_res[1].summary.contains("cycles=420")
+
+    // 3. Critical battery (12%) + critical wear (55%) -> both critical, and unplugged title uses "Host unplugged with critical battery".
+    let crit_entities = [
+        mk_entity("linux-crit", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":true,\"power_source\":\"battery\",\"ac_power\":false,\"has_battery\":true,\"battery_pct\":12,\"battery_state\":\"discharging\",\"battery_health\":\"good\",\"battery_cycle_count\":950,\"battery_health_pct\":45,\"battery_wear_pct\":55,\"battery_warn_pct\":50,\"battery_critical_pct\":20}"),
+    ]
+    let crit_res = evaluate_anomalies(sources.view_of(), crit_entities, 2000, cfg)
+    assert crit_res.len() == 2
+    assert crit_res[0].dedup_key == "runner_power:linux-crit"
+    assert crit_res[0].severity == "critical"
+    assert crit_res[0].title == "Host unplugged with critical battery on linux-crit (12%)"
+    assert crit_res[1].dedup_key == "battery_wear:linux-crit"
+    assert crit_res[1].severity == "critical"
+
+    // 4. Kernel health fault ("dead" -> critical, "calibration required" -> warn) even when wear is low.
+    let fault_entities = [
+        mk_entity("linux-dead", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":false,\"ac_power\":true,\"has_battery\":true,\"battery_pct\":100,\"battery_health\":\"Dead\",\"battery_wear_pct\":10}"),
+        mk_entity("linux-cal", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":false,\"ac_power\":true,\"has_battery\":true,\"battery_pct\":100,\"battery_health\":\"Calibration required\",\"battery_wear_pct\":10}"),
+    ]
+    let fault_res = evaluate_anomalies(sources.view_of(), fault_entities, 2000, cfg)
+    assert fault_res.len() == 2
+    assert fault_res[0].dedup_key == "battery_wear:linux-dead"
+    assert fault_res[0].severity == "critical"
+    assert fault_res[0].summary.contains("kernel_health='dead'")
+    assert fault_res[1].dedup_key == "battery_wear:linux-cal"
+    assert fault_res[1].severity == "warn"
+    assert fault_res[1].summary.contains("kernel_health='calibration required'")
+
+    // 5. Payload override battery_wear_warn_pct=0 & battery_wear_critical_pct=0 disables wear check on a specific host,
+    // while hub [power] cycle thresholds trigger when enabled.
+    let cycle_cfg = default_thresholds()
+    cycle_cfg.power_battery_cycles_warn = 500
+    cycle_cfg.power_battery_cycles_critical = 1000
+    let ov_entities = [
+        mk_entity("linux-waived", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":false,\"ac_power\":true,\"has_battery\":true,\"battery_pct\":80,\"battery_wear_pct\":60,\"battery_wear_warn_pct\":0,\"battery_wear_critical_pct\":0,\"battery_cycle_count\":100}"),
+        mk_entity("linux-cycles", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":false,\"ac_power\":true,\"has_battery\":true,\"battery_pct\":80,\"battery_wear_pct\":15,\"battery_cycle_count\":650}"),
+    ]
+    let ov_res = evaluate_anomalies(sources.view_of(), ov_entities, 2000, cycle_cfg)
+    assert ov_res.len() == 1
+    assert ov_res[0].dedup_key == "battery_wear:linux-cycles"
+    assert ov_res[0].severity == "warn"
+    assert ov_res[0].title.contains("650 cycles")
+
+    // 6. Portable workstation (require_ac_power=false) unplugged at 75% battery -> 0 anomalies;
+    // drops to 15% -> Critical battery alert (without unplugged wording).
+    let laptop_ok = [
+        mk_entity("laptop-a", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":false,\"power_source\":\"battery\",\"ac_power\":false,\"has_battery\":true,\"battery_pct\":75,\"battery_state\":\"discharging\",\"battery_warn_pct\":50,\"battery_critical_pct\":20}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), laptop_ok, 2000, cfg).len() == 0
+
+    let laptop_low = [
+        mk_entity("laptop-a", "host/power-supply", "host_resources",
+            "{\"os_family\":\"linux\",\"power_checked\":true,\"require_ac_power\":false,\"power_source\":\"battery\",\"ac_power\":false,\"has_battery\":true,\"battery_pct\":15,\"battery_state\":\"discharging\",\"battery_warn_pct\":50,\"battery_critical_pct\":20}"),
+    ]
+    let laptop_res = evaluate_anomalies(sources.view_of(), laptop_low, 2000, cfg)
+    assert laptop_res.len() == 1
+    assert laptop_res[0].dedup_key == "runner_power:laptop-a"
+    assert laptop_res[0].severity == "critical"
+    assert laptop_res[0].title == "Critical battery on laptop-a (15%)"
+}

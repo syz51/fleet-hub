@@ -19,8 +19,8 @@ priv fn usage_text() -> str {
       fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
       fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--dry-run]
-      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
-      fleet-hub collect schedule [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--macos-runner] [--container-vm NAME]... [--systemd-user] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--timer-max-age-secs N] [--dry-run]
+      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
+      fleet-hub collect schedule [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--macos-runner] [--linux-power] [--power-supply-dir DIR] [--no-require-ac] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--container-vm NAME]... [--systemd-user] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--timer-max-age-secs N] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
       fleet-hub collect security [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--snapshot-file PATH] [--snapshot-dir DIR] [--sshd-log PATH] [--vault-log PATH] [--ci-guard-log PATH] [--hub-auth-log PATH] [--nft-file PATH] [--ufw-status-file PATH] [--ufw-raw-file PATH] [--ufw-log PATH] [--state-file PATH] [--expected-drop-rule PAT]... [--expected-drop-port PORT]... [--protected-port PORT]... [--protected-interface IFACE]... [--max-samples N] [--dry-run]
@@ -133,6 +133,15 @@ pub fn build_workstation_collect_config(
     let cli_watch_units = Vec.new<str>()
     let cli_check_ufw: Option<bool> = .None
     let cli_check_thermal: Option<bool> = .None
+    let cli_check_power: Option<bool> = .None
+    let cli_require_ac: Option<bool> = .None
+    let cli_power_supply_dir: Option<str> = .None
+    let cli_batt_warn: Option<i64> = .None
+    let cli_batt_crit: Option<i64> = .None
+    let cli_batt_wear_warn: Option<i64> = .None
+    let cli_batt_wear_crit: Option<i64> = .None
+    let cli_batt_cycles_warn: Option<i64> = .None
+    let cli_batt_cycles_crit: Option<i64> = .None
     let cli_systemd_user: Option<bool> = .None
     let cli_sw_full: Option<bool> = .None
     let dry_run = false
@@ -194,6 +203,90 @@ pub fn build_workstation_collect_config(
         } else if a == "--no-thermal" {
             cli_check_thermal = .Some(false)
             i += 1
+        } else if a == "--no-power" {
+            cli_check_power = .Some(false)
+            i += 1
+        } else if a == "--require-ac" {
+            cli_require_ac = .Some(true)
+            i += 1
+        } else if a == "--power-supply-dir" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--power-supply-dir requires a directory path" }
+            }
+            cli_power_supply_dir = .Some(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--battery-warn-pct" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--battery-warn-pct requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-warn-pct '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 {
+                fail ConfigError { message: "--battery-warn-pct must be 0..100 (got $n)" }
+            }
+            cli_batt_warn = .Some(n)
+            i += 2
+        } else if a == "--battery-critical-pct" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--battery-critical-pct requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-critical-pct '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 {
+                fail ConfigError { message: "--battery-critical-pct must be 0..100 (got $n)" }
+            }
+            cli_batt_crit = .Some(n)
+            i += 2
+        } else if a == "--battery-wear-warn-pct" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--battery-wear-warn-pct requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-wear-warn-pct '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 {
+                fail ConfigError { message: "--battery-wear-warn-pct must be 0..100 (got $n)" }
+            }
+            cli_batt_wear_warn = .Some(n)
+            i += 2
+        } else if a == "--battery-wear-critical-pct" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--battery-wear-critical-pct requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-wear-critical-pct '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 {
+                fail ConfigError { message: "--battery-wear-critical-pct must be 0..100 (got $n)" }
+            }
+            cli_batt_wear_crit = .Some(n)
+            i += 2
+        } else if a == "--battery-cycles-warn" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--battery-cycles-warn requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-cycles-warn '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100_000 {
+                fail ConfigError { message: "--battery-cycles-warn must be 0..100000 (got $n)" }
+            }
+            cli_batt_cycles_warn = .Some(n)
+            i += 2
+        } else if a == "--battery-cycles-critical" {
+            if i + 1 >= ws_args.len {
+                fail ConfigError { message: "--battery-cycles-critical requires an integer" }
+            }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-cycles-critical '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100_000 {
+                fail ConfigError { message: "--battery-cycles-critical must be 0..100000 (got $n)" }
+            }
+            cli_batt_cycles_crit = .Some(n)
+            i += 2
         } else if a == "--no-systemd-user" {
             cli_systemd_user = .Some(false)
             i += 1
@@ -218,6 +311,17 @@ pub fn build_workstation_collect_config(
     if cli_interval is .Some(iv) { cfg.interval_secs = iv }
     if cli_check_ufw is .Some(b) { cfg.check_ufw = b }
     if cli_check_thermal is .Some(b) { cfg.check_thermal = b }
+    if cli_check_power is .Some(b) { cfg.check_power = b }
+    if cli_require_ac is .Some(b) { cfg.require_ac_power = b }
+    if cli_power_supply_dir is .Some(d) {
+        if !d.trim().is_empty() { cfg.power_supply_dir = d.trim() }
+    }
+    if cli_batt_warn is .Some(v) { cfg.battery_warn_pct = v }
+    if cli_batt_crit is .Some(v) { cfg.battery_critical_pct = v }
+    if cli_batt_wear_warn is .Some(v) { cfg.battery_wear_warn_pct = v }
+    if cli_batt_wear_crit is .Some(v) { cfg.battery_wear_critical_pct = v }
+    if cli_batt_cycles_warn is .Some(v) { cfg.battery_cycles_warn = v }
+    if cli_batt_cycles_crit is .Some(v) { cfg.battery_cycles_critical = v }
     if cli_systemd_user is .Some(b) { cfg.systemd_user = b }
     if cli_sw_full is .Some(b) { cfg.softwareupdate_full_scan = b }
     for j in 0..cli_tools.len() {
@@ -228,6 +332,15 @@ pub fn build_workstation_collect_config(
     }
     for j in 0..cli_watch_units.len() {
         cfg.watch_user_units.push(cli_watch_units[j].clone())
+    }
+    if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
+        fail ConfigError { message: "--battery-critical-pct (${cfg.battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.battery_warn_pct})" }
+    }
+    if cfg.battery_wear_warn_pct > 0 && cfg.battery_wear_critical_pct > 0 && cfg.battery_wear_warn_pct > cfg.battery_wear_critical_pct {
+        fail ConfigError { message: "--battery-wear-warn-pct (${cfg.battery_wear_warn_pct}) must not exceed --battery-wear-critical-pct (${cfg.battery_wear_critical_pct})" }
+    }
+    if cfg.battery_cycles_warn > 0 && cfg.battery_cycles_critical > 0 && cfg.battery_cycles_warn > cfg.battery_cycles_critical {
+        fail ConfigError { message: "--battery-cycles-warn (${cfg.battery_cycles_warn}) must not exceed --battery-cycles-critical (${cfg.battery_cycles_critical})" }
     }
     (cfg, dry_run)
 }
