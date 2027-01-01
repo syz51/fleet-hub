@@ -158,6 +158,8 @@ const [coreLoaded, setCoreLoaded] = createSignal<boolean>(false);
 const [refreshing, setRefreshing] = createSignal<boolean>(false);
 const [openAnomaliesTruncated, setOpenAnomaliesTruncated] = createSignal<boolean>(false);
 const [entitiesLoaded, setEntitiesLoaded] = createSignal<boolean>(false);
+const [entitiesHitCap, setEntitiesHitCap] = createSignal<boolean>(false);
+const [entitiesLoadedCount, setEntitiesLoadedCount] = createSignal<number>(0);
 const [diffsLoaded, setDiffsLoaded] = createSignal<boolean>(false);
 const [suppressedLoaded, setSuppressedLoaded] = createSignal<boolean>(false);
 const [resolvedLoaded, setResolvedLoaded] = createSignal<boolean>(false);
@@ -220,6 +222,32 @@ const [inspectorTarget, setInspectorTarget] = createSignal<InspectorTarget | nul
 
 export const CLOCK_TICK_MS = 5_000;
 export const OPEN_ANOMALIES_LIMIT = 1000;
+export const ENTITIES_PAGE_SIZE = 1000;
+export const ENTITIES_MAX_CLIENT_ROWS = 5000;
+
+/**
+ * Returns true when client-side entity pagination hit the bounded row cap
+ * without receiving a short terminal page, and `/v1/healthz` (when loaded)
+ * reports more entities than were loaded.
+ */
+export function isEntitiesTruncated(
+  loadedCount: number,
+  hitCap: boolean,
+  healthEntitiesCount: number | null | undefined,
+): boolean {
+  if (!hitCap) return false;
+  if (healthEntitiesCount === null || healthEntitiesCount === undefined) {
+    return true;
+  }
+  return healthEntitiesCount > loadedCount;
+}
+
+const entitiesTruncated = (): boolean =>
+  isEntitiesTruncated(
+    entitiesLoadedCount(),
+    entitiesHitCap(),
+    health()?.entities_count,
+  );
 
 /**
  * Returns true only when active anomalies themselves filled the open-anomalies
@@ -326,6 +354,8 @@ function clearAllCachedFleetData(): void {
   setOpenAnomaliesTruncated(false);
   setCoreLoaded(false);
   setEntitiesLoaded(false);
+  setEntitiesHitCap(false);
+  setEntitiesLoadedCount(0);
   setDiffsLoaded(false);
   setSuppressedLoaded(false);
   setResolvedLoaded(false);
@@ -543,20 +573,46 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
   const epoch = authEpoch;
   const startVersion = resourceVersion.entities;
   const reqSeq = ++resourceReqSeq.entities;
+  const isStale = () => epoch !== authEpoch || reqSeq !== resourceReqSeq.entities;
   try {
-    const rows = await fleetApi.entities({ limit: 1500 });
-    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entities) return;
-    syncCollection(
-      entitiesCollection,
-      rows.map((e) => ({ ...e, _pk: `${e.host}::${e.source_id}::${e.entity_key}` })),
-      (e) => e._pk,
-    );
+    const byPk = new Map<string, EntityKeyedRecord>();
+    let offset = 0;
+    let hitCap = false;
+
+    while (offset < ENTITIES_MAX_CLIENT_ROWS) {
+      const pageLimit = Math.min(ENTITIES_PAGE_SIZE, ENTITIES_MAX_CLIENT_ROWS - offset);
+      const page = await fleetApi.entities({ limit: pageLimit, offset });
+      if (isStale()) return;
+
+      for (const e of page) {
+        const _pk = `${e.host}::${e.source_id}::${e.entity_key}`;
+        const prev = byPk.get(_pk);
+        if (!prev || e.updated_at >= prev.updated_at) {
+          byPk.set(_pk, { ...e, _pk });
+        }
+      }
+
+      offset += page.length;
+      if (page.length < pageLimit) {
+        break;
+      }
+      if (offset >= ENTITIES_MAX_CLIENT_ROWS) {
+        hitCap = true;
+        break;
+      }
+    }
+
+    if (isStale()) return;
+    const rows = Array.from(byPk.values());
+    syncCollection(entitiesCollection, rows, (e) => e._pk);
+    setEntitiesLoadedCount(rows.length);
+    setEntitiesHitCap(hitCap);
     if (resourceVersion.entities === startVersion) {
       staleResources.entities = false;
     }
     setEntitiesLoaded(true);
   } catch (err) {
-    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entities) return;
+    if (isStale()) return;
     if (err instanceof ApiError && err.status === 401) {
       setAuthStatus("needs_token");
       clearAllCachedFleetData();
@@ -820,6 +876,7 @@ export const fleetStore = {
   refreshing,
   openAnomaliesTruncated,
   entitiesLoaded,
+  entitiesTruncated,
   diffsLoaded,
   suppressedLoaded,
   resolvedLoaded,

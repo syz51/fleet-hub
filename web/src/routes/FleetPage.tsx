@@ -41,6 +41,7 @@ export function FleetPage() {
     for (const e of entities()) set.add(e.host);
     return Array.from(set).sort();
   });
+  const totalEntitiesCount = () => fleetStore.health()?.entities_count;
 
   // Keep matrix independent of the 1s clock signal so `<For>` never tears down DOM rows per tick.
   const matrix = createMemo(() => {
@@ -90,10 +91,35 @@ export function FleetPage() {
         </div>
         <span class="min-h-[16px] font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
           <Show when={fleetStore.coreLoaded() && fleetStore.entitiesLoaded()}>
-            {hosts().length} hosts · {sources().length} sources · {entities().length} entities loaded
+            {hosts().length} hosts · {sources().length} sources · {entities().length}
+            <Show when={fleetStore.entitiesTruncated()} fallback={" entities loaded"}>
+              <span style={{ color: "var(--warn-text)" }}>
+                {totalEntitiesCount() !== undefined
+                  ? ` / ${totalEntitiesCount()} entities loaded (capped)`
+                  : " entities loaded (capped)"}
+              </span>
+            </Show>
           </Show>
         </span>
       </div>
+
+      <Show when={fleetStore.entitiesLoaded() && fleetStore.entitiesTruncated()}>
+        <div
+          role="status"
+          class="rounded-xl border px-4 py-2.5 text-xs"
+          style={{
+            background: "var(--warn-soft)",
+            "border-color": "oklch(0.81 0.155 78 / 0.4)",
+            color: "var(--warn-text)",
+          }}
+        >
+          Per-host entity counts reflect the first <span class="font-mono tabular-nums">{entities().length}</span>
+          <Show when={totalEntitiesCount() !== undefined}>
+            {" "}of <span class="font-mono tabular-nums">{totalEntitiesCount()}</span>
+          </Show>{" "}
+          fleet entities (client cap).
+        </div>
+      </Show>
 
       <Show
         when={matrix().length > 0}
