@@ -144,6 +144,47 @@ battery_wear_critical_pct = 50
 # Optional battery cycle count warning/critical thresholds (0 disables by default).
 battery_cycles_warn = 0
 battery_cycles_critical = 0
+# Optional minimum expected AC charger wattage on macOS/laptop runners (watts; 0 disables globally).
+min_charger_watts = 0
+
+[hardware]
+# SSD / NVMe SMART health thresholds (0 disables a specific threshold unless overridden per host).
+smart_wear_warn_pct = 80
+smart_wear_critical_pct = 95
+smart_spare_warn_pct = 20
+smart_spare_critical_pct = 10
+smart_temp_warn_c = 70
+smart_temp_critical_c = 80
+smart_unsafe_shutdowns_warn = 1
+smart_unsafe_shutdowns_critical = 5
+# Snapper snapshot count and cumulative space bloat thresholds (0 disables).
+snapper_snapshots_warn = 50
+snapper_snapshots_critical = 100
+snapper_used_warn_gib = 50
+snapper_used_critical_gib = 100
+# Clock / NTP sync drift thresholds (absolute offset in milliseconds; 0 disables).
+ntp_offset_warn_ms = 100
+ntp_offset_critical_ms = 1000
+# Severity emitted when /var/run/reboot-required or Arch running-vs-installed kernel mismatch is detected.
+kernel_reboot_required_severity = "warn"
+# Kernel error log burst thresholds per collection interval (`journalctl -k -p err` / `dmesg` deltas; 0 disables).
+kernel_error_burst_warn = 5
+kernel_error_burst_critical = 20
+
+# Collector-side opt-in hardware & kernel health example (for `collect workstation` or `collect schedule --config`):
+# [hardware]
+# check_macos_battery = true
+# charger_min_watts = 60
+# check_smart = true
+# smart_devices = ["/dev/nvme0"]
+# check_btrfs_stats = true
+# btrfs_mounts = ["/"]
+# check_snapper = true
+# snapper_configs = ["root"]
+# check_ntp = true
+# ntp_server = "time.apple.com"
+# check_kernel_health = true
+# check_kernel_errors = true
 
 [stability]
 # Opt-in unexpected host reboot detection (requires host collector `--detect-reboots` or `detect_reboots = true`).

@@ -185,6 +185,7 @@ pub struct WorkstationCollectConfig {
     pub crash_burst_critical: i64 = -1,
     pub diagnostic_reports_dir: str = "",
     pub pstore_dir: str = "",
+    pub hardware: HardwareHealthCollectConfig = HardwareHealthCollectConfig {},
     pub vms: Vec<VmWatchSpec> = [],
     pub hooks: Vec<HealthHookSpec> = [],
 }
@@ -1811,6 +1812,11 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
     cfg.integrity_targets = ci_targets
     if !ci_state.is_empty() { cfg.integrity_state_file = ci_state }
     if !ci_manifest.is_empty() { cfg.integrity_manifest_file = ci_manifest }
+    cfg.hardware = parse_hardware_health_toml(doc)?
+    if cfg.hardware.battery_wear_warn_pct < 0 { cfg.hardware.battery_wear_warn_pct = cfg.battery_wear_warn_pct }
+    if cfg.hardware.battery_wear_critical_pct < 0 { cfg.hardware.battery_wear_critical_pct = cfg.battery_wear_critical_pct }
+    if cfg.hardware.battery_cycles_warn < 0 { cfg.hardware.battery_cycles_warn = cfg.battery_cycles_warn }
+    if cfg.hardware.battery_cycles_critical < 0 { cfg.hardware.battery_cycles_critical = cfg.battery_cycles_critical }
 
     cfg
 }
@@ -2543,6 +2549,33 @@ pub fn collect_workstation_facts_with_integrity(
         any_probe_failed = true
     }
 
+    let prev_hw_state = HardwareHealthState {
+        has_kernel_errors: prev_state.has_kernel_errors,
+        kernel_error_ids: prev_state.kernel_error_ids,
+        smart_unsafe_shutdowns: prev_state.smart_unsafe_shutdowns,
+    }
+    let hw_cfg = cfg.hardware
+    if hw_cfg.battery_wear_warn_pct < 0 { hw_cfg.battery_wear_warn_pct = cfg.battery_wear_warn_pct }
+    if hw_cfg.battery_wear_critical_pct < 0 { hw_cfg.battery_wear_critical_pct = cfg.battery_wear_critical_pct }
+    if hw_cfg.battery_cycles_warn < 0 { hw_cfg.battery_cycles_warn = cfg.battery_cycles_warn }
+    if hw_cfg.battery_cycles_critical < 0 { hw_cfg.battery_cycles_critical = cfg.battery_cycles_critical }
+    let next_hw_state = if hardware_health_any_enabled(hw_cfg) {
+        let (hw_st, hw_failed) = probe_hardware_health_facts(
+            cfg.host,
+            os_family,
+            hw_cfg,
+            prev_hw_state,
+            true,
+            mut facts,
+        )
+        if hw_failed {
+            any_probe_failed = true
+        }
+        hw_st
+    } else {
+        prev_hw_state
+    }
+
     let next_state = HostCollectorState {
         has_oom: host_res.has_oom,
         oom_total: host_res.oom_total,
@@ -2559,6 +2592,9 @@ pub fn collect_workstation_facts_with_integrity(
         linux_coredump_ids: host_res.linux_coredump_ids,
         has_linux_pstore: host_res.has_linux_pstore,
         linux_pstore_entries: host_res.linux_pstore_entries,
+        has_kernel_errors: next_hw_state.has_kernel_errors,
+        kernel_error_ids: next_hw_state.kernel_error_ids,
+        smart_unsafe_shutdowns: next_hw_state.smart_unsafe_shutdowns,
     }
     (facts, next_state, next_integrity_state, any_probe_failed)
 }
