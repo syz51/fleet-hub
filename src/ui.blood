@@ -489,6 +489,55 @@ pub fn render_ui_html() -> str {
     font-size: 12px;
   }
   .row-item:hover { background: var(--panel-2); }
+  .row-item.selected {
+    background: var(--info-soft);
+    border: 1px solid rgba(56, 189, 248, 0.45);
+  }
+  .detail-note {
+    margin: 4px 0 10px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12.5px;
+  }
+  .detail-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .detail-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: #0e131b;
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+  }
+  .detail-row:hover {
+    background: var(--panel-2);
+    border-color: var(--border-hi);
+  }
+  .detail-row-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .detail-row-preview {
+    color: var(--muted);
+    font-size: 11.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
   .err-banner {
     display: none;
     margin-bottom: 14px;
@@ -767,6 +816,10 @@ const state = {
   openClusters: new Set(),
   allAnomalies: [],
   entitySources: new Map(),
+  entitiesByKey: new Map(),
+  sources: [],
+  selectedSourceId: "",
+  selectedSourceHost: "",
   sourcesCount: 0,
   entitiesCount: 0,
   healthActiveAnomalies: 0,
@@ -774,6 +827,7 @@ const state = {
   loaded: false,
   refreshSeq: 0,
   inspectorSeq: 0,
+  inspectSeq: 0,
 };
 
 function readStateFromUrl() {
@@ -1138,6 +1192,10 @@ function formatApiError(prefix, e) {
 function clearAuthLockedView(status) {
   state.allAnomalies = [];
   state.entitySources = new Map();
+  state.entitiesByKey = new Map();
+  state.sources = [];
+  state.selectedSourceId = "";
+  state.selectedSourceHost = "";
   state.sourcesCount = 0;
   state.entitiesCount = 0;
   state.healthActiveAnomalies = 0;
@@ -1182,11 +1240,104 @@ function showErr(msg) {
   el.style.display = "block";
 }
 
+function indexLoadedEntities(entities, entitySources, entitiesByKey) {
+  for (const e of (Array.isArray(entities) ? entities : [])) {
+    if (!e || !e.host || !e.entity_key) continue;
+    if (e.source_id) {
+      entitySources.set(e.host + "\0" + e.entity_key, e.source_id);
+    }
+    let list = entitiesByKey.get(e.entity_key);
+    if (!list) {
+      list = [];
+      entitiesByKey.set(e.entity_key, list);
+    }
+    list.push({
+      host: e.host,
+      source_id: e.source_id || "",
+      kind: e.kind || "",
+    });
+  }
+}
+
+function uniqueEntityByKey(key) {
+  if (!key) return null;
+  const matches = state.entitiesByKey.get(key);
+  if (!matches || matches.length !== 1) return null;
+  return matches[0];
+}
+
+function resolveEntityTarget(host, key, sourceId) {
+  const reqHost = String(host || "");
+  const reqKey = String(key || "");
+  const reqSource = String(sourceId || "");
+  if (!reqKey) {
+    return { mode: "entity", host: reqHost, key: reqKey, sourceId: reqSource, resolvedFromHost: "" };
+  }
+  if (reqKey.startsWith("source/")) {
+    return {
+      mode: "source",
+      host: reqHost,
+      key: reqKey,
+      sourceId: reqKey.slice(7) || reqSource,
+      resolvedFromHost: "",
+    };
+  }
+  if (reqHost === "fleet") {
+    return { mode: "fleet", host: reqHost, key: reqKey, sourceId: "", resolvedFromHost: "" };
+  }
+  const exactSource = state.entitySources.get(reqHost + "\0" + reqKey);
+  const byKey = state.entitiesByKey.get(reqKey) || [];
+  const hasExactHost = Boolean(exactSource) || byKey.some(e => e.host === reqHost);
+  if (hasExactHost) {
+    return {
+      mode: "entity",
+      host: reqHost,
+      key: reqKey,
+      sourceId: reqSource || exactSource || "",
+      resolvedFromHost: "",
+    };
+  }
+  if (byKey.length === 1) {
+    const unique = byKey[0];
+    return {
+      mode: "entity",
+      host: unique.host,
+      key: reqKey,
+      sourceId: unique.source_id || reqSource,
+      resolvedFromHost: unique.host !== reqHost ? reqHost : "",
+    };
+  }
+  return { mode: "entity", host: reqHost, key: reqKey, sourceId: reqSource, resolvedFromHost: "" };
+}
+
+function matchesSourceSearch(s, qLower) {
+  if (!qLower) return true;
+  const fields = [s.source_id, s.host, s.last_status, s.meta_json];
+  for (const f of fields) {
+    if (f && String(f).toLowerCase().includes(qLower)) return true;
+  }
+  return false;
+}
+
+function isSelectedSource(s) {
+  if (!state.selectedSourceId || !s) return false;
+  if (s.source_id !== state.selectedSourceId) return false;
+  if (state.selectedSourceHost && s.host && s.host !== state.selectedSourceHost) {
+    const hasExact = state.sources.some(x => x && x.source_id === state.selectedSourceId && x.host === state.selectedSourceHost);
+    if (hasExact) return false;
+  }
+  return true;
+}
+
 function anomalySourceId(a) {
   const mapped = state.entitySources.get(a.host + "\0" + a.entity_key);
   if (mapped) return mapped;
   if (a.entity_key && a.entity_key.startsWith("source/")) {
     return a.entity_key.slice(7);
+  }
+  if (a.host !== "fleet") {
+    const unique = uniqueEntityByKey(a.entity_key);
+    if (unique && unique.source_id) return unique.source_id;
   }
   if (a.category === "stale" && a.evidence_json) {
     try {
@@ -1678,15 +1829,12 @@ async function refresh() {
     }
 
     const entitySources = new Map();
+    const entitiesByKey = new Map();
     if (combinedAnomalies.length > 0) {
       try {
         const entities = await api("/v1/entities?limit=1000");
         if (seq !== state.refreshSeq) return;
-        for (const e of entities) {
-          if (e && e.host && e.entity_key && e.source_id) {
-            entitySources.set(e.host + "\0" + e.entity_key, e.source_id);
-          }
-        }
+        indexLoadedEntities(entities, entitySources, entitiesByKey);
       } catch (_) {}
     }
 
@@ -1696,6 +1844,7 @@ async function refresh() {
     state.healthCriticalAnomalies = Number(health.critical_anomalies) || 0;
     state.allAnomalies = combinedAnomalies;
     state.entitySources = entitySources;
+    state.entitiesByKey = entitiesByKey;
     state.loaded = true;
 
     document.getElementById("sources-pill").textContent = state.sourcesCount + " sources";
@@ -1721,12 +1870,21 @@ async function loadInspector() {
       api("/v1/entities?limit=1000" + (q ? "&q=" + encodeURIComponent(q) : "")),
       api("/v1/diffs?limit=50"),
     ]);
-    if (seq !== state.inspectorSeq) return;
+    if (seq !== state.inspectorSeq) return null;
     showErr("");
+    const sourceRows = Array.isArray(sources) ? sources : [];
+    const entityRows = Array.isArray(entities) ? entities : [];
+    const diffRows = Array.isArray(diffs) ? diffs : [];
+    state.sources = sourceRows;
+    const qLower = q.toLowerCase();
+    const filteredSources = qLower ? sourceRows.filter(s => matchesSourceSearch(s, qLower)) : sourceRows;
     const sEl = document.getElementById("sources-list");
-    sEl.innerHTML = sources.length === 0
-      ? `<div style="color:var(--muted);font-size:13px;">No sources registered yet.</div>`
-      : sources.map(s => `<div class="row-item"><span>${esc(s.source_id)} (${esc(s.host)})</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${renderTime(s.last_seen_at, "ago")}</span></div>`).join("");
+    sEl.innerHTML = filteredSources.length === 0
+      ? `<div style="color:var(--muted);font-size:13px;">${sourceRows.length === 0 ? "No sources registered yet." : "No sources match."}</div>`
+      : filteredSources.map(s => {
+          const sel = isSelectedSource(s);
+          return `<div class="row-item${sel ? " selected" : ""}" data-source-id="${esc(s.source_id)}" data-source-host="${esc(s.host)}"${sel ? ' data-selected="true"' : ""}><span>${esc(s.source_id)} (${esc(s.host)})${sel ? ' <span class="tag">selected</span>' : ""}</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${renderTime(s.last_seen_at, "ago")}</span></div>`;
+        }).join("");
 
     const entTruncEl = document.getElementById("entities-truncation");
     if (entTruncEl) {
@@ -1745,12 +1903,10 @@ async function loadInspector() {
     }
 
     const eEl = document.getElementById("entities-list");
-    eEl.innerHTML = entities.length === 0
+    eEl.innerHTML = entityRows.length === 0
       ? `<div style="color:var(--muted);font-size:13px;">No entities match.</div>`
-      : entities.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}"><span>${esc(e.host)} / ${esc(e.entity_key)}${e.source_id ? ` <span style="color:var(--muted);">(${esc(e.source_id)})</span>` : ""}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
+      : entityRows.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}"><span>${esc(e.host)} / ${esc(e.entity_key)}${e.source_id ? ` <span style="color:var(--muted);">(${esc(e.source_id)})</span>` : ""}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
 
-    const diffRows = Array.isArray(diffs) ? diffs : [];
-    const qLower = q.toLowerCase();
     const filteredDiffs = qLower ? diffRows.filter(d => matchesInspectorSearch(d, qLower)) : diffRows;
     const diffsCountEl = document.getElementById("recent-diffs-count");
     if (diffsCountEl) {
@@ -1764,42 +1920,217 @@ async function loadInspector() {
         ? `<div style="color:var(--muted);font-size:13px;">${diffRows.length === 0 ? "No recent diffs recorded yet." : "No recent diffs match."}</div>`
         : filteredDiffs.map(renderRecentDiffRow).join("");
     }
+    return { sources: sourceRows, entities: entityRows, diffs: diffRows };
   } catch (e) {
-    if (seq !== state.inspectorSeq) return;
+    if (seq !== state.inspectorSeq) return null;
     if (e && (e.status === 401 || e.status === 403)) {
       clearAuthLockedView(e.status);
     }
     showErr(formatApiError("Failed to load inspector", e));
+    return null;
   }
 }
 
 async function inspectEntity(host, key, sourceId) {
+  const seq = ++state.inspectSeq;
+  const wasOpen = state.inspector;
+  const target = resolveEntityTarget(host, key, sourceId);
+
   state.inspector = true;
+  if (target.mode === "source") {
+    state.selectedSourceId = target.sourceId;
+    state.selectedSourceHost = target.host;
+  } else {
+    state.selectedSourceId = "";
+    state.selectedSourceHost = "";
+  }
+
   document.getElementById("inspector-view").classList.add("open");
   document.getElementById("anomalies-view").style.display = "none";
   document.getElementById("toggle-inspector").classList.add("active");
-  await loadInspector();
+
+  const searchInput = document.getElementById("entity-search");
+  if (searchInput) {
+    if (target.mode === "fleet") {
+      searchInput.value = target.key;
+    } else if (!wasOpen) {
+      searchInput.value = "";
+    }
+  }
+
+  const loaded = await loadInspector();
+  if (seq !== state.inspectSeq || !loaded) return;
+
   const box = document.getElementById("entity-detail");
   box.style.display = "block";
+
+  if (target.mode === "source") {
+    const sources = loaded.sources || [];
+    const matched = sources.find(s => s && s.source_id === target.sourceId && (!target.host || s.host === target.host))
+      || sources.find(s => s && s.source_id === target.sourceId)
+      || null;
+    let sourceEntities = [];
+    if (matched) {
+      try {
+        const rows = await api("/v1/entities?source_id=" + encodeURIComponent(matched.source_id) + "&limit=200");
+        if (seq !== state.inspectSeq) return;
+        sourceEntities = Array.isArray(rows) ? rows : [];
+      } catch (e) {
+        if (seq !== state.inspectSeq) return;
+        if (e && (e.status === 401 || e.status === 403)) {
+          clearAuthLockedView(e.status);
+          showErr(formatApiError("Failed to load entity", e));
+          return;
+        }
+      }
+    }
+    box.innerHTML = renderSourceDetailHtml(target.sourceId, target.host, matched, sourceEntities);
+    const selRow = document.querySelector('#sources-list .row-item.selected');
+    if (selRow && typeof selRow.scrollIntoView === "function") selRow.scrollIntoView({ block: "nearest" });
+    if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
+    return;
+  }
+
+  if (target.mode === "fleet") {
+    const exactMatches = (loaded.entities || []).filter(e => e && e.entity_key === target.key);
+    box.innerHTML = renderMultiHostEntityDetailHtml(target.host, target.key, exactMatches);
+    if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
+    return;
+  }
+
+  if (!target.key) {
+    box.innerHTML = `<h2>Entity Detail</h2><div class="detail-note">No entity key specified.</div>`;
+    return;
+  }
+
   try {
-    let url = "/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key);
-    if (sourceId) url += "&source_id=" + encodeURIComponent(sourceId);
-    const data = await api(url);
-    const trs = (data.transitions || []).map(renderTransitionDiff).join("");
-    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)} (${esc(data.entity.kind)})</h2>
-      <div class="meta-line"><span>source: ${esc(data.entity.source_id)}</span><span>hash: ${esc(data.entity.payload_hash)}</span><span>updated: ${renderTime(data.entity.updated_at, "ago")}</span></div>
-      <pre>${esc(prettyJson(data.entity.payload_json))}</pre>
-      <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
-      ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
+    const data = await fetchEntityDetail(target.host, target.key, target.sourceId);
+    if (seq !== state.inspectSeq) return;
+    box.innerHTML = renderEntityDetailHtml(data, target.resolvedFromHost);
     if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
   } catch (e) {
+    if (seq !== state.inspectSeq) return;
     if (e && (e.status === 401 || e.status === 403)) {
       clearAuthLockedView(e.status);
       showErr(formatApiError("Failed to load entity", e));
       return;
     }
-    box.innerHTML = `<h2>Entity Detail: ${esc(host)} / ${esc(key)}${sourceId ? " (" + esc(sourceId) + ")" : ""}</h2><div style="color:#fca5a5;">${esc(formatApiError("Failed to load entity", e))}</div>`;
+    if (e && e.status === 404 && target.key) {
+      try {
+        const candidates = await api("/v1/entities?limit=1000&q=" + encodeURIComponent(target.key));
+        if (seq !== state.inspectSeq) return;
+        const exactMatches = (Array.isArray(candidates) ? candidates : []).filter(ent => ent && ent.entity_key === target.key);
+        const sameHost = exactMatches.filter(ent => ent.host === target.host);
+        let fallbackTarget = null;
+        if (sameHost.length === 1 && (sameHost[0].source_id || "") !== (target.sourceId || "")) {
+          fallbackTarget = sameHost[0];
+        } else if (exactMatches.length === 1) {
+          fallbackTarget = exactMatches[0];
+        }
+        if (fallbackTarget) {
+          const data = await fetchEntityDetail(fallbackTarget.host, fallbackTarget.entity_key, fallbackTarget.source_id || "");
+          if (seq !== state.inspectSeq) return;
+          const resolvedFrom = fallbackTarget.host !== host ? host : "";
+          box.innerHTML = renderEntityDetailHtml(data, resolvedFrom);
+          if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
+          return;
+        }
+        if (exactMatches.length > 1) {
+          if (searchInput) searchInput.value = target.key;
+          await loadInspector();
+          if (seq !== state.inspectSeq) return;
+          box.innerHTML = renderMultiHostEntityDetailHtml(host, target.key, exactMatches);
+          if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
+          return;
+        }
+      } catch (e2) {
+        if (seq !== state.inspectSeq) return;
+        if (e2 && (e2.status === 401 || e2.status === 403)) {
+          clearAuthLockedView(e2.status);
+          showErr(formatApiError("Failed to load entity", e2));
+          return;
+        }
+      }
+    }
+    box.innerHTML = `<h2>Entity Detail: ${esc(target.host)} / ${esc(target.key)}${target.sourceId ? " (" + esc(target.sourceId) + ")" : ""}</h2><div style="color:#fca5a5;">${esc(formatApiError("Failed to load entity", e))}</div>`;
   }
+}
+
+async function fetchEntityDetail(host, key, sourceId) {
+  let url = "/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key);
+  if (sourceId) url += "&source_id=" + encodeURIComponent(sourceId);
+  return api(url);
+}
+
+function summarizeEntityPayload(raw) {
+  const parsed = tryParseJson(raw);
+  if (!parsed.ok || !isPlainObject(parsed.value)) {
+    return formatDiffValue(parsed.ok ? parsed.value : raw, 100);
+  }
+  const obj = parsed.value;
+  const preferred = ["version", "commit_sha", "status", "state", "level", "healthy", "os_family", "branch", "path"];
+  const parts = [];
+  for (const k of preferred) {
+    if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== "" && obj[k] !== null && obj[k] !== undefined) {
+      parts.push(k + "=" + formatDiffValue(obj[k], 40));
+    }
+    if (parts.length >= 4) break;
+  }
+  if (parts.length > 0) return parts.join(" · ");
+  return formatDiffValue(obj, 100);
+}
+
+function renderEntityDetailHtml(data, resolvedFromHost) {
+  const ent = data.entity || {};
+  const trs = (data.transitions || []).map(renderTransitionDiff).join("");
+  const resolvedNote = resolvedFromHost
+    ? `<div class="detail-note">Backing entity lives on host <strong>${esc(ent.host)}</strong> (resolved from anomaly host <strong>${esc(resolvedFromHost)}</strong>).</div>`
+    : "";
+  return `<h2>Entity Detail: ${esc(ent.host)} / ${esc(ent.entity_key)} (${esc(ent.kind)})</h2>
+    ${resolvedNote}
+    <div class="meta-line"><span>source: ${esc(ent.source_id)}</span><span>hash: ${esc(ent.payload_hash)}</span><span>updated: ${renderTime(ent.updated_at, "ago")}</span></div>
+    <pre>${esc(prettyJson(ent.payload_json))}</pre>
+    <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
+    ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
+}
+
+function renderMultiHostEntityDetailHtml(host, key, matches) {
+  const isFleet = host === "fleet";
+  const heading = isFleet
+    ? `Fleet-Wide Entities: ${esc(key)} (${matches.length} host${matches.length === 1 ? "" : "s"})`
+    : `Matching Entities Across Hosts: ${esc(key)} (${matches.length} host${matches.length === 1 ? "" : "s"})`;
+  const note = isFleet
+    ? `This fleet-wide anomaly compares <strong>${esc(key)}</strong> across multiple hosts. The Inspector above is pre-filtered to <strong>${esc(key)}</strong>; select a host below to inspect its full payload and change history.`
+    : `No backing entity exists directly on host <strong>${esc(host)}</strong>, but <strong>${matches.length}</strong> host${matches.length === 1 ? "" : "s"} report <strong>${esc(key)}</strong>. Select a host below to inspect its full payload and change history.`;
+  const rowsHtml = matches.length === 0
+    ? `<div style="color:var(--muted);font-size:13px;">No tracked entities currently match <code>${esc(key)}</code> across hosts.</div>`
+    : `<div class="detail-list">${matches.map(e => `<div class="detail-row" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}">
+        <div class="detail-row-top">
+          <span><strong>${esc(e.host)}</strong> / ${esc(e.entity_key)}${e.source_id ? ` <span style="color:var(--muted);">(${esc(e.source_id)})</span>` : ""}</span>
+          <span><span class="tag">${esc(e.kind)}</span> <span style="color:var(--muted);margin-left:6px;">${renderTime(e.updated_at, "ago")}</span></span>
+        </div>
+        <div class="detail-row-preview">${esc(summarizeEntityPayload(e.payload_json))}</div>
+      </div>`).join("")}</div>`;
+  return `<h2>${heading}</h2>
+    <div class="detail-note">${note}</div>
+    ${rowsHtml}`;
+}
+
+function renderSourceDetailHtml(targetSourceId, host, matchedSource, sourceEntities) {
+  if (!matchedSource) {
+    return `<h2>Collector Source: ${esc(targetSourceId)}${host ? " (" + esc(host) + ")" : ""}</h2>
+      <div class="detail-note">Collector source <strong>${esc(targetSourceId)}</strong> is backed by the collector sources registry rather than a single tracked entity, and is not currently present in <code>/v1/sources</code> (it may have been retired or pruned).</div>`;
+  }
+  const entList = Array.isArray(sourceEntities) ? sourceEntities : [];
+  const entRows = entList.length === 0
+    ? `<div style="color:var(--muted);font-size:13px;">No tracked entities currently attributed to this collector source.</div>`
+    : `<div class="detail-list">${entList.slice(0, 50).map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}"><span>${esc(e.host)} / ${esc(e.entity_key)}</span><span class="tag">${esc(e.kind)}</span></div>`).join("")}${entList.length > 50 ? `<div style="color:var(--muted);font-size:12px;margin-top:4px;">Showing first 50 of ${entList.length} entities from this source.</div>` : ""}</div>`;
+  return `<h2>Collector Source: ${esc(matchedSource.source_id)} (${esc(matchedSource.host)})</h2>
+    <div class="detail-note">Highlighted in Collector Sources above. Collector heartbeats are tracked in <code>/v1/sources</code> rather than <code>/v1/entity</code>.</div>
+    <div class="meta-line"><span>host: ${esc(matchedSource.host)}</span><span>status: ${esc(matchedSource.last_status || "unknown")}</span><span>interval: every ${esc(matchedSource.expected_interval_secs)}s</span><span>last seen: ${renderTime(matchedSource.last_seen_at, "ago")}</span></div>
+    <pre>${esc(prettyJson(matchedSource.meta_json || "{}"))}</pre>
+    <h2 style="margin-top:14px;">Entities From This Source (${entList.length})</h2>
+    ${entRows}`;
 }
 
 document.addEventListener("click", async (ev) => {
@@ -1915,6 +2246,12 @@ document.addEventListener("click", async (ev) => {
   const row = ev.target.closest("[data-inspect-host]");
   if (row) {
     await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || "");
+    return;
+  }
+
+  const srcRow = ev.target.closest('#sources-list [data-source-id]');
+  if (srcRow) {
+    await inspectEntity(srcRow.dataset.sourceHost || "", "source/" + srcRow.dataset.sourceId, srcRow.dataset.sourceId || "");
   }
 });
 
@@ -1943,6 +2280,8 @@ document.getElementById("toggle-inspector").addEventListener("click", async () =
 });
 document.getElementById("close-inspector").addEventListener("click", () => {
   state.inspector = false;
+  state.selectedSourceId = "";
+  state.selectedSourceHost = "";
   document.getElementById("inspector-view").classList.remove("open");
   document.getElementById("anomalies-view").style.display = "block";
   document.getElementById("toggle-inspector").classList.remove("active");

@@ -521,3 +521,280 @@ test "Web UI /v1/diffs and /v1/entity expose prev/next change-diff history with 
         assert !ent_wire.contains("docker@node-a")
     }
 }
+
+test "render_ui_html indexes entities by entity_key for cross-host source attribution and target resolution" {
+    let html = render_ui_html()
+
+    assert html.contains("entitiesByKey: new Map()")
+    assert html.contains("selectedSourceId: \"\"")
+    assert html.contains("selectedSourceHost: \"\"")
+
+    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert clear_fn.contains("state.entitiesByKey = new Map();")
+    assert clear_fn.contains("state.sources = [];")
+    assert clear_fn.contains("state.selectedSourceId = \"\";")
+    assert clear_fn.contains("state.selectedSourceHost = \"\";")
+
+    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert refresh_fn.contains("const entitiesByKey = new Map();")
+    assert refresh_fn.contains("indexLoadedEntities(entities, entitySources, entitiesByKey);")
+    assert refresh_fn.contains("state.entitiesByKey = entitiesByKey;")
+
+    let resolve_block = slice_between(html, "function indexLoadedEntities(", "function anomalySourceFamily(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert resolve_block.contains("function uniqueEntityByKey(key)")
+    assert resolve_block.contains("if (!matches || matches.length !== 1) return null;")
+    assert resolve_block.contains("function resolveEntityTarget(host, key, sourceId)")
+    assert resolve_block.contains("if (reqKey.startsWith(\"source/\"))")
+    assert resolve_block.contains("mode: \"source\"")
+    assert resolve_block.contains("if (reqHost === \"fleet\")")
+    assert resolve_block.contains("mode: \"fleet\"")
+    assert resolve_block.contains("if (byKey.length === 1)")
+    assert resolve_block.contains("resolvedFromHost: unique.host !== reqHost ? reqHost : \"\"")
+
+    let src_id_fn = slice_between(html, "function anomalySourceId(a)", "function anomalySourceFamily(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert src_id_fn.contains("if (a.host !== \"fleet\")")
+    assert src_id_fn.contains("const unique = uniqueEntityByKey(a.entity_key);")
+    assert src_id_fn.contains("if (unique && unique.source_id) return unique.source_id;")
+}
+
+test "render_ui_html handles source/*, synthetic fleet, and cross-host 404 fallback in inspectEntity" {
+    let html = render_ui_html()
+
+    let insp_fn = slice_between(html, "async function loadInspector()", "async function inspectEntity(") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert insp_fn.contains("matchesSourceSearch(s, qLower)")
+    assert insp_fn.contains("isSelectedSource(s)")
+    assert insp_fn.contains(r#"data-source-id="${esc(s.source_id)}""#)
+    assert insp_fn.contains(r#"data-source-host="${esc(s.host)}""#)
+    assert insp_fn.contains("data-selected=\"true\"")
+
+    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId)", "document.addEventListener(\"click\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    // 1. source/* anomalies highlight the matching collector source and fetch /v1/entities?source_id= without /v1/entity.
+    assert detail_fn.contains("const target = resolveEntityTarget(host, key, sourceId);")
+    assert detail_fn.contains("if (target.mode === \"source\")")
+    assert detail_fn.contains("api(\"/v1/entities?source_id=\" + encodeURIComponent(matched.source_id) + \"&limit=200\")")
+    assert detail_fn.contains("renderSourceDetailHtml(target.sourceId, target.host, matched, sourceEntities)")
+    // 2. Synthetic host='fleet' anomalies pre-filter Inspector search and render multi-host summary without /v1/entity.
+    assert detail_fn.contains("if (target.mode === \"fleet\")")
+    assert detail_fn.contains("searchInput.value = target.key;")
+    assert detail_fn.contains("renderMultiHostEntityDetailHtml(target.host, target.key, exactMatches)")
+    assert detail_fn.contains("Fleet-Wide Entities:")
+    // 3. Cross-host / truncated-index 404 fallback queries /v1/entities?limit=1000&q= with exact entity_key matching.
+    assert detail_fn.contains("if (e && e.status === 404 && target.key)")
+    assert detail_fn.contains("api(\"/v1/entities?limit=1000&q=\" + encodeURIComponent(target.key))")
+    assert detail_fn.contains("ent && ent.entity_key === target.key")
+    assert detail_fn.contains("renderEntityDetailHtml(data, resolvedFrom)")
+    assert detail_fn.contains("resolved from anomaly host")
+
+    let click_fn = slice_between(html, "document.addEventListener(\"click\"", "window.addEventListener(\"popstate\"") catch {
+        NotFound => {
+            assert false
+            ""
+        }
+    }
+    assert click_fn.contains("#sources-list [data-source-id]")
+    assert click_fn.contains("\"source/\" + srcRow.dataset.sourceId")
+}
+
+test "Web UI Inspect resolution endpoints serve cross-host agent_board/profiler, fleet skew/config_sync, and source/* without 404" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let now: i64 = 10_000
+        // Fresh collector sources on node-a; stale host source on node-b.
+        upsert_source(mut store, "agent_board@node-a", "node-a", 60, now - 10, "ok", "{\"role\":\"hub\"}")?
+        upsert_source(mut store, "profiler@node-a", "node-a", 60, now - 10, "ok", "{\"role\":\"hub\"}")?
+        upsert_source(mut store, "host@node-a", "node-a", 60, now - 10, "ok", "{}")?
+        upsert_source(mut store, "host@node-b", "node-b", 60, now - 500, "ok", "{\"region\":\"lab\"}")?
+
+        // 1. Cross-host entities stored under collector host node-a but emitting anomalies on node-b / node-c.
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "agent_board@node-a",
+            FactInput {
+                entity_key: "agent_board/device/node-b",
+                kind: "agent_board_device",
+                payload_json: "{\"name\":\"node-b\",\"role\":\"runner\",\"status\":\"offline\",\"weight_units\":4,\"free_units\":0}",
+            },
+            now - 10,
+        )?
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "agent_board@node-a",
+            FactInput {
+                entity_key: "agent_board/run/run-42",
+                kind: "agent_board_run",
+                payload_json: "{\"run_id\":\"run-42\",\"task_id\":\"fleet-hub-54\",\"kind\":\"worker\",\"state\":\"failed\",\"device\":\"node-c\"}",
+            },
+            now - 10,
+        )?
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "profiler@node-a",
+            FactInput {
+                entity_key: "profiler/watch_log_warns/node-b",
+                kind: "profiler_finding",
+                payload_json: "{\"level\":\"yellow\",\"code\":\"watch_log_warns\",\"subject\":\"node-b\",\"target_host\":\"node-b\",\"message\":\"High warning rate\"}",
+            },
+            now - 10,
+        )?
+
+        // 2. Multi-host entities triggering synthetic host='fleet' anomalies (version_skew & config_sync_alignment).
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "host@node-a",
+            FactInput {
+                entity_key: "tool/blood",
+                kind: "tool_version",
+                payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.27\"}",
+            },
+            now - 10,
+        )?
+        assert upsert_entity(
+            mut store,
+            "node-b",
+            "host@node-b",
+            FactInput {
+                entity_key: "tool/blood",
+                kind: "tool_version",
+                payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.26\"}",
+            },
+            now - 500,
+        )?
+        assert upsert_entity(
+            mut store,
+            "node-a",
+            "host@node-a",
+            FactInput {
+                entity_key: "parity/config_sync:dotfiles",
+                kind: "config_sync",
+                payload_json: "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"aaaa1111bbbb\",\"align_across_hosts\":true}",
+            },
+            now - 10,
+        )?
+        assert upsert_entity(
+            mut store,
+            "node-b",
+            "host@node-b",
+            FactInput {
+                entity_key: "parity/config_sync:dotfiles",
+                kind: "config_sync",
+                payload_json: "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"cccc2222dddd\",\"align_across_hosts\":true}",
+            },
+            now - 500,
+        )?
+
+        let sources = list_sources(mut store)?
+        let entities = list_entities(mut store, EntityFilter { limit: 1000 })?
+        let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now, default_thresholds())
+        reconcile_anomalies(mut store, findings.view_of(), now)?
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+
+        // Verify evaluator actually produced all 6 cross-host, fleet-wide, and source/* anomalies.
+        let anom_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=open&limit=1000", .None, "", now))?
+        assert anom_wire.starts_with("HTTP/1.1 200 ")
+        assert anom_wire.contains("\"host\":\"node-b\",\"entity_key\":\"agent_board/device/node-b\"")
+        assert anom_wire.contains("\"host\":\"node-c\",\"entity_key\":\"agent_board/run/run-42\"")
+        assert anom_wire.contains("\"host\":\"node-b\",\"entity_key\":\"profiler/watch_log_warns/node-b\"")
+        assert anom_wire.contains("\"host\":\"fleet\",\"entity_key\":\"tool/blood\"")
+        assert anom_wire.contains("\"host\":\"fleet\",\"entity_key\":\"parity/config_sync:dotfiles\"")
+        assert anom_wire.contains("\"host\":\"node-b\",\"entity_key\":\"source/host@node-b\"")
+
+        // Naive /v1/entity lookups on anomaly.host return 404 for all 6 scenarios.
+        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=agent_board%2Fdevice%2Fnode-b", .None, "", now))?.starts_with("HTTP/1.1 404 ")
+        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-c&key=agent_board%2Frun%2Frun-42", .None, "", now))?.starts_with("HTTP/1.1 404 ")
+        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=profiler%2Fwatch_log_warns%2Fnode-b", .None, "", now))?.starts_with("HTTP/1.1 404 ")
+        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=fleet&key=tool%2Fblood", .None, "", now))?.starts_with("HTTP/1.1 404 ")
+        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=fleet&key=parity%2Fconfig_sync%3Adotfiles", .None, "", now))?.starts_with("HTTP/1.1 404 ")
+        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=source%2Fhost%40node-b", .None, "", now))?.starts_with("HTTP/1.1 404 ")
+
+        // Resolved cross-host lookups via /v1/entities?q=<key> + /v1/entity on backing host return HTTP 200.
+        let dev_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=agent_board%2Fdevice%2Fnode-b", .None, "", now))?
+        assert dev_q.starts_with("HTTP/1.1 200 ")
+        assert dev_q.contains("\"host\":\"node-a\"")
+        assert dev_q.contains("\"source_id\":\"agent_board@node-a\"")
+        let dev_ent = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=agent_board%2Fdevice%2Fnode-b&source_id=agent_board%40node-a", .None, "", now))?
+        assert dev_ent.starts_with("HTTP/1.1 200 ")
+        assert dev_ent.contains("\"kind\":\"agent_board_device\"")
+
+        let run_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=agent_board%2Frun%2Frun-42", .None, "", now))?
+        assert run_q.starts_with("HTTP/1.1 200 ")
+        assert run_q.contains("\"host\":\"node-a\"")
+        assert run_q.contains("\"source_id\":\"agent_board@node-a\"")
+        let run_ent = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=agent_board%2Frun%2Frun-42&source_id=agent_board%40node-a", .None, "", now))?
+        assert run_ent.starts_with("HTTP/1.1 200 ")
+        assert run_ent.contains("\"kind\":\"agent_board_run\"")
+
+        let prof_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=profiler%2Fwatch_log_warns%2Fnode-b", .None, "", now))?
+        assert prof_q.starts_with("HTTP/1.1 200 ")
+        assert prof_q.contains("\"host\":\"node-a\"")
+        assert prof_q.contains("\"source_id\":\"profiler@node-a\"")
+        let prof_ent = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=profiler%2Fwatch_log_warns%2Fnode-b&source_id=profiler%40node-a", .None, "", now))?
+        assert prof_ent.starts_with("HTTP/1.1 200 ")
+        assert prof_ent.contains("\"kind\":\"profiler_finding\"")
+
+        // Synthetic host='fleet' drill-down queries /v1/entities?q=<key> across hosts and returns HTTP 200 with both hosts.
+        let skew_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=tool%2Fblood", .None, "", now))?
+        assert skew_q.starts_with("HTTP/1.1 200 ")
+        assert skew_q.contains("\"host\":\"node-a\"")
+        assert skew_q.contains("\"host\":\"node-b\"")
+        assert skew_q.contains("0.0.27")
+        assert skew_q.contains("0.0.26")
+
+        let sync_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=parity%2Fconfig_sync%3Adotfiles", .None, "", now))?
+        assert sync_q.starts_with("HTTP/1.1 200 ")
+        assert sync_q.contains("\"host\":\"node-a\"")
+        assert sync_q.contains("\"host\":\"node-b\"")
+        assert sync_q.contains("aaaa1111bbbb")
+        assert sync_q.contains("cccc2222dddd")
+
+        // Stale source/* inspection queries /v1/sources + /v1/entities?source_id=... and returns HTTP 200.
+        let srcs_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/sources", "", .None, "", now))?
+        assert srcs_wire.starts_with("HTTP/1.1 200 ")
+        assert srcs_wire.contains("\"source_id\":\"host@node-b\"")
+        let src_ents = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "source_id=host%40node-b&limit=200", .None, "", now))?
+        assert src_ents.starts_with("HTTP/1.1 200 ")
+        assert src_ents.contains("\"entity_key\":\"tool/blood\"")
+        assert !src_ents.contains("\"host\":\"node-a\"")
+    }
+}
