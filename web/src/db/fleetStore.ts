@@ -148,6 +148,7 @@ const [authDialogOpen, setAuthDialogOpen] = createSignal<boolean>(false);
 const [commandOpen, setCommandOpen] = createSignal<boolean>(false);
 const [nowSecs, setNowSecs] = createSignal<number>(Math.floor(Date.now() / 1000));
 const [bootLoading, setBootLoading] = createSignal<boolean>(true);
+const [coreLoaded, setCoreLoaded] = createSignal<boolean>(false);
 const [refreshing, setRefreshing] = createSignal<boolean>(false);
 const [openAnomaliesTruncated, setOpenAnomaliesTruncated] = createSignal<boolean>(false);
 const [entitiesLoaded, setEntitiesLoaded] = createSignal<boolean>(false);
@@ -215,10 +216,12 @@ export const CLOCK_TICK_MS = 5_000;
 export const OPEN_ANOMALIES_LIMIT = 1000;
 
 /**
- * Returns true only when the open-anomalies query actually hit its page cap
- * (`limit`) and `/v1/healthz` reports additional active anomalies beyond those
- * loaded. Transient count drift while `openFetchedCount < limit` is never
- * truncation.
+ * Returns true only when active anomalies themselves filled the open-anomalies
+ * page cap (`limit`) and `/v1/healthz` reports additional active anomalies
+ * beyond those loaded. Because `/v1/anomalies?state=open` orders `active` rows
+ * strictly before `acked`/`snoozed`, any `loadedActiveCount < limit` means all
+ * active anomalies fit on the page and any mismatch with `/v1/healthz` is a
+ * transient straddle rather than truncation.
  */
 export function isOpenAnomaliesTruncated(
   openFetchedCount: number,
@@ -226,7 +229,11 @@ export function isOpenAnomaliesTruncated(
   healthActiveCount: number,
   limit = OPEN_ANOMALIES_LIMIT,
 ): boolean {
-  return openFetchedCount >= limit && healthActiveCount > loadedActiveCount;
+  return (
+    openFetchedCount >= limit &&
+    loadedActiveCount >= limit &&
+    healthActiveCount > loadedActiveCount
+  );
 }
 
 function countLoadedActiveAnomalies(): number {
@@ -311,6 +318,7 @@ function clearAllCachedFleetData(): void {
   syncCollection(entitiesCollection, [], (e) => e._pk);
   syncCollection(diffsCollection, [], (t) => t.id);
   setOpenAnomaliesTruncated(false);
+  setCoreLoaded(false);
   setEntitiesLoaded(false);
   setDiffsLoaded(false);
   setSuppressedLoaded(false);
@@ -492,6 +500,7 @@ export async function refreshCore(reconcileAttempt = 0): Promise<void> {
       srcList.map((s) => ({ ...s, _pk: `${s.host}::${s.source_id}` })),
       (s) => s._pk,
     );
+    setCoreLoaded(true);
     setLastSyncAt(Math.floor(Date.now() / 1000));
 
     // If /v1/healthz and /v1/anomalies straddled a live ingest transaction,
@@ -671,7 +680,8 @@ export function initFleetStore(): void {
     },
     onHello(ev) {
       setLastEventSeq(ev.seq);
-      if (bootLoading()) {
+      const prev = health();
+      if (bootLoading() && !coreLoaded()) {
         setHealth({
           ok: true,
           version: ev.version,
@@ -680,8 +690,19 @@ export function initFleetStore(): void {
           active_anomalies: ev.active_anomalies,
           critical_anomalies: ev.critical_anomalies,
         });
-      } else if (
-        !openAnomaliesTruncated() &&
+        return;
+      }
+      const healthChanged =
+        !prev ||
+        prev.version !== ev.version ||
+        prev.sources_count !== ev.sources_count ||
+        prev.entities_count !== ev.entities_count ||
+        prev.active_anomalies !== ev.active_anomalies ||
+        prev.critical_anomalies !== ev.critical_anomalies;
+      if (
+        !coreLoaded() ||
+        openAnomaliesTruncated() ||
+        healthChanged ||
         countLoadedActiveAnomalies() !== ev.active_anomalies
       ) {
         scheduleDeltaRefresh(false);
@@ -694,6 +715,7 @@ export function initFleetStore(): void {
       const srcPk = ev.host && ev.source_id ? `${ev.host}::${ev.source_id}` : "";
       const existingSource = srcPk ? sourcesCollection.get(srcPk) : undefined;
       if (
+        coreLoaded() &&
         isHeartbeatOnlyIngest(
           ev,
           prevHealth,
@@ -702,14 +724,6 @@ export function initFleetStore(): void {
           openAnomaliesTruncated(),
         )
       ) {
-        setHealth((prev) => ({
-          ok: true,
-          version: prev?.version ?? "0.3.0",
-          sources_count: ev.sources_count,
-          entities_count: ev.entities_count,
-          active_anomalies: ev.active_anomalies,
-          critical_anomalies: ev.critical_anomalies,
-        }));
         if (existingSource && ev.ts > existingSource.last_seen_at) {
           sourcesCollection.update(srcPk, (draft) => {
             draft.last_seen_at = ev.ts;
@@ -796,6 +810,7 @@ export const fleetStore = {
   setCommandOpen,
   nowSecs,
   bootLoading,
+  coreLoaded,
   refreshing,
   openAnomaliesTruncated,
   entitiesLoaded,

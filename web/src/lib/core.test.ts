@@ -114,11 +114,11 @@ describe("fleetStore SSE heartbeat classification & idle clock", () => {
     expect(isHeartbeatOnlyIngest(baseDelta, baseHealth, true, 2, true)).toBe(true);
   });
 
-  test("only flags open-anomalies truncation when the fetch cap was actually reached", () => {
+  test("only flags open-anomalies truncation when active rows themselves hit the fetch cap", () => {
     expect(isOpenAnomaliesTruncated(54, 54, 55, OPEN_ANOMALIES_LIMIT)).toBe(false);
+    expect(isOpenAnomaliesTruncated(1000, 50, 51, OPEN_ANOMALIES_LIMIT)).toBe(false);
     expect(isOpenAnomaliesTruncated(1000, 1000, 1000, OPEN_ANOMALIES_LIMIT)).toBe(false);
     expect(isOpenAnomaliesTruncated(1000, 1000, 1001, OPEN_ANOMALIES_LIMIT)).toBe(true);
-    expect(isOpenAnomaliesTruncated(1000, 998, 1020, OPEN_ANOMALIES_LIMIT)).toBe(true);
   });
 
   test("requires full refresh when transitions, counts, kind, or source membership change", () => {
