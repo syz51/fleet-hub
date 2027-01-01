@@ -1485,3 +1485,108 @@ test "dmesg fixtures, empty journalctl, short sntp, and smartctl failed overall 
     assert res[0].severity == "critical"
     assert res[0].summary.contains("FAILED")
 }
+
+test "hardware TOML parses and validates panic_burst thresholds and build_kernel_health_fact writes them" {
+    let custom_toml = """
+[collector]
+host = "mac-a"
+
+[hardware]
+check_kernel_health = true
+panic_burst_warn = 2
+panic_burst_critical = 5
+"""
+    let custom_ws = fleet_collectors.parse_workstation_collector_toml(custom_toml) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert custom_ws.hardware.panic_burst_warn == 2
+    assert custom_ws.hardware.panic_burst_critical == 5
+
+    let zero_toml = """
+[collector]
+host = "mac-a"
+
+[hardware]
+check_kernel_health = true
+panic_burst_warn = 0
+panic_burst_critical = 0
+"""
+    let zero_sc = fleet_collectors.parse_schedule_collector_toml(zero_toml) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert zero_sc.hardware.panic_burst_warn == 0
+    assert zero_sc.hardware.panic_burst_critical == 0
+
+    // Inverted or out-of-range [hardware] panic_burst thresholds must fail validation.
+    assert (try fleet_collectors.parse_workstation_collector_toml("[hardware]\npanic_burst_warn = 5\npanic_burst_critical = 2\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[hardware]\npanic_burst_warn = -1\n")).is_err()
+    assert (try fleet_collectors.parse_workstation_collector_toml("[hardware]\npanic_burst_critical = 1000001\n")).is_err()
+    let bad_hw = fleet_collectors.default_hardware_health_config()
+    bad_hw.panic_burst_warn = 4
+    bad_hw.panic_burst_critical = 2
+    assert (try fleet_collectors.validate_hardware_health_config(bad_hw)).is_err()
+
+    // build_kernel_health_fact writes cfg.panic_burst_warn/critical into KernelHealthPayload.
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let hub_cfg = fleet_core.default_thresholds()
+
+    let custom_fact_quiet = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_burst_delta: 1,
+        error_log_source: "DiagnosticReports",
+    }, custom_ws.hardware)
+    let dec_custom = std.json.decode<fleet_collectors.KernelHealthPayload>(custom_fact_quiet.payload_json) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert dec_custom.panic_burst_warn == 2
+    assert dec_custom.panic_burst_critical == 5
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", custom_fact_quiet)], 2000, hub_cfg).len() == 0
+
+    let custom_fact_warn = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_burst_delta: 2,
+        error_log_source: "DiagnosticReports",
+    }, custom_ws.hardware)
+    let warn_anoms = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", custom_fact_warn)], 2000, hub_cfg)
+    assert warn_anoms.len() == 1
+    assert warn_anoms[0].dedup_key == "kernel_panic_burst:mac-a"
+    assert warn_anoms[0].severity == "warn"
+
+    let custom_fact_crit = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_burst_delta: 5,
+        error_log_source: "DiagnosticReports",
+    }, custom_ws.hardware)
+    let crit_anoms = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", custom_fact_crit)], 2000, hub_cfg)
+    assert crit_anoms.len() == 1
+    assert crit_anoms[0].severity == "critical"
+
+    // Zero-disable override in HardwareHealthCollectConfig disables kernel_panic_burst.
+    let zero_fact = fleet_collectors.build_kernel_health_fact(fleet_collectors.KernelHealthPayload {
+        os_family: "macos",
+        running_kernel: "24.3.0",
+        panic_burst_delta: 4,
+        error_log_source: "DiagnosticReports",
+    }, zero_sc.hardware)
+    let dec_zero = std.json.decode<fleet_collectors.KernelHealthPayload>(zero_fact.payload_json) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert dec_zero.panic_burst_warn == 0
+    assert dec_zero.panic_burst_critical == 0
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", zero_fact)], 2000, hub_cfg).len() == 0
+}

@@ -2087,3 +2087,66 @@ test "eval_ci_velocity evaluates fail rate, queue wait, duration quantiles, 24h 
     assert findings[4].dedup_key == "budget_telemetry_stale:node-a:budget/ci_velocity:github_actions:stale-repo"
     assert findings[4].severity == "warn"
 }
+
+test "evaluate_anomalies deduplicates macOS host_panic_burst and kernel_panic_burst per host regardless of order" {
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let cfg = fleet_core.default_thresholds()
+
+    let host_ent = mk_entity("mac-a", "host/resources", "host_resources",
+        "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"panic_burst_delta\":1,\"panic_burst_warn\":1,\"panic_burst_critical\":3,\"panic_burst_summary\":\"panic-2026-12-30.panic\"}")
+    let kernel_ent = mk_entity("mac-a", "hardware/kernel", "kernel_health",
+        "{\"os_family\":\"macos\",\"running_kernel\":\"24.3.0\",\"reboot_required\":true,\"reboot_reason\":\"macOS softwareupdate requires restart\",\"reboot_packages\":[\"macOS-15.3.1\"],\"panic_count\":2,\"panic_burst_delta\":1,\"panic_burst_warn\":1,\"panic_burst_critical\":3,\"panic_burst_summary\":\"panic-2026-12-30.panic\",\"error_log_source\":\"DiagnosticReports\"}")
+
+    // Order 1: host_resources before kernel_health -> keeps host_panic_burst + kernel_reboot_required, drops kernel_panic_burst.
+    let f1 = evaluate_anomalies(sources.view_of(), [host_ent.clone(), kernel_ent.clone()], 5000, cfg)
+    assert f1.len() == 2
+    assert f1[0].dedup_key == "host_panic_burst:mac-a"
+    assert f1[0].severity == "warn"
+    assert f1[1].dedup_key == "kernel_reboot_required:mac-a"
+
+    // Order 2: kernel_health before host_resources (alphabetical entity_key order) -> same dedup result.
+    let f2 = evaluate_anomalies(sources.view_of(), [kernel_ent, host_ent], 5000, cfg)
+    assert f2.len() == 2
+    assert f2[0].dedup_key == "kernel_reboot_required:mac-a"
+    assert f2[1].dedup_key == "host_panic_burst:mac-a"
+
+    // Multi-host: mac-a deduplicates while standalone mac-b (host_resources crash tracking disabled) keeps kernel_panic_burst.
+    let multi = [
+        mk_entity("mac-a", "hardware/kernel", "kernel_health",
+            "{\"os_family\":\"macos\",\"panic_burst_delta\":2,\"panic_burst_warn\":1,\"panic_burst_critical\":3,\"error_log_source\":\"DiagnosticReports\"}"),
+        mk_entity("mac-a", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"panic_burst_delta\":2,\"panic_burst_warn\":1,\"panic_burst_critical\":3}"),
+        mk_entity("mac-b", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"panic_burst_delta\":0}"),
+        mk_entity("mac-b", "hardware/kernel", "kernel_health",
+            "{\"os_family\":\"macos\",\"panic_burst_delta\":1,\"error_log_source\":\"DiagnosticReports\"}"),
+    ]
+    let f_multi = evaluate_anomalies(sources.view_of(), multi, 5000, cfg)
+    assert f_multi.len() == 2
+    assert f_multi[0].dedup_key == "host_panic_burst:mac-a"
+    assert f_multi[1].dedup_key == "kernel_panic_burst:mac-b"
+
+    // When host_resources does NOT fire (hub defaults 0, payload thresholds unset -1) while kernel_health fires on default 1/3,
+    // standalone kernel_panic_burst is preserved (total = 1 anomaly).
+    let kh_only_fires = [
+        mk_entity("mac-c", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"panic_burst_delta\":1,\"panic_burst_warn\":-1,\"panic_burst_critical\":-1}"),
+        mk_entity("mac-c", "hardware/kernel", "kernel_health",
+            "{\"os_family\":\"macos\",\"panic_burst_delta\":1,\"panic_burst_warn\":-1,\"panic_burst_critical\":-1,\"error_log_source\":\"DiagnosticReports\"}"),
+    ]
+    let f_kh = evaluate_anomalies(sources.view_of(), kh_only_fires, 5000, cfg)
+    assert f_kh.len() == 1
+    assert f_kh[0].dedup_key == "kernel_panic_burst:mac-c"
+
+    // Non-goal guard: Linux pstore host_panic_burst does NOT suppress Linux kernel_error_burst.
+    let linux_pair = [
+        mk_entity("lin-a", "host/resources", "host_resources",
+            "{\"disk_used_pct\":20,\"mem_used_pct\":30,\"panic_burst_delta\":1,\"panic_burst_warn\":1,\"panic_burst_critical\":3,\"panic_burst_summary\":\"pstore: dmesg-efi-1\"}"),
+        mk_entity("lin-a", "hardware/kernel", "kernel_health",
+            "{\"os_family\":\"linux\",\"error_log_source\":\"journalctl\",\"error_burst_delta\":6}"),
+    ]
+    let f_lin = evaluate_anomalies(sources.view_of(), linux_pair, 5000, cfg)
+    assert f_lin.len() == 2
+    assert f_lin[0].dedup_key == "host_panic_burst:lin-a"
+    assert f_lin[1].dedup_key == "kernel_error_burst:lin-a"
+}

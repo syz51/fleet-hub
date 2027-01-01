@@ -6598,6 +6598,39 @@ pub fn eval_meta_process_compliance(
     eval_meta_process_compliance_with_boards(e, empty_boards, cfg, mut out)
 }
 
+/// Suppress duplicate `kernel_panic_burst:<host>` findings when `host_panic_burst:<host>`
+/// has already been emitted for the same host (e.g. macOS hosts running both `host/resources`
+/// crash tracking and `hardware/kernel` DiagnosticReports scanning). Order-independent.
+priv fn dedup_host_panic_bursts(move findings: Vec<fleet_core.AnomalyFinding>) -> Vec<fleet_core.AnomalyFinding> {
+    let host_panic_hosts = Set.new<str>()
+    for i in 0..findings.len() {
+        if findings[i].dedup_key == "host_panic_burst:${findings[i].host}" {
+            let _ = host_panic_hosts.insert(findings[i].host.clone())
+        }
+    }
+    if host_panic_hosts.is_empty() {
+        return findings
+    }
+    let filtered = Vec.with_capacity<fleet_core.AnomalyFinding>(findings.len())
+    for i in 0..findings.len() {
+        if findings[i].dedup_key == "kernel_panic_burst:${findings[i].host}" &&
+            host_panic_hosts.contains(findings[i].host) {
+            continue
+        }
+        filtered.push(fleet_core.AnomalyFinding {
+            dedup_key: findings[i].dedup_key.clone(),
+            severity: findings[i].severity.clone(),
+            category: findings[i].category.clone(),
+            host: findings[i].host.clone(),
+            entity_key: findings[i].entity_key.clone(),
+            title: findings[i].title.clone(),
+            summary: findings[i].summary.clone(),
+            evidence_json: findings[i].evidence_json.clone(),
+        })
+    }
+    filtered
+}
+
 /// Pure, deterministic fleet anomaly evaluator.
 /// Takes all sources, entities, an explicit Unix timestamp, and thresholds; performs zero I/O.
 pub fn evaluate_anomalies(
@@ -6684,5 +6717,5 @@ pub fn evaluate_anomalies(
     }
     eval_version_skew(entities, cfg, mut out)
     eval_config_sync_alignment(entities, mut out)
-    out
+    dedup_host_panic_bursts(move out)
 }

@@ -1906,3 +1906,132 @@ test "probe_link_quality_facts falls through unprivileged macOS wdutil to system
         }
     }
 }
+
+test "workstation collector propagates panic_burst thresholds into hardware config including 0-disable override" {
+    // 1. [stability] 0-disable override propagates into hw_cfg when [hardware] omits panic_burst thresholds.
+    let muted_cfg = fleet_collectors.parse_workstation_collector_toml("""
+        [collector]
+        host = "mac-ws"
+
+        [stability]
+        panic_burst_warn = 0
+        panic_burst_critical = 0
+
+        [hardware]
+        check_kernel_health = true
+    """) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let muted_hw = fleet_collectors.effective_workstation_hardware_config(muted_cfg)
+    assert muted_hw.panic_burst_warn == 0
+    assert muted_hw.panic_burst_critical == 0
+
+    // 2. [collector] custom thresholds and diagnostic_reports_dir propagate into hw_cfg when unset.
+    let inherited_cfg = fleet_collectors.parse_workstation_collector_toml("""
+        [collector]
+        host = "mac-ws"
+        panic_burst_warn = 2
+        panic_burst_critical = 4
+        diagnostic_reports_dir = "/tmp/ws-diag"
+
+        [hardware]
+        check_kernel_health = true
+    """) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let inherited_hw = fleet_collectors.effective_workstation_hardware_config(inherited_cfg)
+    assert inherited_hw.panic_burst_warn == 2
+    assert inherited_hw.panic_burst_critical == 4
+    assert inherited_hw.diagnostic_reports_dir == "/tmp/ws-diag"
+
+    // 3. Explicit [hardware] thresholds take precedence over [stability] defaults.
+    let override_cfg = fleet_collectors.parse_workstation_collector_toml("""
+        [collector]
+        host = "mac-ws"
+
+        [stability]
+        panic_burst_warn = 0
+        panic_burst_critical = 0
+
+        [hardware]
+        check_kernel_health = true
+        panic_burst_warn = 1
+        panic_burst_critical = 3
+    """) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let override_hw = fleet_collectors.effective_workstation_hardware_config(override_cfg)
+    assert override_hw.panic_burst_warn == 1
+    assert override_hw.panic_burst_critical == 3
+
+    // 4. End-to-end macOS DiagnosticReports probe with propagated 0-disable produces 0 anomalies on a new panic.
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fh-ws-panic-prop-") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try td.close()
+        }
+        let diag_dir = std.path.join(td.path(), "DiagnosticReports")
+        assert (try std.sys.Fs.make_dir_all(diag_dir)).is_ok()
+        assert (try std.sys.write_text(std.path.join(diag_dir, "2026-12-29-090000.panic"), "p1")).is_ok()
+
+        let cfg = muted_cfg
+        cfg.diagnostic_reports_dir = diag_dir.clone()
+        let hw_cfg = fleet_collectors.effective_workstation_hardware_config(cfg)
+        assert hw_cfg.diagnostic_reports_dir == diag_dir
+        assert hw_cfg.panic_burst_warn == 0
+        assert hw_cfg.panic_burst_critical == 0
+
+        let (_, has1, ids1) = fleet_collectors.probe_macos_kernel_health_fact_with_outputs(
+            hw_cfg,
+            false,
+            [],
+            "24.3.0",
+            .None,
+        )
+        assert (try std.sys.write_text(std.path.join(diag_dir, "2026-12-30-100000.panic"), "p2")).is_ok()
+        let (f2, _, _) = fleet_collectors.probe_macos_kernel_health_fact_with_outputs(
+            hw_cfg,
+            has1,
+            ids1.view_of(),
+            "24.3.0",
+            .None,
+        )
+        let p2 = std.json.decode<fleet_collectors.KernelHealthPayload>(f2.payload_json) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert p2.panic_burst_delta == 1
+        assert p2.panic_burst_warn == 0
+        assert p2.panic_burst_critical == 0
+
+        let no_srcs: Vec<fleet_core.SourceRecord> = []
+        let ent = fleet_core.EntityRecord {
+            host: "mac-ws",
+            source_id: "host-workstation@mac-ws",
+            entity_key: f2.entity_key.clone(),
+            kind: f2.kind.clone(),
+            payload_json: f2.payload_json.clone(),
+            payload_hash: "kh-muted",
+            first_seen_at: 2000,
+            last_seen_at: 2000,
+            updated_at: 2000,
+        }
+        assert evaluate_anomalies(no_srcs.view_of(), [ent], 2000, fleet_core.default_thresholds()).len() == 0
+    }
+}
