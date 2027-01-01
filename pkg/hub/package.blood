@@ -1,0 +1,17 @@
+Package {
+    name: "fleet_hub"
+    version: "0.3.0"
+    src: "src"
+    entry: "fleet_hub.main"
+    deps: [
+        Dep { name: "fleet_core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+    test_deps: [
+        Dep { name: "fleet_collectors" }
+    ]
+}

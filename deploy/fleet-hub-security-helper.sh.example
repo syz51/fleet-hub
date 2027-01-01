@@ -3,7 +3,7 @@
 #
 # Runs from fleet-hub-security-helper.service (isolated CAP_NET_ADMIN + journal
 # read access) and writes a bounded read-only textfile snapshot consumable by
-# the unprivileged `fleet-hub collect security --snapshot-file ...` collector.
+# the unprivileged `fleet-agent collect security --snapshot-file ...` collector.
 #
 # Never reads /etc/shadow, /etc/vault*, /etc/fleet-hub/env, or key/token files.
 

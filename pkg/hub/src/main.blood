@@ -1,0 +1,442 @@
+namespace fleet_hub
+
+pub fn format_banner() -> str {
+    "fleet-hub ${fleet_core.version()}\n"
+}
+
+priv fn usage_text() -> str {
+    let text = """
+    fleet-hub ${fleet_core.version()} — centralized fleet fact/diff hub with anomaly-only UI
+
+    Usage:
+      fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS] [--ui-dir PATH]
+      fleet-hub init-db <PATH>
+      fleet-hub query <anomalies|entity|diff|sources> [--db PATH | --config PATH | --hub URL] [options]
+      fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
+      fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
+      fleet-hub --version | -V
+      fleet-hub --help | -h
+
+    Note:
+      Fleet collectors (`collect host|workstation|schedule|...`) are provided by the separate `fleet-agent` binary.
+
+    Environment:
+      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest, DELETE /v1/sources, and anomaly mutations
+      FLEET_HUB_READ_TOKEN     Optional bearer token used by read-only `query` and `mcp` clients against `--hub`
+      FLEET_HUB_URL            Default remote hub URL for `query` and `mcp` when `--hub`/`--db`/`--config` are omitted
+      FLEET_HUB_DB             Default local SQLite DB path for `query` and `mcp` when `--hub`/`--db`/`--config` are omitted
+    """
+    "$text\n"
+}
+
+/// Help text for `fleet-hub serve --help` / `-h`.
+pub fn serve_usage_text() -> str {
+    let text = """
+    Usage:
+      fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS] [--ui-dir PATH]
+
+    Options:
+      --config PATH     Load TOML hub configuration file
+      --bind IPV4       IPv4 listen address (default: 127.0.0.1)
+      --port PORT       TCP listen port 1..65535 (default: 9490)
+      --db PATH         SQLite database path (default: ./fleet-hub.db)
+      --tick-secs SECS  Background evaluator tick interval in seconds (default: 15)
+      --ui-dir PATH     Serve web UI assets from directory instead of embedded bundle
+      --help, -h        Print this help text and exit 0
+
+    Environment:
+      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest, DELETE /v1/sources, and anomaly mutations
+    """
+    "$text\n"
+}
+
+/// Help text for `fleet-hub init-db --help` / `-h`.
+pub fn init_db_usage_text() -> str {
+    let text = """
+    Usage:
+      fleet-hub init-db <PATH>
+
+    Initialize a SQLite database at <PATH> with the fleet-hub schema and WAL mode.
+
+    Options:
+      --help, -h   Print this help text and exit 0
+    """
+    "$text\n"
+}
+
+priv fn has_help_flag(args: [str], start: u64) -> bool {
+    if start >= args.len {
+        return false
+    }
+    for i in start..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_port_strict(raw: str) -> u16 fails { fleet_core.ConfigError } {
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --port '$raw' (expected integer 1..65535)" },
+    }
+    if n == 0 || n > 65535 {
+        fail fleet_core.ConfigError { message: "invalid --port '$raw' (expected integer 1..65535)" }
+    }
+    n.to_u16()
+}
+
+/// Parse `fleet-hub serve` CLI arguments (slice after `"serve"`), loading `--config` TOML if given.
+pub fn build_serve_config(serve_args: [str]) -> ServerConfig needs { std.sys.Fs, std.sys.Env } fails { fleet_core.ConfigError } {
+    let config_path = ""
+    let cli_bind: Option<str> = .None
+    let cli_port: Option<u16> = .None
+    let cli_db: Option<str> = .None
+    let cli_tick_secs: Option<i64> = .None
+    let cli_ui_dir: Option<str> = .None
+
+    let i: u64 = 0
+    while i < serve_args.len {
+        let a = serve_args[i]
+        if a == "--config" {
+            if i + 1 >= serve_args.len {
+                fail fleet_core.ConfigError { message: "--config requires a file path" }
+            }
+            config_path = serve_args[i + 1].clone()
+            i += 2
+        } else if a == "--bind" {
+            if i + 1 >= serve_args.len {
+                fail fleet_core.ConfigError { message: "--bind requires an IPv4 address" }
+            }
+            cli_bind = .Some(serve_args[i + 1].clone())
+            i += 2
+        } else if a == "--port" {
+            if i + 1 >= serve_args.len {
+                fail fleet_core.ConfigError { message: "--port requires a port number" }
+            }
+            cli_port = .Some(parse_port_strict(serve_args[i + 1])?)
+            i += 2
+        } else if a == "--db" {
+            if i + 1 >= serve_args.len {
+                fail fleet_core.ConfigError { message: "--db requires a database path" }
+            }
+            cli_db = .Some(serve_args[i + 1].clone())
+            i += 2
+        } else if a == "--tick-secs" {
+            if i + 1 >= serve_args.len {
+                fail fleet_core.ConfigError { message: "--tick-secs requires an integer" }
+            }
+            let t = std.num.parse_i64(serve_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --tick-secs '${serve_args[i + 1]}'" },
+            }
+            cli_tick_secs = .Some(t)
+            i += 2
+        } else if a == "--ui-dir" {
+            if i + 1 >= serve_args.len {
+                fail fleet_core.ConfigError { message: "--ui-dir requires a directory path" }
+            }
+            cli_ui_dir = .Some(serve_args[i + 1].clone())
+            i += 2
+        } else {
+            fail fleet_core.ConfigError { message: "unknown serve option: '$a'" }
+        }
+    }
+
+    let file_cfg = if !config_path.is_empty() {
+        load_config_file(config_path)?
+    } else {
+        default_file_config()
+    }
+    resolve_server_config(move file_cfg, cli_bind, cli_port, cli_db, cli_tick_secs, cli_ui_dir)?
+}
+
+/// Parsed options for `fleet-hub source retire`.
+pub struct SourceRetireConfig {
+    pub host: str,
+    pub source_id: str,
+    pub hub_url: str = "",
+    pub db_path: str = "",
+    pub token_env: str = "FLEET_HUB_INGEST_TOKEN",
+    pub thresholds: fleet_core.ThresholdsConfig = fleet_core.ThresholdsConfig {},
+}
+
+/// Parse `fleet-hub source retire` CLI arguments (slice after `"retire"`).
+pub fn build_source_retire_config(
+    retire_args: [str],
+) -> SourceRetireConfig needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let host = ""
+    let source_id = ""
+    let hub_url = ""
+    let db_path = ""
+    let config_path = ""
+    let cli_token_env: Option<str> = .None
+
+    let i: u64 = 0
+    while i < retire_args.len {
+        let a = retire_args[i]
+        if a == "--host" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--host requires a hostname" }
+            }
+            host = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--source-id requires a source id" }
+            }
+            source_id = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--hub requires a URL" }
+            }
+            hub_url = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--db" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--db requires a database path" }
+            }
+            db_path = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--config requires a file path" }
+            }
+            config_path = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--token-env" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--token-env requires an environment variable name" }
+            }
+            cli_token_env = .Some(retire_args[i + 1].clone())
+            i += 2
+        } else {
+            fail fleet_core.ConfigError { message: "unknown source retire option: '$a'" }
+        }
+    }
+
+    if host.trim().is_empty() || source_id.trim().is_empty() {
+        fail fleet_core.ConfigError { message: "source retire requires --host <NAME> and --source-id <ID>" }
+    }
+    if !hub_url.is_empty() && !db_path.is_empty() {
+        fail fleet_core.ConfigError { message: "specify either --hub <URL> or --db <PATH>, not both" }
+    }
+    if hub_url.is_empty() && db_path.is_empty() && config_path.is_empty() {
+        fail fleet_core.ConfigError { message: "source retire requires --hub <URL>, --db <PATH>, or --config <PATH>" }
+    }
+
+    let file_cfg = if !config_path.is_empty() {
+        load_config_file(config_path)?
+    } else {
+        default_file_config()
+    }
+    let resolved_db = if !hub_url.is_empty() {
+        ""
+    } else if !db_path.is_empty() {
+        db_path
+    } else {
+        file_cfg.db_path.clone()
+    }
+    let token_env = if cli_token_env is .Some(env_name) {
+        env_name
+    } else {
+        file_cfg.ingest_token_env.clone()
+    }
+
+    SourceRetireConfig {
+        host,
+        source_id,
+        hub_url,
+        db_path: resolved_db,
+        token_env,
+        thresholds: file_cfg.thresholds,
+    }
+}
+
+/// Send an authenticated `DELETE /v1/sources?host=H&source_id=S` request via `curl -K -` over stdin.
+pub fn delete_source_http(
+    cfg: SourceRetireConfig,
+    token: str,
+) -> str needs { std.sys.Clock, std.sys.Process } fails { fleet_core.CollectorError } {
+    fleet_core.delete_source_http_url(fleet_core.DeleteSourceRequest {
+        hub_url: cfg.hub_url.clone(),
+        host: cfg.host.clone(),
+        source_id: cfg.source_id.clone(),
+        token: token.clone(),
+    })?
+}
+
+/// Execute `fleet-hub source retire` against either a remote hub (`--hub`) or a local SQLite DB (`--db`/`--config`).
+pub fn run_source_retire(cfg: SourceRetireConfig) -> u8 needs { std.sys.Host } {
+    if !cfg.hub_url.is_empty() {
+        let token = if cfg.token_env.is_empty() {
+            ""
+        } else {
+            std.sys.Env.var(cfg.token_env) ?? ""
+        }
+        let body = delete_source_http(cfg, token) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${e.message}")
+                return 1
+            },
+        }
+        std.sys.Stdio.write_out("$body\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+
+    let store = init_store(cfg.db_path) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    defer { close_store(move store) }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let res = retire_source(mut store, cfg.host, cfg.source_id, now_secs, cfg.thresholds) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    if !res.found {
+        std.sys.Stdio.eprintln("error: source '${cfg.source_id}' on host '${cfg.host}' not found")
+        return 1
+    }
+    let out = std.json.encode(RetireSourceResponse {
+        ok: true,
+        host: res.host,
+        source_id: res.source_id,
+        source_removed: res.source_removed,
+        entities_pruned: res.entities_pruned,
+        anomalies_resolved: res.anomalies_resolved,
+        active_anomalies: res.active_anomalies,
+    })
+    std.sys.Stdio.write_out("$out\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn dispatch_source(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.len < 2 || args[1] == "--help" || args[1] == "-h" {
+        std.sys.Stdio.eprintln("usage: fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]")
+        return if args.len >= 2 { 0 } else { 2 }
+    }
+    if args[1] != "retire" {
+        std.sys.Stdio.eprintln("unknown source subcommand: ${args[1]} (expected retire)")
+        return 2
+    }
+    let retire_args = Vec.new<str>()
+    for i in 2..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.eprintln("usage: fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]")
+            return 0
+        }
+        retire_args.push(args[i].clone())
+    }
+    let cfg = build_source_retire_config(retire_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    run_source_retire(cfg)
+}
+
+priv fn dispatch_init_db(args: [str]) -> u8 needs { std.sys.Host } {
+    if has_help_flag(args, 1) {
+        std.sys.Stdio.write_out(init_db_usage_text()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if args.len < 2 {
+        std.sys.Stdio.eprintln("usage: fleet-hub init-db <PATH>")
+        return 2
+    }
+    let store = open_store(args[1]) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    defer { close_store(move store) }
+    let mode = store_journal_mode(mut store) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    let sources = list_sources(mut store) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    let msg = "ok: initialized ${args[1]} (journal_mode=$mode, ${sources.len()} sources)\n"
+    std.sys.Stdio.write_out(msg) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn dispatch_serve(args: [str]) -> u8 needs { std.sys.Host } {
+    if has_help_flag(args, 1) {
+        std.sys.Stdio.write_out(serve_usage_text()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let serve_args = Vec.new<str>()
+    for i in 1..args.len {
+        serve_args.push(args[i].clone())
+    }
+    let cfg = build_serve_config(serve_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    run_server(cfg)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.write_out(usage_text()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        if args[0] == "--version" || args[0] == "-V" {
+            std.sys.Stdio.write_out(format_banner()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        if args[0] == "init-db" {
+            return dispatch_init_db(args.view_of())
+        }
+        if args[0] == "serve" {
+            return dispatch_serve(args.view_of())
+        }
+        if args[0] == "collect" {
+            std.sys.Stdio.eprintln("error: 'collect' subcommands moved to the 'fleet-agent' binary (run 'fleet-agent collect --help')")
+            return 2
+        }
+        if args[0] == "source" {
+            return dispatch_source(args.view_of())
+        }
+        if args[0] == "query" {
+            return run_query_cli(args.view_of())
+        }
+        if args[0] == "mcp" {
+            return run_mcp_cli(args.view_of())
+        }
+        std.sys.Stdio.eprintln("unknown command: ${args[0]}")
+        2
+    }
+}

@@ -38,17 +38,21 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Verify and build Linux x86-64 binary
+      - name: Verify and build Linux x86-64 binaries
         run: |
           blood --version
           blood check
           blood lint
           blood test
-          blood build -o ./fleet-hub-linux-x86_64
+          blood build fleet_hub.main -o ./fleet-hub-linux-x86_64
+          blood build fleet_agent.main -o ./fleet-agent-linux-x86_64
           ./fleet-hub-linux-x86_64 --version
           ./fleet-hub-linux-x86_64 init-db /tmp/release-smoke.db
+          ./fleet-agent-linux-x86_64 --version
+          ./fleet-agent-linux-x86_64 collect --help > /dev/null
+          ./fleet-agent-linux-x86_64 query --help > /dev/null
           rm -f /tmp/release-smoke.db
-          sha256sum fleet-hub-linux-x86_64 > SHA256SUMS.txt
+          sha256sum fleet-hub-linux-x86_64 fleet-agent-linux-x86_64 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -64,11 +68,11 @@ jobs:
             TAG="${REF_NAME}"
           fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" fleet-hub-linux-x86_64 SHA256SUMS.txt --clobber
+            gh release upload "${TAG}" fleet-hub-linux-x86_64 fleet-agent-linux-x86_64 SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG}" fleet-hub-linux-x86_64 SHA256SUMS.txt \
+            gh release create "${TAG}" fleet-hub-linux-x86_64 fleet-agent-linux-x86_64 SHA256SUMS.txt \
               --title "fleet-hub ${TAG}" \
-              --notes "Linux x86-64 release built with Blood ${BLOOD_VERSION} (BLOOD_CPU=generic)."
+              --notes "Linux x86-64 release (fleet-hub + fleet-agent) built with Blood ${BLOOD_VERSION} (BLOOD_CPU=generic)."
           fi
 
   release-container:

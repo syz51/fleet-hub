@@ -1,0 +1,988 @@
+namespace fleet_hub
+
+/// Parsed token rule specification from TOML before environment-variable resolution.
+pub struct AuthTokenSpec {
+    pub id: str = "",
+    pub role: str = "admin",
+    pub tokens: Vec<str> = [],
+    pub token_envs: Vec<str> = [],
+    pub hosts: Vec<str> = [],
+    pub host_prefixes: Vec<str> = [],
+    pub source_prefixes: Vec<str> = [],
+}
+
+/// Active resolved token rule with one or more valid bearer secrets (for dual/multi-token rotation).
+pub struct AuthTokenRule {
+    pub id: str = "",
+    pub role: str = "admin",
+    pub secrets: Vec<str> = [],
+    pub hosts: Vec<str> = [],
+    pub host_prefixes: Vec<str> = [],
+    pub source_prefixes: Vec<str> = [],
+}
+
+/// Server authentication configuration resolved at startup and reloadable on SIGHUP / file updates.
+pub struct AuthConfig {
+    pub require_read_auth: bool = false,
+    pub protect_healthz: bool = false,
+    pub protect_metrics: bool = false,
+    pub tokens_file: str = "",
+    pub config_path: str = "",
+    pub ingest_token_envs: Vec<str> = [],
+    pub inline_specs: Vec<AuthTokenSpec> = [],
+    pub tokens: Vec<AuthTokenRule> = [],
+}
+
+/// Endpoint protection toggles controlling optional bearer auth on read/health/metrics routes.
+@derive(Copy)
+pub struct AuthEndpointFlags {
+    pub require_read_auth: bool = false,
+    pub protect_healthz: bool = false,
+    pub protect_metrics: bool = false,
+}
+
+/// Immutable authentication policy snapshot evaluated for each HTTP request.
+pub struct AuthPolicy {
+    pub require_read_auth: bool = false,
+    pub protect_healthz: bool = false,
+    pub protect_metrics: bool = false,
+    pub auth_enforced: bool = false,
+    pub tokens: Vec<AuthTokenRule> = [],
+}
+
+/// Authorization result mapped to HTTP 200 (allow), 401 (unauthorized), or 403 (forbidden).
+pub enum AuthOutcome {
+    Allowed,
+    Unauthorized { message: str },
+    Forbidden { message: str },
+}
+
+/// Cached filesystem metadata used to detect atomic renames, in-place edits, and symlink swaps.
+pub struct FileFingerprint {
+    pub exists: bool = false,
+    pub resolved_path: str = "",
+    pub dev: u64 = 0,
+    pub inode: u64 = 0,
+    pub inode_hi: u64 = 0,
+    pub len: u64 = 0,
+    pub modified_ns: i64 = 0,
+    pub changed_ns: i64 = 0,
+}
+
+/// Mutable live auth runtime held behind a mutex for zero-downtime SIGHUP and file-based reload.
+pub struct AuthRuntime {
+    pub cfg: AuthConfig,
+    pub legacy_ingest_token: str = "",
+    pub policy: AuthPolicy,
+    pub tokens_file_fp: FileFingerprint = FileFingerprint {},
+    pub config_file_fp: FileFingerprint = FileFingerprint {},
+    pub generation: u64 = 1,
+    pub last_error: str = "",
+}
+
+/// Outcome of a reload check or SIGHUP reload attempt.
+pub struct AuthReloadStatus {
+    pub attempted: bool = false,
+    pub reloaded: bool = false,
+    pub generation: u64 = 1,
+    pub token_rules: u64 = 0,
+    pub error: str = "",
+}
+
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out = Vec.with_capacity<str>(xs.len())
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+priv fn clone_token_rule(r: AuthTokenRule) -> AuthTokenRule {
+    AuthTokenRule {
+        id: r.id.clone(),
+        role: r.role.clone(),
+        secrets: clone_str_vec(r.secrets),
+        hosts: clone_str_vec(r.hosts),
+        host_prefixes: clone_str_vec(r.host_prefixes),
+        source_prefixes: clone_str_vec(r.source_prefixes),
+    }
+}
+
+priv fn clone_token_rules(rules: Vec<AuthTokenRule>) -> Vec<AuthTokenRule> {
+    let out = Vec.with_capacity<AuthTokenRule>(rules.len())
+    for i in 0..rules.len() {
+        out.push(clone_token_rule(rules[i]))
+    }
+    out
+}
+
+priv fn clone_token_spec(s: AuthTokenSpec) -> AuthTokenSpec {
+    AuthTokenSpec {
+        id: s.id.clone(),
+        role: s.role.clone(),
+        tokens: clone_str_vec(s.tokens),
+        token_envs: clone_str_vec(s.token_envs),
+        hosts: clone_str_vec(s.hosts),
+        host_prefixes: clone_str_vec(s.host_prefixes),
+        source_prefixes: clone_str_vec(s.source_prefixes),
+    }
+}
+
+priv fn clone_token_specs(specs: Vec<AuthTokenSpec>) -> Vec<AuthTokenSpec> {
+    let out = Vec.with_capacity<AuthTokenSpec>(specs.len())
+    for i in 0..specs.len() {
+        out.push(clone_token_spec(specs[i]))
+    }
+    out
+}
+
+pub fn clone_auth_policy(p: AuthPolicy) -> AuthPolicy {
+    AuthPolicy {
+        require_read_auth: p.require_read_auth,
+        protect_healthz: p.protect_healthz,
+        protect_metrics: p.protect_metrics,
+        auth_enforced: p.auth_enforced,
+        tokens: clone_token_rules(p.tokens),
+    }
+}
+
+pub fn clone_auth_config(c: AuthConfig) -> AuthConfig {
+    AuthConfig {
+        require_read_auth: c.require_read_auth,
+        protect_healthz: c.protect_healthz,
+        protect_metrics: c.protect_metrics,
+        tokens_file: c.tokens_file.clone(),
+        config_path: c.config_path.clone(),
+        ingest_token_envs: clone_str_vec(c.ingest_token_envs),
+        inline_specs: clone_token_specs(c.inline_specs),
+        tokens: clone_token_rules(c.tokens),
+    }
+}
+
+/// Constant-time comparison for bearer tokens (folds length mismatch to avoid early exit).
+pub fn secure_token_eq(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    let max_len = if ab.len() > bb.len() { ab.len() } else { bb.len() }
+    let diff: u8 = if ab.len() == bb.len() { 0u8 } else { 1u8 }
+    for i in 0..max_len {
+        let ca: u8 = if i < ab.len() { ab[i] } else { 0u8 }
+        let cb: u8 = if i < bb.len() { bb[i] } else { 0u8 }
+        diff = diff | (ca ^ cb)
+    }
+    diff == 0u8
+}
+
+/// Extract the bearer secret from an HTTP `Authorization` header (case-insensitive `Bearer ` scheme).
+pub fn extract_bearer_token(auth_header: Option<str>) -> Option<str> {
+    if auth_header is .Some(hdr) {
+        if hdr.len() > 7 && std.text.eq_ignore_ascii_case(hdr[0..7], "Bearer ") {
+            let tok = hdr[7..hdr.len()].clone()
+            if !tok.is_empty() {
+                return .Some(tok)
+            }
+        }
+    }
+    .None
+}
+
+priv fn rule_matches_secret(rule: AuthTokenRule, provided: str) -> bool {
+    let matched = false
+    for i in 0..rule.secrets.len() {
+        if !rule.secrets[i].is_empty() && secure_token_eq(provided, rule.secrets[i]) {
+            matched = true
+        }
+    }
+    matched
+}
+
+/// Find all token rules matching `provided` without early-returning across the rule list.
+priv fn matching_rules(policy: AuthPolicy, provided: str) -> Vec<AuthTokenRule> {
+    let matches = Vec.new<AuthTokenRule>()
+    for i in 0..policy.tokens.len() {
+        if rule_matches_secret(policy.tokens[i], provided) {
+            matches.push(clone_token_rule(policy.tokens[i]))
+        }
+    }
+    matches
+}
+
+/// Check whether a host matches a rule's `hosts` (exact or trailing `*`) and `host_prefixes` constraints.
+pub fn rule_allows_host(rule: AuthTokenRule, host: str) -> bool {
+    if rule.role == "admin" {
+        return true
+    }
+    if rule.role != "ingest" {
+        return false
+    }
+    if rule.hosts.is_empty() && rule.host_prefixes.is_empty() {
+        return true
+    }
+    for i in 0..rule.hosts.len() {
+        let pat = rule.hosts[i]
+        if pat.ends_with("*") {
+            let prefix = pat[0..(pat.len() - 1)]
+            if host.starts_with(prefix) {
+                return true
+            }
+        } else if host == pat {
+            return true
+        }
+    }
+    for i in 0..rule.host_prefixes.len() {
+        if host.starts_with(rule.host_prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Check whether a `source_id` matches a rule's `source_prefixes` constraint.
+pub fn rule_allows_source(rule: AuthTokenRule, source_id: str) -> bool {
+    if rule.role == "admin" {
+        return true
+    }
+    if rule.role != "ingest" {
+        return false
+    }
+    if rule.source_prefixes.is_empty() {
+        return true
+    }
+    for i in 0..rule.source_prefixes.len() {
+        if source_id.starts_with(rule.source_prefixes[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Check whether a single rule allows ingesting `(host, source_id, fact_hosts)`.
+pub fn rule_allows_ingest_batch(
+    rule: AuthTokenRule,
+    host: str,
+    source_id: str,
+    fact_hosts: [str],
+) -> bool {
+    if rule.role == "admin" {
+        return true
+    }
+    if rule.role != "ingest" {
+        return false
+    }
+    if !rule_allows_host(rule, host) {
+        return false
+    }
+    if !rule_allows_source(rule, source_id) {
+        return false
+    }
+    for i in 0..fact_hosts.len {
+        let fh = if fact_hosts[i].is_empty() { host } else { fact_hosts[i] }
+        if !rule_allows_host(rule, fh) {
+            return false
+        }
+    }
+    true
+}
+
+/// Check whether `rule` has host or source scoping restrictions (false for `admin`).
+pub fn rule_is_scoped(rule: AuthTokenRule) -> bool {
+    if rule.role == "admin" {
+        return false
+    }
+    !rule.hosts.is_empty() || !rule.host_prefixes.is_empty() || !rule.source_prefixes.is_empty()
+}
+
+/// Build an effective `AuthPolicy` from `ServerConfig`, merging legacy `ingest_token` if set.
+pub fn effective_auth_policy(cfg: ServerConfig) -> AuthPolicy {
+    let tokens = clone_token_rules(cfg.auth.tokens)
+    if !cfg.ingest_token.is_empty() {
+        let already = false
+        for i in 0..tokens.len() {
+            if tokens[i].role == "admin" && rule_matches_secret(tokens[i], cfg.ingest_token) {
+                already = true
+            }
+        }
+        if !already {
+            tokens.push(AuthTokenRule {
+                id: "legacy-ingest-token",
+                role: "admin",
+                secrets: [cfg.ingest_token.clone()].to_vec(),
+            })
+        }
+    }
+    let enforced = !tokens.is_empty()
+        || !cfg.auth.tokens_file.is_empty()
+        || cfg.auth.require_read_auth
+        || cfg.auth.protect_healthz
+        || cfg.auth.protect_metrics
+    AuthPolicy {
+        require_read_auth: cfg.auth.require_read_auth,
+        protect_healthz: cfg.auth.protect_healthz,
+        protect_metrics: cfg.auth.protect_metrics,
+        auth_enforced: enforced,
+        tokens,
+    }
+}
+
+/// Authorize an admin mutation (`ack`/`snooze`/`resolve`/`DELETE /v1/sources`).
+pub fn authorize_admin(policy: AuthPolicy, auth_header: Option<str>) -> AuthOutcome {
+    if !policy.auth_enforced {
+        return .Allowed
+    }
+    let .Some(provided) = extract_bearer_token(auth_header) else {
+        return .Unauthorized { message: "invalid or missing bearer token" }
+    }
+    let matched = matching_rules(policy, provided)
+    if matched.is_empty() {
+        return .Unauthorized { message: "invalid or missing bearer token" }
+    }
+    for i in 0..matched.len() {
+        if matched[i].role == "admin" {
+            return .Allowed
+        }
+    }
+    .Forbidden { message: "admin token required for this operation" }
+}
+
+/// Authorize a protected read endpoint (`/v1/anomalies`, `/v1/entities`, `/v1/entity`, `/v1/sources`, `/v1/healthz`, `/metrics`).
+pub fn authorize_read(policy: AuthPolicy, auth_header: Option<str>, required: bool) -> AuthOutcome {
+    if !required {
+        return .Allowed
+    }
+    let .Some(provided) = extract_bearer_token(auth_header) else {
+        return .Unauthorized { message: "bearer token required for read access" }
+    }
+    let matched = matching_rules(policy, provided)
+    if matched.is_empty() {
+        return .Unauthorized { message: "invalid or missing bearer token" }
+    }
+    for i in 0..matched.len() {
+        if matched[i].role == "admin" || matched[i].role == "read" {
+            return .Allowed
+        }
+    }
+    .Forbidden { message: "read or admin token required for this endpoint" }
+}
+
+/// Result of step-1 ingest header authentication (before body parsing).
+pub struct IngestAuthGrant {
+    pub outcome: AuthOutcome,
+    pub unrestricted: bool = false,
+    pub matched_rules: Vec<AuthTokenRule> = [],
+}
+
+/// Step 1 of ingest authorization: verify bearer token exists and holds `admin` or `ingest` role.
+pub fn authorize_ingest_header(policy: AuthPolicy, auth_header: Option<str>) -> IngestAuthGrant {
+    if !policy.auth_enforced {
+        return IngestAuthGrant {
+            outcome: .Allowed,
+            unrestricted: true,
+        }
+    }
+    let .Some(provided) = extract_bearer_token(auth_header) else {
+        return IngestAuthGrant {
+            outcome: .Unauthorized { message: "invalid or missing bearer token" },
+        }
+    }
+    let matched = matching_rules(policy, provided)
+    if matched.is_empty() {
+        return IngestAuthGrant {
+            outcome: .Unauthorized { message: "invalid or missing bearer token" },
+        }
+    }
+    let eligible = Vec.new<AuthTokenRule>()
+    let is_admin = false
+    for i in 0..matched.len() {
+        if matched[i].role == "admin" {
+            is_admin = true
+            eligible.push(clone_token_rule(matched[i]))
+        } else if matched[i].role == "ingest" {
+            eligible.push(clone_token_rule(matched[i]))
+        }
+    }
+    if eligible.is_empty() {
+        return IngestAuthGrant {
+            outcome: .Forbidden { message: "ingest or admin token required for /v1/ingest" },
+        }
+    }
+    IngestAuthGrant {
+        outcome: .Allowed,
+        unrestricted: is_admin,
+        matched_rules: eligible,
+    }
+}
+
+/// Step 2 of ingest authorization: check host, source_id, per-fact hosts, existing source owner, and prune target hosts.
+/// Returns `.Allowed` if at least one matched rule permits EVERY target host and `source_id`.
+pub fn authorize_ingest_targets(
+    grant: IngestAuthGrant,
+    host: str,
+    source_id: str,
+    fact_hosts: [str],
+    existing_source_host: Option<str>,
+    existing_entity_hosts: [str],
+) -> AuthOutcome {
+    if grant.unrestricted {
+        return .Allowed
+    }
+    for i in 0..grant.matched_rules.len() {
+        let rule = grant.matched_rules[i]
+        if !rule_allows_ingest_batch(rule, host, source_id, fact_hosts) {
+            continue
+        }
+        let ok = true
+        if existing_source_host is .Some(owner_host) {
+            if !rule_allows_host(rule, owner_host) {
+                ok = false
+            }
+        }
+        if ok {
+            for j in 0..existing_entity_hosts.len {
+                if !rule_allows_host(rule, existing_entity_hosts[j]) {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            return .Allowed
+        }
+    }
+    .Forbidden { message: "token scope does not permit ingesting or pruning host '$host' / source '$source_id'" }
+}
+
+/// Convert an `AuthOutcome` denial into the standard JSON HTTP error response.
+pub fn auth_denial_response(outcome: AuthOutcome) -> http.Response {
+    match outcome {
+        AuthOutcome.Unauthorized { message } => http.Response.error_json(401, "unauthorized", message)
+            .with_header("WWW-Authenticate", "Bearer realm=\"fleet-hub\""),
+        AuthOutcome.Forbidden { message } => http.Response.error_json(403, "forbidden", message),
+        AuthOutcome.Allowed => http.Response.error_json(500, "internal_error", "unexpected allowed outcome"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TOML parsing & validation for [auth] and standalone tokens files
+// ---------------------------------------------------------------------------
+
+priv fn auth_opt_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn auth_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn validate_non_empty_entries(section: str, key: str, items: [str]) fails { fleet_core.ConfigError } {
+    for i in 0..items.len {
+        if items[i].trim().is_empty() {
+            fail fleet_core.ConfigError { message: "config field '${section}.$key[$i]' must not be empty" }
+        }
+    }
+}
+
+priv fn parse_token_spec_table(tbl: toml.Value, section: str) -> AuthTokenSpec fails { fleet_core.ConfigError } {
+    if !(tbl is toml.Value.Table { .. }) {
+        fail fleet_core.ConfigError { message: "config entry '$section' must be a table" }
+    }
+    let id = ""
+    if auth_opt_str(tbl, section, "id")? is .Some(v) {
+        id = v.trim()
+    }
+    let role = "ingest"
+    if auth_opt_str(tbl, section, "role")? is .Some(r) {
+        let low = std.text.ascii_lower_str(r.trim())
+        if low != "admin" && low != "ingest" && low != "read" {
+            fail fleet_core.ConfigError { message: "config field '${section}.role' must be one of admin, ingest, read (got '$r')" }
+        }
+        role = low
+    }
+    let tokens = Vec.new<str>()
+    if auth_opt_str(tbl, section, "token")? is .Some(t) {
+        if t.is_empty() {
+            fail fleet_core.ConfigError { message: "config field '${section}.token' must not be empty" }
+        }
+        tokens.push(t)
+    }
+    if auth_opt_str_list(tbl, section, "tokens")? is .Some(ts) {
+        for i in 0..ts.len() {
+            if ts[i].is_empty() {
+                fail fleet_core.ConfigError { message: "config field '${section}.tokens[$i]' must not be empty" }
+            }
+            tokens.push(ts[i].clone())
+        }
+    }
+    let token_envs = Vec.new<str>()
+    if auth_opt_str(tbl, section, "token_env")? is .Some(ev) {
+        let trimmed = ev.trim()
+        if trimmed.is_empty() {
+            fail fleet_core.ConfigError { message: "config field '${section}.token_env' must not be empty" }
+        }
+        token_envs.push(trimmed)
+    }
+    if auth_opt_str_list(tbl, section, "token_envs")? is .Some(evs) {
+        for i in 0..evs.len() {
+            let trimmed = evs[i].trim()
+            if trimmed.is_empty() {
+                fail fleet_core.ConfigError { message: "config field '${section}.token_envs[$i]' must not be empty" }
+            }
+            token_envs.push(trimmed)
+        }
+    }
+    if tokens.is_empty() && token_envs.is_empty() {
+        fail fleet_core.ConfigError { message: "config entry '$section' must configure at least one of token, tokens, token_env, or token_envs" }
+    }
+    let hosts = Vec.new<str>()
+    if auth_opt_str_list(tbl, section, "hosts")? is .Some(hs) {
+        validate_non_empty_entries(section, "hosts", hs.view_of())?
+        for i in 0..hs.len() {
+            let h = hs[i].trim()
+            if h == "*" {
+                fail fleet_core.ConfigError { message: "config field '${section}.hosts[$i]' must not be bare '*' (omit hosts for unrestricted ingest)" }
+            }
+            hosts.push(h)
+        }
+    }
+    let host_prefixes = Vec.new<str>()
+    if auth_opt_str_list(tbl, section, "host_prefixes")? is .Some(hps) {
+        validate_non_empty_entries(section, "host_prefixes", hps.view_of())?
+        for i in 0..hps.len() {
+            host_prefixes.push(hps[i].trim())
+        }
+    }
+    let source_prefixes = Vec.new<str>()
+    if auth_opt_str_list(tbl, section, "source_prefixes")? is .Some(sps) {
+        validate_non_empty_entries(section, "source_prefixes", sps.view_of())?
+        for i in 0..sps.len() {
+            source_prefixes.push(sps[i].trim())
+        }
+    }
+    if role != "ingest" && (!hosts.is_empty() || !host_prefixes.is_empty() || !source_prefixes.is_empty()) {
+        fail fleet_core.ConfigError { message: "config entry '$section' with role '$role' cannot set hosts, host_prefixes, or source_prefixes (scoping is only valid for role = 'ingest')" }
+    }
+    AuthTokenSpec {
+        id,
+        role,
+        tokens,
+        token_envs,
+        hosts,
+        host_prefixes,
+        source_prefixes,
+    }
+}
+
+/// Parse an array-of-tables (`[[auth.tokens]]` or `[[tokens]]`) from a TOML table.
+pub fn parse_token_spec_array(tbl: toml.Value, section: str, key: str) -> Vec<AuthTokenSpec> fails { fleet_core.ConfigError } {
+    let out = Vec.new<AuthTokenSpec>()
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    out.push(parse_token_spec_table(items[i], "${section}.${key}[$i]")?)
+                }
+            },
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an array of token tables" },
+        }
+    }
+    out
+}
+
+/// Parse a standalone reloadable TOML tokens file (supports `[[tokens]]` and/or `[[auth.tokens]]`).
+pub fn parse_tokens_file_toml(raw_toml: str) -> Vec<AuthTokenSpec> fails { fleet_core.ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.ConfigError { message: "tokens file TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let specs = parse_token_spec_array(doc, "tokens_file", "tokens")?
+    if doc.get("auth") is .Some(auth_val) {
+        if !(auth_val is toml.Value.Table { .. }) {
+            fail fleet_core.ConfigError { message: "tokens file field 'auth' must be a table" }
+        }
+        let nested = parse_token_spec_array(auth_val, "tokens_file.auth", "tokens")?
+        for i in 0..nested.len() {
+            specs.push(clone_token_spec(nested[i]))
+        }
+    }
+    if specs.is_empty() {
+        fail fleet_core.ConfigError { message: "tokens file must define at least one [[tokens]] or [[auth.tokens]] entry" }
+    }
+    specs
+}
+
+/// Resolve `AuthTokenSpec` entries into active `AuthTokenRule` entries by reading env vars.
+pub fn resolve_token_specs(specs: [AuthTokenSpec]) -> Vec<AuthTokenRule> needs { std.sys.Env } fails { fleet_core.ConfigError } {
+    let out = Vec.with_capacity<AuthTokenRule>(specs.len)
+    for i in 0..specs.len {
+        let s = specs[i]
+        let secrets = Vec.new<str>()
+        for j in 0..s.tokens.len() {
+            if !s.tokens[j].is_empty() {
+                secrets.push(s.tokens[j].clone())
+            }
+        }
+        for j in 0..s.token_envs.len() {
+            let env_name = s.token_envs[j]
+            if std.sys.Env.var(env_name) is .Some(val) {
+                if !val.is_empty() {
+                    secrets.push(val)
+                }
+            }
+        }
+        if secrets.is_empty() {
+            let label = if s.id.is_empty() { "tokens[$i]" } else { s.id }
+            fail fleet_core.ConfigError { message: "auth token entry '$label' resolved to zero non-empty secrets" }
+        }
+        out.push(AuthTokenRule {
+            id: s.id.clone(),
+            role: s.role.clone(),
+            secrets,
+            hosts: clone_str_vec(s.hosts),
+            host_prefixes: clone_str_vec(s.host_prefixes),
+            source_prefixes: clone_str_vec(s.source_prefixes),
+        })
+    }
+    out
+}
+
+/// Resolve a `tokens_file` path relative to `config_path`'s parent directory when relative.
+pub fn resolve_tokens_file_path(config_path: str, raw_tokens_file: str) -> str {
+    let trimmed = raw_tokens_file.trim()
+    if trimmed.is_empty() || trimmed.starts_with("/") || config_path.is_empty() {
+        return trimmed
+    }
+    let parent = std.path.parent(config_path) catch {
+        NotFound => return trimmed,
+    }
+    if parent.is_empty() || parent == "." {
+        trimmed
+    } else {
+        std.path.join(parent, trimmed)
+    }
+}
+
+/// Read, parse, and resolve a standalone tokens TOML file from disk.
+pub fn load_tokens_file(path: str) -> Vec<AuthTokenRule> needs { std.sys.Fs, std.sys.Env } fails { fleet_core.ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail fleet_core.ConfigError { message: "unable to read auth tokens file '$path'" },
+        std.Malformed { .. } => fail fleet_core.ConfigError { message: "auth tokens file '$path' is not valid UTF-8" },
+    }
+    let specs = parse_tokens_file_toml(text)?
+    resolve_token_specs(specs.view_of())?
+}
+
+/// Resolve legacy `[server]` env-var tokens (`ingest_token_envs` / `ingest_token_env`) into an admin rule if non-empty.
+pub fn resolve_legacy_env_tokens(env_names: [str]) -> Vec<str> needs { std.sys.Env } {
+    let secrets = Vec.new<str>()
+    for i in 0..env_names.len {
+        let name = env_names[i].trim()
+        if !name.is_empty() {
+            if std.sys.Env.var(name) is .Some(v) {
+                if !v.is_empty() {
+                    secrets.push(v)
+                }
+            }
+        }
+    }
+    secrets
+}
+
+/// Combine legacy env tokens, inline `[auth.tokens]`, and `tokens_file` into a validated `AuthPolicy`.
+pub fn build_auth_policy_from_sources(
+    flags: AuthEndpointFlags,
+    legacy_env_names: [str],
+    legacy_literal_token: str,
+    inline_specs: [AuthTokenSpec],
+    tokens_file: str,
+) -> AuthPolicy needs { std.sys.Fs, std.sys.Env } fails { fleet_core.ConfigError } {
+    let rules = Vec.new<AuthTokenRule>()
+
+    let legacy_secrets = resolve_legacy_env_tokens(legacy_env_names)
+    if !legacy_literal_token.is_empty() {
+        let dup = false
+        for i in 0..legacy_secrets.len() {
+            if secure_token_eq(legacy_secrets[i], legacy_literal_token) {
+                dup = true
+            }
+        }
+        if !dup {
+            legacy_secrets.push(legacy_literal_token.clone())
+        }
+    }
+    if !legacy_secrets.is_empty() {
+        rules.push(AuthTokenRule {
+            id: "server-env-admin",
+            role: "admin",
+            secrets: legacy_secrets,
+        })
+    }
+
+    let inline_rules = resolve_token_specs(inline_specs)?
+    for i in 0..inline_rules.len() {
+        rules.push(clone_token_rule(inline_rules[i]))
+    }
+
+    if !tokens_file.is_empty() {
+        let file_rules = load_tokens_file(tokens_file)?
+        for i in 0..file_rules.len() {
+            rules.push(clone_token_rule(file_rules[i]))
+        }
+    }
+
+    if (flags.require_read_auth || flags.protect_healthz || flags.protect_metrics) && rules.is_empty() {
+        fail fleet_core.ConfigError { message: "auth read/healthz/metrics protection is enabled, but no tokens are configured" }
+    }
+    if !tokens_file.is_empty() && rules.is_empty() {
+        fail fleet_core.ConfigError { message: "auth.tokens_file '$tokens_file' resolved to zero active tokens" }
+    }
+
+    let enforced = !rules.is_empty()
+        || !tokens_file.is_empty()
+        || flags.require_read_auth
+        || flags.protect_healthz
+        || flags.protect_metrics
+
+    AuthPolicy {
+        require_read_auth: flags.require_read_auth,
+        protect_healthz: flags.protect_healthz,
+        protect_metrics: flags.protect_metrics,
+        auth_enforced: enforced,
+        tokens: rules,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// File fingerprinting & SIGHUP / file-based reload runtime
+// ---------------------------------------------------------------------------
+
+pub fn stat_file_fingerprint(path: str) -> FileFingerprint needs { std.sys.Fs } {
+    if path.is_empty() {
+        return FileFingerprint {}
+    }
+    let resolved = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => path.clone(),
+    }
+    let st = std.sys.Fs.stat(resolved) catch {
+        std.sys.IoError { .. } => return FileFingerprint { exists: false, resolved_path: resolved },
+    }
+    FileFingerprint {
+        exists: true,
+        resolved_path: resolved,
+        dev: st.dev,
+        inode: st.inode,
+        inode_hi: st.inode_hi,
+        len: st.len,
+        modified_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+    }
+}
+
+priv fn fingerprint_changed(a: FileFingerprint, b: FileFingerprint) -> bool {
+    // Virtual layers (MemFs/SimFs) leave inode=0 and modified_ns=0; reload conservatively when both are zero.
+    if b.exists && b.inode == 0 && b.inode_hi == 0 && b.modified_ns == 0 {
+        return true
+    }
+    a.exists != b.exists
+        || a.resolved_path != b.resolved_path
+        || a.dev != b.dev
+        || a.inode != b.inode
+        || a.inode_hi != b.inode_hi
+        || a.len != b.len
+        || a.modified_ns != b.modified_ns
+        || a.changed_ns != b.changed_ns
+}
+
+/// Initialize mutable `AuthRuntime` from a resolved `ServerConfig`.
+pub fn init_auth_runtime(cfg: ServerConfig) -> AuthRuntime needs { std.sys.Fs } {
+    let policy = effective_auth_policy(cfg)
+    let tokens_fp = stat_file_fingerprint(cfg.auth.tokens_file)
+    let config_fp = stat_file_fingerprint(cfg.auth.config_path)
+    // Only preserve `cfg.ingest_token` as a static fallback when auth did not already resolve env/config sources.
+    let legacy_fallback = if cfg.auth.ingest_token_envs.is_empty() && cfg.auth.config_path.is_empty() {
+        cfg.ingest_token.clone()
+    } else {
+        ""
+    }
+    AuthRuntime {
+        cfg: clone_auth_config(cfg.auth),
+        legacy_ingest_token: legacy_fallback,
+        policy,
+        tokens_file_fp: tokens_fp,
+        config_file_fp: config_fp,
+        generation: 1,
+        last_error: "",
+    }
+}
+
+/// Reload auth configuration and/or tokens file into `rt`, keeping the last valid policy on error.
+pub fn reload_auth_runtime(mut rt: AuthRuntime, force: bool) -> AuthReloadStatus needs { std.sys.Fs, std.sys.Env } {
+    let has_tokens_file = !rt.cfg.tokens_file.is_empty()
+    let has_config_file = !rt.cfg.config_path.is_empty()
+    if !force && !has_tokens_file {
+        return AuthReloadStatus {
+            attempted: false,
+            reloaded: false,
+            generation: rt.generation,
+            token_rules: rt.policy.tokens.len(),
+        }
+    }
+
+    let next_tokens_fp = if has_tokens_file {
+        stat_file_fingerprint(rt.cfg.tokens_file)
+    } else {
+        rt.tokens_file_fp
+    }
+    let next_config_fp = if has_config_file {
+        stat_file_fingerprint(rt.cfg.config_path)
+    } else {
+        rt.config_file_fp
+    }
+
+    if !force && !fingerprint_changed(rt.tokens_file_fp, next_tokens_fp) {
+        return AuthReloadStatus {
+            attempted: false,
+            reloaded: false,
+            generation: rt.generation,
+            token_rules: rt.policy.tokens.len(),
+        }
+    }
+
+    // Re-read main config file when present (SIGHUP reload of inline [auth] settings or tokens_file path).
+    let eff_require_read = rt.cfg.require_read_auth
+    let eff_protect_healthz = rt.cfg.protect_healthz
+    let eff_protect_metrics = rt.cfg.protect_metrics
+    let eff_tokens_file = rt.cfg.tokens_file.clone()
+    let eff_env_names = clone_str_vec(rt.cfg.ingest_token_envs)
+    let eff_inline_specs = clone_token_specs(rt.cfg.inline_specs)
+
+    if force && has_config_file {
+        let parsed = load_config_file(rt.cfg.config_path) catch {
+            e => {
+                rt.last_error = e.message.clone()
+                return AuthReloadStatus {
+                    attempted: true,
+                    reloaded: false,
+                    generation: rt.generation,
+                    token_rules: rt.policy.tokens.len(),
+                    error: e.message,
+                }
+            },
+        }
+        eff_require_read = parsed.auth_require_read
+        eff_protect_healthz = parsed.auth_protect_healthz
+        eff_protect_metrics = parsed.auth_protect_metrics
+        eff_tokens_file = resolve_tokens_file_path(rt.cfg.config_path, parsed.auth_tokens_file)
+        eff_env_names = clone_str_vec(parsed.ingest_token_envs)
+        if eff_env_names.is_empty() && !parsed.ingest_token_env.is_empty() {
+            eff_env_names.push(parsed.ingest_token_env.clone())
+        }
+        eff_inline_specs = clone_token_specs(parsed.auth_token_specs)
+        next_tokens_fp = stat_file_fingerprint(eff_tokens_file)
+    }
+
+    let next_policy = build_auth_policy_from_sources(
+        AuthEndpointFlags {
+            require_read_auth: eff_require_read,
+            protect_healthz: eff_protect_healthz,
+            protect_metrics: eff_protect_metrics,
+        },
+        eff_env_names.view_of(),
+        rt.legacy_ingest_token,
+        eff_inline_specs.view_of(),
+        eff_tokens_file,
+    ) catch {
+        e => {
+            // Keep last known good policy; record failed fingerprint to avoid repeating identical parse errors until the file changes again (SIGHUP always retries).
+            rt.tokens_file_fp = next_tokens_fp
+            rt.config_file_fp = next_config_fp
+            rt.last_error = e.message.clone()
+            return AuthReloadStatus {
+                attempted: true,
+                reloaded: false,
+                generation: rt.generation,
+                token_rules: rt.policy.tokens.len(),
+                error: e.message,
+            }
+        },
+    }
+
+    rt.cfg.require_read_auth = eff_require_read
+    rt.cfg.protect_healthz = eff_protect_healthz
+    rt.cfg.protect_metrics = eff_protect_metrics
+    rt.cfg.tokens_file = eff_tokens_file
+    rt.cfg.ingest_token_envs = eff_env_names
+    rt.cfg.inline_specs = eff_inline_specs
+    rt.cfg.tokens = clone_token_rules(next_policy.tokens)
+    rt.policy = next_policy
+    rt.tokens_file_fp = next_tokens_fp
+    rt.config_file_fp = next_config_fp
+    rt.generation += 1
+    rt.last_error = ""
+
+    AuthReloadStatus {
+        attempted: true,
+        reloaded: true,
+        generation: rt.generation,
+        token_rules: rt.policy.tokens.len(),
+    }
+}
+
+/// Drain any pending SIGHUP signals without blocking. Returns true if at least one SIGHUP arrived.
+pub fn drain_hup_signals(hup_watcher: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let saw_hup = false
+    loop {
+        let sig_opt = std.sys.Signals.try_recv(hup_watcher) catch {
+            std.sys.IoError { .. } => break,
+        }
+        if sig_opt is .Some(sig) {
+            if sig == std.sys.Signal.Hup {
+                saw_hup = true
+            }
+        } else {
+            break
+        }
+    }
+    saw_hup
+}
+
+/// Check pending SIGHUP or tokens_file updates, reload under mutex if needed, and return the active `AuthPolicy`.
+pub fn poll_and_get_auth_policy(
+    auth_rt: view std.sync.Shared<std.sync.Mutex<AuthRuntime>>,
+    hup_watcher: std.sys.SignalWatcher,
+) -> AuthPolicy needs { std.sys.Fs, std.sys.Env, std.sys.Signals, std.sys.Stdio } {
+    let force_hup = drain_hup_signals(hup_watcher)
+    let (status, policy) = std.sync.Shared.with_mutex(auth_rt, { mut rt =>
+        let st = reload_auth_runtime(mut rt, force_hup)
+        (st, clone_auth_policy(rt.policy))
+    })
+    if status.attempted {
+        if status.reloaded {
+            let reason = if force_hup { "SIGHUP" } else { "tokens_file change" }
+            std.sys.Stdio.eprintln("fleet-hub: reloaded auth policy via $reason (gen=${status.generation}, rules=${status.token_rules})")
+        } else if !status.error.is_empty() {
+            std.sys.Stdio.eprintln("warn: auth policy reload failed (keeping gen=${status.generation}): ${status.error}")
+        }
+    }
+    policy
+}

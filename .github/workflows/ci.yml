@@ -48,7 +48,7 @@ jobs:
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "${BLOOD_VERSION}"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Blood check, lint, test, and build
+      - name: Blood workspace check, lint, test, and build both binaries
         env:
           BLOOD_CPU: generic
         run: |
@@ -56,12 +56,18 @@ jobs:
           blood check
           blood lint
           blood test
-          blood build -o ./fleet-hub
+          blood build fleet_hub.main -o ./fleet-hub
+          blood build fleet_agent.main -o ./fleet-agent
           ./fleet-hub --version
-          ./fleet-hub --help
+          ./fleet-hub --help > /dev/null
           ./fleet-hub init-db /tmp/ci-smoke.db
-          ./fleet-hub collect host --host ci-runner --dry-run > /dev/null
-          rm -f /tmp/ci-smoke.db ./fleet-hub
+          ./fleet-agent --version
+          ./fleet-agent --help > /dev/null
+          ./fleet-agent collect --help > /dev/null
+          ./fleet-agent collect host --help > /dev/null
+          ./fleet-agent query --help > /dev/null
+          ./fleet-agent collect host --host ci-runner --dry-run > /dev/null
+          rm -f /tmp/ci-smoke.db ./fleet-hub ./fleet-agent
 
   container-smoke:
     runs-on: ubuntu-latest
@@ -74,7 +80,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
-      - name: Build container image
+      - name: Build fleet-hub container image (default runtime stage)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
@@ -86,5 +92,23 @@ jobs:
           cache-from: type=gha,scope=container-linux-amd64
           cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max,scope=container-linux-amd64' || '' }}
 
-      - name: Smoke-test container against /v1/healthz
+      - name: Smoke-test fleet-hub container against /v1/healthz
         run: ./scripts/smoke_test_container.sh fleet-hub:ci-smoke
+
+      - name: Build fleet-agent container image (runtime-agent stage)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          target: runtime-agent
+          platforms: linux/amd64
+          load: true
+          tags: fleet-agent:ci-smoke
+          build-args: |
+            BLOOD_VERSION=${{ env.BLOOD_VERSION }}
+          cache-from: type=gha,scope=container-linux-amd64
+
+      - name: Smoke-test fleet-agent container
+        run: |
+          docker run --rm fleet-agent:ci-smoke --version
+          docker run --rm fleet-agent:ci-smoke collect --help > /dev/null
+          docker run --rm fleet-agent:ci-smoke query --help > /dev/null

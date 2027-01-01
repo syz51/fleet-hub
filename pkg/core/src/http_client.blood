@@ -1,0 +1,396 @@
+namespace fleet_core
+
+/// Build a valid `POST /v1/ingest` JSON envelope from typed facts.
+pub fn build_ingest_json(
+    source_id: str,
+    host: str,
+    expected_interval_secs: i64,
+    observed_at: i64,
+    replace_source: bool,
+    facts: [FactInput],
+) -> str {
+    let out = "{"
+    out.push("\"source_id\":")
+    out.push(std.json.encode(source_id))
+    out.push(",\"host\":")
+    out.push(std.json.encode(host))
+    out.push(",\"expected_interval_secs\":$expected_interval_secs")
+    out.push(",\"observed_at\":$observed_at")
+    out.push(",\"replace_source\":")
+    out.push(if replace_source { "true" } else { "false" })
+    out.push(",\"facts\":[")
+    for i in 0..facts.len {
+        if i > 0 {
+            out.push(",")
+        }
+        let f = facts[i]
+        out.push("{\"entity_key\":")
+        out.push(std.json.encode(f.entity_key))
+        out.push(",\"kind\":")
+        out.push(std.json.encode(f.kind))
+        if !f.host.is_empty() {
+            out.push(",\"host\":")
+            out.push(std.json.encode(f.host))
+        }
+        out.push(",\"payload\":")
+        out.push(if f.payload_json.is_empty() { "{}" } else { f.payload_json })
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+/// Format a safe `curl -K` config file with proper escaping and newline rejection.
+pub fn format_curl_config(token: str) -> str fails { CollectorError } {
+    let clean = token.trim()
+    if clean.contains("\n") || clean.contains("\r") {
+        fail CollectorError { message: "bearer token must not contain CR or LF characters" }
+    }
+    let cfg_text = "header = \"Content-Type: application/json\"\n"
+    if !clean.is_empty() {
+        let escaped = clean.replace("\\", "\\\\").replace("\"", "\\\"")
+        cfg_text.push("header = \"Authorization: Bearer $escaped\"\n")
+    }
+    cfg_text
+}
+
+/// Format a complete `curl -K -` stdin config carrying headers and `data-raw` payload
+/// so neither bearer tokens nor request bodies touch temp files or process argv.
+pub fn format_curl_stdin_config(token: str, body_json: str) -> str fails { CollectorError } {
+    let cfg = format_curl_config(token)?
+    let escaped_body = body_json
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    cfg.push("data-raw = \"$escaped_body\"\n")
+    cfg
+}
+
+/// Split `curl -w "\n%{http_code}"` stdout into `(http_status_code, response_body)`.
+pub fn parse_curl_http_response(stdout: str) -> (i64, str) {
+    let trimmed = stdout
+    let last_nl: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '\n' {
+            last_nl = .Some(i)
+        }
+    }
+    if last_nl is .Some(nl) {
+        let code_s = trimmed[(nl + 1)..trimmed.len()].trim()
+        let body = trimmed[0..nl].clone()
+        let code = std.num.parse_i64(code_s) catch {
+            std.Malformed { .. } | std.Overflow => 0,
+        }
+        return (code, body)
+    }
+    let direct = std.num.parse_i64(trimmed.trim()) catch {
+        std.Malformed { .. } | std.Overflow => 0,
+    }
+    (direct, "")
+}
+
+/// True for HTTP status codes worth retrying with bounded backoff (`429`, `5xx`).
+pub fn is_retryable_http_status(code: i64) -> bool {
+    code == 429 || (code >= 500 && code <= 599)
+}
+
+/// True for curl exit codes caused by transient network/transport failures.
+pub fn is_retryable_curl_exit(exit_code: u8) -> bool {
+    match exit_code {
+        6 | 7 | 28 | 35 | 52 | 55 | 56 | 92 => true,
+        _ => false,
+    }
+}
+
+/// Bounded exponential backoff delay in milliseconds for retry attempt index (0-based).
+pub fn retry_backoff_ms(attempt: u64) -> i64 {
+    match attempt {
+        0 => 500,
+        1 => 1500,
+        _ => 3000,
+    }
+}
+
+priv enum CurlAttempt {
+    Success(str),
+    Transient(str),
+    Permanent(str),
+}
+
+priv fn post_ingest_once(url: str, stdin_cfg: str) -> CurlAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "POST")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return CurlAttempt.Permanent("failed to execute curl for $url"),
+    }
+    let cfg_bytes = std.bytes.of_str(stdin_cfg)
+    let write_res = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+    if write_res is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return CurlAttempt.Transient("failed streaming curl config to stdin for $url")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return CurlAttempt.Transient("curl I/O error posting to $url"),
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => {
+            let (http_code, body) = parse_curl_http_response(out.stdout)
+            if http_code >= 200 && http_code < 300 {
+                return CurlAttempt.Success(body)
+            }
+            let detail = if !body.trim().is_empty() { body.trim() } else { out.stderr.trim() }
+            let msg = "ingest POST to $url returned HTTP $http_code: $detail"
+            if is_retryable_http_status(http_code) {
+                CurlAttempt.Transient(msg)
+            } else {
+                CurlAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Code { code } => {
+            let err_s = out.stderr.trim()
+            let msg = "ingest POST to $url failed (curl exit $code): $err_s"
+            if is_retryable_curl_exit(code) {
+                CurlAttempt.Transient(msg)
+            } else {
+                CurlAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Signal { .. } => CurlAttempt.Transient("curl terminated by signal posting to $url"),
+        _ => CurlAttempt.Transient("curl terminated abnormally posting to $url"),
+    }
+}
+
+priv const MAX_INGEST_ATTEMPTS: u64 = 3
+
+/// Push an ingest JSON body to `<hub_url>/v1/ingest` using system `curl -K -` over stdin
+/// (zero temp files, bearer token never in argv or on disk) with bounded retry/backoff
+/// on transient network and 5xx/429 responses.
+pub fn post_ingest_json(
+    hub_url: str,
+    token: str,
+    body_json: str,
+) -> str needs { std.sys.Clock, std.sys.Process } fails { CollectorError } {
+    let stdin_cfg = format_curl_stdin_config(token, body_json)?
+    let base = if hub_url.ends_with("/") { hub_url[0..(hub_url.len() - 1)].clone() } else { hub_url.clone() }
+    let url = "$base/v1/ingest"
+    let last_err = "ingest POST to $url failed"
+
+    for attempt in 0..MAX_INGEST_ATTEMPTS {
+        match post_ingest_once(url, stdin_cfg) {
+            CurlAttempt.Success(body) => return body,
+            CurlAttempt.Permanent(msg) => fail CollectorError { message: msg },
+            CurlAttempt.Transient(msg) => {
+                last_err = msg
+                if attempt + 1 < MAX_INGEST_ATTEMPTS {
+                    let delay_ms = retry_backoff_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ms * 1_000_000 })
+                }
+            },
+        }
+    }
+    fail CollectorError { message: "$last_err (after $MAX_INGEST_ATTEMPTS attempts)" }
+}
+
+/// Build the properly percent-encoded `DELETE /v1/sources?host=...&source_id=...` URL.
+pub fn build_retire_source_url(hub_url: str, host: str, source_id: str) -> str {
+    let base = if hub_url.ends_with("/") { hub_url[0..(hub_url.len() - 1)].clone() } else { hub_url.clone() }
+    let url = "$base/v1/sources?host="
+    std.url.encode_component(mut url, host)
+    url.push("&source_id=")
+    std.url.encode_component(mut url, source_id)
+    url
+}
+
+priv fn delete_source_once(url: str, stdin_cfg: str) -> CurlAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "DELETE")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return CurlAttempt.Permanent("failed to execute curl for $url"),
+    }
+    let cfg_bytes = std.bytes.of_str(stdin_cfg)
+    let write_res = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+    if write_res is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return CurlAttempt.Transient("failed streaming curl config to stdin for $url")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return CurlAttempt.Transient("curl I/O error calling DELETE $url"),
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => {
+            let (http_code, body) = parse_curl_http_response(out.stdout)
+            if http_code >= 200 && http_code < 300 {
+                return CurlAttempt.Success(body)
+            }
+            let detail = if !body.trim().is_empty() { body.trim() } else { out.stderr.trim() }
+            let msg = "DELETE $url returned HTTP $http_code: $detail"
+            if is_retryable_http_status(http_code) {
+                CurlAttempt.Transient(msg)
+            } else {
+                CurlAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Code { code } => {
+            let err_s = out.stderr.trim()
+            let msg = "DELETE $url failed (curl exit $code): $err_s"
+            if is_retryable_curl_exit(code) {
+                CurlAttempt.Transient(msg)
+            } else {
+                CurlAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Signal { .. } => CurlAttempt.Transient("curl terminated by signal calling DELETE $url"),
+        _ => CurlAttempt.Transient("curl terminated abnormally calling DELETE $url"),
+    }
+}
+
+/// Parameters for an authenticated remote `DELETE /v1/sources` call.
+pub struct DeleteSourceRequest {
+    pub hub_url: str,
+    pub host: str,
+    pub source_id: str,
+    pub token: str,
+}
+
+/// Send an authenticated `DELETE /v1/sources?host=H&source_id=S` request via `curl -K -` over stdin.
+pub fn delete_source_http_url(
+    req: DeleteSourceRequest,
+) -> str needs { std.sys.Clock, std.sys.Process } fails { CollectorError } {
+    let stdin_cfg = format_curl_config(req.token)?
+    let url = build_retire_source_url(req.hub_url, req.host, req.source_id)
+    let last_err = "DELETE $url failed"
+    let max_attempts: u64 = 3
+
+    for attempt in 0..max_attempts {
+        match delete_source_once(url, stdin_cfg) {
+            CurlAttempt.Success(body) => return body,
+            CurlAttempt.Permanent(msg) => fail CollectorError { message: msg },
+            CurlAttempt.Transient(msg) => {
+                last_err = msg
+                if attempt + 1 < max_attempts {
+                    let delay_ms = retry_backoff_ms(attempt)
+                    std.sys.Clock.sleep(std.time.Duration { ns: delay_ms * 1_000_000 })
+                }
+            },
+        }
+    }
+    fail CollectorError { message: "$last_err (after $max_attempts attempts)" }
+}
+
+priv enum GetAttempt {
+    Success(i64, str),
+    Transient(str),
+    Permanent(str),
+}
+
+priv fn get_hub_once(url: str, stdin_cfg: str) -> GetAttempt needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-sS")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "10")
+    std.sys.arg(mut cmd, "-X")
+    std.sys.arg(mut cmd, "GET")
+    std.sys.arg(mut cmd, "-K")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "\n%{http_code}")
+    std.sys.arg(mut cmd, url)
+
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => return GetAttempt.Permanent("failed to execute curl for $url"),
+    }
+    let cfg_bytes = std.bytes.of_str(stdin_cfg)
+    let write_res = try std.sys.PipeChild.write_all(mut child, cfg_bytes.view_of())
+    if write_res is .Err(_) {
+        std.sys.PipeChild.abort(move child)
+        return GetAttempt.Transient("failed streaming curl config to stdin for $url")
+    }
+    let out = std.sys.PipeChild.close(move child) catch {
+        std.sys.IoError { .. } => return GetAttempt.Transient("curl I/O error calling GET $url"),
+    }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => {
+            let (http_code, body) = parse_curl_http_response(out.stdout)
+            if (http_code >= 200 && http_code < 300) || http_code == 404 {
+                return GetAttempt.Success(http_code, body)
+            }
+            let detail = if !body.trim().is_empty() { body.trim() } else { out.stderr.trim() }
+            let msg = "GET $url returned HTTP $http_code: $detail"
+            if is_retryable_http_status(http_code) {
+                GetAttempt.Transient(msg)
+            } else {
+                GetAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Code { code } => {
+            let err_s = out.stderr.trim()
+            let msg = "GET $url failed (curl exit $code): $err_s"
+            if is_retryable_curl_exit(code) {
+                GetAttempt.Transient(msg)
+            } else {
+                GetAttempt.Permanent(msg)
+            }
+        },
+        std.sys.Exit.Signal { .. } => GetAttempt.Transient("curl terminated by signal calling GET $url"),
+        _ => GetAttempt.Transient("curl terminated abnormally calling GET $url"),
+    }
+}
+
+/// Perform an authenticated `GET` request against a remote `fleet-hub` HTTP endpoint via `curl -K -`.
+pub fn get_hub_http(
+    url: str,
+    token: str,
+) -> (i64, str) needs { std.sys.Clock, std.sys.Process } fails { QueryError } {
+    let stdin_cfg = format_curl_config(token) catch {
+        e => fail QueryError { message: e.message },
+    }
+    let last_err = "GET $url failed"
+    let max_attempts: u64 = 2
+    for attempt in 0..max_attempts {
+        match get_hub_once(url, stdin_cfg) {
+            GetAttempt.Success(code, body) => return (code, body),
+            GetAttempt.Permanent(msg) => fail QueryError { message: msg },
+            GetAttempt.Transient(msg) => {
+                last_err = msg
+                if attempt + 1 < max_attempts {
+                    std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+                }
+            },
+        }
+    }
+    fail QueryError { message: "$last_err (after $max_attempts attempts)" }
+}
+
+/// Resolve the bearer read token from an explicit env var name, `FLEET_HUB_READ_TOKEN`, or `FLEET_HUB_INGEST_TOKEN`.
+pub fn resolve_read_token(token_env: str) -> str needs { std.sys.Env } {
+    if !token_env.is_empty() {
+        return std.sys.Env.var(token_env) ?? ""
+    }
+    let read_tok = std.sys.Env.var("FLEET_HUB_READ_TOKEN") ?? ""
+    if !read_tok.is_empty() {
+        return read_tok
+    }
+    std.sys.Env.var("FLEET_HUB_INGEST_TOKEN") ?? ""
+}
