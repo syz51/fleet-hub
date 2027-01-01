@@ -418,6 +418,24 @@ test "parse_config_toml loads skew granularity, group_by_os, pins, and per-tool 
     }
     assert found_blood && found_docker && found_ts
 
+    // Accept major.minor.patch at both global [skew] and per-tool [skew.tools.*] scopes.
+    let mmp_raw = """
+        [skew]
+        compare = " MAJOR.MINOR.PATCH "
+
+        [skew.pins]
+        blood = "0.0.27"
+
+        [skew.tools.blood]
+        compare = "major.minor.patch"
+    """
+    let mmp_cfg = parse_config_toml(mmp_raw)?
+    assert mmp_cfg.thresholds.skew_compare == "major.minor.patch"
+    assert mmp_cfg.thresholds.skew_tool_policies.len() == 1
+    assert mmp_cfg.thresholds.skew_tool_policies[0].tool == "blood"
+    assert mmp_cfg.thresholds.skew_tool_policies[0].compare == "major.minor.patch"
+    assert mmp_cfg.thresholds.skew_tool_policies[0].pin == "0.0.27"
+
     // Reject invalid skew compare mode, severity, and empty pins.
     assert (try parse_config_toml("[skew]\ncompare = \"patch\"\n")).is_err()
     assert (try parse_config_toml("[skew.tools.docker]\ncompare = \"bogus\"\n")).is_err()

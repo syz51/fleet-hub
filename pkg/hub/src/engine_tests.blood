@@ -378,6 +378,79 @@ test "version_skew policy supports major.minor comparison, OS-family scoping, pi
     assert !res_linux[0].summary.contains("node-mac")
 }
 
+test "version_skew policy supports major.minor.patch for commit-suffixed tool versions" {
+    assert normalize_version_for_compare("0.0.27 (b574eb11)", "major.minor.patch") == "0.0.27"
+    assert normalize_version_for_compare("0.0.27 (fcb6d629)", "major.minor.patch") == "0.0.27"
+    assert normalize_version_for_compare("0.0.27", "major.minor.patch") == "0.0.27"
+    assert normalize_version_for_compare("0.0.27 (b574eb11)", " MAJOR.MINOR.PATCH ") == "0.0.27"
+    assert normalize_version_for_compare("0.4.2 (9a1b2c3d)", "major.minor.patch") == "0.4.2"
+    assert normalize_version_for_compare("v0.4.2-dev+g9a1b2c3", "major.minor.patch") == "0.4.2"
+    assert normalize_version_for_compare("1.86.0 (05f9846f8 2025-03-31)", "major.minor.patch") == "1.86.0"
+    assert normalize_version_for_compare("v28.1.4-ce", "major.minor.patch") == "28.1.4"
+    assert normalize_version_for_compare("1.2.3.4-rc1", "major.minor.patch") == "1.2.3"
+    assert normalize_version_for_compare("1.2", "major.minor.patch") == "1.2"
+    assert normalize_version_for_compare("dev-snapshot", "major.minor.patch") == "dev-snapshot"
+
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let commit_suffixed = [
+        mk_entity("node-a", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.27 (b574eb11)\"}"),
+        mk_entity("node-b", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.27 (fcb6d629)\"}"),
+        mk_entity("node-a", "tool/board", "tool_version", "{\"tool\":\"board\",\"version\":\"0.4.2 (1111aaaa)\"}"),
+        mk_entity("node-b", "tool/board", "tool_version", "{\"tool\":\"board\",\"version\":\"0.4.2 (2222bbbb)\"}"),
+        mk_entity("node-a", "tool/rustc", "tool_version", "{\"tool\":\"rustc\",\"version\":\"1.86.0 (05f9846f8 2025-03-31)\"}"),
+        mk_entity("node-b", "tool/rustc", "tool_version", "{\"tool\":\"rustc\",\"version\":\"1.86.0 (05f9846f8)\"}"),
+    ]
+
+    // Matching pin 0.0.27 and cross-host commit-only differences produce zero anomalies under major.minor.patch.
+    let pin_match_cfg = fleet_core.ThresholdsConfig {
+        skew_compare: "major.minor.patch",
+        skew_tool_policies: [
+            fleet_core.ToolSkewPolicy {
+                tool: "blood",
+                compare: "major.minor.patch",
+                pin: "0.0.27",
+                severity: "critical",
+            },
+        ].to_vec(),
+    }
+    let res_match = evaluate_anomalies(sources.view_of(), commit_suffixed, 2000, pin_match_cfg)
+    assert res_match.len() == 0
+
+    // Pinning blood to 0.0.28 catches patch drift even when commit hashes are stripped.
+    let pin_fail_cfg = fleet_core.ThresholdsConfig {
+        skew_compare: "major.minor.patch",
+        skew_tool_policies: [
+            fleet_core.ToolSkewPolicy {
+                tool: "blood",
+                compare: "major.minor.patch",
+                pin: "0.0.28",
+                severity: "critical",
+            },
+        ].to_vec(),
+    }
+    let res_pin_fail = evaluate_anomalies(sources.view_of(), commit_suffixed, 2000, pin_fail_cfg)
+    assert res_pin_fail.len() == 1
+    assert res_pin_fail[0].dedup_key == "version_skew:blood"
+    assert res_pin_fail[0].severity == "critical"
+    assert res_pin_fail[0].title.contains("0.0.28")
+    assert res_pin_fail[0].summary.contains("major.minor.patch")
+
+    // Unpinned patch drift across hosts IS caught under major.minor.patch (unlike major.minor).
+    let patch_drift = [
+        mk_entity("node-a", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.27 (b574eb11)\"}"),
+        mk_entity("node-b", "tool/blood", "tool_version", "{\"tool\":\"blood\",\"version\":\"0.0.28 (fcb6d629)\"}"),
+        mk_entity("node-a", "tool/rustc", "tool_version", "{\"tool\":\"rustc\",\"version\":\"1.86.0 (05f9846f8)\"}"),
+        mk_entity("node-b", "tool/rustc", "tool_version", "{\"tool\":\"rustc\",\"version\":\"1.86.1 (9999ffff)\"}"),
+    ]
+    let mmp_cfg = fleet_core.ThresholdsConfig {
+        skew_compare: "major.minor.patch",
+    }
+    let res_drift = evaluate_anomalies(sources.view_of(), patch_drift, 2000, mmp_cfg)
+    assert res_drift.len() == 2
+    assert res_drift[0].dedup_key == "version_skew:blood"
+    assert res_drift[1].dedup_key == "version_skew:rustc"
+}
+
 test "eval_profiler respects target_host attribution when present in payload" {
     let sources: Vec<fleet_core.SourceRecord> = []
     let entities = [

@@ -118,8 +118,8 @@ priv fn validate_severity(section: str, key: str, raw: str) -> str fails { fleet
 
 priv fn validate_skew_compare(section: str, key: str, raw: str) -> str fails { fleet_core.ConfigError } {
     let low = std.text.ascii_lower_str(raw.trim())
-    if low != "exact" && low != "major.minor" && low != "major" {
-        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of exact, major.minor, major (got '$raw')" }
+    if low != "exact" && low != "major.minor.patch" && low != "major.minor" && low != "major" {
+        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of exact, major.minor.patch, major.minor, major (got '$raw')" }
     }
     low
 }

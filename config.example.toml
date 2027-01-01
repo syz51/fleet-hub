@@ -104,7 +104,7 @@ vacuum_max_pages = 65536
 [skew]
 enabled = true
 severity = "warn"
-# Comparison granularity: "exact" (default), "major.minor", or "major".
+# Comparison granularity: "exact" (default), "major.minor.patch", "major.minor", or "major".
 compare = "exact"
 # When true, compare tool versions only among hosts in the same OS family (e.g. linux vs macos).
 group_by_os = false
