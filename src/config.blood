@@ -257,6 +257,9 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let state_dir_entries_critical: i64 = 2000
     let config_sync_max_age_secs: i64 = 86_400
     let config_sync_critical_age_secs: i64 = 172_800
+    let terraform_max_age_secs: i64 = 86_400
+    let terraform_critical_age_secs: i64 = 172_800
+    let terraform_drift_severity = "warn"
     let probe_cert_warn_days: i64 = 14
     let probe_cert_critical_days: i64 = 3
     let probe_http_latency_warn_ms: i64 = 0
@@ -264,6 +267,20 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let probe_auth_critical_days: i64 = 1
     let probe_secret_template_max_age_secs: i64 = 86_400
     let probe_secret_template_critical_age_secs: i64 = 172_800
+    let probe_postgres_conn_warn_pct: i64 = 80
+    let probe_postgres_conn_critical_pct: i64 = 95
+    let probe_postgres_db_size_warn_mb: i64 = 0
+    let probe_postgres_db_size_critical_mb: i64 = 0
+    let probe_postgres_dead_tuple_warn_pct: i64 = 20
+    let probe_postgres_dead_tuple_critical_pct: i64 = 40
+    let probe_postgres_autovacuum_max_age_secs: i64 = 86_400
+    let probe_postgres_autovacuum_critical_age_secs: i64 = 259_200
+    let probe_postgres_restore_drill_max_age_secs: i64 = 2_592_000
+    let probe_postgres_restore_drill_critical_age_secs: i64 = 5_184_000
+    let probe_expiry_warn_days: i64 = 14
+    let probe_expiry_critical_days: i64 = 3
+    let probe_expiry_usage_warn_pct: i64 = 80
+    let probe_expiry_usage_critical_pct: i64 = 95
     let meta_process_mode = "enforce_autopilot"
     let meta_process_warn_only_severity = "info"
     let meta_process_enforce_severity = "warn"
@@ -775,6 +792,15 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_i64_field(drf, "drift", "config_sync_critical_age_secs")? is .Some(v) {
             config_sync_critical_age_secs = validate_range("drift", "config_sync_critical_age_secs", v, 0, 31_536_000)?
         }
+        if opt_i64_field(drf, "drift", "terraform_max_age_secs")? is .Some(v) {
+            terraform_max_age_secs = validate_range("drift", "terraform_max_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(drf, "drift", "terraform_critical_age_secs")? is .Some(v) {
+            terraform_critical_age_secs = validate_range("drift", "terraform_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_str_field(drf, "drift", "terraform_drift_severity")? is .Some(s) {
+            terraform_drift_severity = validate_severity("drift", "terraform_drift_severity", s)?
+        }
     }
     if sqlite_db_warn_mb > 0 && sqlite_db_critical_mb > 0 && sqlite_db_warn_mb > sqlite_db_critical_mb {
         fail ConfigError { message: "drift.sqlite_db_warn_mb ($sqlite_db_warn_mb) must not exceed drift.sqlite_db_critical_mb ($sqlite_db_critical_mb)" }
@@ -787,6 +813,9 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     }
     if config_sync_max_age_secs > 0 && config_sync_critical_age_secs > 0 && config_sync_critical_age_secs < config_sync_max_age_secs {
         fail ConfigError { message: "drift.config_sync_critical_age_secs ($config_sync_critical_age_secs) must not be less than drift.config_sync_max_age_secs ($config_sync_max_age_secs)" }
+    }
+    if terraform_max_age_secs > 0 && terraform_critical_age_secs > 0 && terraform_critical_age_secs < terraform_max_age_secs {
+        fail ConfigError { message: "drift.terraform_critical_age_secs ($terraform_critical_age_secs) must not be less than drift.terraform_max_age_secs ($terraform_max_age_secs)" }
     }
 
     if opt_table_field(doc, "root", "probe")? is .Some(prb) {
@@ -811,6 +840,48 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_i64_field(prb, "probe", "secret_template_critical_age_secs")? is .Some(v) {
             probe_secret_template_critical_age_secs = validate_range("probe", "secret_template_critical_age_secs", v, 0, 31_536_000)?
         }
+        if opt_i64_field(prb, "probe", "postgres_conn_warn_pct")? is .Some(v) {
+            probe_postgres_conn_warn_pct = validate_range("probe", "postgres_conn_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_conn_critical_pct")? is .Some(v) {
+            probe_postgres_conn_critical_pct = validate_range("probe", "postgres_conn_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_db_size_warn_mb")? is .Some(v) {
+            probe_postgres_db_size_warn_mb = validate_range("probe", "postgres_db_size_warn_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_db_size_critical_mb")? is .Some(v) {
+            probe_postgres_db_size_critical_mb = validate_range("probe", "postgres_db_size_critical_mb", v, 0, 100_000_000)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_dead_tuple_warn_pct")? is .Some(v) {
+            probe_postgres_dead_tuple_warn_pct = validate_range("probe", "postgres_dead_tuple_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_dead_tuple_critical_pct")? is .Some(v) {
+            probe_postgres_dead_tuple_critical_pct = validate_range("probe", "postgres_dead_tuple_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_autovacuum_max_age_secs")? is .Some(v) {
+            probe_postgres_autovacuum_max_age_secs = validate_range("probe", "postgres_autovacuum_max_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_autovacuum_critical_age_secs")? is .Some(v) {
+            probe_postgres_autovacuum_critical_age_secs = validate_range("probe", "postgres_autovacuum_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_restore_drill_max_age_secs")? is .Some(v) {
+            probe_postgres_restore_drill_max_age_secs = validate_range("probe", "postgres_restore_drill_max_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(prb, "probe", "postgres_restore_drill_critical_age_secs")? is .Some(v) {
+            probe_postgres_restore_drill_critical_age_secs = validate_range("probe", "postgres_restore_drill_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if opt_i64_field(prb, "probe", "expiry_warn_days")? is .Some(v) {
+            probe_expiry_warn_days = validate_range("probe", "expiry_warn_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "expiry_critical_days")? is .Some(v) {
+            probe_expiry_critical_days = validate_range("probe", "expiry_critical_days", v, 0, 3650)?
+        }
+        if opt_i64_field(prb, "probe", "expiry_usage_warn_pct")? is .Some(v) {
+            probe_expiry_usage_warn_pct = validate_range("probe", "expiry_usage_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(prb, "probe", "expiry_usage_critical_pct")? is .Some(v) {
+            probe_expiry_usage_critical_pct = validate_range("probe", "expiry_usage_critical_pct", v, 0, 100)?
+        }
     }
     if probe_cert_warn_days > 0 && probe_cert_critical_days > probe_cert_warn_days {
         fail ConfigError { message: "probe.cert_critical_days ($probe_cert_critical_days) must not exceed probe.cert_warn_days ($probe_cert_warn_days)" }
@@ -820,6 +891,27 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     }
     if probe_secret_template_max_age_secs > 0 && probe_secret_template_critical_age_secs > 0 && probe_secret_template_critical_age_secs < probe_secret_template_max_age_secs {
         fail ConfigError { message: "probe.secret_template_critical_age_secs ($probe_secret_template_critical_age_secs) must not be less than probe.secret_template_max_age_secs ($probe_secret_template_max_age_secs)" }
+    }
+    if probe_postgres_conn_warn_pct > 0 && probe_postgres_conn_critical_pct > 0 && probe_postgres_conn_warn_pct > probe_postgres_conn_critical_pct {
+        fail ConfigError { message: "probe.postgres_conn_warn_pct ($probe_postgres_conn_warn_pct) must not exceed probe.postgres_conn_critical_pct ($probe_postgres_conn_critical_pct)" }
+    }
+    if probe_postgres_db_size_warn_mb > 0 && probe_postgres_db_size_critical_mb > 0 && probe_postgres_db_size_warn_mb > probe_postgres_db_size_critical_mb {
+        fail ConfigError { message: "probe.postgres_db_size_warn_mb ($probe_postgres_db_size_warn_mb) must not exceed probe.postgres_db_size_critical_mb ($probe_postgres_db_size_critical_mb)" }
+    }
+    if probe_postgres_dead_tuple_warn_pct > 0 && probe_postgres_dead_tuple_critical_pct > 0 && probe_postgres_dead_tuple_warn_pct > probe_postgres_dead_tuple_critical_pct {
+        fail ConfigError { message: "probe.postgres_dead_tuple_warn_pct ($probe_postgres_dead_tuple_warn_pct) must not exceed probe.postgres_dead_tuple_critical_pct ($probe_postgres_dead_tuple_critical_pct)" }
+    }
+    if probe_postgres_autovacuum_max_age_secs > 0 && probe_postgres_autovacuum_critical_age_secs > 0 && probe_postgres_autovacuum_critical_age_secs < probe_postgres_autovacuum_max_age_secs {
+        fail ConfigError { message: "probe.postgres_autovacuum_critical_age_secs ($probe_postgres_autovacuum_critical_age_secs) must not be less than probe.postgres_autovacuum_max_age_secs ($probe_postgres_autovacuum_max_age_secs)" }
+    }
+    if probe_postgres_restore_drill_max_age_secs > 0 && probe_postgres_restore_drill_critical_age_secs > 0 && probe_postgres_restore_drill_critical_age_secs < probe_postgres_restore_drill_max_age_secs {
+        fail ConfigError { message: "probe.postgres_restore_drill_critical_age_secs ($probe_postgres_restore_drill_critical_age_secs) must not be less than probe.postgres_restore_drill_max_age_secs ($probe_postgres_restore_drill_max_age_secs)" }
+    }
+    if probe_expiry_warn_days > 0 && probe_expiry_critical_days > probe_expiry_warn_days {
+        fail ConfigError { message: "probe.expiry_critical_days ($probe_expiry_critical_days) must not exceed probe.expiry_warn_days ($probe_expiry_warn_days)" }
+    }
+    if probe_expiry_usage_warn_pct > 0 && probe_expiry_usage_critical_pct > 0 && probe_expiry_usage_warn_pct > probe_expiry_usage_critical_pct {
+        fail ConfigError { message: "probe.expiry_usage_warn_pct ($probe_expiry_usage_warn_pct) must not exceed probe.expiry_usage_critical_pct ($probe_expiry_usage_critical_pct)" }
     }
 
     if opt_table_field(doc, "root", "meta_process")? is .Some(mp) {
@@ -1273,6 +1365,9 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             state_dir_entries_critical,
             config_sync_max_age_secs,
             config_sync_critical_age_secs,
+            terraform_max_age_secs,
+            terraform_critical_age_secs,
+            terraform_drift_severity,
             probe_cert_warn_days,
             probe_cert_critical_days,
             probe_http_latency_warn_ms,
@@ -1280,6 +1375,20 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             probe_auth_critical_days,
             probe_secret_template_max_age_secs,
             probe_secret_template_critical_age_secs,
+            probe_postgres_conn_warn_pct,
+            probe_postgres_conn_critical_pct,
+            probe_postgres_db_size_warn_mb,
+            probe_postgres_db_size_critical_mb,
+            probe_postgres_dead_tuple_warn_pct,
+            probe_postgres_dead_tuple_critical_pct,
+            probe_postgres_autovacuum_max_age_secs,
+            probe_postgres_autovacuum_critical_age_secs,
+            probe_postgres_restore_drill_max_age_secs,
+            probe_postgres_restore_drill_critical_age_secs,
+            probe_expiry_warn_days,
+            probe_expiry_critical_days,
+            probe_expiry_usage_warn_pct,
+            probe_expiry_usage_critical_pct,
             meta_process_mode,
             meta_process_warn_only_severity,
             meta_process_enforce_severity,
