@@ -229,29 +229,85 @@ priv fn read_safe_ui_file(ui_dir: str, rel_path: str) -> Option<Vec<u8>> needs {
     .Some(std.bytes.Bytes.into_vec(move buf))
 }
 
-priv fn serve_ui_from_disk(ui_dir: str, path: str) -> Option<http.Response> needs { std.sys.Fs } {
+priv fn content_etag(bytes: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(bytes))
+    "\"${hex[0..16]}\""
+}
+
+priv fn read_disk_ui_asset(
+    ui_dir: str,
+    rel_path: str,
+    want_gzip: bool,
+) -> Option<(Vec<u8>, bool)> needs { std.sys.Fs } {
+    if want_gzip && !std.text.ascii_lower_str(rel_path).ends_with(".gz") {
+        let gz_rel = "${rel_path}.gz"
+        if read_safe_ui_file(ui_dir, gz_rel) is .Some(gz_bytes) {
+            return .Some((move gz_bytes, true))
+        }
+    }
+    if read_safe_ui_file(ui_dir, rel_path) is .Some(raw_bytes) {
+        return .Some((move raw_bytes, false))
+    }
+    .None
+}
+
+priv fn build_disk_ui_response(
+    move bytes: Vec<u8>,
+    is_gzipped: bool,
+    content_type: str,
+    cache_control: str,
+    if_none_match: Option<str>,
+) -> http.Response {
+    let is_html = content_type.starts_with("text/html")
+    let etag = content_etag(bytes.view_of())
+    if etag_matches(if_none_match, etag) {
+        let not_mod = http.Response.empty(304)
+            .with_header("ETag", etag)
+            .with_header("Cache-Control", cache_control)
+            .with_header("Vary", "Accept-Encoding")
+        return with_ui_security_headers(move not_mod, is_html)
+    }
+    let resp = http.Response.bytes(200, move bytes)
+        .with_content_type(content_type)
+        .with_header("ETag", etag)
+        .with_header("Cache-Control", cache_control)
+        .with_header("Vary", "Accept-Encoding")
+    let resp_enc = if is_gzipped {
+        resp.with_header("Content-Encoding", "gzip")
+    } else {
+        resp
+    }
+    with_ui_security_headers(move resp_enc, is_html)
+}
+
+priv fn serve_ui_from_disk(
+    ui_dir: str,
+    path: str,
+    accept_encoding: Option<str>,
+    if_none_match: Option<str>,
+) -> Option<http.Response> needs { std.sys.Fs } {
+    let want_gzip = accepts_gzip(accept_encoding)
     let clean_rel = if path == "/" { "index.html" } else { path[1..path.len()].clone() }
-    if read_safe_ui_file(ui_dir, clean_rel) is .Some(bytes) {
+    if read_disk_ui_asset(ui_dir, clean_rel, want_gzip) is .Some((bytes, is_gzipped)) {
         let ct = content_type_for_path(clean_rel)
-        let is_html = ct.starts_with("text/html")
         let cache = if path.starts_with("/assets/") {
             "public, max-age=31536000, immutable"
         } else {
             "no-cache"
         }
-        let resp = http.Response.bytes(200, move bytes)
-            .with_content_type(ct)
-            .with_header("Cache-Control", cache)
-        return .Some(with_ui_security_headers(move resp, is_html))
+        return .Some(build_disk_ui_response(move bytes, is_gzipped, ct, cache, if_none_match))
     }
     if looks_like_static_asset_path(path) {
         return .Some(http.Response.error_json(404, "not_found", "ui asset not found"))
     }
-    if read_safe_ui_file(ui_dir, "index.html") is .Some(bytes) {
-        let resp = http.Response.bytes(200, move bytes)
-            .with_content_type("text/html; charset=utf-8")
-            .with_header("Cache-Control", "no-cache")
-        return .Some(with_ui_security_headers(move resp, true))
+    if read_disk_ui_asset(ui_dir, "index.html", want_gzip) is .Some((bytes, is_gzipped)) {
+        return .Some(build_disk_ui_response(
+            move bytes,
+            is_gzipped,
+            "text/html; charset=utf-8",
+            "no-cache",
+            if_none_match,
+        ))
     }
     .None
 }
@@ -273,7 +329,7 @@ pub fn serve_ui_request(
         return http.Response.error_json(400, "bad_path", "invalid ui path")
     }
     if !ui_dir.is_empty() {
-        if serve_ui_from_disk(ui_dir, path) is .Some(disk_resp) {
+        if serve_ui_from_disk(ui_dir, path, accept_encoding, if_none_match) is .Some(disk_resp) {
             return disk_resp
         }
     }

@@ -2203,13 +2203,14 @@ priv fn eval_tailscale_peer(
     let present = json_bool(e.payload_json, "present", true)
     let online = json_bool(e.payload_json, "online", true)
     let always_on = json_bool(e.payload_json, "always_on", false)
+    let key_expiry_only = json_bool(e.payload_json, "key_expiry_only", false)
     let conn_mode = std.text.ascii_lower_str(json_str(e.payload_json, "connection_mode", "").trim())
     let relay = json_str(e.payload_json, "active_derp_relay", "")
     let allow_derp = json_bool(e.payload_json, "allow_derp", false)
     let unexpected_derp = json_bool(e.payload_json, "unexpected_derp", false) ||
         (conn_mode == "derp" && !allow_derp)
 
-    if always_on && (!present || !online) {
+    if !key_expiry_only && always_on && (!present || !online) {
         let title = if !present {
             "Tailscale always-on peer missing: $name"
         } else {
@@ -2232,7 +2233,7 @@ priv fn eval_tailscale_peer(
         })
     }
 
-    if unexpected_derp && present && online {
+    if !key_expiry_only && unexpected_derp && present && online {
         let relay_label = if relay.is_empty() { "DERP" } else { "DERP($relay)" }
         out.push(fleet_core.AnomalyFinding {
             dedup_key: "tailscale_derp_relay:${e.host}:$name",
@@ -3024,6 +3025,293 @@ priv fn eval_cloud_budget(e: fleet_core.EntityRecord, now_secs: i64, cfg: fleet_
             summary: "Cloud $label breached thresholds: ${std.text.join(reasons, "; ")}",
             evidence_json: e.payload_json.clone(),
         })
+    }
+}
+
+priv fn eval_cloud_spend(e: fleet_core.EntityRecord, now_secs: i64, cfg: fleet_core.ThresholdsConfig, mut out: Vec<fleet_core.AnomalyFinding>) {
+    let provider = json_str(e.payload_json, "provider", "cloud")
+    let account = json_str(e.payload_json, "account", e.entity_key)
+    let service = json_str(e.payload_json, "service", "")
+    let period = json_str(e.payload_json, "period", "monthly")
+    let billing_cycle = json_str(e.payload_json, "billing_cycle", "")
+    let subject = if service.is_empty() { "$provider/$account" } else { "$provider/$account/$service" }
+    let label = "$subject ($period)"
+    let dedup_id = if service.is_empty() {
+        "$provider:$account:$period"
+    } else {
+        "$provider:$account:$service:$period"
+    }
+    if eval_budget_telemetry_health(e, "cloud spend", label, now_secs, cfg, mut out) {
+        return
+    }
+
+    let amount_cents = json_i64(e.payload_json, "amount_cents", 0)
+    let baseline_cents = json_i64(e.payload_json, "baseline_cents", 0)
+    let ceiling_cents = json_i64(e.payload_json, "ceiling_cents", 0)
+    let currency = json_str(e.payload_json, "currency", "USD")
+    let raw_spike = json_i64(e.payload_json, "spike_ratio_x100", 0)
+    let raw_ceil_pct = json_i64(e.payload_json, "ceiling_pct", -1)
+
+    let eff_ceil_pct = if raw_ceil_pct >= 0 {
+        raw_ceil_pct
+    } else if ceiling_cents > 0 && amount_cents >= 0 {
+        safe_ratio_x100(amount_cents, ceiling_cents)
+    } else {
+        -1
+    }
+    let eff_spike = if baseline_cents > 0 && amount_cents > 0 {
+        safe_ratio_x100(amount_cents, baseline_cents)
+    } else {
+        raw_spike
+    }
+
+    let w_pct = resolve_budget_threshold(json_i64(e.payload_json, "warn_pct", -1), cfg.budget_cloud_spend_warn_pct)
+    let c_pct = resolve_budget_threshold(json_i64(e.payload_json, "critical_pct", -1), cfg.budget_cloud_spend_critical_pct)
+    let sp_warn = resolve_budget_threshold(json_i64(e.payload_json, "spike_warn_ratio_x100", -1), cfg.budget_cloud_spend_spike_warn_pct)
+    let sp_crit = resolve_budget_threshold(json_i64(e.payload_json, "spike_critical_ratio_x100", -1), cfg.budget_cloud_spend_spike_critical_pct)
+    let s_warn = json_i64(e.payload_json, "spend_warn_cents", -1)
+    let s_crit = json_i64(e.payload_json, "spend_critical_cents", -1)
+
+    let sev = ""
+    let reasons = Vec.new<str>()
+
+    if eff_ceil_pct >= 0 {
+        let amt_ctx = if ceiling_cents > 0 {
+            " (${format_cents(amount_cents, currency)} / ${format_cents(ceiling_cents, currency)})"
+        } else {
+            ""
+        }
+        if c_pct > 0 && eff_ceil_pct >= c_pct {
+            sev = max_severity(sev, "critical")
+            reasons.push("invoice spend ${eff_ceil_pct}% of ceiling$amt_ctx >= critical ${c_pct}%")
+        } else if w_pct > 0 && eff_ceil_pct >= w_pct {
+            sev = max_severity(sev, "warn")
+            reasons.push("invoice spend ${eff_ceil_pct}% of ceiling$amt_ctx >= warn ${w_pct}%")
+        }
+    }
+
+    if eff_spike > 0 && amount_cents >= cfg.budget_cloud_spend_min_cents {
+        let base_ctx = if baseline_cents > 0 {
+            " (${format_cents(amount_cents, currency)} vs ${format_cents(baseline_cents, currency)})"
+        } else {
+            ""
+        }
+        if sp_crit > 0 && eff_spike >= sp_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("spend ${format_x100(eff_spike)}x baseline$base_ctx >= critical ${format_x100(sp_crit)}x")
+        } else if sp_warn > 0 && eff_spike >= sp_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("spend ${format_x100(eff_spike)}x baseline$base_ctx >= warn ${format_x100(sp_warn)}x")
+        }
+    }
+
+    if s_crit > 0 && amount_cents >= s_crit {
+        sev = max_severity(sev, "critical")
+        reasons.push("actual spend ${format_cents(amount_cents, currency)} >= critical ${format_cents(s_crit, currency)}")
+    } else if s_warn > 0 && amount_cents >= s_warn {
+        sev = max_severity(sev, "warn")
+        reasons.push("actual spend ${format_cents(amount_cents, currency)} >= warn ${format_cents(s_warn, currency)}")
+    }
+
+    if !reasons.is_empty() {
+        let cycle_tag = if billing_cycle.is_empty() { "" } else { " [$billing_cycle]" }
+        out.push(fleet_core.AnomalyFinding {
+            dedup_key: "cloud_spend:${e.host}:$dedup_id",
+            severity: sev,
+            category: "budget",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Cloud invoice spend anomaly: $label$cycle_tag",
+            summary: "Actual cloud spend for $label$cycle_tag breached thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_notification_health(e: fleet_core.EntityRecord, cfg: fleet_core.ThresholdsConfig, mut out: Vec<fleet_core.AnomalyFinding>) {
+    let channel = json_str(e.payload_json, "channel", e.entity_key)
+    let healthy = json_bool(e.payload_json, "healthy", true)
+    let consecutive_failures = json_i64(e.payload_json, "consecutive_failures", 0)
+    let last_error = json_str(e.payload_json, "last_error", "")
+
+    if healthy && consecutive_failures <= 0 {
+        return
+    }
+    let eff_failures = if consecutive_failures > 0 { consecutive_failures } else { 1 }
+    let warn_cnt = cfg.notification_failure_warn_count
+    let crit_cnt = cfg.notification_failure_critical_count
+    let sev = if crit_cnt > 0 && eff_failures >= crit_cnt {
+        "critical"
+    } else if warn_cnt > 0 && eff_failures >= warn_cnt {
+        "warn"
+    } else {
+        ""
+    }
+    if sev.is_empty() {
+        return
+    }
+    let err_note = if last_error.is_empty() { "" } else { ": $last_error" }
+    out.push(fleet_core.AnomalyFinding {
+        dedup_key: "notification_delivery:$channel",
+        severity: sev,
+        category: "availability",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Notification delivery failing: $channel ($eff_failures consecutive failure(s))",
+        summary: "Hub $channel digest delivery has failed $eff_failures consecutive time(s)$err_note",
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_link_quality(e: fleet_core.EntityRecord, cfg: fleet_core.ThresholdsConfig, mut out: Vec<fleet_core.AnomalyFinding>) {
+    let iface = json_str(e.payload_json, "interface", "wifi")
+    let ssid = json_str(e.payload_json, "ssid", "")
+    let wifi_checked = json_bool(e.payload_json, "wifi_checked", false)
+    let connected = json_bool(e.payload_json, "connected", true)
+    let expect_connected = json_bool(e.payload_json, "expect_connected", true)
+    let has_rssi = json_bool(e.payload_json, "has_rssi", false)
+    let rssi_dbm = json_i64(e.payload_json, "rssi_dbm", 0)
+    let signal_pct = json_i64(e.payload_json, "signal_pct", -1)
+    let disconnects_count = json_i64(e.payload_json, "disconnects_count", 0)
+
+    let gateway_checked = json_bool(e.payload_json, "gateway_checked", false)
+    let gateway_ip = json_str(e.payload_json, "gateway_ip", "")
+    let gateway_reachable = json_bool(e.payload_json, "gateway_reachable", true)
+    let gateway_loss_pct = json_i64(e.payload_json, "gateway_loss_pct", -1)
+    let gateway_rtt_ms = json_i64(e.payload_json, "gateway_rtt_ms", -1)
+    let gateway_error = json_str(e.payload_json, "gateway_error", "")
+
+    if wifi_checked {
+        let iface_label = if ssid.is_empty() { iface.clone() } else { "$iface ($ssid)" }
+        if !connected && expect_connected {
+            let sev = if gateway_checked && !gateway_reachable { "critical" } else { "warn" }
+            out.push(fleet_core.AnomalyFinding {
+                dedup_key: "wifi_disconnected:${e.host}:$iface",
+                severity: sev,
+                category: "network",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Wi-Fi disconnected on ${e.host} ($iface)",
+                summary: "Wi-Fi interface '$iface' on ${e.host} is not associated with any access point",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if connected {
+            let ov_rssi_w = json_i64(e.payload_json, "rssi_warn_dbm", 0)
+            let ov_rssi_c = json_i64(e.payload_json, "rssi_critical_dbm", 0)
+            let rssi_warn = if ov_rssi_w < 0 { ov_rssi_w } else { cfg.link_wifi_rssi_warn_dbm }
+            let rssi_crit = if ov_rssi_c < 0 { ov_rssi_c } else { cfg.link_wifi_rssi_critical_dbm }
+
+            let sig_warn = resolve_budget_threshold(json_i64(e.payload_json, "signal_warn_pct", -1), cfg.link_wifi_signal_warn_pct)
+            let sig_crit = resolve_budget_threshold(json_i64(e.payload_json, "signal_critical_pct", -1), cfg.link_wifi_signal_critical_pct)
+
+            let sig_sev = ""
+            let sig_reasons = Vec.new<str>()
+            if has_rssi {
+                if rssi_crit < 0 && rssi_dbm <= rssi_crit {
+                    sig_sev = max_severity(sig_sev, "critical")
+                    sig_reasons.push("RSSI ${rssi_dbm} dBm <= critical ${rssi_crit} dBm")
+                } else if rssi_warn < 0 && rssi_dbm <= rssi_warn {
+                    sig_sev = max_severity(sig_sev, "warn")
+                    sig_reasons.push("RSSI ${rssi_dbm} dBm <= warn ${rssi_warn} dBm")
+                }
+            } else if signal_pct >= 0 {
+                if sig_crit > 0 && signal_pct <= sig_crit {
+                    sig_sev = max_severity(sig_sev, "critical")
+                    sig_reasons.push("signal ${signal_pct}% <= critical ${sig_crit}%")
+                } else if sig_warn > 0 && signal_pct <= sig_warn {
+                    sig_sev = max_severity(sig_sev, "warn")
+                    sig_reasons.push("signal ${signal_pct}% <= warn ${sig_warn}%")
+                }
+            }
+            if !sig_reasons.is_empty() {
+                out.push(fleet_core.AnomalyFinding {
+                    dedup_key: "wifi_signal:${e.host}:$iface",
+                    severity: sig_sev,
+                    category: "network",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Weak Wi-Fi signal on ${e.host} ($iface_label)",
+                    summary: "Wi-Fi link '$iface_label' on ${e.host} degraded: ${std.text.join(sig_reasons, "; ")}",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+
+        if disconnects_count > 0 {
+            let d_warn = resolve_budget_threshold(json_i64(e.payload_json, "disconnects_warn", -1), cfg.link_wifi_disconnects_warn)
+            let d_crit = resolve_budget_threshold(json_i64(e.payload_json, "disconnects_critical", -1), cfg.link_wifi_disconnects_critical)
+            let d_sev = if d_crit > 0 && disconnects_count >= d_crit {
+                "critical"
+            } else if d_warn > 0 && disconnects_count >= d_warn {
+                "warn"
+            } else {
+                ""
+            }
+            if !d_sev.is_empty() {
+                out.push(fleet_core.AnomalyFinding {
+                    dedup_key: "wifi_disconnects:${e.host}:$iface",
+                    severity: d_sev,
+                    category: "network",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Wi-Fi disconnect burst on ${e.host} ($iface: $disconnects_count)",
+                    summary: "Wi-Fi interface '$iface' on ${e.host} observed $disconnects_count disconnect event(s)",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+
+    if gateway_checked {
+        let gw_label = if gateway_ip.is_empty() { "default" } else { gateway_ip.clone() }
+        let loss_warn = resolve_budget_threshold(json_i64(e.payload_json, "gateway_loss_warn_pct", -1), cfg.link_gateway_loss_warn_pct)
+        let loss_crit = resolve_budget_threshold(json_i64(e.payload_json, "gateway_loss_critical_pct", -1), cfg.link_gateway_loss_critical_pct)
+        let rtt_warn = resolve_budget_threshold(json_i64(e.payload_json, "gateway_rtt_warn_ms", -1), cfg.link_gateway_rtt_warn_ms)
+        let rtt_crit = resolve_budget_threshold(json_i64(e.payload_json, "gateway_rtt_critical_ms", -1), cfg.link_gateway_rtt_critical_ms)
+
+        let gw_sev = ""
+        let gw_reasons = Vec.new<str>()
+        if !gateway_reachable || gateway_loss_pct >= 100 {
+            gw_sev = max_severity(gw_sev, "critical")
+            let err_note = if gateway_error.is_empty() { "" } else { " ($gateway_error)" }
+            gw_reasons.push("LAN gateway $gw_label unreachable$err_note")
+        } else {
+            if gateway_loss_pct >= 0 {
+                if loss_crit > 0 && gateway_loss_pct >= loss_crit {
+                    gw_sev = max_severity(gw_sev, "critical")
+                    gw_reasons.push("packet loss ${gateway_loss_pct}% >= critical ${loss_crit}%")
+                } else if loss_warn > 0 && gateway_loss_pct >= loss_warn {
+                    gw_sev = max_severity(gw_sev, "warn")
+                    gw_reasons.push("packet loss ${gateway_loss_pct}% >= warn ${loss_warn}%")
+                }
+            }
+            if gateway_rtt_ms >= 0 {
+                if rtt_crit > 0 && gateway_rtt_ms >= rtt_crit {
+                    gw_sev = max_severity(gw_sev, "critical")
+                    gw_reasons.push("RTT ${gateway_rtt_ms}ms >= critical ${rtt_crit}ms")
+                } else if rtt_warn > 0 && gateway_rtt_ms >= rtt_warn {
+                    gw_sev = max_severity(gw_sev, "warn")
+                    gw_reasons.push("RTT ${gateway_rtt_ms}ms >= warn ${rtt_warn}ms")
+                }
+            }
+        }
+        if !gw_reasons.is_empty() {
+            let title = if !gateway_reachable || gateway_loss_pct >= 100 {
+                "LAN gateway unreachable on ${e.host} ($gw_label)"
+            } else {
+                "LAN gateway degraded on ${e.host} ($gw_label)"
+            }
+            out.push(fleet_core.AnomalyFinding {
+                dedup_key: "lan_gateway:${e.host}:$gw_label",
+                severity: gw_sev,
+                category: "network",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title,
+                summary: "LAN gateway probe to $gw_label from ${e.host}: ${std.text.join(gw_reasons, "; ")}",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
     }
 }
 
@@ -6084,6 +6372,9 @@ pub fn evaluate_anomalies(
             "ai_quota" => eval_ai_quota(e, now_secs, cfg, mut out),
             "ci_quota" => eval_ci_quota(e, now_secs, cfg, mut out),
             "cloud_budget" => eval_cloud_budget(e, now_secs, cfg, mut out),
+            "cloud_spend" => eval_cloud_spend(e, now_secs, cfg, mut out),
+            "notification_health" => eval_notification_health(e, cfg, mut out),
+            "link_quality" => eval_link_quality(e, cfg, mut out),
             "tailscale_status" => eval_tailscale_status(e, mut out),
             "tailscale_peer" => eval_tailscale_peer(e, now_secs, cfg, mut out),
             "backup_status" => eval_backup_status(e, now_secs, cfg, mut out),

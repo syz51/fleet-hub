@@ -272,13 +272,60 @@ cloud_critical_pct = 95
 # Cloud object storage noncurrent-version share thresholds (% of total bucket usage).
 cloud_noncurrent_warn_pct = 30
 cloud_noncurrent_critical_pct = 60
+# Actual cloud billing/invoice spend thresholds (distinct from storage/quota utilization):
+# ceiling % (e.g. 80% warn, 100% critical) and rolling baseline spike % (0 disables).
+cloud_spend_warn_pct = 80
+cloud_spend_critical_pct = 100
+cloud_spend_spike_warn_pct = 200
+cloud_spend_spike_critical_pct = 300
+# Optional minimum actual spend (cents) before baseline ratio spike alerts trigger (0 = no floor).
+cloud_spend_min_cents = 0
 # Maximum age (seconds) for budget telemetry sample timestamps before raising a stale-telemetry alert (0 disables).
 telemetry_max_age_secs = 86400
+
+# Collector-side cloud invoice spend example (`fleet-agent collect budget --config <path>`):
+# [[sources]]
+# name = "cloud-invoices"
+# kind = "cloud_spend"
+# provider = "example-cloud"
+# period = "monthly"
+# path = "/var/lib/fleet-hub/cloud-spend.json"
 
 [mesh]
 # Tailscale node key expiry warning/critical thresholds (days remaining; 0 disables).
 key_expiry_warn_days = 14
 key_expiry_critical_days = 3
+
+# Collector-side Tailscale key-expiry-only peer example (`fleet-agent collect mesh-storage --config <path>`):
+# [tailscale]
+# always_on_peers = ["node-a", "node-b"]
+# key_expiry_only_peers = ["laptop-a", "phone-a"]
+# key_expiry_only_tags = ["tag:mobile", "tag:laptop"]
+
+[link]
+# Wi-Fi signal strength (RSSI dBm, 0 disables; signal % fallback for nmcli) and disconnect burst thresholds.
+wifi_rssi_warn_dbm = -75
+wifi_rssi_critical_dbm = -85
+wifi_signal_warn_pct = 35
+wifi_signal_critical_pct = 20
+wifi_disconnects_warn = 3
+wifi_disconnects_critical = 10
+# Optional LAN default gateway reachability probe thresholds (packet loss % and avg RTT ms; 0 disables).
+gateway_loss_warn_pct = 20
+gateway_loss_critical_pct = 50
+gateway_rtt_warn_ms = 50
+gateway_rtt_critical_ms = 200
+
+# Collector-side Wi-Fi / LAN link quality example (`workstation` or `mesh-storage` collector config):
+# [link]
+# check_wifi = true
+# wifi_interface = "wlan0"
+# expect_wifi_connected = true
+# check_gateway = true
+# # Optional explicit LAN gateway IP (auto-detected from default route when omitted):
+# # gateway_ip = "192.0.2.1"
+# gateway_ping_count = 3
+# gateway_timeout_secs = 2
 
 [storage]
 # Backup freshness defaults (seconds; 0 disables global default unless overridden per target).
@@ -544,6 +591,9 @@ digest_interval_secs = 300
 max_items = 50
 # Minimum severity included in digests: "critical" (default), "warn", or "info".
 min_severity = "critical"
+# Hub self-monitoring consecutive delivery failure thresholds for raising notification_delivery anomalies (0 disables).
+failure_warn_count = 1
+failure_critical_count = 3
 
 [notifications.webhook]
 enabled = false
