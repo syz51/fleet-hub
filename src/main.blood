@@ -19,12 +19,12 @@ priv fn usage_text() -> str {
       fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
       fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
       fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--dry-run]
-      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
+      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--check-homebrew] [--homebrew-file PATH] [--brew-watch PKG]... [--check-macos-posture] [--macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
       fleet-hub collect schedule [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--macos-runner] [--linux-power] [--power-supply-dir DIR] [--no-require-ac] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--container-vm NAME]... [--systemd-user] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--timer-max-age-secs N] [--dry-run]
       fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
-      fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--hub URL] [--dry-run]
+      fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--check-security-alerts] [--dependabot-json PATH] [--secret-scanning-json PATH] [--hub URL] [--dry-run]
       fleet-hub collect security [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--snapshot-file PATH] [--snapshot-dir DIR] [--sshd-log PATH] [--vault-log PATH] [--ci-guard-log PATH] [--hub-auth-log PATH] [--nft-file PATH] [--ufw-status-file PATH] [--ufw-raw-file PATH] [--ufw-log PATH] [--state-file PATH] [--expected-drop-rule PAT]... [--expected-drop-port PORT]... [--protected-port PORT]... [--protected-interface IFACE]... [--max-samples N] [--dry-run]
-      fleet-hub collect security-audit [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--default-exposure public|internal|local|dev] [--min-severity info|low|medium|high|critical] [--ignore-advisory ID]... [--repo [NAME=]PATH[:EXPOSURE]]... [--run-cargo-audit] [--run-bun-audit] [--cargo-audit-json [NAME=]PATH]... [--bun-audit-json [NAME=]PATH]... [--probe-dpkg | --dpkg-file PATH] [--os-release-file PATH] [--os-distro ID] [--os-codename NAME] [--probe-pacman | --pacman-file PATH] [--probe-softwareupdate | --softwareupdate-file PATH] [--macos-version VER] [--probe-docker | --docker-images-file PATH] [--docker-reference-file PATH] [--kev-file PATH] [--usn-file PATH] [--dsa-file PATH] [--arch-file PATH] [--malware-file PATH] [--advisory-file PATH]... [--dry-run]
+      fleet-hub collect security-audit [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--default-exposure public|internal|local|dev] [--min-severity info|low|medium|high|critical] [--ignore-advisory ID]... [--repo [NAME=]PATH[:EXPOSURE]]... [--run-cargo-audit] [--run-bun-audit] [--cargo-audit-json [NAME=]PATH]... [--bun-audit-json [NAME=]PATH]... [--probe-dpkg | --dpkg-file PATH] [--os-release-file PATH] [--os-distro ID] [--os-codename NAME] [--probe-pacman | --pacman-file PATH] [--probe-softwareupdate | --softwareupdate-file PATH] [--macos-version VER] [--probe-homebrew | --homebrew-file PATH] [--brew-watch PKG]... [--probe-macos-posture | --macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--probe-github-alerts] [--github-repo OWNER/REPO]... [--dependabot-json [REPO=]PATH]... [--secret-scanning-json [REPO=]PATH]... [--probe-docker | --docker-images-file PATH] [--docker-reference-file PATH] [--kev-file PATH] [--usn-file PATH] [--dsa-file PATH] [--arch-file PATH] [--malware-file PATH] [--advisory-file PATH]... [--dry-run]
       fleet-hub collect prometheus --host NAME [--alertmanager-url URL] [--prometheus-url URL] [--watchdog-name NAME] [--no-require-watchdog] [--ignore-job JOB]... [--hub URL] [--interval SECS] [--dry-run]
       fleet-hub collect agent-board --host NAME [--hub URL] [--interval SECS] [--board-bin PATH | --board-url URL] [--board-token-env ENV] [--runs-limit N] [--run-window-secs SECS] [--stuck-run-secs SECS] [--stale-lease-secs SECS] [--device-stale-secs SECS] [--schedule-json PATH]... [--no-local-schedules] [--watch-log [HOST=]PATH]... [--log-window-secs SECS] [--log-warn-threshold N] [--log-error-threshold N] [--deploy-train-json PATH] [--deploy-train-max-age-secs SECS] [--no-check-blockers] [--dry-run]
       fleet-hub collect budget [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]
@@ -152,6 +152,15 @@ pub fn build_workstation_collect_config(
     let cli_pstore_dir: Option<str> = .None
     let cli_systemd_user: Option<bool> = .None
     let cli_sw_full: Option<bool> = .None
+    let cli_check_homebrew: Option<bool> = .None
+    let cli_homebrew_file: Option<str> = .None
+    let cli_brew_watch = Vec.new<str>()
+    let cli_check_macos_posture: Option<bool> = .None
+    let cli_macos_posture_file: Option<str> = .None
+    let cli_xprotect_max_age: Option<i64> = .None
+    let cli_integrity_files = Vec.new<str>()
+    let cli_integrity_manifest: Option<str> = .None
+    let cli_integrity_state: Option<str> = .None
     let dry_run = false
 
     let i: u64 = 0
@@ -367,6 +376,46 @@ pub fn build_workstation_collect_config(
         } else if a == "--softwareupdate-full-scan" {
             cli_sw_full = .Some(true)
             i += 1
+        } else if a == "--check-homebrew" {
+            cli_check_homebrew = .Some(true)
+            i += 1
+        } else if a == "--homebrew-file" {
+            if i + 1 >= ws_args.len { fail ConfigError { message: "--homebrew-file requires a file path" } }
+            cli_homebrew_file = .Some(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--brew-watch" {
+            if i + 1 >= ws_args.len { fail ConfigError { message: "--brew-watch requires a package name" } }
+            cli_brew_watch.push(ws_args[i + 1].trim())
+            i += 2
+        } else if a == "--check-macos-posture" {
+            cli_check_macos_posture = .Some(true)
+            i += 1
+        } else if a == "--macos-posture-file" {
+            if i + 1 >= ws_args.len { fail ConfigError { message: "--macos-posture-file requires a file path" } }
+            cli_macos_posture_file = .Some(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--xprotect-max-age-days" {
+            if i + 1 >= ws_args.len { fail ConfigError { message: "--xprotect-max-age-days requires an integer" } }
+            let n = std.num.parse_i64(ws_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --xprotect-max-age-days '${ws_args[i + 1]}'" },
+            }
+            if n < 0 || n > 3650 {
+                fail ConfigError { message: "--xprotect-max-age-days must be 0..3650 (got $n)" }
+            }
+            cli_xprotect_max_age = .Some(n)
+            i += 2
+        } else if a == "--integrity-file" {
+            if i + 1 >= ws_args.len { fail ConfigError { message: "--integrity-file requires [NAME=]PATH[:EXPECTED_SHA256]" } }
+            cli_integrity_files.push(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--integrity-manifest" {
+            if i + 1 >= ws_args.len { fail ConfigError { message: "--integrity-manifest requires a file path" } }
+            cli_integrity_manifest = .Some(ws_args[i + 1].clone())
+            i += 2
+        } else if a == "--integrity-state-file" {
+            if i + 1 >= ws_args.len { fail ConfigError { message: "--integrity-state-file requires a file path" } }
+            cli_integrity_state = .Some(ws_args[i + 1].clone())
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -406,6 +455,19 @@ pub fn build_workstation_collect_config(
     if cli_pstore_dir is .Some(d) { cfg.pstore_dir = d }
     if cli_systemd_user is .Some(b) { cfg.systemd_user = b }
     if cli_sw_full is .Some(b) { cfg.softwareupdate_full_scan = b }
+    if cli_check_homebrew is .Some(b) { cfg.check_homebrew = b }
+    if cli_homebrew_file is .Some(f) { cfg.homebrew_file = f }
+    if cli_check_macos_posture is .Some(b) { cfg.check_macos_posture = b }
+    if cli_macos_posture_file is .Some(f) { cfg.macos_posture_file = f }
+    if cli_xprotect_max_age is .Some(d) { cfg.xprotect_max_age_days = d }
+    if cli_integrity_manifest is .Some(m) { cfg.integrity_manifest_file = m }
+    if cli_integrity_state is .Some(s) { cfg.integrity_state_file = s }
+    for j in 0..cli_brew_watch.len() {
+        cfg.brew_watch_packages.push(cli_brew_watch[j].clone())
+    }
+    for j in 0..cli_integrity_files.len() {
+        cfg.integrity_targets.push(parse_integrity_file_flag(cli_integrity_files[j])?)
+    }
     for j in 0..cli_tools.len() {
         cfg.tools.push(cli_tools[j].clone())
     }
@@ -967,6 +1029,9 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     let service = ""
     let deployed_sha = ""
     let expected_sha = ""
+    let check_security_alerts = false
+    let dependabot_json = ""
+    let secret_scanning_json = ""
     let interval_secs: i64 = 300
     let dry_run = false
     let tools = Vec.new<str>()
@@ -1015,6 +1080,15 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             i += 2
         } else if a == "--expected-sha" && i + 1 < args.len {
             expected_sha = args[i + 1].clone()
+            i += 2
+        } else if a == "--check-security-alerts" {
+            check_security_alerts = true
+            i += 1
+        } else if a == "--dependabot-json" && i + 1 < args.len {
+            dependabot_json = args[i + 1].clone()
+            i += 2
+        } else if a == "--secret-scanning-json" && i + 1 < args.len {
+            secret_scanning_json = args[i + 1].clone()
             i += 2
         } else if a == "--interval" && i + 1 < args.len {
             interval_secs = parse_i64_or(args[i + 1], 300)
@@ -1121,6 +1195,9 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             service,
             deployed_sha,
             expected_sha,
+            check_security_alerts,
+            dependabot_json,
+            secret_scanning_json,
             hub_url,
             token,
             interval_secs,

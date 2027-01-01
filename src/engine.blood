@@ -4703,6 +4703,307 @@ priv fn eval_container_image_drift(e: EntityRecord, mut out: Vec<AnomalyFinding>
     })
 }
 
+priv fn eval_homebrew_outdated(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let watched = json_i64(e.payload_json, "watched_outdated", 0)
+    let total = json_i64(e.payload_json, "total_outdated", watched)
+    let sev = count_threshold_severity(
+        watched,
+        cfg.security_audit_homebrew_warn_count,
+        cfg.security_audit_homebrew_critical_count,
+    )
+    if sev.is_empty() {
+        return
+    }
+    let pkg_names = Vec.new<str>()
+    let raw_bytes = std.bytes.of_str(e.payload_json)
+    let root = std.json.Cursor.new(raw_bytes.view_of())
+    if (root.opt_field("watched_packages") catch { std.json.Bad { .. } => .None }) is .Some(arr_cur_ref) {
+        let arr_cur = arr_cur_ref
+        if (arr_cur.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+            loop {
+                let elem_opt = arr_cur.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(item) = elem_opt else { break }
+                let nm = ms_cur_str(item, "name", "").trim()
+                if !nm.is_empty() && pkg_names.len() < 12 {
+                    let cur_v = ms_cur_str(item, "current_version", "").trim()
+                    if !cur_v.is_empty() {
+                        pkg_names.push("$nm->$cur_v")
+                    } else {
+                        pkg_names.push(nm)
+                    }
+                }
+            }
+        }
+    }
+    let pkg_suffix = if pkg_names.is_empty() {
+        ""
+    } else {
+        ": ${std.text.join(pkg_names, ", ")}"
+    }
+    out.push(AnomalyFinding {
+        dedup_key: "homebrew_security_updates:${e.host}",
+        severity: sev,
+        category: "security",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Outdated Homebrew security packages on ${e.host} ($watched)",
+        summary: "${e.host} has $watched watched Homebrew security package(s) outdated ($total total)$pkg_suffix",
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_macos_security_posture(
+    e: EntityRecord,
+    now_secs: i64,
+    cfg: ThresholdsConfig,
+    mut out: Vec<AnomalyFinding>,
+) {
+    // 1. FileVault enabled state
+    let fv_checked = json_bool(e.payload_json, "filevault_checked", false)
+    let fv_enabled = json_bool(e.payload_json, "filevault_enabled", true)
+    let fv_status = json_str(e.payload_json, "filevault_status", "")
+    if fv_checked && !fv_enabled {
+        let sev = if fv_status == "off" || fv_status == "decrypting" { "critical" } else { "warn" }
+        let st_label = if fv_status.is_empty() { "disabled" } else { fv_status }
+        out.push(AnomalyFinding {
+            dedup_key: "macos_filevault:${e.host}",
+            severity: sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "macOS FileVault not enabled on ${e.host} ($st_label)",
+            summary: "FileVault disk encryption status on ${e.host} is '$st_label'",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 2. Application Firewall (`socketfilterfw`)
+    let fw_checked = json_bool(e.payload_json, "firewall_checked", false)
+    let fw_enabled = json_bool(e.payload_json, "firewall_enabled", true)
+    let fw_status = json_str(e.payload_json, "firewall_status", "")
+    if fw_checked && !fw_enabled {
+        let sev = if fw_status == "disabled" { "critical" } else { "warn" }
+        let st_label = if fw_status.is_empty() { "disabled" } else { fw_status }
+        out.push(AnomalyFinding {
+            dedup_key: "macos_firewall:${e.host}",
+            severity: sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "macOS Application Firewall disabled on ${e.host} ($st_label)",
+            summary: "socketfilterfw global firewall state on ${e.host} is '$st_label'",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 3. XProtect / MRT signature freshness
+    let xp_checked = json_bool(e.payload_json, "xprotect_checked", false)
+    if xp_checked {
+        let xp_ver = json_str(e.payload_json, "xprotect_version", "")
+        let mrt_ver = json_str(e.payload_json, "mrt_version", "")
+        let xp_ts = json_i64(e.payload_json, "xprotect_updated_at", 0)
+        let mrt_ts = json_i64(e.payload_json, "mrt_updated_at", 0)
+        let latest_ts = if xp_ts >= mrt_ts { xp_ts } else { mrt_ts }
+        let payload_max_days = json_i64(e.payload_json, "xprotect_max_age_days", 0)
+        let warn_days = if payload_max_days > 0 { payload_max_days } else { cfg.security_audit_xprotect_max_age_days }
+        let crit_days = cfg.security_audit_xprotect_critical_age_days
+
+        if xp_ver.is_empty() && mrt_ver.is_empty() && latest_ts <= 0 {
+            out.push(AnomalyFinding {
+                dedup_key: "macos_xprotect:${e.host}",
+                severity: "warn",
+                category: "security",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "macOS XProtect/MRT metadata missing on ${e.host}",
+                summary: "Unable to confirm XProtect or MRT version/update timestamp on ${e.host}",
+                evidence_json: e.payload_json.clone(),
+            })
+        } else if latest_ts > 0 && now_secs > latest_ts && (warn_days > 0 || crit_days > 0) {
+            let age_days = (now_secs - latest_ts) / 86_400
+            let sev = if crit_days > 0 && age_days >= crit_days {
+                "critical"
+            } else if warn_days > 0 && age_days >= warn_days {
+                "warn"
+            } else {
+                ""
+            }
+            if !sev.is_empty() {
+                let ver_label = if !xp_ver.is_empty() { "XProtect $xp_ver" } else if !mrt_ver.is_empty() { "MRT $mrt_ver" } else { "XProtect/MRT" }
+                out.push(AnomalyFinding {
+                    dedup_key: "macos_xprotect:${e.host}",
+                    severity: sev,
+                    category: "security",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Stale macOS XProtect/MRT signatures on ${e.host} (${age_days}d)",
+                    summary: "$ver_label on ${e.host} was last updated ${age_days} day(s) ago (warn=${warn_days}d, critical=${crit_days}d)",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+
+    // 4. Generic TCC / permission verification hooks
+    let raw_bytes = std.bytes.of_str(e.payload_json)
+    let root = std.json.Cursor.new(raw_bytes.view_of())
+    if (root.opt_field("tcc_checks") catch { std.json.Bad { .. } => .None }) is .Some(tcc_cur_ref) {
+        let tcc_cur = tcc_cur_ref
+        if (tcc_cur.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+            loop {
+                let elem_opt = tcc_cur.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(item) = elem_opt else { break }
+                if (item.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Object {
+                    continue
+                }
+                if ms_cur_bool(item, "granted", true) {
+                    continue
+                }
+                let cname = ms_cur_str(item, "name", "tcc").trim()
+                let perm = ms_cur_str(item, "permission", "").trim()
+                let st = ms_cur_str(item, "status", "denied").trim()
+                let sev = normalize_severity(ms_cur_str(item, "severity", "warn"))
+                let detail = ms_cur_str(item, "detail", "").trim()
+                let perm_tag = if perm.is_empty() { "" } else { " [$perm]" }
+                let det_suffix = if detail.is_empty() { "" } else { ": $detail" }
+                out.push(AnomalyFinding {
+                    dedup_key: "macos_tcc:${e.host}:$cname",
+                    severity: sev,
+                    category: "security",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "macOS TCC permission check failed: $cname$perm_tag on ${e.host}",
+                    summary: "TCC verification hook '$cname'$perm_tag on ${e.host} reported status='$st'$det_suffix",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+    }
+}
+
+priv fn eval_config_integrity(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let drifted = json_bool(e.payload_json, "drifted", false)
+    let status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "ok").trim())
+    if !drifted && status == "ok" {
+        return
+    }
+    let name = json_str(e.payload_json, "name", e.entity_key)
+    let path = json_str(e.payload_json, "path", "")
+    let drift_kind = json_str(e.payload_json, "drift_kind", if status.is_empty() { "drifted" } else { status })
+    let base_hash = json_str(e.payload_json, "baseline_sha256", "")
+    let curr_hash = json_str(e.payload_json, "current_sha256", "")
+    let detail = json_str(e.payload_json, "detail", "")
+    let payload_sev = json_str(e.payload_json, "severity", "").trim()
+    let default_sev = if cfg.security_audit_config_integrity_severity.is_empty() {
+        "critical"
+    } else {
+        cfg.security_audit_config_integrity_severity
+    }
+    let sev = normalize_severity(if !payload_sev.is_empty() { payload_sev } else { default_sev })
+    let summary = if !detail.is_empty() {
+        detail
+    } else if !base_hash.is_empty() && !curr_hash.is_empty() {
+        "Config integrity drift ($drift_kind) for '$path' on ${e.host}: baseline ${short_sha256_prefix(base_hash)}..., current ${short_sha256_prefix(curr_hash)}..."
+    } else {
+        "Config integrity issue ($drift_kind) for '$path' on ${e.host}"
+    }
+    out.push(AnomalyFinding {
+        dedup_key: "config_integrity:${e.host}:$name",
+        severity: sev,
+        category: "security",
+        host: e.host.clone(),
+        entity_key: e.entity_key.clone(),
+        title: "Config integrity drift: $name on ${e.host} ($drift_kind)",
+        summary,
+        evidence_json: e.payload_json.clone(),
+    })
+}
+
+priv fn eval_github_security_alerts(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let repo = json_str(e.payload_json, "repo", e.entity_key)
+    let ss_open = json_i64(e.payload_json, "secret_scanning_open", 0)
+    let ss_active = json_i64(e.payload_json, "secret_scanning_active", 0)
+    let ss_bypassed = json_i64(e.payload_json, "secret_scanning_bypassed", 0)
+
+    // 1. GitHub Secret Scanning open alerts -> ALWAYS critical (zero secret values in summary/evidence).
+    if ss_open > 0 {
+        let stypes = json_str_list(e.payload_json, "secret_types")
+        let type_suffix = if stypes.is_empty() {
+            ""
+        } else {
+            " (types: ${std.text.join(stypes, ", ")})"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "github_secret_scanning:$repo",
+            severity: "critical",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Open GitHub Secret Scanning alerts on $repo ($ss_open)",
+            summary: "$repo has $ss_open open secret-scanning alert(s) (active=$ss_active, push_protection_bypassed=$ss_bypassed)$type_suffix",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 2. GitHub Dependabot open alerts gated by configured minimum raw severity.
+    let dep_crit = json_i64(e.payload_json, "dependabot_critical", 0)
+    let dep_high = json_i64(e.payload_json, "dependabot_high", 0)
+    let dep_med = json_i64(e.payload_json, "dependabot_medium", 0)
+    let dep_low = json_i64(e.payload_json, "dependabot_low", 0)
+    let dep_total = json_i64(e.payload_json, "dependabot_total", dep_crit + dep_high + dep_med + dep_low)
+
+    let min_sev = if cfg.security_audit_github_dependabot_min_severity.is_empty() {
+        "high"
+    } else {
+        cfg.security_audit_github_dependabot_min_severity
+    }
+    let min_rank = sa_raw_severity_rank(min_sev)
+    let (highest_rank, dep_sev): (i64, str) = if dep_crit > 0 {
+        (4, "critical")
+    } else if dep_high > 0 {
+        (3, "warn")
+    } else if dep_med > 0 {
+        (2, "warn")
+    } else if dep_low > 0 {
+        (1, "info")
+    } else {
+        (0, "")
+    }
+    if highest_rank > 0 && highest_rank >= min_rank {
+        let advs = json_str_list(e.payload_json, "dependabot_advisories")
+        let adv_suffix = if advs.is_empty() {
+            ""
+        } else {
+            " [${std.text.join(advs, ", ")}]"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "github_dependabot:$repo",
+            severity: dep_sev,
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Open GitHub Dependabot alerts on $repo ($dep_total)",
+            summary: "$repo has $dep_total open Dependabot alert(s) (critical=$dep_crit, high=$dep_high, medium=$dep_med, low=$dep_low)$adv_suffix",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    // 3. Probe error surface when GitHub API query failed cleanly without producing alert counts.
+    let probe_err = json_str(e.payload_json, "error", "").trim()
+    if !probe_err.is_empty() && ss_open == 0 && dep_total == 0 {
+        out.push(AnomalyFinding {
+            dedup_key: "github_security_probe_error:${e.host}:$repo",
+            severity: "warn",
+            category: "security",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "GitHub security alerts probe error for $repo",
+            summary: "Failed collecting GitHub security alerts for $repo on ${e.host}: $probe_err",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 priv struct BoardMetaState {
     status: str,
     paused_at: str,
@@ -5001,6 +5302,10 @@ pub fn evaluate_anomalies(
             "firewall_drops" => eval_firewall_drops(e, cfg, mut out),
             "security_advisory" => eval_security_advisory(e, cfg, mut out),
             "container_image_drift" => eval_container_image_drift(e, mut out),
+            "homebrew_outdated" => eval_homebrew_outdated(e, cfg, mut out),
+            "macos_security_posture" => eval_macos_security_posture(e, now_secs, cfg, mut out),
+            "config_integrity" => eval_config_integrity(e, cfg, mut out),
+            "github_security_alerts" => eval_github_security_alerts(e, cfg, mut out),
             "alert" => eval_external_alert(e, mut out),
             "agent_board_health" => eval_agent_board_health(e, mut out),
             "agent_board_run" => eval_agent_board_run(e, mut out),

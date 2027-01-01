@@ -1713,3 +1713,81 @@ test "eval_backup_status surfaces fresh-but-corrupt backups and stale or missing
     assert hub_findings[4].dedup_key == "backup_integrity_stale:node-a:legacy-no-int"
     assert hub_findings[4].severity == "warn"
 }
+
+test "security-posture rules evaluate Homebrew, macOS posture/TCC, config integrity drift, and GitHub security alerts" {
+    let sources = Vec.new<SourceRecord>()
+    let cfg = default_thresholds()
+    let now_secs: i64 = 1_765_000_000
+
+    // 1. Clean/healthy baseline -> 0 anomalies
+    let healthy_entities = [
+        mk_entity("mac-a", "security/homebrew_outdated", "homebrew_outdated",
+            "{\"total_outdated\":2,\"watched_outdated\":0,\"watched_packages\":[],\"other_packages\":[\"jq\",\"ripgrep\"]}"),
+        mk_entity("mac-a", "security/macos_posture", "macos_security_posture",
+            "{\"filevault_checked\":true,\"filevault_enabled\":true,\"filevault_status\":\"on\",\"firewall_checked\":true,\"firewall_enabled\":true,\"firewall_state\":1,\"firewall_status\":\"enabled\",\"xprotect_checked\":true,\"xprotect_version\":\"5284\",\"xprotect_updated_at\":1764500000,\"tcc_checks\":[{\"name\":\"screen\",\"permission\":\"screen_recording\",\"granted\":true,\"status\":\"ok\"}]}"),
+        mk_entity("node-a", "config_integrity/sshd_config", "config_integrity",
+            "{\"name\":\"sshd_config\",\"path\":\"/etc/ssh/sshd_config\",\"status\":\"ok\",\"drifted\":false,\"drift_kind\":\"none\",\"baseline_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"current_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"),
+        mk_entity("node-a", "github_security/example_clean", "github_security_alerts",
+            "{\"repo\":\"example/clean\",\"secret_scanning_checked\":true,\"secret_scanning_open\":0,\"dependabot_checked\":true,\"dependabot_total\":2,\"dependabot_critical\":0,\"dependabot_high\":0,\"dependabot_medium\":1,\"dependabot_low\":1}"),
+    ]
+    assert evaluate_anomalies(sources.view_of(), healthy_entities, now_secs, cfg).len() == 0
+
+    // 2. Unhealthy signals across all 4 checks
+    let bad_entities = [
+        mk_entity("mac-a", "security/homebrew_outdated", "homebrew_outdated",
+            "{\"total_outdated\":3,\"watched_outdated\":2,\"watched_packages\":[{\"name\":\"curl\",\"current_version\":\"8.11.0\"},{\"name\":\"openssl@3\",\"current_version\":\"3.4.0\"}]}"),
+        mk_entity("mac-a", "security/macos_posture", "macos_security_posture",
+            "{\"filevault_checked\":true,\"filevault_enabled\":false,\"filevault_status\":\"off\",\"firewall_checked\":true,\"firewall_enabled\":false,\"firewall_status\":\"disabled\",\"xprotect_checked\":true,\"xprotect_version\":\"5270\",\"xprotect_updated_at\":1759000000,\"tcc_checks\":[{\"name\":\"screen-rec\",\"permission\":\"screen_recording\",\"granted\":false,\"status\":\"denied\",\"severity\":\"warn\",\"detail\":\"revoked\"}]}"),
+        mk_entity("node-a", "config_integrity/authorized_keys", "config_integrity",
+            "{\"name\":\"authorized_keys\",\"path\":\"/home/ops/.ssh/authorized_keys\",\"status\":\"drifted\",\"drifted\":true,\"drift_kind\":\"baseline_changed\",\"baseline_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"current_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\"}"),
+        mk_entity("node-a", "github_security/example_app", "github_security_alerts",
+            "{\"repo\":\"example/app\",\"secret_scanning_checked\":true,\"secret_scanning_open\":1,\"secret_scanning_active\":1,\"secret_types\":[\"github_personal_access_token\"],\"dependabot_checked\":true,\"dependabot_total\":3,\"dependabot_critical\":1,\"dependabot_high\":2,\"dependabot_advisories\":[\"CVE-2024-55555\"]}"),
+    ]
+    let res = evaluate_anomalies(sources.view_of(), bad_entities, now_secs, cfg)
+    // Expect: homebrew(1) + filevault(1) + firewall(1) + xprotect(1) + tcc(1) + config_integrity(1) + gh_secret(1) + gh_dependabot(1) = 8
+    assert res.len() == 8
+    assert res[0].dedup_key == "homebrew_security_updates:mac-a"
+    assert res[0].severity == "warn"
+    assert res[0].summary.contains("openssl@3->3.4.0")
+
+    assert res[1].dedup_key == "macos_filevault:mac-a"
+    assert res[1].severity == "critical"
+
+    assert res[2].dedup_key == "macos_firewall:mac-a"
+    assert res[2].severity == "critical"
+
+    assert res[3].dedup_key == "macos_xprotect:mac-a"
+    assert res[3].severity == "critical"
+
+    assert res[4].dedup_key == "macos_tcc:mac-a:screen-rec"
+    assert res[4].severity == "warn"
+
+    assert res[5].dedup_key == "config_integrity:node-a:authorized_keys"
+    assert res[5].severity == "critical"
+
+    assert res[6].dedup_key == "github_secret_scanning:example/app"
+    assert res[6].severity == "critical"
+    assert res[6].summary.contains("github_personal_access_token")
+
+    assert res[7].dedup_key == "github_dependabot:example/app"
+    assert res[7].severity == "critical"
+    assert res[7].summary.contains("CVE-2024-55555")
+
+    // 3. Lowering github_dependabot_min_severity to "medium" surfaces medium-only repos as warn,
+    // and overriding config_integrity_severity to "warn" downgrades targets without explicit severity.
+    let custom_cfg = default_thresholds()
+    custom_cfg.security_audit_github_dependabot_min_severity = "medium"
+    custom_cfg.security_audit_config_integrity_severity = "warn"
+    let med_entities = [
+        mk_entity("node-a", "github_security/example_med", "github_security_alerts",
+            "{\"repo\":\"example/med\",\"dependabot_checked\":true,\"dependabot_total\":1,\"dependabot_medium\":1}"),
+        mk_entity("node-a", "config_integrity/sudoers", "config_integrity",
+            "{\"name\":\"sudoers\",\"path\":\"/etc/sudoers\",\"status\":\"drifted\",\"drifted\":true,\"drift_kind\":\"pinned_mismatch\"}"),
+    ]
+    let med_res = evaluate_anomalies(sources.view_of(), med_entities, now_secs, custom_cfg)
+    assert med_res.len() == 2
+    assert med_res[0].dedup_key == "github_dependabot:example/med"
+    assert med_res[0].severity == "warn"
+    assert med_res[1].dedup_key == "config_integrity:node-a:sudoers"
+    assert med_res[1].severity == "warn"
+}

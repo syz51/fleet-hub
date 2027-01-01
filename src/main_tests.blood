@@ -49,6 +49,12 @@ test "load_config_file parses config.example.toml cleanly" {
         assert cfg.thresholds.budget_telemetry_max_age_secs == 86_400
         assert cfg.thresholds.ignore_mounts.len() == 1
         assert cfg.thresholds.ignore_mounts[0] == "/boot/efi"
+        assert cfg.thresholds.security_audit_homebrew_warn_count == 1
+        assert cfg.thresholds.security_audit_homebrew_critical_count == 0
+        assert cfg.thresholds.security_audit_xprotect_max_age_days == 30
+        assert cfg.thresholds.security_audit_xprotect_critical_age_days == 60
+        assert cfg.thresholds.security_audit_config_integrity_severity == "critical"
+        assert cfg.thresholds.security_audit_github_dependabot_min_severity == "high"
     }
 }
 
@@ -1183,6 +1189,30 @@ test "parse_config_toml [power] section and CLI power flags for workstation and 
         assert (try build_schedule_collect_config(["--battery-wear-warn-pct", "60", "--battery-wear-critical-pct", "30"])).is_err()
         assert (try build_schedule_collect_config(["--battery-cycles-warn", "900", "--battery-cycles-critical", "400"])).is_err()
     }
+}
+
+test "parse_config_toml validates new [security_audit] posture thresholds" {
+    let custom = """
+        [security_audit]
+        homebrew_warn_count = 2
+        homebrew_critical_count = 5
+        xprotect_max_age_days = 14
+        xprotect_critical_age_days = 45
+        config_integrity_severity = "warn"
+        github_dependabot_min_severity = "medium"
+    """
+    let cfg = parse_config_toml(custom)?
+    assert cfg.thresholds.security_audit_homebrew_warn_count == 2
+    assert cfg.thresholds.security_audit_homebrew_critical_count == 5
+    assert cfg.thresholds.security_audit_xprotect_max_age_days == 14
+    assert cfg.thresholds.security_audit_xprotect_critical_age_days == 45
+    assert cfg.thresholds.security_audit_config_integrity_severity == "warn"
+    assert cfg.thresholds.security_audit_github_dependabot_min_severity == "medium"
+
+    assert (try parse_config_toml("[security_audit]\nhomebrew_warn_count = 10\nhomebrew_critical_count = 3\n")).is_err()
+    assert (try parse_config_toml("[security_audit]\nxprotect_max_age_days = 60\nxprotect_critical_age_days = 30\n")).is_err()
+    assert (try parse_config_toml("[security_audit]\nconfig_integrity_severity = \"urgent\"\n")).is_err()
+    assert (try parse_config_toml("[security_audit]\ngithub_dependabot_min_severity = \"urgent\"\n")).is_err()
 }
 
 test "parse_config_toml validates postgres, terraform, and static expiry thresholds" {
