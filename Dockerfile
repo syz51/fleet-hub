@@ -8,6 +8,7 @@ RUN bun install --cwd /src/web --frozen-lockfile
 
 COPY web ./web
 COPY scripts/embed_ui.ts ./scripts/embed_ui.ts
+COPY pkg/hub/src/engine.blood ./pkg/hub/src/engine.blood
 
 RUN mkdir -p /src/pkg/hub/src && \
     bun run --cwd /src/web typecheck && \
