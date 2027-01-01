@@ -4046,6 +4046,9 @@ pub struct RepoCollectOptions {
     pub service: str = "",
     pub deployed_sha: str = "",
     pub expected_sha: str = "",
+    pub check_security_alerts: bool = false,
+    pub dependabot_json: str = "",
+    pub secret_scanning_json: str = "",
     pub hub_url: str = "",
     pub token: str = "",
     pub interval_secs: i64 = 900,
@@ -4195,6 +4198,20 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
             expected_sha: head_sha.clone(),
             deployed_sha: opts.deployed_sha.clone(),
         }))
+    }
+
+    if opts.check_security_alerts || !opts.dependabot_json.is_empty() || !opts.secret_scanning_json.is_empty() {
+        let (gh_fact, gh_failed) = probe_github_security_alerts_fact(GithubRepoSecurityTarget {
+            repo: repo_label.clone(),
+            exposure: "internal",
+            probe_live: opts.check_security_alerts,
+            secret_scanning_file: opts.secret_scanning_json.clone(),
+            dependabot_file: opts.dependabot_json.clone(),
+        })
+        if gh_failed {
+            any_probe_failed = true
+        }
+        facts.push(move gh_fact)
     }
 
     let envelope = build_ingest_json("repo-drift@${opts.host}:$repo_label", opts.host, opts.interval_secs, now_secs, !any_probe_failed, facts.view_of())

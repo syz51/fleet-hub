@@ -123,6 +123,15 @@ priv fn validate_skew_compare(section: str, key: str, raw: str) -> str fails { C
     low
 }
 
+priv fn validate_dependabot_severity(section: str, key: str, raw: str) -> str fails { ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "low" | "medium" | "high" | "critical" => low,
+        "moderate" => "medium",
+        _ => fail ConfigError { message: "config field '${section}.$key' must be one of low, medium, high, critical (got '$raw')" },
+    }
+}
+
 priv fn validate_meta_process_mode(section: str, key: str, raw: str) -> str fails { ConfigError } {
     let low = std.text.ascii_lower_str(raw.trim()).replace("-", "_")
     if low != "warn_only" && low != "enforce_autopilot" && low != "off" {
@@ -227,6 +236,12 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let security_audit_kev_always_critical = true
     let security_audit_malware_always_critical = true
     let security_audit_ignore_advisories = Vec.new<str>()
+    let security_audit_homebrew_warn_count: i64 = 1
+    let security_audit_homebrew_critical_count: i64 = 0
+    let security_audit_xprotect_max_age_days: i64 = 30
+    let security_audit_xprotect_critical_age_days: i64 = 60
+    let security_audit_config_integrity_severity = "critical"
+    let security_audit_github_dependabot_min_severity = "high"
     let budget_token_spike_warn_pct: i64 = 200
     let budget_token_spike_critical_pct: i64 = 400
     let budget_token_spike_min_tokens: i64 = 0
@@ -754,6 +769,30 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_str_list_field(sa_tbl, "security_audit", "ignore_advisories")? is .Some(list) {
             security_audit_ignore_advisories = list
         }
+        if opt_i64_field(sa_tbl, "security_audit", "homebrew_warn_count")? is .Some(v) {
+            security_audit_homebrew_warn_count = validate_range("security_audit", "homebrew_warn_count", v, 0, 10_000)?
+        }
+        if opt_i64_field(sa_tbl, "security_audit", "homebrew_critical_count")? is .Some(v) {
+            security_audit_homebrew_critical_count = validate_range("security_audit", "homebrew_critical_count", v, 0, 10_000)?
+        }
+        if opt_i64_field(sa_tbl, "security_audit", "xprotect_max_age_days")? is .Some(v) {
+            security_audit_xprotect_max_age_days = validate_range("security_audit", "xprotect_max_age_days", v, 0, 3650)?
+        }
+        if opt_i64_field(sa_tbl, "security_audit", "xprotect_critical_age_days")? is .Some(v) {
+            security_audit_xprotect_critical_age_days = validate_range("security_audit", "xprotect_critical_age_days", v, 0, 3650)?
+        }
+        if opt_str_field(sa_tbl, "security_audit", "config_integrity_severity")? is .Some(s) {
+            security_audit_config_integrity_severity = validate_severity("security_audit", "config_integrity_severity", s)?
+        }
+        if opt_str_field(sa_tbl, "security_audit", "github_dependabot_min_severity")? is .Some(s) {
+            security_audit_github_dependabot_min_severity = validate_dependabot_severity("security_audit", "github_dependabot_min_severity", s)?
+        }
+    }
+    if security_audit_homebrew_warn_count > 0 && security_audit_homebrew_critical_count > 0 && security_audit_homebrew_warn_count > security_audit_homebrew_critical_count {
+        fail ConfigError { message: "security_audit.homebrew_warn_count ($security_audit_homebrew_warn_count) must not exceed security_audit.homebrew_critical_count ($security_audit_homebrew_critical_count)" }
+    }
+    if security_audit_xprotect_max_age_days > 0 && security_audit_xprotect_critical_age_days > 0 && security_audit_xprotect_max_age_days > security_audit_xprotect_critical_age_days {
+        fail ConfigError { message: "security_audit.xprotect_max_age_days ($security_audit_xprotect_max_age_days) must not exceed security_audit.xprotect_critical_age_days ($security_audit_xprotect_critical_age_days)" }
     }
 
     if opt_table_field(doc, "root", "mesh")? is .Some(msh) {
@@ -1360,6 +1399,12 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             security_audit_kev_always_critical,
             security_audit_malware_always_critical,
             security_audit_ignore_advisories,
+            security_audit_homebrew_warn_count,
+            security_audit_homebrew_critical_count,
+            security_audit_xprotect_max_age_days,
+            security_audit_xprotect_critical_age_days,
+            security_audit_config_integrity_severity,
+            security_audit_github_dependabot_min_severity,
             budget_token_spike_warn_pct,
             budget_token_spike_critical_pct,
             budget_token_spike_min_tokens,

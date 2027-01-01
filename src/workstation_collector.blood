@@ -164,6 +164,16 @@ pub struct WorkstationCollectConfig {
     pub battery_cycles_warn: i64 = -1,
     pub battery_cycles_critical: i64 = -1,
     pub softwareupdate_full_scan: bool = false,
+    pub check_homebrew: bool = false,
+    pub homebrew_file: str = "",
+    pub brew_watch_packages: Vec<str> = [],
+    pub check_macos_posture: bool = false,
+    pub macos_posture_file: str = "",
+    pub xprotect_max_age_days: i64 = 0,
+    pub tcc_hooks: Vec<TccHookSpec> = [],
+    pub integrity_targets: Vec<ConfigIntegrityTarget> = [],
+    pub integrity_manifest_file: str = "",
+    pub integrity_state_file: str = "",
     pub state_file: str = "",
     pub runaway_cpu_pct: i64 = 90,
     pub runaway_min_secs: i64 = 300,
@@ -1492,6 +1502,27 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
         if ws_opt_bool(col_val, "collector", "softwareupdate_full_scan")? is .Some(v) {
             cfg.softwareupdate_full_scan = v
         }
+        if ws_opt_bool(col_val, "collector", "check_homebrew")? is .Some(v) {
+            cfg.check_homebrew = v
+        }
+        if ws_opt_str(col_val, "collector", "homebrew_file")? is .Some(v) {
+            cfg.homebrew_file = v.trim()
+        }
+        if ws_opt_str_list(col_val, "collector", "brew_watch_packages")? is .Some(list) {
+            cfg.brew_watch_packages = list
+        }
+        if ws_opt_bool(col_val, "collector", "check_macos_posture")? is .Some(v) {
+            cfg.check_macos_posture = v
+        }
+        if ws_opt_str(col_val, "collector", "macos_posture_file")? is .Some(v) {
+            cfg.macos_posture_file = v.trim()
+        }
+        if ws_opt_i64(col_val, "collector", "xprotect_max_age_days")? is .Some(v) {
+            if v < 0 || v > 3650 {
+                fail ConfigError { message: "collector config 'collector.xprotect_max_age_days' must be 0..3650 (got $v)" }
+            }
+            cfg.xprotect_max_age_days = v
+        }
         if ws_opt_str(col_val, "collector", "state_file")? is .Some(v) {
             cfg.state_file = v
         }
@@ -1659,6 +1690,35 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
             _ => fail ConfigError { message: "collector config 'hooks' must be an array of tables ([[hooks]])" },
         }
     }
+
+    if doc.get("homebrew") is .Some(hb_val) {
+        if !(hb_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "collector config 'homebrew' must be a table" }
+        }
+        if ws_opt_bool(hb_val, "homebrew", "enabled")? is .Some(v) { cfg.check_homebrew = v }
+        if ws_opt_str(hb_val, "homebrew", "file")? is .Some(v) { cfg.homebrew_file = v.trim() }
+        if ws_opt_str_list(hb_val, "homebrew", "watch_packages")? is .Some(list) { cfg.brew_watch_packages = list }
+    }
+
+    if doc.get("macos_posture") is .Some(mp_val) {
+        if !(mp_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "collector config 'macos_posture' must be a table" }
+        }
+        if ws_opt_bool(mp_val, "macos_posture", "enabled")? is .Some(v) { cfg.check_macos_posture = v }
+        if ws_opt_str(mp_val, "macos_posture", "posture_file")? is .Some(v) { cfg.macos_posture_file = v.trim() }
+        if ws_opt_i64(mp_val, "macos_posture", "xprotect_max_age_days")? is .Some(v) {
+            if v < 0 || v > 3650 {
+                fail ConfigError { message: "collector config 'macos_posture.xprotect_max_age_days' must be 0..3650 (got $v)" }
+            }
+            cfg.xprotect_max_age_days = v
+        }
+    }
+
+    cfg.tcc_hooks = parse_tcc_hooks_toml(doc)?
+    let (ci_targets, ci_state, ci_manifest) = parse_config_integrity_toml(doc)?
+    cfg.integrity_targets = ci_targets
+    if !ci_state.is_empty() { cfg.integrity_state_file = ci_state }
+    if !ci_manifest.is_empty() { cfg.integrity_manifest_file = ci_manifest }
 
     cfg
 }
@@ -2196,13 +2256,13 @@ priv fn resolve_workstation_state_path(cfg: WorkstationCollectConfig) -> str nee
     }
 }
 
-/// Run the full workstation/VM/desktop collector and return `(facts, next_state, any_probe_failed)`.
-/// Does not mutate `state_file`; callers persist `next_state` via `save_host_state` only after
-/// ingest succeeds.
-pub fn collect_workstation_facts(
+/// Run the full workstation/VM/desktop collector and return
+/// `(facts, next_host_state, next_integrity_state, any_probe_failed)`.
+/// Does not mutate state files on disk; callers persist state only after ingest succeeds.
+pub fn collect_workstation_facts_with_integrity(
     cfg: WorkstationCollectConfig,
     now_secs: i64,
-) -> (Vec<FactInput>, HostCollectorState, bool) needs { std.sys.Host } {
+) -> (Vec<FactInput>, HostCollectorState, ConfigIntegrityState, bool) needs { std.sys.Host } {
     let facts = Vec.new<FactInput>()
     let any_probe_failed = false
 
@@ -2317,6 +2377,51 @@ pub fn collect_workstation_facts(
         }
     }
 
+    if cfg.check_homebrew || !cfg.homebrew_file.is_empty() {
+        match (try probe_homebrew_outdated_fact(cfg.homebrew_file, cfg.check_homebrew, cfg.brew_watch_packages.view_of())) {
+            .Ok(.Some((hb_fact, _))) => facts.push(move hb_fact),
+            .Ok(.None) => (),
+            .Err(e) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("homebrew", cfg.host, e.message))
+            },
+        }
+    }
+
+    if cfg.check_macos_posture || !cfg.macos_posture_file.is_empty() || !cfg.tcc_hooks.is_empty() {
+        match (try probe_macos_security_posture_fact(
+            cfg.macos_posture_file,
+            cfg.check_macos_posture,
+            cfg.tcc_hooks.view_of(),
+            cfg.xprotect_max_age_days,
+        )) {
+            .Ok(.Some(mp_fact)) => facts.push(move mp_fact),
+            .Ok(.None) => (),
+            .Err(e) => {
+                any_probe_failed = true
+                facts.push(build_probe_alert_fact("macos-posture", cfg.host, e.message))
+            },
+        }
+    }
+
+    let next_integrity_state = ConfigIntegrityState {}
+    if !cfg.integrity_targets.is_empty() {
+        let prev_ci = load_config_integrity_state(cfg.integrity_state_file)
+        let (ci_facts, ci_next, _) = collect_config_integrity_facts(
+            cfg.integrity_targets.view_of(),
+            cfg.integrity_manifest_file,
+            prev_ci,
+        )
+        next_integrity_state = move ci_next
+        for i in 0..ci_facts.len() {
+            facts.push(FactInput {
+                entity_key: ci_facts[i].entity_key.clone(),
+                kind: ci_facts[i].kind.clone(),
+                payload_json: ci_facts[i].payload_json.clone(),
+            })
+        }
+    }
+
     if probe_vm_watch_facts(cfg.host, cfg.vms.view_of(), now_secs, mut facts) {
         any_probe_failed = true
     }
@@ -2334,6 +2439,17 @@ pub fn collect_workstation_facts(
         jetsam_reports: host_res.jetsam_reports,
         cgroup_counters: Vec.new<CgroupCounterState>(),
     }
+    (facts, next_state, next_integrity_state, any_probe_failed)
+}
+
+/// Run the full workstation/VM/desktop collector and return `(facts, next_state, any_probe_failed)`.
+/// Does not mutate `state_file`; callers persist `next_state` via `save_host_state` only after
+/// ingest succeeds.
+pub fn collect_workstation_facts(
+    cfg: WorkstationCollectConfig,
+    now_secs: i64,
+) -> (Vec<FactInput>, HostCollectorState, bool) needs { std.sys.Host } {
+    let (facts, next_state, _, any_probe_failed) = collect_workstation_facts_with_integrity(cfg, now_secs)
     (facts, next_state, any_probe_failed)
 }
 
@@ -2345,7 +2461,13 @@ pub fn run_collect_workstation(
 ) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
     let state_path = resolve_workstation_state_path(cfg)
-    let (facts, next_state, any_probe_failed) = collect_workstation_facts(cfg, now_secs)
+    let need_integrity_state = !cfg.integrity_targets.is_empty() && !cfg.integrity_state_file.is_empty()
+    let (facts, next_state, next_integrity_state, any_probe_failed) = if need_integrity_state {
+        collect_workstation_facts_with_integrity(cfg, now_secs)
+    } else {
+        let (f, s, failed) = collect_workstation_facts(cfg, now_secs)
+        (f, s, ConfigIntegrityState {}, failed)
+    }
     let envelope = build_ingest_json(
         "host-workstation@${cfg.host}",
         cfg.host,
@@ -2367,6 +2489,11 @@ pub fn run_collect_workstation(
         },
     }
     save_host_state(state_path, next_state)
+    if !cfg.integrity_targets.is_empty() && !cfg.integrity_state_file.is_empty() {
+        save_config_integrity_state(cfg.integrity_state_file, next_integrity_state) catch {
+            e => std.sys.Stdio.eprintln("collect workstation warning: ${e.message}"),
+        }
+    }
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,
     }
