@@ -7,6 +7,19 @@ priv fn ui_test_resp_body(move resp: http.Response) -> str fails { std.Malformed
     tx.to_str()?
 }
 
+priv fn ui_test_extract_embedded_asset_path(html: str, marker: str) -> str {
+    let start = match try html.find(marker) {
+        .Ok(idx) => idx + marker.len(),
+        .Err(_) => return "",
+    }
+    let rest = html[start..html.len()]
+    let end = match try rest.find("\"") {
+        .Ok(idx) => idx,
+        .Err(_) => return "",
+    }
+    "/assets/${rest[0..end]}"
+}
+
 test "is_ui_route separates SPA/assets from API and metrics paths" {
     assert is_ui_route("/")
     assert is_ui_route("/fleet")
@@ -265,6 +278,135 @@ test "serve_ui_request --ui-dir rejects symlinked .gz sidecars and supports SPA 
         assert (spa_raw.header("Vary") ?? "") == "Accept-Encoding"
         let spa_raw_wire = ui_test_resp_body(move spa_raw)?
         assert spa_raw_wire.contains("spa-disk-gz")
+    }
+}
+
+test "serve_ui_request falls back to embedded HTML and /assets/* when ui_dir is absent or empty" {
+    provide { std.sys.Host } {
+        let embedded_root = serve_ui_request("", http.Method.Get, "/", .None, .None)
+        assert embedded_root.status == 200u16
+        let embedded_html = ui_test_resp_body(move embedded_root)?
+        let embedded_js = ui_test_extract_embedded_asset_path(embedded_html, "src=\"/assets/")
+        assert embedded_js.starts_with("/assets/") && embedded_js.ends_with(".js")
+        assert lookup_embedded_ui_asset(embedded_js) is .Some(_)
+
+        let empty_dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-empty-")?
+        defer {
+            empty_dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-empty test cleanup failed"),
+            }
+        }
+        let absent_dir = std.path.join(empty_dir.path(), "does-not-exist")
+
+        // 1. Absent ui_dir falls back cleanly to embedded /, /index.html, SPA routes, and /assets/*.
+        let absent_root = serve_ui_request(absent_dir, http.Method.Get, "/", .None, .None)
+        assert absent_root.status == 200u16
+        assert absent_root.content_type == "text/html; charset=utf-8"
+        let absent_root_wire = ui_test_resp_body(move absent_root)?
+        assert absent_root_wire.contains(embedded_js)
+
+        let absent_idx = serve_ui_request(absent_dir, http.Method.Get, "/index.html", .None, .None)
+        assert absent_idx.status == 200u16
+        assert absent_idx.content_type == "text/html; charset=utf-8"
+
+        let absent_spa = serve_ui_request(absent_dir, http.Method.Get, "/fleet", .None, .None)
+        assert absent_spa.status == 200u16
+        assert absent_spa.content_type == "text/html; charset=utf-8"
+
+        let absent_js = serve_ui_request(absent_dir, http.Method.Get, embedded_js, .None, .None)
+        assert absent_js.status == 200u16
+        assert absent_js.content_type == "application/javascript; charset=utf-8"
+        assert absent_js.header("Content-Encoding") is .None
+
+        let absent_js_gz = serve_ui_request(absent_dir, http.Method.Get, embedded_js, .Some("gzip"), .None)
+        assert absent_js_gz.status == 200u16
+        assert absent_js_gz.content_type == "application/javascript; charset=utf-8"
+        assert (absent_js_gz.header("Content-Encoding") ?? "") == "gzip"
+
+        let absent_fav = serve_ui_request(absent_dir, http.Method.Get, "/favicon.svg", .None, .None)
+        assert absent_fav.status == 200u16
+        assert absent_fav.content_type == "image/svg+xml"
+
+        let absent_miss = serve_ui_request(absent_dir, http.Method.Get, "/assets/does-not-exist.js", .None, .None)
+        assert absent_miss.status == 404u16
+
+        // 2. Existing empty ui_dir falls back cleanly to embedded / and /assets/*.
+        let empty_root = serve_ui_request(empty_dir.path(), http.Method.Get, "/", .None, .None)
+        assert empty_root.status == 200u16
+        assert empty_root.content_type == "text/html; charset=utf-8"
+        let empty_root_wire = ui_test_resp_body(move empty_root)?
+        assert empty_root_wire.contains(embedded_js)
+
+        let empty_js = serve_ui_request(empty_dir.path(), http.Method.Get, embedded_js, .None, .None)
+        assert empty_js.status == 200u16
+        assert empty_js.content_type == "application/javascript; charset=utf-8"
+
+        let empty_js_gz = serve_ui_request(empty_dir.path(), http.Method.Get, embedded_js, .Some("gzip"), .None)
+        assert empty_js_gz.status == 200u16
+        assert (empty_js_gz.header("Content-Encoding") ?? "") == "gzip"
+
+        let empty_miss = serve_ui_request(empty_dir.path(), http.Method.Get, "/assets/does-not-exist.js", .None, .None)
+        assert empty_miss.status == 404u16
+
+        // 3. Populated ui_dir with index.html serves disk HTML and returns 404 for missing assets
+        // (both nonexistent paths and embedded asset paths absent from the disk bundle).
+        std.sys.write_text(
+            std.path.join(empty_dir.path(), "index.html"),
+            "<!doctype html><title>disk-bundle</title>",
+        )?
+        let disk_root = serve_ui_request(empty_dir.path(), http.Method.Get, "/", .None, .None)
+        assert disk_root.status == 200u16
+        let disk_root_wire = ui_test_resp_body(move disk_root)?
+        assert disk_root_wire.contains("disk-bundle")
+
+        let disk_miss = serve_ui_request(empty_dir.path(), http.Method.Get, "/assets/does-not-exist.js", .None, .None)
+        assert disk_miss.status == 404u16
+
+        let disk_no_embedded_leak = serve_ui_request(empty_dir.path(), http.Method.Get, embedded_js, .None, .None)
+        assert disk_no_embedded_leak.status == 404u16
+
+        // 4. Populated ui_dir with only index.html.gz returns 404 for missing assets when gzip is accepted,
+        // while still falling back consistently for non-gzip requests that cannot use index.html.gz.
+        let gz_only_dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-gzonly-")?
+        defer {
+            gz_only_dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-gzonly test cleanup failed"),
+            }
+        }
+        let gz_idx = std.compress.gzip.compress(
+            std.bytes.of_str("<!doctype html><title>disk-gz-only</title>").view_of(),
+        )
+        std.sys.Fs.write(std.path.join(gz_only_dir.path(), "index.html.gz"), gz_idx)?
+
+        let gz_only_root = serve_ui_request(gz_only_dir.path(), http.Method.Get, "/", .Some("gzip"), .None)
+        assert gz_only_root.status == 200u16
+        assert (gz_only_root.header("Content-Encoding") ?? "") == "gzip"
+
+        let gz_only_miss = serve_ui_request(
+            gz_only_dir.path(),
+            http.Method.Get,
+            "/assets/does-not-exist.js",
+            .Some("gzip"),
+            .None,
+        )
+        assert gz_only_miss.status == 404u16
+
+        let gz_only_no_leak = serve_ui_request(
+            gz_only_dir.path(),
+            http.Method.Get,
+            embedded_js,
+            .Some("gzip"),
+            .None,
+        )
+        assert gz_only_no_leak.status == 404u16
+
+        let nongz_root = serve_ui_request(gz_only_dir.path(), http.Method.Get, "/", .None, .None)
+        assert nongz_root.status == 200u16
+        assert nongz_root.header("Content-Encoding") is .None
+
+        let nongz_js = serve_ui_request(gz_only_dir.path(), http.Method.Get, embedded_js, .None, .None)
+        assert nongz_js.status == 200u16
+        assert nongz_js.content_type == "application/javascript; charset=utf-8"
     }
 }
 
