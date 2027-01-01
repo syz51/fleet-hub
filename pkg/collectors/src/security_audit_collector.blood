@@ -1,0 +1,4416 @@
+namespace fleet_collectors
+
+/// Maximum size read from a single advisory feed, lockfile, or package snapshot (16 MiB).
+pub const MAX_SECURITY_AUDIT_INPUT_BYTES: u64 = 16_777_216
+
+/// Hard cap on active `security_advisory` facts emitted in one ingest batch.
+pub const MAX_SECURITY_AUDIT_FINDINGS: u64 = 500
+
+/// One configured repository / lockfile target (`[[repos]]` or `--repo`).
+pub struct RepoAuditTarget {
+    pub name: str,
+    pub path: str,
+    pub exposure: str = "",
+    pub run_cargo_audit: bool = false,
+    pub run_bun_audit: bool = false,
+    pub cargo_audit_json: str = "",
+    pub bun_audit_json: str = "",
+    pub cargo_lock: str = "",
+    pub bun_lock: str = "",
+    pub uv_lock: str = "",
+    pub blood_lock: str = "",
+    pub github_repo: str = "",
+    pub probe_github_alerts: bool = false,
+    pub dependabot_alerts_json: str = "",
+    pub secret_scanning_alerts_json: str = "",
+}
+
+/// Configuration for `fleet-hub collect security-audit`.
+pub struct SecurityAuditCollectConfig {
+    pub host: str = "localhost",
+    pub source_id: str = "",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 3600,
+
+    // Exposure & severity gating
+    pub default_exposure: str = "internal",
+    pub host_exposure: str = "",
+    pub docker_exposure: str = "",
+    pub min_severity: str = "low",
+    pub kev_always_critical: bool = true,
+    pub malware_always_critical: bool = true,
+    pub suppress_internal_low: bool = true,
+    pub suppress_dev_low_medium: bool = true,
+    pub ignore_advisories: Vec<str> = [],
+    pub max_findings: u64 = 200,
+
+    // Repo lockfile & audit tool targets
+    pub repos: Vec<RepoAuditTarget> = [],
+    pub run_cargo_audit: bool = false,
+    pub run_bun_audit: bool = false,
+    pub cargo_audit_files: Vec<str> = [],
+    pub bun_audit_files: Vec<str> = [],
+
+    // Host package snapshots
+    pub probe_dpkg: bool = false,
+    pub dpkg_file: str = "",
+    pub os_release_file: str = "",
+    pub os_distro: str = "",
+    pub os_codename: str = "",
+    pub probe_pacman: bool = false,
+    pub pacman_file: str = "",
+    pub probe_softwareupdate: bool = false,
+    pub softwareupdate_file: str = "",
+    pub macos_version: str = "",
+
+    // macOS Homebrew outdated security-package audit
+    pub probe_homebrew: bool = false,
+    pub homebrew_file: str = "",
+    pub brew_watch_packages: Vec<str> = [],
+
+    // macOS host security & TCC posture
+    pub probe_macos_posture: bool = false,
+    pub macos_posture_file: str = "",
+    pub xprotect_max_age_days: i64 = 0,
+    pub tcc_hooks: Vec<TccHookSpec> = [],
+
+    // Host access config-integrity hash drift (SHA-256 hash-only)
+    pub integrity_targets: Vec<ConfigIntegrityTarget> = [],
+    pub integrity_manifest_file: str = "",
+    pub integrity_state_file: str = "",
+
+    // GitHub repository security alerts (Secret Scanning + Dependabot)
+    pub probe_github_alerts: bool = false,
+    pub github_repos: Vec<GithubRepoSecurityTarget> = [],
+
+    // Live Docker image base-OS & digest drift
+    pub probe_docker: bool = false,
+    pub docker_images_file: str = "",
+    pub docker_reference_file: str = "",
+
+    // Advisory feed sources (local cached JSON files or optional HTTP URLs)
+    pub kev_file: str = "",
+    pub kev_url: str = "",
+    pub usn_file: str = "",
+    pub usn_url: str = "",
+    pub dsa_file: str = "",
+    pub dsa_url: str = "",
+    pub arch_file: str = "",
+    pub arch_url: str = "",
+    pub malware_file: str = "",
+    pub malware_url: str = "",
+    pub advisory_files: Vec<str> = [],
+    pub fetch_timeout_secs: i64 = 20,
+}
+
+pub fn default_security_audit_config() -> SecurityAuditCollectConfig {
+    SecurityAuditCollectConfig {}
+}
+
+/// Exact installed package record extracted from a lockfile, host snapshot, or container image.
+pub struct InstalledPackage {
+    pub target: str,
+    pub ecosystem: str,
+    pub name: str,
+    pub version: str,
+    pub exposure: str = "internal",
+    pub distro_codename: str = "",
+}
+
+/// CISA Known Exploited Vulnerabilities (KEV) catalog entry.
+pub struct KevEntry {
+    pub cve_id: str,
+    pub vendor: str = "",
+    pub product: str = "",
+    pub name: str = "",
+    pub ransomware: str = "",
+    pub date_added: str = "",
+    pub due_date: str = "",
+}
+
+/// Normalized advisory entry parsed from Ubuntu USN, Debian DSA, Arch Security Tracker,
+/// GitHub Malware / GHSA, OSV, or custom ecosystem advisory feeds.
+pub struct AdvisorySpec {
+    pub advisory_id: str,
+    pub aliases: Vec<str> = [],
+    pub source: str,
+    pub ecosystem: str,
+    pub distro_codename: str = "",
+    pub package: str,
+    pub affected_range: str = "",
+    pub introduced: str = "",
+    pub fixed_version: str = "",
+    pub last_affected: str = "",
+    pub unfixed: bool = false,
+    pub raw_severity: str = "medium",
+    pub is_malware: bool = false,
+    pub title: str = "",
+    pub summary: str = "",
+    pub url: str = "",
+}
+
+/// Pre-deduplication matched finding produced by correlation or direct tool output (`cargo-audit`,
+/// `bun audit`, `softwareupdate`).
+pub struct RawAuditFinding {
+    pub advisory_id: str,
+    pub aliases: Vec<str> = [],
+    pub source: str,
+    pub target: str,
+    pub ecosystem: str,
+    pub package: str,
+    pub installed_version: str,
+    pub affected_range: str = "",
+    pub fixed_version: str = "",
+    pub raw_severity: str = "medium",
+    pub exposure: str = "internal",
+    pub in_kev: bool = false,
+    pub kev_ransomware: str = "",
+    pub kev_due_date: str = "",
+    pub is_malware: bool = false,
+    pub title: str = "",
+    pub summary: str = "",
+    pub url: str = "",
+}
+
+/// Emitted security advisory fact payload (`kind: "security_advisory"`).
+/// Contains no volatile scan timestamps so steady-state runs do not churn `transitions`.
+@derive(std.Json)
+pub struct SecurityAdvisoryPayload {
+    pub advisory_id: str,
+    pub aliases: Vec<str> = [],
+    pub sources: Vec<str> = [],
+    pub target: str,
+    pub ecosystem: str,
+    pub package: str,
+    pub installed_version: str,
+    pub affected_range: str = "",
+    pub fixed_version: str = "",
+    pub raw_severity: str = "medium",
+    pub severity: str = "warn",
+    pub exposure: str = "internal",
+    pub in_kev: bool = false,
+    pub kev_ransomware: str = "",
+    pub kev_due_date: str = "",
+    pub is_malware: bool = false,
+    pub gated: bool = false,
+    pub gate_reason: str = "",
+    pub title: str = "",
+    pub summary: str = "",
+    pub url: str = "",
+}
+
+/// Emitted Docker container image base-OS / digest drift fact payload (`kind: "container_image_drift"`).
+@derive(std.Json)
+pub struct ContainerImageDriftPayload {
+    pub container: str,
+    pub image: str,
+    pub live_digest: str = "",
+    pub expected_digest: str = "",
+    pub digest_drifted: bool = false,
+    pub base_os: str = "",
+    pub base_os_version: str = "",
+    pub latest_base_os_version: str = "",
+    pub base_os_eol: bool = false,
+    pub base_os_outdated: bool = false,
+    pub exposure: str = "internal",
+    pub severity: str = "warn",
+    pub detail: str = "",
+}
+
+/// Emitted summary fact payload (`kind: "security_audit_summary"`).
+@derive(std.Json)
+pub struct SecurityAuditSummaryPayload {
+    pub repos_scanned: i64 = 0,
+    pub packages_scanned: i64 = 0,
+    pub containers_scanned: i64 = 0,
+    pub raw_matches: i64 = 0,
+    pub filtered_version_gate: i64 = 0,
+    pub filtered_exposure_gate: i64 = 0,
+    pub deduplicated_count: i64 = 0,
+    pub active_advisories: i64 = 0,
+    pub critical_count: i64 = 0,
+    pub warn_count: i64 = 0,
+    pub info_count: i64 = 0,
+    pub kev_count: i64 = 0,
+    pub malware_count: i64 = 0,
+    pub docker_drift_count: i64 = 0,
+    pub homebrew_watched_outdated: i64 = 0,
+    pub config_integrity_drifts: i64 = 0,
+    pub github_alert_repos: i64 = 0,
+    pub probe_errors: Vec<str> = [],
+}
+
+/// Aggregated result of running pure correlation, version gating, deduplication, and exposure gating.
+pub struct SecurityAuditResult {
+    pub advisories: Vec<SecurityAdvisoryPayload> = [],
+    pub raw_matches: i64 = 0,
+    pub filtered_version_gate: i64 = 0,
+    pub filtered_exposure_gate: i64 = 0,
+    pub deduplicated_count: i64 = 0,
+    pub critical_count: i64 = 0,
+    pub warn_count: i64 = 0,
+    pub info_count: i64 = 0,
+    pub kev_count: i64 = 0,
+    pub malware_count: i64 = 0,
+}
+
+// ---------------------------------------------------------------------------
+// Normalization & string helpers
+// ---------------------------------------------------------------------------
+
+priv fn sa_normalize_exposure(raw: str, fallback: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "public" | "internet" | "external" | "dmz" => "public",
+        "internal" | "private" | "tailnet" | "lan" => "internal",
+        "local" | "workstation" => "local",
+        "dev" | "development" | "test" | "ci" => "dev",
+        "" => if fallback.is_empty() { "internal" } else { sa_normalize_exposure(fallback, "internal") },
+        _ => "internal",
+    }
+}
+
+priv fn sa_normalize_ecosystem(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "cargo" | "crates.io" | "crates" | "rust" => "cargo",
+        "npm" | "bun" | "node" | "nodejs" | "js" | "javascript" | "typescript" => "npm",
+        "pypi" | "pip" | "python" | "uv" => "pypi",
+        "blood" | "blood-pkg" => "blood",
+        "ubuntu" | "usn" => "ubuntu",
+        "debian" | "dsa" | "dpkg" => "debian",
+        "arch" | "archlinux" | "pacman" => "arch",
+        "macos" | "darwin" | "osx" | "softwareupdate" => "macos",
+        "docker" | "oci" | "container" => "docker",
+        _ => low,
+    }
+}
+
+priv fn sa_normalize_raw_severity(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "critical" | "crit" | "emergency" | "fatal" => "critical",
+        "high" | "important" => "high",
+        "medium" | "moderate" | "med" | "warn" | "warning" => "medium",
+        "low" | "minor" | "unimportant" | "negligible" => "low",
+        "info" | "informational" | "none" | "unknown" => "info",
+        _ => {
+            // Handle CVSS numeric strings like "9.8", "7.5", "5.3".
+            if (try std.num.parse_f64(low)) is .Ok(score) {
+                if score >= 9.0 {
+                    "critical"
+                } else if score >= 7.0 {
+                    "high"
+                } else if score >= 4.0 {
+                    "medium"
+                } else if score > 0.0 {
+                    "low"
+                } else {
+                    "info"
+                }
+            } else {
+                "medium"
+            }
+        },
+    }
+}
+
+priv fn sa_raw_severity_rank(sev: str) -> i64 {
+    match sa_normalize_raw_severity(sev) {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+priv fn sa_max_raw_severity(a: str, b: str) -> str {
+    let na = sa_normalize_raw_severity(a)
+    let nb = sa_normalize_raw_severity(b)
+    if sa_raw_severity_rank(nb) > sa_raw_severity_rank(na) { nb } else { na }
+}
+
+priv fn sa_normalize_advisory_id(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let up = out.to_str() catch {
+        std.Malformed { .. } => trimmed.clone(),
+    }
+    // Preserve GHSA lowercase hex segment style? Standard GHSA IDs are `GHSA-xxxx-xxxx-xxxx`
+    // where the prefix is uppercase and segments are lowercase, so normalize `GHSA-` to standard form.
+    if up.starts_with("GHSA-") && up.len() > 5 {
+        let tail = std.text.ascii_lower_str(up[5..up.len()].clone())
+        return "GHSA-$tail"
+    }
+    up
+}
+
+priv fn sa_advisory_id_tier(id: str) -> i64 {
+    let norm = sa_normalize_advisory_id(id)
+    if norm.starts_with("CVE-") {
+        0
+    } else if norm.starts_with("GHSA-") {
+        1
+    } else if norm.starts_with("RUSTSEC-") {
+        2
+    } else if norm.starts_with("MAL-") {
+        3
+    } else if norm.starts_with("USN-") || norm.starts_with("DSA-") || norm.starts_with("AVG-") {
+        4
+    } else {
+        5
+    }
+}
+
+priv fn sa_normalize_pkg_name(ecosystem: str, raw: str) -> str {
+    let trimmed = raw.trim()
+    let low = std.text.ascii_lower_str(trimmed)
+    match sa_normalize_ecosystem(ecosystem) {
+        "pypi" => {
+            // PEP 503: collapse runs of `-`, `_`, `.` into single `-`.
+            let out = std.bytes.Bytes.with_capacity(low.len())
+            let prev_sep = false
+            for i in 0..low.len() {
+                let b = low.byte(i)
+                if b == '-' || b == '_' || b == '.' {
+                    if !prev_sep {
+                        out.push_byte('-')
+                        prev_sep = true
+                    }
+                } else {
+                    out.push_byte(b)
+                    prev_sep = false
+                }
+            }
+            out.to_str() catch {
+                std.Malformed { .. } => low,
+            }
+        },
+        "cargo" => low.replace("_", "-"),
+        _ => low,
+    }
+}
+
+priv fn sa_push_unique_str(mut list: Vec<str>, val: str) {
+    let clean = val.trim()
+    if clean.is_empty() {
+        return
+    }
+    for i in 0..list.len() {
+        if list[i] == clean {
+            return
+        }
+    }
+    list.push(clean)
+}
+
+priv fn sa_push_unique_id(mut list: Vec<str>, val: str) {
+    let norm = sa_normalize_advisory_id(val)
+    if norm.is_empty() {
+        return
+    }
+    for i in 0..list.len() {
+        if list[i] == norm {
+            return
+        }
+    }
+    list.push(norm)
+}
+
+priv fn sa_list_contains_id(list: [str], needle: str) -> bool {
+    let norm = sa_normalize_advisory_id(needle)
+    if norm.is_empty() {
+        return false
+    }
+    for i in 0..list.len {
+        if sa_normalize_advisory_id(list[i]) == norm {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sa_is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn sa_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn sa_is_alnum(b: u8) -> bool {
+    sa_is_digit(b) || sa_is_alpha(b)
+}
+
+priv fn sa_is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !sa_is_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sa_cmp_digit_runs(a: str, b: str) -> i64 {
+    let ia: u64 = 0
+    while ia < a.len() && a.byte(ia) == '0' {
+        ia += 1
+    }
+    let ib: u64 = 0
+    while ib < b.len() && b.byte(ib) == '0' {
+        ib += 1
+    }
+    let na = a.len() - ia
+    let nb = b.len() - ib
+    if na != nb {
+        return if na < nb { -1 } else { 1 }
+    }
+    for k in 0..na {
+        let ba = a.byte(ia + k)
+        let bb = b.byte(ib + k)
+        if ba != bb {
+            return if ba < bb { -1 } else { 1 }
+        }
+    }
+    0
+}
+
+priv fn sa_split_last_byte(s: str, sep: u8) -> (str, str, bool) {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == sep {
+            return (s[0..i].clone(), s[(i + 1)..s.len()].clone(), true)
+        }
+    }
+    (s.clone(), "", false)
+}
+
+priv fn sa_split_first_byte(s: str, sep: u8) -> (str, str, bool) {
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            return (s[0..i].clone(), s[(i + 1)..s.len()].clone(), true)
+        }
+    }
+    (s.clone(), "", false)
+}
+
+priv fn sa_split_epoch(raw: str) -> (i64, str) {
+    let (left, right, found) = sa_split_first_byte(raw.trim(), ':')
+    if found && sa_is_all_digits(left) {
+        let ep = std.num.parse_i64(left) catch {
+            std.Malformed { .. } | std.Overflow => 0,
+        }
+        return (ep, right)
+    }
+    (0, raw.trim())
+}
+
+// ---------------------------------------------------------------------------
+// Version comparison engines (SemVer/PEP440, dpkg, Arch vercmp)
+// ---------------------------------------------------------------------------
+
+priv fn sa_strip_v_prefix(raw: str) -> str {
+    let s = raw.trim()
+    if s.len() >= 2 && (s.byte(0) == 'v' || s.byte(0) == 'V') && sa_is_digit(s.byte(1)) {
+        s[1..s.len()].clone()
+    } else {
+        s
+    }
+}
+
+priv fn sa_split_semver_parts(raw: str) -> (str, str) {
+    let s = sa_strip_v_prefix(raw)
+    // Strip build metadata `+...`
+    let (no_build, _, _) = sa_split_first_byte(s, '+')
+    // Split prerelease `-...`
+    let (core, pre, has_pre) = sa_split_first_byte(no_build, '-')
+    if has_pre {
+        return (core, pre)
+    }
+    // Support PEP 440 inline prerelease tags like `1.2.3rc1`, `1.2.3a1`, `1.2.3b2`.
+    let low = std.text.ascii_lower_str(no_build)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if sa_is_alpha(b) {
+            return (no_build[0..i].clone(), low[i..low.len()].clone())
+        }
+    }
+    (no_build, "")
+}
+
+priv fn sa_parse_core_nums(core: str) -> Vec<str> {
+    let raw_segs = core.split(".")
+    let out = Vec.with_capacity<str>(raw_segs.len())
+    for i in 0..raw_segs.len() {
+        let seg = raw_segs[i].trim()
+        if !seg.is_empty() {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+priv fn sa_cmp_ident(a: str, b: str) -> i64 {
+    let da = sa_is_all_digits(a)
+    let db = sa_is_all_digits(b)
+    if da && db {
+        return sa_cmp_digit_runs(a, b)
+    }
+    if da && !db {
+        return -1
+    }
+    if !da && db {
+        return 1
+    }
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+/// Compare two SemVer / ecosystem version strings (`-1`, `0`, `1`).
+/// Handles leading `v`, missing trailing `.0`, pre-release tags (`1.2.3-rc.1 < 1.2.3`),
+/// and PEP 440 shorthand tags (`1.2.3rc1 < 1.2.3`).
+pub fn compare_semver_versions(a: str, b: str) -> i64 {
+    let (core_a, pre_a) = sa_split_semver_parts(a)
+    let (core_b, pre_b) = sa_split_semver_parts(b)
+    let segs_a = sa_parse_core_nums(core_a)
+    let segs_b = sa_parse_core_nums(core_b)
+    let max_len = if segs_a.len() > segs_b.len() { segs_a.len() } else { segs_b.len() }
+    for i in 0..max_len {
+        let sa = if i < segs_a.len() { segs_a[i] } else { "0" }
+        let sb = if i < segs_b.len() { segs_b[i] } else { "0" }
+        let c = sa_cmp_ident(sa, sb)
+        if c != 0 {
+            return c
+        }
+    }
+    // Pre-release comparison: release (empty pre) > pre-release.
+    if pre_a.is_empty() && pre_b.is_empty() {
+        return 0
+    }
+    if pre_a.is_empty() {
+        return 1
+    }
+    if pre_b.is_empty() {
+        return -1
+    }
+    let pa = pre_a.split(".")
+    let pb = pre_b.split(".")
+    let pmax = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    for i in 0..pmax {
+        if i >= pa.len() {
+            return -1
+        }
+        if i >= pb.len() {
+            return 1
+        }
+        let c = sa_cmp_ident(pa[i], pb[i])
+        if c != 0 {
+            return c
+        }
+    }
+    0
+}
+
+priv fn sa_dpkg_char_order(b: u8) -> i64 {
+    if b == '~' {
+        -1
+    } else if b == 0 {
+        0
+    } else if sa_is_alpha(b) {
+        b.to_i64()
+    } else {
+        b.to_i64() + 256
+    }
+}
+
+priv fn sa_dpkg_cmp_part(a: str, b: str) -> i64 {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let la = a.len()
+    let lb = b.len()
+    while ia < la || ib < lb {
+        // 1. Compare non-digit prefix character by character using dpkg ordering.
+        while (ia < la && !sa_is_digit(a.byte(ia))) || (ib < lb && !sa_is_digit(b.byte(ib))) {
+            let ca = if ia < la && !sa_is_digit(a.byte(ia)) { a.byte(ia) } else { 0 }
+            let cb = if ib < lb && !sa_is_digit(b.byte(ib)) { b.byte(ib) } else { 0 }
+            let oa = sa_dpkg_char_order(ca)
+            let ob = sa_dpkg_char_order(cb)
+            if oa != ob {
+                return if oa < ob { -1 } else { 1 }
+            }
+            if ca != 0 { ia += 1 }
+            if cb != 0 { ib += 1 }
+        }
+        // 2. Compare digit run numerically.
+        let da_start = ia
+        while ia < la && sa_is_digit(a.byte(ia)) {
+            ia += 1
+        }
+        let db_start = ib
+        while ib < lb && sa_is_digit(b.byte(ib)) {
+            ib += 1
+        }
+        let da = if ia > da_start { a[da_start..ia].clone() } else { "0" }
+        let db = if ib > db_start { b[db_start..ib].clone() } else { "0" }
+        let nc = sa_cmp_digit_runs(da, db)
+        if nc != 0 {
+            return nc
+        }
+    }
+    0
+}
+
+/// Compare two Debian / Ubuntu `dpkg` version strings (`[epoch:]upstream[-revision]`).
+/// Implements official Debian Policy ordering including `~` sorting before empty.
+pub fn compare_dpkg_versions(a: str, b: str) -> i64 {
+    let (ep_a, rest_a) = sa_split_epoch(a)
+    let (ep_b, rest_b) = sa_split_epoch(b)
+    if ep_a != ep_b {
+        return if ep_a < ep_b { -1 } else { 1 }
+    }
+    let (up_a, rev_a, _) = sa_split_last_byte(rest_a, '-')
+    let (up_b, rev_b, _) = sa_split_last_byte(rest_b, '-')
+    let uc = sa_dpkg_cmp_part(up_a, up_b)
+    if uc != 0 {
+        return uc
+    }
+    sa_dpkg_cmp_part(rev_a, rev_b)
+}
+
+priv fn sa_arch_rpmvercmp(a: str, b: str) -> i64 {
+    if a == b {
+        return 0
+    }
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let la = a.len()
+    let lb = b.len()
+    while ia < la && ib < lb {
+        while ia < la && !sa_is_alnum(a.byte(ia)) { ia += 1 }
+        while ib < lb && !sa_is_alnum(b.byte(ib)) { ib += 1 }
+        if ia >= la || ib >= lb {
+            break
+        }
+        let a_is_num = sa_is_digit(a.byte(ia))
+        let b_is_num = sa_is_digit(b.byte(ib))
+        if a_is_num != b_is_num {
+            return if a_is_num { 1 } else { -1 }
+        }
+        let sa_start = ia
+        let sb_start = ib
+        if a_is_num {
+            while ia < la && sa_is_digit(a.byte(ia)) { ia += 1 }
+            while ib < lb && sa_is_digit(b.byte(ib)) { ib += 1 }
+            let c = sa_cmp_digit_runs(a[sa_start..ia].clone(), b[sb_start..ib].clone())
+            if c != 0 {
+                return c
+            }
+        } else {
+            while ia < la && sa_is_alpha(a.byte(ia)) { ia += 1 }
+            while ib < lb && sa_is_alpha(b.byte(ib)) { ib += 1 }
+            let seg_a = a[sa_start..ia].clone()
+            let seg_b = b[sb_start..ib].clone()
+            if seg_a < seg_b {
+                return -1
+            } else if seg_a > seg_b {
+                return 1
+            }
+        }
+    }
+    if ia >= la && ib >= lb {
+        return 0
+    }
+    // Trailing characters: in ALPM vercmp, remaining alpha sorts older, remaining digit/sep sorts newer.
+    if ia < la {
+        if sa_is_alpha(a.byte(ia)) { -1 } else { 1 }
+    } else {
+        if sa_is_alpha(b.byte(ib)) { 1 } else { -1 }
+    }
+}
+
+/// Compare two Arch Linux `pacman` (`vercmp`) version strings (`[epoch:]pkgver[-pkgrel]`).
+pub fn compare_arch_versions(a: str, b: str) -> i64 {
+    let (ep_a, rest_a) = sa_split_epoch(a)
+    let (ep_b, rest_b) = sa_split_epoch(b)
+    if ep_a != ep_b {
+        return if ep_a < ep_b { -1 } else { 1 }
+    }
+    let (ver_a, rel_a, has_rel_a) = sa_split_last_byte(rest_a, '-')
+    let (ver_b, rel_b, has_rel_b) = sa_split_last_byte(rest_b, '-')
+    let vc = sa_arch_rpmvercmp(ver_a, ver_b)
+    if vc != 0 {
+        return vc
+    }
+    if !has_rel_a || !has_rel_b {
+        return 0
+    }
+    sa_arch_rpmvercmp(rel_a, rel_b)
+}
+
+/// Compare two versions according to ecosystem semantics (`ubuntu`/`debian` -> dpkg, `arch` -> vercmp,
+/// otherwise SemVer/PEP440).
+pub fn compare_ecosystem_versions(ecosystem: str, a: str, b: str) -> i64 {
+    match sa_normalize_ecosystem(ecosystem) {
+        "ubuntu" | "debian" => compare_dpkg_versions(a, b),
+        "arch" => compare_arch_versions(a, b),
+        _ => compare_semver_versions(a, b),
+    }
+}
+
+priv fn sa_semver_caret_upper(ver: str) -> str {
+    let (core, _) = sa_split_semver_parts(ver)
+    let segs = sa_parse_core_nums(core)
+    let maj = if segs.len() >= 1 { std.num.parse_i64(segs[0]) catch { std.Malformed { .. } | std.Overflow => 0 } } else { 0 }
+    let min = if segs.len() >= 2 { std.num.parse_i64(segs[1]) catch { std.Malformed { .. } | std.Overflow => 0 } } else { 0 }
+    let pat = if segs.len() >= 3 { std.num.parse_i64(segs[2]) catch { std.Malformed { .. } | std.Overflow => 0 } } else { 0 }
+    if maj > 0 {
+        "${maj + 1}.0.0"
+    } else if min > 0 {
+        "0.${min + 1}.0"
+    } else {
+        "0.0.${pat + 1}"
+    }
+}
+
+priv fn sa_semver_tilde_upper(ver: str) -> str {
+    let (core, _) = sa_split_semver_parts(ver)
+    let segs = sa_parse_core_nums(core)
+    let maj = if segs.len() >= 1 { std.num.parse_i64(segs[0]) catch { std.Malformed { .. } | std.Overflow => 0 } } else { 0 }
+    let min = if segs.len() >= 2 { std.num.parse_i64(segs[1]) catch { std.Malformed { .. } | std.Overflow => 0 } } else { 0 }
+    if segs.len() >= 2 {
+        "$maj.${min + 1}.0"
+    } else {
+        "${maj + 1}.0.0"
+    }
+}
+
+priv fn sa_tokenize_and_clause(clause: str) -> Vec<str> {
+    // Splits a single AND clause like `>= 1.0.0, < 1.2.5` or `>=1.0.0 <2.0.0` into
+    // comparator tokens `>=1.0.0`, `<1.2.5`.
+    let out = Vec.new<str>()
+    let comma_parts = clause.split(",")
+    for ci in 0..comma_parts.len() {
+        let part = comma_parts[ci].trim()
+        if part.is_empty() {
+            continue
+        }
+        let words = ms_split_ws(part)
+        let wi: u64 = 0
+        while wi < words.len() {
+            let w = words[wi]
+            if (w == ">=" || w == "<=" || w == "==" || w == "!=" || w == ">" || w == "<" || w == "=" || w == "^" || w == "~") && wi + 1 < words.len() {
+                out.push("$w${words[wi + 1]}")
+                wi += 2
+            } else {
+                out.push(w.clone())
+                wi += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn sa_match_single_comparator(ecosystem: str, installed: str, token: str) -> bool {
+    let t = token.trim()
+    if t.is_empty() || t == "*" {
+        return true
+    }
+    if t.starts_with(">=") {
+        let rhs = t[2..t.len()].trim()
+        return !rhs.is_empty() && compare_ecosystem_versions(ecosystem, installed, rhs) >= 0
+    }
+    if t.starts_with("<=") {
+        let rhs = t[2..t.len()].trim()
+        return !rhs.is_empty() && compare_ecosystem_versions(ecosystem, installed, rhs) <= 0
+    }
+    if t.starts_with("==") {
+        let rhs = t[2..t.len()].trim()
+        return !rhs.is_empty() && compare_ecosystem_versions(ecosystem, installed, rhs) == 0
+    }
+    if t.starts_with("!=") {
+        let rhs = t[2..t.len()].trim()
+        return !rhs.is_empty() && compare_ecosystem_versions(ecosystem, installed, rhs) != 0
+    }
+    if t.starts_with(">") {
+        let rhs = t[1..t.len()].trim()
+        return !rhs.is_empty() && compare_ecosystem_versions(ecosystem, installed, rhs) > 0
+    }
+    if t.starts_with("<") {
+        let rhs = t[1..t.len()].trim()
+        return !rhs.is_empty() && compare_ecosystem_versions(ecosystem, installed, rhs) < 0
+    }
+    if t.starts_with("=") {
+        let rhs = t[1..t.len()].trim()
+        return !rhs.is_empty() && compare_ecosystem_versions(ecosystem, installed, rhs) == 0
+    }
+    if t.starts_with("^") {
+        let rhs = t[1..t.len()].trim()
+        if rhs.is_empty() { return false }
+        let upper = sa_semver_caret_upper(rhs)
+        return compare_semver_versions(installed, rhs) >= 0 && compare_semver_versions(installed, upper) < 0
+    }
+    if t.starts_with("~") {
+        let rhs = t[1..t.len()].trim()
+        if rhs.is_empty() { return false }
+        let upper = sa_semver_tilde_upper(rhs)
+        return compare_semver_versions(installed, rhs) >= 0 && compare_semver_versions(installed, upper) < 0
+    }
+    compare_ecosystem_versions(ecosystem, installed, t) == 0
+}
+
+/// Evaluate whether `installed` matches a version range expression (supports `||` OR,
+/// `,`/space AND, `<`, `<=`, `>`, `>=`, `=`, `==`, `!=`, `^`, `~`, `*`).
+pub fn version_matches_range(ecosystem: str, installed: str, range_expr: str) -> bool {
+    let expr = range_expr.trim()
+    if expr.is_empty() {
+        return false
+    }
+    if expr == "*" {
+        return true
+    }
+    let branches = expr.split("||")
+    for bi in 0..branches.len() {
+        let branch = branches[bi].trim()
+        if branch.is_empty() {
+            continue
+        }
+        let tokens = sa_tokenize_and_clause(branch)
+        if tokens.is_empty() {
+            continue
+        }
+        let all_ok = for ti in 0..tokens.len() {
+            if !sa_match_single_comparator(ecosystem, installed, tokens[ti]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            return true
+        }
+    }
+    false
+}
+
+/// Full version-gate check for an `AdvisorySpec` against an exact installed package version.
+pub fn advisory_matches_version(adv: AdvisorySpec, installed_version: str) -> bool {
+    let ver = installed_version.trim()
+    if ver.is_empty() {
+        return false
+    }
+    let eco = sa_normalize_ecosystem(adv.ecosystem)
+
+    // If a fixed version is known, an installed version >= fixed_version is ALWAYS patched.
+    if !adv.fixed_version.trim().is_empty() {
+        if compare_ecosystem_versions(eco, ver, adv.fixed_version.trim()) >= 0 {
+            return false
+        }
+    }
+
+    if !adv.affected_range.trim().is_empty() {
+        return version_matches_range(eco, ver, adv.affected_range)
+    }
+
+    // OSV-style introduced / fixed / last_affected bounds.
+    let has_bound = !adv.introduced.trim().is_empty() ||
+        !adv.fixed_version.trim().is_empty() ||
+        !adv.last_affected.trim().is_empty() ||
+        adv.unfixed
+    if !has_bound {
+        return false
+    }
+    if !adv.introduced.trim().is_empty() && adv.introduced.trim() != "0" {
+        if compare_ecosystem_versions(eco, ver, adv.introduced.trim()) < 0 {
+            return false
+        }
+    }
+    if !adv.last_affected.trim().is_empty() {
+        if compare_ecosystem_versions(eco, ver, adv.last_affected.trim()) > 0 {
+            return false
+        }
+    }
+    // Either `fixed_version` was checked above (< fixed), `last_affected` passed, or `unfixed` is true.
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Lockfile & host package snapshot parsers
+// ---------------------------------------------------------------------------
+
+/// Parse `Cargo.lock` (TOML `[[package]]`) into exact installed `cargo` packages.
+pub fn parse_cargo_lock(target: str, exposure: str, raw_toml: str) -> Vec<InstalledPackage> fails { fleet_core.CollectorError } {
+    let out = Vec.new<InstalledPackage>()
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.CollectorError { message: "invalid Cargo.lock TOML for '$target': ${e.msg}" },
+    }
+    let exp = sa_normalize_exposure(exposure, "internal")
+    let .Some(pkg_val) = doc.get("package") else {
+        return out
+    }
+    if pkg_val is toml.Value.Array { items } {
+        for i in 0..items.len() {
+            let entry = items[i]
+            let name = match entry.get("name") {
+                .Some(toml.Value.Str { v }) => v.trim(),
+                _ => "",
+            }
+            let ver = match entry.get("version") {
+                .Some(toml.Value.Str { v }) => v.trim(),
+                _ => "",
+            }
+            if !name.is_empty() && !ver.is_empty() {
+                out.push(InstalledPackage {
+                    target: target.clone(),
+                    ecosystem: "cargo",
+                    name,
+                    version: ver,
+                    exposure: exp.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Parse `uv.lock` (TOML `[[package]]`) into exact installed `pypi` packages.
+pub fn parse_uv_lock(target: str, exposure: str, raw_toml: str) -> Vec<InstalledPackage> fails { fleet_core.CollectorError } {
+    let out = Vec.new<InstalledPackage>()
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.CollectorError { message: "invalid uv.lock TOML for '$target': ${e.msg}" },
+    }
+    let exp = sa_normalize_exposure(exposure, "internal")
+    let .Some(pkg_val) = doc.get("package") else {
+        return out
+    }
+    if pkg_val is toml.Value.Array { items } {
+        for i in 0..items.len() {
+            let entry = items[i]
+            let name = match entry.get("name") {
+                .Some(toml.Value.Str { v }) => v.trim(),
+                _ => "",
+            }
+            let ver = match entry.get("version") {
+                .Some(toml.Value.Str { v }) => v.trim(),
+                _ => "",
+            }
+            if !name.is_empty() && !ver.is_empty() {
+                out.push(InstalledPackage {
+                    target: target.clone(),
+                    ecosystem: "pypi",
+                    name,
+                    version: ver,
+                    exposure: exp.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+priv fn sa_extract_quoted_value(line: str, field_prefix: str) -> str {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(field_prefix) {
+        return ""
+    }
+    let rest = trimmed[field_prefix.len()..trimmed.len()].trim()
+    if rest.len() >= 2 && rest.byte(0) == '"' {
+        let end: u64 = 1
+        while end < rest.len() && rest.byte(end) != '"' {
+            end += 1
+        }
+        if end > 1 {
+            return rest[1..end].clone()
+        }
+    }
+    ""
+}
+
+/// Parse Blood `package.lock` (`Lock { deps: [ LockedDep { name: "...", version: "..." } ] }`)
+/// into exact installed `blood` packages.
+pub fn parse_blood_package_lock(target: str, exposure: str, raw_text: str) -> Vec<InstalledPackage> {
+    let out = Vec.new<InstalledPackage>()
+    let exp = sa_normalize_exposure(exposure, "internal")
+    let lines = raw_text.lines()
+    let in_dep = false
+    let cur_name = ""
+    let cur_ver = ""
+    let cur_ref = ""
+    let cur_commit = ""
+
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.contains("LockedDep") && line.contains("{") {
+            in_dep = true
+            cur_name = ""
+            cur_ver = ""
+            cur_ref = ""
+            cur_commit = ""
+            continue
+        }
+        if !in_dep {
+            continue
+        }
+        let n = sa_extract_quoted_value(line, "name:")
+        if !n.is_empty() { cur_name = n }
+        let v = sa_extract_quoted_value(line, "version:")
+        if !v.is_empty() { cur_ver = v }
+        let r = sa_extract_quoted_value(line, "ref:")
+        if !r.is_empty() { cur_ref = r }
+        let c = sa_extract_quoted_value(line, "commit:")
+        if !c.is_empty() { cur_commit = c }
+        if line == "}" || line == "}," {
+            if !cur_name.is_empty() {
+                let effective_ver = if !cur_ver.is_empty() {
+                    cur_ver.clone()
+                } else if !cur_ref.is_empty() {
+                    cur_ref.clone()
+                } else {
+                    cur_commit.clone()
+                }
+                if !effective_ver.is_empty() {
+                    out.push(InstalledPackage {
+                        target: target.clone(),
+                        ecosystem: "blood",
+                        name: cur_name.clone(),
+                        version: effective_ver,
+                        exposure: exp.clone(),
+                    })
+                }
+            }
+            in_dep = false
+        }
+    }
+    out
+}
+
+/// Strip `//` comments and trailing commas before `}` or `]` from JSONC (`bun.lock`).
+priv fn sa_strip_jsonc_to_json(raw: str) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_str = false
+    let escaped = false
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        if in_str {
+            out.push_byte(b)
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        // Skip `//` line comments
+        if b == '/' && i + 1 < n && raw.byte(i + 1) == '/' {
+            i += 2
+            while i < n && raw.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        // Drop trailing comma when next non-whitespace token is `}` or `]`.
+        if b == ',' {
+            let j = i + 1
+            while j < n {
+                let nb = raw.byte(j)
+                if nb == ' ' || nb == '\t' || nb == '\r' || nb == '\n' {
+                    j += 1
+                } else if nb == '/' && j + 1 < n && raw.byte(j + 1) == '/' {
+                    j += 2
+                    while j < n && raw.byte(j) != '\n' { j += 1 }
+                } else {
+                    break
+                }
+            }
+            if j < n && (raw.byte(j) == '}' || raw.byte(j) == ']') {
+                i += 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => raw.clone(),
+    }
+}
+
+priv fn sa_split_npm_spec(spec: str) -> (str, str) {
+    // Splits `"pkg@1.2.3"` or `"@scope/pkg@1.2.3"` into `(name, version)`.
+    let s = spec.trim()
+    if s.is_empty() {
+        return ("", "")
+    }
+    let start: u64 = if s.byte(0) == '@' { 1 } else { 0 }
+    let idx = s.len()
+    let i = s.len()
+    while i > start {
+        i -= 1
+        if s.byte(i) == '@' {
+            idx = i
+            break
+        }
+    }
+    if idx < s.len() && idx > start {
+        let name = s[0..idx].trim()
+        let ver = s[(idx + 1)..s.len()].trim()
+        return (name, ver)
+    }
+    ("", "")
+}
+
+/// Parse `bun.lock` (JSONC text lockfile) into exact installed `npm` packages.
+pub fn parse_bun_lock(target: str, exposure: str, raw_jsonc: str) -> Vec<InstalledPackage> fails { fleet_core.CollectorError } {
+    let out = Vec.new<InstalledPackage>()
+    let clean_json = sa_strip_jsonc_to_json(raw_jsonc)
+    let raw_bytes = std.bytes.of_str(clean_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let kind = cur.kind() catch {
+        e => fail fleet_core.CollectorError { message: "invalid bun.lock JSONC for '$target': $e" },
+    }
+    if kind != std.json.Kind.Object {
+        fail fleet_core.CollectorError { message: "bun.lock for '$target' must be a JSON object" }
+    }
+    let exp = sa_normalize_exposure(exposure, "internal")
+    let pkg_opt = cur.opt_field("packages") catch {
+        e => fail fleet_core.CollectorError { message: "invalid bun.lock packages section for '$target': $e" },
+    }
+    let .Some(pkg_cur) = pkg_opt else {
+        return out
+    }
+    let pk_kind = pkg_cur.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if pk_kind != std.json.Kind.Object {
+        return out
+    }
+    let seen = Set.new<str>()
+    loop {
+        let fld_opt = pkg_cur.next_field() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(fld) = fld_opt else {
+            break
+        }
+        let val_cur = fld.value
+        let vk = val_cur.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        if vk != std.json.Kind.Array {
+            continue
+        }
+        let first_opt = val_cur.next_elem() catch {
+            std.json.Bad { .. } => continue,
+        }
+        let .Some(first_elem) = first_opt else {
+            continue
+        }
+        let spec_str = first_elem.as_str() catch {
+            std.json.Bad { .. } => continue,
+        }
+        let (pkg_name, pkg_ver) = sa_split_npm_spec(spec_str)
+        if !pkg_name.is_empty() && !pkg_ver.is_empty() && !pkg_ver.starts_with("workspace:") && !pkg_ver.starts_with("file:") {
+            let dedup = "$pkg_name@$pkg_ver"
+            if seen.insert(dedup) {
+                out.push(InstalledPackage {
+                    target: target.clone(),
+                    ecosystem: "npm",
+                    name: pkg_name,
+                    version: pkg_ver,
+                    exposure: exp.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Parse `/etc/os-release` text into `(distro_id, version_codename_or_id)`.
+pub fn parse_os_release(raw_text: str) -> (str, str) {
+    let distro = ""
+    let codename = ""
+    let version_id = ""
+    let lines = raw_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") {
+            continue
+        }
+        let (k, v_raw, ok) = sa_split_first_byte(line, '=')
+        if !ok {
+            continue
+        }
+        let key = k.trim()
+        let v = v_raw.trim()
+        let unquoted = if v.len() >= 2 && ((v.byte(0) == '"' && v.byte(v.len() - 1) == '"') || (v.byte(0) == '\'' && v.byte(v.len() - 1) == '\'')) {
+            v[1..(v.len() - 1)].clone()
+        } else {
+            v
+        }
+        let low = std.text.ascii_lower_str(unquoted.trim())
+        if key == "ID" {
+            distro = low
+        } else if key == "VERSION_CODENAME" || key == "UBUNTU_CODENAME" {
+            if codename.is_empty() {
+                codename = low
+            }
+        } else if key == "VERSION_ID" {
+            version_id = low
+        }
+    }
+    let resolved_codename = if !codename.is_empty() { codename } else { version_id }
+    (distro, resolved_codename)
+}
+
+/// Host metadata context passed to OS package & update parsers (`dpkg`, `softwareupdate`).
+pub struct HostPackageContext {
+    pub host: str,
+    pub ecosystem: str = "",
+    pub codename: str = "",
+    pub exposure: str = "internal",
+    pub os_version: str = "",
+}
+
+/// Parse `dpkg-query -W -f='${Package}\t${Version}\t${Status}\n'` or `dpkg -l` output
+/// into installed `ubuntu` / `debian` packages (skipping deinstalled/rc packages).
+pub fn parse_dpkg_packages(
+    ctx: HostPackageContext,
+    raw_text: str,
+) -> Vec<InstalledPackage> {
+    let out = Vec.new<InstalledPackage>()
+    let eco = sa_normalize_ecosystem(if ctx.ecosystem.is_empty() { "debian" } else { ctx.ecosystem })
+    let exp = sa_normalize_exposure(ctx.exposure, "internal")
+    let codename_low = std.text.ascii_lower_str(ctx.codename.trim())
+    let lines = raw_text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("Desired=") || line.starts_with("|") || line.starts_with("+++") {
+            continue
+        }
+        if line.contains("\t") {
+            let cols = line.split("\t")
+            if cols.len() < 2 {
+                continue
+            }
+            if cols.len() >= 3 {
+                let st = std.text.ascii_lower_str(cols[2].trim())
+                if !st.is_empty() && !st.contains("installed") {
+                    continue
+                }
+            }
+            let raw_pkg = cols[0].trim()
+            let (pkg_name, _, _) = sa_split_first_byte(raw_pkg, ':')
+            let ver = cols[1].trim()
+            if !pkg_name.is_empty() && !ver.is_empty() {
+                out.push(InstalledPackage {
+                    target: ctx.host.clone(),
+                    ecosystem: eco.clone(),
+                    name: pkg_name,
+                    version: ver,
+                    exposure: exp.clone(),
+                    distro_codename: codename_low.clone(),
+                })
+            }
+        } else {
+            let cols = ms_split_ws(line)
+            if cols.len() >= 3 && cols[0] == "ii" {
+                let (pkg_name, _, _) = sa_split_first_byte(cols[1], ':')
+                let ver = cols[2].clone()
+                if !pkg_name.is_empty() && !ver.is_empty() {
+                    out.push(InstalledPackage {
+                        target: ctx.host.clone(),
+                        ecosystem: eco.clone(),
+                        name: pkg_name,
+                        version: ver,
+                        exposure: exp.clone(),
+                        distro_codename: codename_low.clone(),
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse `pacman -Q` (`pkgname pkgver-pkgrel`) output into exact installed `arch` packages.
+pub fn parse_pacman_packages(host: str, exposure: str, raw_text: str) -> Vec<InstalledPackage> {
+    let out = Vec.new<InstalledPackage>()
+    let exp = sa_normalize_exposure(exposure, "internal")
+    let lines = raw_text.lines()
+    for i in 0..lines.len() {
+        let cols = ms_split_ws(lines[i])
+        if cols.len() >= 2 {
+            out.push(InstalledPackage {
+                target: host.clone(),
+                ecosystem: "arch",
+                name: cols[0].clone(),
+                version: cols[1].clone(),
+                exposure: exp.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// Parse `softwareupdate -l --no-scan` output into macOS security/OS update audit findings.
+pub fn parse_softwareupdate_findings(
+    ctx: HostPackageContext,
+    raw_text: str,
+) -> Vec<RawAuditFinding> {
+    let out = Vec.new<RawAuditFinding>()
+    let exp = sa_normalize_exposure(ctx.exposure, "internal")
+    let lines = raw_text.lines()
+    let cur_label = ""
+    let cur_title = ""
+    let cur_ver = ""
+    let cur_recommended = false
+    let cur_restart = false
+
+    let i: u64 = 0
+    while i <= lines.len() {
+        let is_end = i == lines.len()
+        let line = if is_end { "" } else { lines[i].trim() }
+        let starts_new = is_end || line.starts_with("* Label:") || line.starts_with("*")
+        if starts_new && !cur_label.is_empty() {
+            let low_label = std.text.ascii_lower_str(cur_label)
+            let low_title = std.text.ascii_lower_str(cur_title)
+            let is_security = low_label.contains("security") || low_title.contains("security") ||
+                low_label.contains("rapid") || low_title.contains("rapid") ||
+                low_label.contains("macos") || low_title.contains("macos") ||
+                low_title.contains("safari") || cur_restart
+            if is_security {
+                let raw_sev = if low_label.contains("rapid") || low_title.contains("rapid") || low_title.contains("security") {
+                    "high"
+                } else if cur_restart && cur_recommended {
+                    "high"
+                } else if cur_recommended {
+                    "medium"
+                } else {
+                    "low"
+                }
+                let adv_id = "MACOS-${sanitize_entity_segment(cur_label)}"
+                let inst_ver = if !ctx.os_version.trim().is_empty() { ctx.os_version.trim() } else { "installed" }
+                let summary_restart = if cur_restart { " (restart required)" } else { "" }
+                out.push(RawAuditFinding {
+                    advisory_id: sa_normalize_advisory_id(adv_id),
+                    source: "macos-softwareupdate",
+                    target: ctx.host.clone(),
+                    ecosystem: "macos",
+                    package: if cur_title.is_empty() { cur_label.clone() } else { cur_title.clone() },
+                    installed_version: inst_ver,
+                    fixed_version: cur_ver.clone(),
+                    raw_severity: raw_sev,
+                    exposure: exp.clone(),
+                    title: "Pending macOS update: ${if cur_title.is_empty() { cur_label.clone() } else { cur_title.clone() }}",
+                    summary: "softwareupdate reports pending update '$cur_label' version '$cur_ver'$summary_restart",
+                })
+            }
+            cur_label = ""
+            cur_title = ""
+            cur_ver = ""
+            cur_recommended = false
+            cur_restart = false
+        }
+        if is_end {
+            break
+        }
+        if line.starts_with("* Label:") {
+            cur_label = line[8..line.len()].trim()
+        } else if line.starts_with("*") && line.len() > 1 {
+            cur_label = line[1..line.len()].trim()
+        } else if !cur_label.is_empty() {
+            if line.contains("Title:") {
+                let parts = line.split(",")
+                for pi in 0..parts.len() {
+                    let p = parts[pi].trim()
+                    if p.starts_with("Title:") {
+                        cur_title = p[6..p.len()].trim()
+                    } else if p.starts_with("Version:") {
+                        cur_ver = p[8..p.len()].trim()
+                    } else if p.starts_with("Recommended:") {
+                        let rv = std.text.ascii_lower_str(p[12..p.len()].trim())
+                        cur_recommended = rv == "yes" || rv == "true"
+                    } else if p.starts_with("Action:") {
+                        let av = std.text.ascii_lower_str(p[7..p.len()].trim())
+                        if av.contains("restart") || av.contains("shut down") {
+                            cur_restart = true
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Advisory feed & tool report parsers
+// ---------------------------------------------------------------------------
+
+/// Parse `cargo audit --json` output into `RawAuditFinding` items.
+pub fn parse_cargo_audit_json(
+    target: str,
+    exposure: str,
+    raw_json: str,
+) -> Vec<RawAuditFinding> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let _ = ms_validate_json_doc(trimmed, "cargo-audit")?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let exp = sa_normalize_exposure(exposure, "internal")
+    let out = Vec.new<RawAuditFinding>()
+
+    let vuln_opt = root.opt_field("vulnerabilities") catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(vuln_obj) = vuln_opt else {
+        return out
+    }
+    let list_opt = vuln_obj.opt_field("list") catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(list_cur) = list_opt else {
+        return out
+    }
+    let lk = list_cur.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if lk != std.json.Kind.Array {
+        return out
+    }
+
+    loop {
+        let elem_opt = list_cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(item) = elem_opt else {
+            break
+        }
+        let adv_opt = item.opt_field("advisory") catch {
+            std.json.Bad { .. } => continue,
+        }
+        let .Some(adv_obj) = adv_opt else {
+            continue
+        }
+        let adv_id = sa_normalize_advisory_id(ms_cur_str(adv_obj, "id", ""))
+        if adv_id.is_empty() {
+            continue
+        }
+        let title = ms_cur_str(adv_obj, "title", "")
+        let desc = ms_cur_str(adv_obj, "description", "")
+        let url = ms_cur_str(adv_obj, "url", "")
+        let raw_sev = ms_cur_first_str(adv_obj, ["severity", "cvss"])
+        let sev = if raw_sev.is_empty() { "high" } else { sa_normalize_raw_severity(raw_sev) }
+
+        let aliases = Vec.new<str>()
+        if (item.opt_field("advisory") catch { std.json.Bad { .. } => .None }) is .Some(a2) {
+            if (a2.opt_field("aliases") catch { std.json.Bad { .. } => .None }) is .Some(al_cur) {
+                let raw_al = ms_read_str_array(al_cur, 32, false)
+                for ai in 0..raw_al.len() {
+                    sa_push_unique_id(mut aliases, raw_al[ai])
+                }
+            }
+        }
+
+        let pkg_name = ""
+        let pkg_ver = ""
+        if (item.opt_field("package") catch { std.json.Bad { .. } => .None }) is .Some(pkg_obj) {
+            pkg_name = ms_cur_str(pkg_obj, "name", "")
+            pkg_ver = ms_cur_str(pkg_obj, "version", "")
+        }
+        if pkg_name.is_empty() {
+            pkg_name = ms_cur_str(adv_obj, "package", "")
+        }
+
+        let fixed_ver = ""
+        if (item.opt_field("versions") catch { std.json.Bad { .. } => .None }) is .Some(ver_obj) {
+            if (ver_obj.opt_field("patched") catch { std.json.Bad { .. } => .None }) is .Some(pat_cur) {
+                let patched = ms_read_str_array(pat_cur, 16, false)
+                // Pick the smallest patched version strictly above `pkg_ver` (handles multi-branch
+                // patched arrays like `[">=0.9.25", ">=0.10.64"]` for `pkg_ver = "0.10.55"`).
+                let best_above = ""
+                let highest_any = ""
+                for pi in 0..patched.len() {
+                    let p0 = patched[pi].trim()
+                    let clean_p = if p0.starts_with(">=") || p0.starts_with("==") {
+                        p0[2..p0.len()].trim()
+                    } else if p0.starts_with("^") || p0.starts_with("~") || p0.starts_with("=") || p0.starts_with(">") {
+                        p0[1..p0.len()].trim()
+                    } else {
+                        p0
+                    }
+                    if clean_p.is_empty() {
+                        continue
+                    }
+                    if highest_any.is_empty() || compare_semver_versions(clean_p, highest_any) > 0 {
+                        highest_any = clean_p.clone()
+                    }
+                    if !pkg_ver.is_empty() && compare_semver_versions(clean_p, pkg_ver) > 0 {
+                        if best_above.is_empty() || compare_semver_versions(clean_p, best_above) < 0 {
+                            best_above = clean_p
+                        }
+                    }
+                }
+                fixed_ver = if !best_above.is_empty() { best_above } else { highest_any }
+            }
+        }
+
+        let low_title = std.text.ascii_lower_str(title)
+        let is_mal = adv_id.starts_with("MAL-") || low_title.contains("malware") || low_title.contains("malicious package")
+
+        out.push(RawAuditFinding {
+            advisory_id: adv_id,
+            aliases,
+            source: "cargo-audit",
+            target: target.clone(),
+            ecosystem: "cargo",
+            package: pkg_name,
+            installed_version: pkg_ver,
+            fixed_version: fixed_ver,
+            raw_severity: sev,
+            exposure: exp.clone(),
+            is_malware: is_mal,
+            title,
+            summary: if desc.len() > 240 { desc[0..240].clone() } else { desc },
+            url,
+        })
+    }
+    out
+}
+
+priv fn sa_extract_ghsa_from_url(url: str) -> str {
+    if (try url.find("GHSA-")) is .Ok(idx) {
+        let rest = url[idx..url.len()].clone()
+        let end: u64 = 0
+        while end < rest.len() {
+            let b = rest.byte(end)
+            if sa_is_alnum(b) || b == '-' {
+                end += 1
+            } else {
+                break
+            }
+        }
+        if end >= 19 {
+            return sa_normalize_advisory_id(rest[0..end].clone())
+        }
+    }
+    ""
+}
+
+priv fn sa_parse_one_bun_advisory_obj(
+    pkg_fallback: str,
+    target: str,
+    exp: str,
+    obj: std.json.Cursor,
+    locked_versions: Map<str, str>,
+) -> Option<RawAuditFinding> {
+    let pkg_name = ms_cur_first_str(obj, ["module_name", "package", "name"])
+    let eff_pkg = if !pkg_name.is_empty() { pkg_name } else { pkg_fallback.clone() }
+    if eff_pkg.is_empty() {
+        return .None
+    }
+    let url = ms_cur_str(obj, "url", "")
+    let ghsa_from_url = sa_extract_ghsa_from_url(url)
+    let raw_id = ms_cur_first_str(obj, ["ghsa_id", "cve", "advisory_id", "github_advisory_id"])
+    let id_num = ms_cur_opt_i64(obj, "id")
+    let adv_id = if !raw_id.is_empty() {
+        sa_normalize_advisory_id(raw_id)
+    } else if !ghsa_from_url.is_empty() {
+        ghsa_from_url.clone()
+    } else if id_num is .Some(n) {
+        "NPM-$n"
+    } else {
+        return .None
+    }
+
+    let aliases = Vec.new<str>()
+    if !ghsa_from_url.is_empty() && ghsa_from_url != adv_id {
+        sa_push_unique_id(mut aliases, ghsa_from_url)
+    }
+    if (obj.opt_field("cves") catch { std.json.Bad { .. } => .None }) is .Some(cves_cur) {
+        let cves = ms_read_str_array(cves_cur, 16, false)
+        for ci in 0..cves.len() {
+            sa_push_unique_id(mut aliases, cves[ci])
+        }
+    }
+    if (obj.opt_field("aliases") catch { std.json.Bad { .. } => .None }) is .Some(al_cur) {
+        let als = ms_read_str_array(al_cur, 16, false)
+        for ai in 0..als.len() {
+            sa_push_unique_id(mut aliases, als[ai])
+        }
+    }
+
+    let title = ms_cur_str(obj, "title", "")
+    let sev = sa_normalize_raw_severity(ms_cur_str(obj, "severity", "medium"))
+    let vuln_range = ms_cur_first_str(obj, ["vulnerable_versions", "range", "affected_range"])
+    let patched = ms_cur_first_str(obj, ["patched_versions", "first_patched_version", "fixed_version"])
+    let inst_ver = ms_cur_first_str(obj, ["installed_version", "version"])
+    let eff_ver = if !inst_ver.is_empty() {
+        inst_ver
+    } else {
+        locked_versions.lookup(sa_normalize_pkg_name("npm", eff_pkg)) ?? ""
+    }
+    let low_title = std.text.ascii_lower_str(title)
+    let is_mal = ms_cur_bool(obj, "is_malware", false) ||
+        adv_id.starts_with("MAL-") ||
+        low_title.contains("malware") ||
+        low_title.contains("malicious code")
+
+    .Some(RawAuditFinding {
+        advisory_id: adv_id,
+        aliases,
+        source: "bun-audit",
+        target: target.clone(),
+        ecosystem: "npm",
+        package: eff_pkg,
+        installed_version: eff_ver,
+        affected_range: vuln_range,
+        fixed_version: patched,
+        raw_severity: sev,
+        exposure: exp.clone(),
+        is_malware: is_mal,
+        title,
+        summary: ms_cur_str(obj, "overview", ""),
+        url,
+    })
+}
+
+/// Parse `bun audit --json` output (supports both Bun's top-level `{"pkg": [advisory...]}`
+/// map and `{ "advisories": { ... } }` format), optionally enriching missing installed versions
+/// from a `bun.lock` package map.
+pub fn parse_bun_audit_json(
+    target: str,
+    exposure: str,
+    raw_json: str,
+    locked_versions: Map<str, str>,
+) -> Vec<RawAuditFinding> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let _ = ms_validate_json_doc(trimmed, "bun-audit")?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk = root.kind() catch {
+        std.json.Bad { .. } => fail fleet_core.CollectorError { message: "invalid bun-audit JSON root" },
+    }
+    if rk != std.json.Kind.Object {
+        fail fleet_core.CollectorError { message: "bun-audit JSON root must be an object" }
+    }
+    let exp = sa_normalize_exposure(exposure, "internal")
+    let out = Vec.new<RawAuditFinding>()
+
+    // Format A: `{ "advisories": { "123": { ... } } }`
+    if (root.opt_field("advisories") catch { std.json.Bad { .. } => .None }) is .Some(adv_map_init) {
+        let adv_map = adv_map_init
+        let ak = adv_map.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }
+        if ak == std.json.Kind.Object {
+            loop {
+                let f_opt = adv_map.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(fld) = f_opt else { break }
+                if sa_parse_one_bun_advisory_obj("", target, exp, fld.value, locked_versions) is .Some(rf) {
+                    out.push(rf)
+                }
+            }
+            return out
+        }
+    }
+
+    // Format B (Bun native `bun audit --json`): `{ "pkg-name": [ { "id": ..., "url": ..., "title": ..., "severity": ..., "vulnerable_versions": ... } ] }`
+    let cur = std.json.Cursor.new(bytes.view_of())
+    loop {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(fld) = f_opt else { break }
+        let pkg_key = fld.key_str() catch { std.json.Bad { .. } => continue }
+        let vk = fld.value.kind() catch { std.json.Bad { .. } => continue }
+        if vk != std.json.Kind.Array {
+            continue
+        }
+        let arr = fld.value
+        loop {
+            let e_opt = arr.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(elem) = e_opt else { break }
+            if sa_parse_one_bun_advisory_obj(pkg_key, target, exp, elem, locked_versions) is .Some(rf) {
+                out.push(rf)
+            }
+        }
+    }
+    out
+}
+
+/// Parse CISA Known Exploited Vulnerabilities (KEV) catalog JSON into a `CVE -> KevEntry` map.
+pub fn parse_cisa_kev_json(raw_json: str) -> Map<str, KevEntry> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let _ = ms_validate_json_doc(trimmed, "cisa-kev")?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out = Map.new<str, KevEntry>()
+
+    let arr_opt: Option<std.json.Cursor> = if (root.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+        .Some(root)
+    } else {
+        root.opt_field("vulnerabilities") catch { std.json.Bad { .. } => .None }
+    }
+    let .Some(arr) = arr_opt else {
+        return out
+    }
+    let ak = arr.kind() catch { std.json.Bad { .. } => return out }
+    if ak != std.json.Kind.Array {
+        return out
+    }
+
+    loop {
+        let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(obj) = elem_opt else { break }
+        let cve = sa_normalize_advisory_id(ms_cur_first_str(obj, ["cveID", "cve_id", "cve"]))
+        if cve.is_empty() {
+            continue
+        }
+        out.insert(cve.clone(), KevEntry {
+            cve_id: cve,
+            vendor: ms_cur_first_str(obj, ["vendorProject", "vendor"]),
+            product: ms_cur_str(obj, "product", ""),
+            name: ms_cur_first_str(obj, ["vulnerabilityName", "title", "name"]),
+            ransomware: ms_cur_first_str(obj, ["knownRansomwareCampaignUse", "ransomware"]),
+            date_added: ms_cur_first_str(obj, ["dateAdded", "date_added"]),
+            due_date: ms_cur_first_str(obj, ["dueDate", "due_date"]),
+        })
+    }
+    out
+}
+
+/// Parse Ubuntu Security Notice (USN) JSON feed into normalized `ubuntu` `AdvisorySpec` items.
+/// Supports both Ubuntu's native USN database object map (`{"USN-6789-1": {"cves": [...],
+/// "releases": {"noble": {"binaries": {"openssl": {"version": "3.0.13-0ubuntu3.4"}}}}}}`)
+/// and normalized array format (`{"advisories": [...]}`).
+pub fn parse_ubuntu_usn_json(raw_json: str) -> Vec<AdvisorySpec> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let _ = ms_validate_json_doc(trimmed, "ubuntu-usn")?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out = Vec.new<AdvisorySpec>()
+
+    // Check normalized `advisories` array first
+    if (root.opt_field("advisories") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+        if (arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+            return parse_normalized_advisory_array(arr, "ubuntu-usn", "ubuntu")
+        }
+    }
+
+    let rk = root.kind() catch { std.json.Bad { .. } => return out }
+    if rk == std.json.Kind.Array {
+        return parse_normalized_advisory_array(root, "ubuntu-usn", "ubuntu")
+    }
+    if rk != std.json.Kind.Object {
+        return out
+    }
+
+    // Native Ubuntu USN database map: `{ "USN-6789-1": { title, summary, cves, releases: { noble: { binaries: { pkg: { version } } } } } }`
+    let cur = std.json.Cursor.new(bytes.view_of())
+    loop {
+        let f_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(fld) = f_opt else { break }
+        let usn_key = fld.key_str() catch { std.json.Bad { .. } => continue }
+        let usn_id = sa_normalize_advisory_id(if usn_key.starts_with("USN-") || usn_key.starts_with("usn-") {
+            usn_key
+        } else {
+            "USN-$usn_key"
+        })
+        let obj = fld.value
+        let ok = obj.kind() catch { std.json.Bad { .. } => continue }
+        if ok != std.json.Kind.Object {
+            continue
+        }
+        let title = ms_cur_str(obj, "title", "")
+        let summary = ms_cur_first_str(obj, ["summary", "description", "isummary"])
+        let sev = sa_normalize_raw_severity(ms_cur_first_str(obj, ["severity", "priority"]))
+        let cves = Vec.new<str>()
+        if (obj.opt_field("cves") catch { std.json.Bad { .. } => .None }) is .Some(c_cur) {
+            let raw_cves = ms_read_str_array(c_cur, 64, false)
+            for ci in 0..raw_cves.len() {
+                if raw_cves[ci].starts_with("CVE-") || raw_cves[ci].starts_with("cve-") {
+                    sa_push_unique_id(mut cves, raw_cves[ci])
+                }
+            }
+        }
+        let url = "https://ubuntu.com/security/notices/$usn_id"
+        let rel_opt = obj.opt_field("releases") catch { std.json.Bad { .. } => .None }
+        let .Some(rel_obj) = rel_opt else { continue }
+        if (rel_obj.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Object {
+            continue
+        }
+        loop {
+            let rf_opt = rel_obj.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(rf) = rf_opt else { break }
+            let codename = std.text.ascii_lower_str(rf.key_str() catch { std.json.Bad { .. } => continue })
+            let rval = rf.value
+            let bins_opt = rval.opt_field("binaries") catch { std.json.Bad { .. } => .None }
+            let eff_bins_opt = if bins_opt is .Some(_) {
+                bins_opt
+            } else {
+                rval.opt_field("allbinaries") catch { std.json.Bad { .. } => .None }
+            }
+            let .Some(bins_obj) = eff_bins_opt else { continue }
+            if (bins_obj.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Object {
+                continue
+            }
+            loop {
+                let bf_opt = bins_obj.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(bf) = bf_opt else { break }
+                let bin_pkg = bf.key_str() catch { std.json.Bad { .. } => continue }
+                let fixed = ms_cur_str(bf.value, "version", "").trim()
+                if bin_pkg.is_empty() || fixed.is_empty() {
+                    continue
+                }
+                let aliases_copy = Vec.with_capacity<str>(cves.len())
+                for ci in 0..cves.len() {
+                    aliases_copy.push(cves[ci].clone())
+                }
+                out.push(AdvisorySpec {
+                    advisory_id: usn_id.clone(),
+                    aliases: aliases_copy,
+                    source: "ubuntu-usn",
+                    ecosystem: "ubuntu",
+                    distro_codename: codename.clone(),
+                    package: bin_pkg,
+                    fixed_version: fixed,
+                    raw_severity: sev.clone(),
+                    title: title.clone(),
+                    summary: if summary.len() > 240 { summary[0..240].clone() } else { summary.clone() },
+                    url: url.clone(),
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Parse Debian Security Tracker / DSA JSON feed into normalized `debian` `AdvisorySpec` items.
+/// Supports both Debian Security Tracker's native `{"pkg": {"CVE-...": {"description": ...,
+/// "releases": {"bookworm": {"status": "resolved"|"open", "fixed_version": "...", "urgency": "high"}}}}}`
+/// format and normalized array format (`{"advisories": [...]}`).
+pub fn parse_debian_dsa_json(raw_json: str) -> Vec<AdvisorySpec> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let _ = ms_validate_json_doc(trimmed, "debian-dsa")?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out = Vec.new<AdvisorySpec>()
+
+    if (root.opt_field("advisories") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+        if (arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+            return parse_normalized_advisory_array(arr, "debian-dsa", "debian")
+        }
+    }
+    let rk = root.kind() catch { std.json.Bad { .. } => return out }
+    if rk == std.json.Kind.Array {
+        return parse_normalized_advisory_array(root, "debian-dsa", "debian")
+    }
+    if rk != std.json.Kind.Object {
+        return out
+    }
+
+    // Native Debian Security Tracker JSON: `{ "openssl": { "CVE-2024-...": { description, releases: { bookworm: { status, fixed_version, urgency } } } } }`
+    let cur = std.json.Cursor.new(bytes.view_of())
+    loop {
+        let pf_opt = cur.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(pf) = pf_opt else { break }
+        let pkg_name = pf.key_str() catch { std.json.Bad { .. } => continue }
+        let pkg_obj = pf.value
+        if (pkg_obj.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Object {
+            continue
+        }
+        loop {
+            let cf_opt = pkg_obj.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(cf) = cf_opt else { break }
+            let cve_id = sa_normalize_advisory_id(cf.key_str() catch { std.json.Bad { .. } => continue })
+            let cve_obj = cf.value
+            if (cve_obj.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Object {
+                continue
+            }
+            let desc = ms_cur_str(cve_obj, "description", "")
+            let dsa_ref = sa_normalize_advisory_id(ms_cur_first_str(cve_obj, ["dsa", "advisory_id"]))
+            let rels_opt = cve_obj.opt_field("releases") catch { std.json.Bad { .. } => .None }
+            let .Some(rels_obj) = rels_opt else { continue }
+            if (rels_obj.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Object {
+                continue
+            }
+            loop {
+                let rf_opt = rels_obj.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(rf) = rf_opt else { break }
+                let codename = std.text.ascii_lower_str(rf.key_str() catch { std.json.Bad { .. } => continue })
+                let r_obj = rf.value
+                let status = std.text.ascii_lower_str(ms_cur_str(r_obj, "status", ""))
+                let fixed_ver = ms_cur_str(r_obj, "fixed_version", "").trim()
+                let urgency = std.text.ascii_lower_str(ms_cur_str(r_obj, "urgency", "medium"))
+                // Skip explicitly not-affected/end-of-life-non-applicable? Keep open and resolved-with-fixed_version.
+                if status == "not-affected" || fixed_ver == "0" {
+                    continue
+                }
+                let is_unfixed = status == "open" && fixed_ver.is_empty()
+                if !is_unfixed && fixed_ver.is_empty() {
+                    continue
+                }
+                let sev = if urgency.contains("high") {
+                    "high"
+                } else if urgency.contains("critical") {
+                    "critical"
+                } else if urgency.contains("medium") {
+                    "medium"
+                } else if urgency.contains("low") || urgency.contains("unimportant") {
+                    "low"
+                } else {
+                    "medium"
+                }
+                let aliases = Vec.new<str>()
+                if !dsa_ref.is_empty() && dsa_ref != cve_id {
+                    aliases.push(dsa_ref.clone())
+                }
+                out.push(AdvisorySpec {
+                    advisory_id: cve_id.clone(),
+                    aliases,
+                    source: "debian-dsa",
+                    ecosystem: "debian",
+                    distro_codename: codename,
+                    package: pkg_name.clone(),
+                    fixed_version: fixed_ver,
+                    unfixed: is_unfixed,
+                    raw_severity: sev,
+                    title: "$pkg_name: $cve_id",
+                    summary: if desc.len() > 240 { desc[0..240].clone() } else { desc.clone() },
+                    url: "https://security-tracker.debian.org/tracker/$cve_id",
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Parse Arch Security Tracker JSON (`security.archlinux.org/issues/all.json` or `/vulnerable.json`)
+/// into normalized `arch` `AdvisorySpec` items.
+pub fn parse_arch_security_json(raw_json: str) -> Vec<AdvisorySpec> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let _ = ms_validate_json_doc(trimmed, "arch-security")?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out = Vec.new<AdvisorySpec>()
+
+    let arr_opt: Option<std.json.Cursor> = if (root.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+        .Some(root)
+    } else {
+        root.opt_field("issues") catch { std.json.Bad { .. } => .None }
+    }
+    let .Some(arr) = arr_opt else {
+        return out
+    }
+    if (arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Array {
+        return out
+    }
+
+    loop {
+        let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(obj) = elem_opt else { break }
+        let avg_name = sa_normalize_advisory_id(ms_cur_first_str(obj, ["name", "id", "advisory_id"]))
+        if avg_name.is_empty() {
+            continue
+        }
+        let status = std.text.ascii_lower_str(ms_cur_str(obj, "status", ""))
+        if status == "not affected" || status == "not-affected" {
+            continue
+        }
+        let sev = sa_normalize_raw_severity(ms_cur_str(obj, "severity", "medium"))
+        let issue_type = ms_cur_str(obj, "type", "")
+        let affected = ms_cur_str(obj, "affected", "").trim()
+        let fixed = ms_cur_str(obj, "fixed", "").trim()
+        let is_unfixed = fixed.is_empty() && (status == "vulnerable" || status == "testing" || status == "open")
+        if !is_unfixed && fixed.is_empty() {
+            continue
+        }
+
+        let pkgs = Vec.new<str>()
+        if (obj.opt_field("packages") catch { std.json.Bad { .. } => .None }) is .Some(p_cur) {
+            let p_arr = ms_read_str_array(p_cur, 64, false)
+            for pi in 0..p_arr.len() { pkgs.push(p_arr[pi].clone()) }
+        }
+        let single_pkg = ms_cur_str(obj, "package", "").trim()
+        if pkgs.is_empty() && !single_pkg.is_empty() {
+            pkgs.push(single_pkg)
+        }
+
+        let cves = Vec.new<str>()
+        if (obj.opt_field("issues") catch { std.json.Bad { .. } => .None }) is .Some(i_cur) {
+            let c_arr = ms_read_str_array(i_cur, 64, false)
+            for ci in 0..c_arr.len() { sa_push_unique_id(mut cves, c_arr[ci]) }
+        }
+
+        let url = "https://security.archlinux.org/$avg_name"
+        for pi in 0..pkgs.len() {
+            let aliases = Vec.with_capacity<str>(cves.len())
+            for ci in 0..cves.len() { aliases.push(cves[ci].clone()) }
+            out.push(AdvisorySpec {
+                advisory_id: avg_name.clone(),
+                aliases,
+                source: "arch-security",
+                ecosystem: "arch",
+                package: pkgs[pi].clone(),
+                affected_range: if !fixed.is_empty() { "< $fixed" } else if !affected.is_empty() { "<= $affected" } else { "" },
+                fixed_version: fixed.clone(),
+                unfixed: is_unfixed,
+                raw_severity: sev.clone(),
+                title: if issue_type.is_empty() { "$avg_name (${pkgs[pi]})" } else { "$avg_name: $issue_type" },
+                summary: "Arch Security Tracker $avg_name ($status) affecting ${pkgs[pi]}",
+                url: url.clone(),
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_normalized_advisory_array(
+    arr_init: std.json.Cursor,
+    default_source: str,
+    default_ecosystem: str,
+) -> Vec<AdvisorySpec> {
+    let out = Vec.new<AdvisorySpec>()
+    let arr = arr_init
+    loop {
+        let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(obj) = elem_opt else { break }
+        let id = sa_normalize_advisory_id(ms_cur_first_str(obj, ["advisory_id", "ghsa_id", "id", "cve_id", "cve"]))
+        if id.is_empty() {
+            continue
+        }
+        let aliases = Vec.new<str>()
+        let cve_id = ms_cur_first_str(obj, ["cve_id", "cve"])
+        if !cve_id.is_empty() && sa_normalize_advisory_id(cve_id) != id {
+            sa_push_unique_id(mut aliases, cve_id)
+        }
+        if (obj.opt_field("aliases") catch { std.json.Bad { .. } => .None }) is .Some(al_cur) {
+            let als = ms_read_str_array(al_cur, 32, false)
+            for ai in 0..als.len() {
+                if sa_normalize_advisory_id(als[ai]) != id {
+                    sa_push_unique_id(mut aliases, als[ai])
+                }
+            }
+        }
+        if (obj.opt_field("cves") catch { std.json.Bad { .. } => .None }) is .Some(c_cur) {
+            let cves = ms_read_str_array(c_cur, 32, false)
+            for ci in 0..cves.len() {
+                if sa_normalize_advisory_id(cves[ci]) != id {
+                    sa_push_unique_id(mut aliases, cves[ci])
+                }
+            }
+        }
+
+        let adv_type = std.text.ascii_lower_str(ms_cur_str(obj, "type", ""))
+        let title = ms_cur_first_str(obj, ["title", "summary"])
+        let summary = ms_cur_first_str(obj, ["summary", "description", "details"])
+        let url = ms_cur_first_str(obj, ["url", "html_url"])
+        let raw_sev = sa_normalize_raw_severity(ms_cur_first_str(obj, ["severity", "raw_severity"]))
+        let low_title = std.text.ascii_lower_str(title)
+        let is_mal = ms_cur_bool(obj, "is_malware", false) ||
+            adv_type == "malware" ||
+            id.starts_with("MAL-") ||
+            low_title.contains("malicious package") ||
+            low_title.contains("malware in ")
+        let source = ms_cur_str(obj, "source", "")
+        let eff_source = if !source.is_empty() {
+            source
+        } else if is_mal {
+            "ghsa-malware"
+        } else {
+            default_source.clone()
+        }
+
+        // Case 1: GHSA REST API format with `vulnerabilities: [ { package: { ecosystem, name }, vulnerable_version_range, first_patched_version } ]`
+        if (obj.opt_field("vulnerabilities") catch { std.json.Bad { .. } => .None }) is .Some(v_arr_init) {
+            let v_arr = v_arr_init
+            if (v_arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+                let parsed_any = false
+                loop {
+                    let ve_opt = v_arr.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(v_obj) = ve_opt else { break }
+                    let eco = default_ecosystem.clone()
+                    let pkg = ""
+                    if (v_obj.opt_field("package") catch { std.json.Bad { .. } => .None }) is .Some(p_obj) {
+                        let pe = ms_cur_str(p_obj, "ecosystem", "")
+                        if !pe.is_empty() { eco = sa_normalize_ecosystem(pe) }
+                        pkg = ms_cur_str(p_obj, "name", "")
+                    }
+                    if pkg.is_empty() {
+                        pkg = ms_cur_str(v_obj, "package", "")
+                    }
+                    if pkg.is_empty() {
+                        continue
+                    }
+                    let vrange = ms_cur_first_str(v_obj, ["vulnerable_version_range", "affected_range", "range"])
+                    let patched = ms_cur_first_str(v_obj, ["first_patched_version", "fixed_version"])
+                    // Handle `first_patched_version: { identifier: "1.2.3" }` object form too.
+                    if patched.is_empty() {
+                        if (v_obj.opt_field("first_patched_version") catch { std.json.Bad { .. } => .None }) is .Some(fp_obj) {
+                            if (fp_obj.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Object {
+                                patched = ms_cur_str(fp_obj, "identifier", "")
+                            }
+                        }
+                    }
+                    let al_copy = Vec.with_capacity<str>(aliases.len())
+                    for ai in 0..aliases.len() { al_copy.push(aliases[ai].clone()) }
+                    out.push(AdvisorySpec {
+                        advisory_id: id.clone(),
+                        aliases: al_copy,
+                        source: eff_source.clone(),
+                        ecosystem: eco,
+                        distro_codename: std.text.ascii_lower_str(ms_cur_str(v_obj, "codename", "")),
+                        package: pkg,
+                        affected_range: vrange,
+                        fixed_version: patched,
+                        unfixed: is_mal && vrange.is_empty() && patched.is_empty(),
+                        raw_severity: if is_mal { "critical" } else { raw_sev.clone() },
+                        is_malware: is_mal,
+                        title: title.clone(),
+                        summary: if summary.len() > 240 { summary[0..240].clone() } else { summary.clone() },
+                        url: url.clone(),
+                    })
+                    parsed_any = true
+                }
+                if parsed_any {
+                    continue
+                }
+            }
+        }
+
+        // Case 2: OSV format with `affected: [ { package: { ecosystem, name }, ranges: [ { events: [{introduced}, {fixed}, {last_affected}] } ] } ]`
+        if (obj.opt_field("affected") catch { std.json.Bad { .. } => .None }) is .Some(a_arr_init) {
+            let a_arr = a_arr_init
+            if (a_arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+                let parsed_any = false
+                loop {
+                    let ae_opt = a_arr.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(a_obj) = ae_opt else { break }
+                    let eco = default_ecosystem.clone()
+                    let pkg = ""
+                    if (a_obj.opt_field("package") catch { std.json.Bad { .. } => .None }) is .Some(p_obj) {
+                        let pe = ms_cur_str(p_obj, "ecosystem", "")
+                        if !pe.is_empty() { eco = sa_normalize_ecosystem(pe) }
+                        pkg = ms_cur_str(p_obj, "name", "")
+                    }
+                    if pkg.is_empty() { continue }
+                    let intro = ""
+                    let fixed = ""
+                    let last_aff = ""
+                    if (a_obj.opt_field("ranges") catch { std.json.Bad { .. } => .None }) is .Some(r_arr_init) {
+                        let r_arr = r_arr_init
+                        if (r_arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+                            loop {
+                                let re_opt = r_arr.next_elem() catch { std.json.Bad { .. } => break }
+                                let .Some(r_obj) = re_opt else { break }
+                                if (r_obj.opt_field("events") catch { std.json.Bad { .. } => .None }) is .Some(ev_arr_init) {
+                                    let ev_arr = ev_arr_init
+                                    if (ev_arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+                                        loop {
+                                            let eve_opt = ev_arr.next_elem() catch { std.json.Bad { .. } => break }
+                                            let .Some(ev_obj) = eve_opt else { break }
+                                            let iv = ms_cur_str(ev_obj, "introduced", "")
+                                            if !iv.is_empty() { intro = iv }
+                                            let fv = ms_cur_str(ev_obj, "fixed", "")
+                                            if !fv.is_empty() { fixed = fv }
+                                            let lav = ms_cur_str(ev_obj, "last_affected", "")
+                                            if !lav.is_empty() { last_aff = lav }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let al_copy = Vec.with_capacity<str>(aliases.len())
+                    for ai in 0..aliases.len() { al_copy.push(aliases[ai].clone()) }
+                    out.push(AdvisorySpec {
+                        advisory_id: id.clone(),
+                        aliases: al_copy,
+                        source: eff_source.clone(),
+                        ecosystem: eco,
+                        package: pkg,
+                        introduced: intro,
+                        fixed_version: fixed,
+                        last_affected: last_aff,
+                        unfixed: is_mal && fixed.is_empty() && last_aff.is_empty(),
+                        raw_severity: if is_mal { "critical" } else { raw_sev.clone() },
+                        is_malware: is_mal,
+                        title: title.clone(),
+                        summary: if summary.len() > 240 { summary[0..240].clone() } else { summary.clone() },
+                        url: url.clone(),
+                    })
+                    parsed_any = true
+                }
+                if parsed_any {
+                    continue
+                }
+            }
+        }
+
+        // Case 3: Flat normalized advisory object
+        let pkg = ms_cur_first_str(obj, ["package", "pkg", "name"])
+        if pkg.is_empty() {
+            continue
+        }
+        let eco = sa_normalize_ecosystem(ms_cur_str(obj, "ecosystem", default_ecosystem))
+        let vrange = ms_cur_first_str(obj, ["affected_range", "vulnerable_version_range", "range"])
+        let fixed = ms_cur_first_str(obj, ["fixed_version", "first_patched_version", "fixed"])
+        let intro = ms_cur_str(obj, "introduced", "")
+        let last_aff = ms_cur_str(obj, "last_affected", "")
+        let unfixed = ms_cur_bool(obj, "unfixed", false) || (is_mal && vrange.is_empty() && fixed.is_empty() && last_aff.is_empty())
+        let codename = std.text.ascii_lower_str(ms_cur_first_str(obj, ["distro_codename", "codename", "release"]))
+        out.push(AdvisorySpec {
+            advisory_id: id,
+            aliases,
+            source: eff_source,
+            ecosystem: eco,
+            distro_codename: codename,
+            package: pkg,
+            affected_range: vrange,
+            introduced: intro,
+            fixed_version: fixed,
+            last_affected: last_aff,
+            unfixed,
+            raw_severity: if is_mal { "critical" } else { raw_sev },
+            is_malware: is_mal,
+            title,
+            summary: if summary.len() > 240 { summary[0..240].clone() } else { summary },
+            url,
+        })
+    }
+    out
+}
+
+/// Parse GitHub Advisory Database (GHSA / malware) or OSV / generic advisory JSON feed.
+pub fn parse_ghsa_or_osv_json(
+    raw_json: str,
+    default_source: str,
+) -> Vec<AdvisorySpec> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let _ = ms_validate_json_doc(trimmed, default_source)?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk = root.kind() catch { std.json.Bad { .. } => return Vec.new<AdvisorySpec>() }
+    if rk == std.json.Kind.Array {
+        return parse_normalized_advisory_array(root, default_source, "")
+    }
+    if rk == std.json.Kind.Object {
+        if (root.opt_field("advisories") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+            if (arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+                return parse_normalized_advisory_array(arr, default_source, "")
+            }
+        }
+        if (root.opt_field("vulnerabilities") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+            if (arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+                return parse_normalized_advisory_array(arr, default_source, "")
+            }
+        }
+        // Single OSV/GHSA advisory object
+        let wrapped = "[$trimmed]"
+        let wbytes = std.bytes.of_str(wrapped)
+        let wcur = std.json.Cursor.new(wbytes.view_of())
+        return parse_normalized_advisory_array(wcur, default_source, "")
+    }
+    Vec.new<AdvisorySpec>()
+}
+
+// ---------------------------------------------------------------------------
+// Docker image base-OS & digest drift detection
+// ---------------------------------------------------------------------------
+
+priv struct DockerRefSpec {
+    image: str,
+    expected_digest: str,
+    latest_base_os_version: str,
+    base_os_eol: bool,
+}
+
+priv fn sa_is_known_eol_base_os(base_os: str, version: str) -> bool {
+    let os = std.text.ascii_lower_str(base_os.trim())
+    let v = std.text.ascii_lower_str(version.trim())
+    if os.is_empty() || v.is_empty() {
+        return false
+    }
+    match os {
+        "debian" => v == "8" || v == "9" || v == "10" || v == "11" || v == "jessie" || v == "stretch" || v == "buster" || v == "bullseye",
+        "ubuntu" => v == "16.04" || v == "18.04" || v == "20.04" || v == "22.10" || v == "23.04" || v == "23.10" || v == "xenial" || v == "bionic" || v == "focal",
+        "alpine" => v.starts_with("3.12") || v.starts_with("3.13") || v.starts_with("3.14") || v.starts_with("3.15") || v.starts_with("3.16") || v.starts_with("3.17") || v.starts_with("3.18") || v.starts_with("3.19"),
+        _ => false,
+    }
+}
+
+priv fn sa_parse_docker_refs(reference_json: str) -> Map<str, DockerRefSpec> {
+    let refs = Map.new<str, DockerRefSpec>()
+    let trimmed = reference_json.trim()
+    if trimmed.is_empty() {
+        return refs
+    }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<std.json.Cursor> = if (root.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+        .Some(root)
+    } else {
+        root.opt_field("images") catch { std.json.Bad { .. } => .None }
+    }
+    let .Some(arr) = arr_opt else { return refs }
+    if (arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Array {
+        return refs
+    }
+    loop {
+        let e_opt = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(obj) = e_opt else { break }
+        let img = ms_cur_first_str(obj, ["image", "repo_tag", "name"])
+        if img.is_empty() { continue }
+        refs.insert(img.clone(), DockerRefSpec {
+            image: img,
+            expected_digest: ms_cur_first_str(obj, ["expected_digest", "latest_digest", "digest"]),
+            latest_base_os_version: ms_cur_first_str(obj, ["latest_base_os_version", "base_os_version"]),
+            base_os_eol: ms_cur_bool(obj, "base_os_eol", false),
+        })
+    }
+    refs
+}
+
+/// Evaluate live Docker container image metadata against expected/latest reference digests
+/// and base-OS lifecycle status, and extract any embedded container package snapshots.
+pub fn parse_docker_images_json(
+    images_json: str,
+    reference_json: str,
+    default_exposure: str,
+) -> (Vec<ContainerImageDriftPayload>, Vec<InstalledPackage>) fails { fleet_core.CollectorError } {
+    let trimmed = images_json.trim()
+    let _ = ms_validate_json_doc(trimmed, "docker-images")?
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let refs = sa_parse_docker_refs(reference_json)
+    let exp_default = sa_normalize_exposure(default_exposure, "internal")
+    let drifts = Vec.new<ContainerImageDriftPayload>()
+    let container_pkgs = Vec.new<InstalledPackage>()
+
+    let arr_opt: Option<std.json.Cursor> = if (root.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+        .Some(root)
+    } else {
+        root.opt_field("containers") catch { std.json.Bad { .. } => .None }
+    }
+    let .Some(arr) = arr_opt else {
+        return (drifts, container_pkgs)
+    }
+    if (arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) != std.json.Kind.Array {
+        return (drifts, container_pkgs)
+    }
+
+    loop {
+        let e_opt = arr.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(obj) = e_opt else { break }
+        let container = ms_cur_first_str(obj, ["container", "name"])
+        let image = ms_cur_first_str(obj, ["image", "repo_tag"])
+        if container.is_empty() && image.is_empty() {
+            continue
+        }
+        let eff_container = if !container.is_empty() { container } else { image.clone() }
+        let live_digest = ms_cur_first_str(obj, ["live_digest", "digest", "image_digest"])
+        let exp_digest = ms_cur_first_str(obj, ["expected_digest", "latest_digest"])
+        let base_os = std.text.ascii_lower_str(ms_cur_str(obj, "base_os", ""))
+        let base_os_ver = ms_cur_str(obj, "base_os_version", "").trim()
+        let latest_base_os_ver = ms_cur_str(obj, "latest_base_os_version", "").trim()
+        let base_os_eol = ms_cur_bool(obj, "base_os_eol", false)
+        let exp = sa_normalize_exposure(ms_cur_str(obj, "exposure", ""), exp_default)
+
+        if refs.lookup(image) is .Some(ref_spec) {
+            if exp_digest.is_empty() && !ref_spec.expected_digest.is_empty() {
+                exp_digest = ref_spec.expected_digest.clone()
+            }
+            if latest_base_os_ver.is_empty() && !ref_spec.latest_base_os_version.is_empty() {
+                latest_base_os_ver = ref_spec.latest_base_os_version.clone()
+            }
+            if ref_spec.base_os_eol {
+                base_os_eol = true
+            }
+        }
+        if !base_os_eol && sa_is_known_eol_base_os(base_os, base_os_ver) {
+            base_os_eol = true
+        }
+        let digest_drifted = !live_digest.is_empty() && !exp_digest.is_empty() && live_digest != exp_digest
+        let base_os_outdated = !base_os_ver.is_empty() && !latest_base_os_ver.is_empty() &&
+            compare_semver_versions(base_os_ver, latest_base_os_ver) < 0
+
+        let reasons = Vec.new<str>()
+        if digest_drifted {
+            reasons.push("image digest drift (live=$live_digest vs expected=$exp_digest)")
+        }
+        if base_os_eol {
+            reasons.push("base OS '$base_os $base_os_ver' is EOL")
+        } else if base_os_outdated {
+            reasons.push("base OS '$base_os $base_os_ver' lags latest '$latest_base_os_ver'")
+        }
+        let sev = if base_os_eol && exp == "public" {
+            "critical"
+        } else if base_os_eol || digest_drifted || base_os_outdated {
+            "warn"
+        } else {
+            "info"
+        }
+        drifts.push(ContainerImageDriftPayload {
+            container: eff_container.clone(),
+            image: image.clone(),
+            live_digest,
+            expected_digest: exp_digest,
+            digest_drifted,
+            base_os: base_os.clone(),
+            base_os_version: base_os_ver.clone(),
+            latest_base_os_version: latest_base_os_ver,
+            base_os_eol,
+            base_os_outdated,
+            exposure: exp.clone(),
+            severity: sev,
+            detail: std.text.join(reasons, "; "),
+        })
+
+        // Optional embedded package list inside container snapshot for CVE correlation
+        if (obj.opt_field("packages") catch { std.json.Bad { .. } => .None }) is .Some(p_arr_init) {
+            let p_arr = p_arr_init
+            if (p_arr.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) == std.json.Kind.Array {
+                let c_eco = if base_os == "ubuntu" || base_os == "debian" || base_os == "arch" {
+                    base_os.clone()
+                } else {
+                    "docker"
+                }
+                let codename = std.text.ascii_lower_str(ms_cur_str(obj, "base_os_codename", ""))
+                loop {
+                    let pe_opt = p_arr.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(p_obj) = pe_opt else { break }
+                    let pn = ms_cur_str(p_obj, "name", "")
+                    let pv = ms_cur_str(p_obj, "version", "")
+                    let pe = ms_cur_str(p_obj, "ecosystem", c_eco)
+                    if !pn.is_empty() && !pv.is_empty() {
+                        container_pkgs.push(InstalledPackage {
+                            target: "docker:$eff_container",
+                            ecosystem: sa_normalize_ecosystem(pe),
+                            name: pn,
+                            version: pv,
+                            exposure: exp.clone(),
+                            distro_codename: codename.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+    (drifts, container_pkgs)
+}
+
+// ---------------------------------------------------------------------------
+// Correlation, KEV enrichment, deduplication, and exposure gating
+// ---------------------------------------------------------------------------
+
+priv struct MergedAdvisory {
+    all_ids: Vec<str>,
+    sources: Vec<str>,
+    target: str,
+    ecosystem: str,
+    package: str,
+    installed_version: str,
+    affected_range: str,
+    fixed_version: str,
+    raw_severity: str,
+    exposure: str,
+    in_kev: bool,
+    kev_ransomware: str,
+    kev_due_date: str,
+    is_malware: bool,
+    title: str,
+    summary: str,
+    url: str,
+}
+
+priv fn sa_ids_overlap(a: [str], b: [str]) -> bool {
+    for i in 0..a.len {
+        for j in 0..b.len {
+            if a[i] == b[j] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sa_pick_canonical_id(ids: [str]) -> str {
+    if ids.len == 0 {
+        return ""
+    }
+    let best = ids[0].clone()
+    let best_tier = sa_advisory_id_tier(best)
+    for i in 1..ids.len {
+        let cand = ids[i]
+        let t = sa_advisory_id_tier(cand)
+        if t < best_tier || (t == best_tier && cand < best) {
+            best = cand.clone()
+            best_tier = t
+        }
+    }
+    best
+}
+
+priv fn sa_enrich_with_kev(mut finding: RawAuditFinding, kev_map: Map<str, KevEntry>) {
+    let ids = Vec.new<str>()
+    sa_push_unique_id(mut ids, finding.advisory_id)
+    for i in 0..finding.aliases.len() {
+        sa_push_unique_id(mut ids, finding.aliases[i])
+    }
+    for i in 0..ids.len() {
+        if kev_map.lookup(ids[i]) is .Some(kev) {
+            finding.in_kev = true
+            if finding.kev_ransomware.is_empty() {
+                finding.kev_ransomware = kev.ransomware.clone()
+            }
+            if finding.kev_due_date.is_empty() {
+                finding.kev_due_date = kev.due_date.clone()
+            }
+            if finding.title.is_empty() && !kev.name.is_empty() {
+                finding.title = kev.name.clone()
+            }
+            return
+        }
+    }
+}
+
+priv fn sa_evaluate_exposure_gate(
+    raw_sev: str,
+    exposure: str,
+    in_kev: bool,
+    is_malware: bool,
+    has_fix: bool,
+    cfg: SecurityAuditCollectConfig,
+) -> (str, bool, str) {
+    // Returns `(effective_fleet_severity, gated_out, gate_reason)`.
+    if is_malware && cfg.malware_always_critical {
+        return ("critical", false, "")
+    }
+    if in_kev && cfg.kev_always_critical {
+        return ("critical", false, "")
+    }
+    let norm_sev = sa_normalize_raw_severity(raw_sev)
+    let min_rank = sa_raw_severity_rank(cfg.min_severity)
+    if sa_raw_severity_rank(norm_sev) < min_rank {
+        return ("info", true, "below_min_severity:${cfg.min_severity}")
+    }
+    let exp = sa_normalize_exposure(exposure, cfg.default_exposure)
+    match exp {
+        "public" => match norm_sev {
+            "critical" | "high" => ("critical", false, ""),
+            "medium" => ("warn", false, ""),
+            _ => ("info", false, ""),
+        },
+        "internal" => match norm_sev {
+            "critical" => ("critical", false, ""),
+            "high" => ("warn", false, ""),
+            "medium" => if has_fix { ("warn", false, "") } else { ("info", false, "") },
+            _ => if cfg.suppress_internal_low {
+                ("info", true, "exposure_gate:internal_low")
+            } else {
+                ("info", false, "")
+            },
+        },
+        _ => match norm_sev {
+            // `local` / `dev`: suppress low & medium to prevent workstation alert fatigue
+            "critical" | "high" => ("warn", false, ""),
+            _ => if cfg.suppress_dev_low_medium {
+                ("info", true, "exposure_gate:${exp}_${norm_sev}")
+            } else {
+                ("info", false, "")
+            },
+        },
+    }
+}
+
+/// Core pure correlation, version-gate, KEV-enrichment, CVE/GHSA/RUSTSEC deduplication,
+/// and exposure-gating pipeline.
+pub fn correlate_and_gate_findings(
+    packages: [InstalledPackage],
+    advisories: [AdvisorySpec],
+    direct_findings: [RawAuditFinding],
+    kev_map: Map<str, KevEntry>,
+    cfg: SecurityAuditCollectConfig,
+) -> SecurityAuditResult {
+    let matched = Vec.new<RawAuditFinding>()
+    let filtered_version_gate: i64 = 0
+
+    // 1. Index advisories by `ecosystem:normalized_package` for fast O(1) lookup per installed pkg.
+    let adv_index = Map.new<str, Vec<u64>>()
+    for ai in 0..advisories.len {
+        let adv = advisories[ai]
+        let eco = sa_normalize_ecosystem(adv.ecosystem)
+        let norm_pkg = sa_normalize_pkg_name(eco, adv.package)
+        if eco.is_empty() || norm_pkg.is_empty() {
+            continue
+        }
+        let key = "$eco:$norm_pkg"
+        if adv_index.remove(key) is .Some(idxs) {
+            idxs.push(ai)
+            adv_index.insert(key, move idxs)
+        } else {
+            let idxs = Vec.new<u64>()
+            idxs.push(ai)
+            adv_index.insert(key, move idxs)
+        }
+    }
+
+    // 2. Correlate every exact installed package against indexed advisories with strict version gating.
+    for pi in 0..packages.len {
+        let pkg = packages[pi]
+        let eco = sa_normalize_ecosystem(pkg.ecosystem)
+        let norm_pkg = sa_normalize_pkg_name(eco, pkg.name)
+        let key = "$eco:$norm_pkg"
+        let .Some(cand_idxs) = adv_index.lookup(key) else {
+            continue
+        }
+        for ci in 0..cand_idxs.len() {
+            let adv = advisories[cand_idxs[ci]]
+            // Distro codename gate for Ubuntu USN / Debian DSA
+            if !adv.distro_codename.is_empty() && !pkg.distro_codename.is_empty() && adv.distro_codename != pkg.distro_codename {
+                continue
+            }
+            if !advisory_matches_version(adv, pkg.version) {
+                filtered_version_gate += 1
+                continue
+            }
+            let aliases_copy = Vec.with_capacity<str>(adv.aliases.len())
+            for k in 0..adv.aliases.len() { aliases_copy.push(adv.aliases[k].clone()) }
+            let rf = RawAuditFinding {
+                advisory_id: sa_normalize_advisory_id(adv.advisory_id),
+                aliases: aliases_copy,
+                source: adv.source.clone(),
+                target: pkg.target.clone(),
+                ecosystem: eco.clone(),
+                package: pkg.name.clone(),
+                installed_version: pkg.version.clone(),
+                affected_range: adv.affected_range.clone(),
+                fixed_version: adv.fixed_version.clone(),
+                raw_severity: adv.raw_severity.clone(),
+                exposure: sa_normalize_exposure(pkg.exposure, cfg.default_exposure),
+                is_malware: adv.is_malware,
+                title: adv.title.clone(),
+                summary: adv.summary.clone(),
+                url: adv.url.clone(),
+            }
+            sa_enrich_with_kev(mut rf, kev_map)
+            matched.push(rf)
+        }
+    }
+
+    // 3. Process direct tool findings (`cargo-audit`, `bun audit`, `softwareupdate`),
+    // verifying version gates whenever range/fixed metadata and exact installed version are present.
+    for di in 0..direct_findings.len {
+        let df = direct_findings[di]
+        let eco = sa_normalize_ecosystem(df.ecosystem)
+        if !df.installed_version.trim().is_empty() && (!df.affected_range.trim().is_empty() || !df.fixed_version.trim().is_empty()) {
+            // Only gate out when installed_version is an actual version (skip macOS placeholder `"installed"`).
+            if df.installed_version != "installed" {
+                let probe_adv = AdvisorySpec {
+                    advisory_id: df.advisory_id.clone(),
+                    source: df.source.clone(),
+                    ecosystem: eco.clone(),
+                    package: df.package.clone(),
+                    affected_range: df.affected_range.clone(),
+                    fixed_version: df.fixed_version.clone(),
+                }
+                if !advisory_matches_version(probe_adv, df.installed_version) {
+                    filtered_version_gate += 1
+                    continue
+                }
+            }
+        }
+        let aliases_copy = Vec.with_capacity<str>(df.aliases.len())
+        for k in 0..df.aliases.len() { aliases_copy.push(df.aliases[k].clone()) }
+        let rf = RawAuditFinding {
+            advisory_id: sa_normalize_advisory_id(df.advisory_id),
+            aliases: aliases_copy,
+            source: df.source.clone(),
+            target: df.target.clone(),
+            ecosystem: eco,
+            package: df.package.clone(),
+            installed_version: df.installed_version.clone(),
+            affected_range: df.affected_range.clone(),
+            fixed_version: df.fixed_version.clone(),
+            raw_severity: df.raw_severity.clone(),
+            exposure: sa_normalize_exposure(df.exposure, cfg.default_exposure),
+            in_kev: df.in_kev,
+            kev_ransomware: df.kev_ransomware.clone(),
+            kev_due_date: df.kev_due_date.clone(),
+            is_malware: df.is_malware,
+            title: df.title.clone(),
+            summary: df.summary.clone(),
+            url: df.url.clone(),
+        }
+        sa_enrich_with_kev(mut rf, kev_map)
+        matched.push(rf)
+    }
+
+    let raw_matches = matched.len().to_i64()
+
+    // 4. Deduplicate across feeds by overlapping CVE / GHSA / RUSTSEC / MAL / USN / DSA / AVG IDs
+    // within the same `(target, ecosystem, normalized_package, installed_version)` scope.
+    let clusters = Vec.new<MergedAdvisory>()
+    let deduplicated_count: i64 = 0
+
+    for mi in 0..matched.len() {
+        let f = matched[mi]
+        let f_ids = Vec.new<str>()
+        sa_push_unique_id(mut f_ids, f.advisory_id)
+        for ai in 0..f.aliases.len() {
+            sa_push_unique_id(mut f_ids, f.aliases[ai])
+        }
+        let norm_pkg = sa_normalize_pkg_name(f.ecosystem, f.package)
+
+        // Find all existing clusters in same scope that overlap any advisory ID (handles transitive A-B, B-C merge).
+        let matching_indices = Vec.new<u64>()
+        for ci in 0..clusters.len() {
+            let c = clusters[ci]
+            if c.target == f.target &&
+                c.ecosystem == f.ecosystem &&
+                sa_normalize_pkg_name(c.ecosystem, c.package) == norm_pkg &&
+                c.installed_version == f.installed_version &&
+                sa_ids_overlap(c.all_ids.view_of(), f_ids.view_of()) {
+                matching_indices.push(ci)
+            }
+        }
+
+        if matching_indices.is_empty() {
+            let srcs = Vec.new<str>()
+            sa_push_unique_str(mut srcs, f.source)
+            if f.in_kev { sa_push_unique_str(mut srcs, "cisa-kev") }
+            clusters.push(MergedAdvisory {
+                all_ids: f_ids,
+                sources: srcs,
+                target: f.target.clone(),
+                ecosystem: f.ecosystem.clone(),
+                package: f.package.clone(),
+                installed_version: f.installed_version.clone(),
+                affected_range: f.affected_range.clone(),
+                fixed_version: f.fixed_version.clone(),
+                raw_severity: sa_normalize_raw_severity(f.raw_severity),
+                exposure: f.exposure.clone(),
+                in_kev: f.in_kev,
+                kev_ransomware: f.kev_ransomware.clone(),
+                kev_due_date: f.kev_due_date.clone(),
+                is_malware: f.is_malware,
+                title: f.title.clone(),
+                summary: f.summary.clone(),
+                url: f.url.clone(),
+            })
+        } else {
+            deduplicated_count += 1
+            let primary_idx = matching_indices[0]
+            for id_i in 0..f_ids.len() {
+                sa_push_unique_id(mut clusters[primary_idx].all_ids, f_ids[id_i])
+            }
+            sa_push_unique_str(mut clusters[primary_idx].sources, f.source)
+            if f.in_kev {
+                clusters[primary_idx].in_kev = true
+                sa_push_unique_str(mut clusters[primary_idx].sources, "cisa-kev")
+            }
+            if f.is_malware {
+                clusters[primary_idx].is_malware = true
+            }
+            clusters[primary_idx].raw_severity = sa_max_raw_severity(clusters[primary_idx].raw_severity, f.raw_severity)
+            if clusters[primary_idx].affected_range.is_empty() && !f.affected_range.is_empty() {
+                clusters[primary_idx].affected_range = f.affected_range.clone()
+            }
+            if clusters[primary_idx].fixed_version.is_empty() && !f.fixed_version.is_empty() {
+                clusters[primary_idx].fixed_version = f.fixed_version.clone()
+            }
+            if clusters[primary_idx].kev_ransomware.is_empty() && !f.kev_ransomware.is_empty() {
+                clusters[primary_idx].kev_ransomware = f.kev_ransomware.clone()
+            }
+            if clusters[primary_idx].kev_due_date.is_empty() && !f.kev_due_date.is_empty() {
+                clusters[primary_idx].kev_due_date = f.kev_due_date.clone()
+            }
+            if clusters[primary_idx].title.is_empty() && !f.title.is_empty() {
+                clusters[primary_idx].title = f.title.clone()
+            }
+            if clusters[primary_idx].summary.is_empty() && !f.summary.is_empty() {
+                clusters[primary_idx].summary = f.summary.clone()
+            }
+            if clusters[primary_idx].url.is_empty() && !f.url.is_empty() {
+                clusters[primary_idx].url = f.url.clone()
+            }
+
+            // If this finding bridged two previously disjoint clusters, fold subsequent clusters into primary.
+            if matching_indices.len() > 1 {
+                let k = matching_indices.len()
+                while k > 1 {
+                    k -= 1
+                    let sec_idx = matching_indices[k]
+                    let sec_ids = Vec.with_capacity<str>(clusters[sec_idx].all_ids.len())
+                    for id_i in 0..clusters[sec_idx].all_ids.len() {
+                        sec_ids.push(clusters[sec_idx].all_ids[id_i].clone())
+                    }
+                    let sec_srcs = Vec.with_capacity<str>(clusters[sec_idx].sources.len())
+                    for si in 0..clusters[sec_idx].sources.len() {
+                        sec_srcs.push(clusters[sec_idx].sources[si].clone())
+                    }
+                    let sec_in_kev = clusters[sec_idx].in_kev
+                    let sec_kev_rw = clusters[sec_idx].kev_ransomware.clone()
+                    let sec_kev_due = clusters[sec_idx].kev_due_date.clone()
+                    let sec_is_mal = clusters[sec_idx].is_malware
+                    let sec_raw_sev = clusters[sec_idx].raw_severity.clone()
+                    let sec_range = clusters[sec_idx].affected_range.clone()
+                    let sec_fixed = clusters[sec_idx].fixed_version.clone()
+                    let sec_title = clusters[sec_idx].title.clone()
+                    let sec_summary = clusters[sec_idx].summary.clone()
+                    let sec_url = clusters[sec_idx].url.clone()
+
+                    for id_i in 0..sec_ids.len() {
+                        sa_push_unique_id(mut clusters[primary_idx].all_ids, sec_ids[id_i])
+                    }
+                    for si in 0..sec_srcs.len() {
+                        sa_push_unique_str(mut clusters[primary_idx].sources, sec_srcs[si])
+                    }
+                    if sec_in_kev { clusters[primary_idx].in_kev = true }
+                    if clusters[primary_idx].kev_ransomware.is_empty() && !sec_kev_rw.is_empty() {
+                        clusters[primary_idx].kev_ransomware = sec_kev_rw
+                    }
+                    if clusters[primary_idx].kev_due_date.is_empty() && !sec_kev_due.is_empty() {
+                        clusters[primary_idx].kev_due_date = sec_kev_due
+                    }
+                    if sec_is_mal { clusters[primary_idx].is_malware = true }
+                    clusters[primary_idx].raw_severity = sa_max_raw_severity(clusters[primary_idx].raw_severity, sec_raw_sev)
+                    if clusters[primary_idx].affected_range.is_empty() && !sec_range.is_empty() {
+                        clusters[primary_idx].affected_range = sec_range
+                    }
+                    if clusters[primary_idx].fixed_version.is_empty() && !sec_fixed.is_empty() {
+                        clusters[primary_idx].fixed_version = sec_fixed
+                    }
+                    if clusters[primary_idx].title.is_empty() && !sec_title.is_empty() {
+                        clusters[primary_idx].title = sec_title
+                    }
+                    if clusters[primary_idx].summary.is_empty() && !sec_summary.is_empty() {
+                        clusters[primary_idx].summary = sec_summary
+                    }
+                    if clusters[primary_idx].url.is_empty() && !sec_url.is_empty() {
+                        clusters[primary_idx].url = sec_url
+                    }
+                    // Mark secondary cluster empty so it's skipped below
+                    clusters[sec_idx].all_ids.clear()
+                    deduplicated_count += 1
+                }
+            }
+        }
+    }
+
+    // 5. Apply exposure gating and waive-list filtering, then assemble canonical payloads.
+    let result = SecurityAuditResult {
+        raw_matches,
+        filtered_version_gate,
+        deduplicated_count,
+    }
+    let out_advs = Vec.new<SecurityAdvisoryPayload>()
+
+    for ci in 0..clusters.len() {
+        let c = clusters[ci]
+        if c.all_ids.is_empty() {
+            continue
+        }
+        let canon_id = sa_pick_canonical_id(c.all_ids.view_of())
+        let aliases = Vec.new<str>()
+        for ai in 0..c.all_ids.len() {
+            if c.all_ids[ai] != canon_id {
+                aliases.push(c.all_ids[ai].clone())
+            }
+        }
+        aliases.sort()
+        let sources = Vec.with_capacity<str>(c.sources.len())
+        for si in 0..c.sources.len() { sources.push(c.sources[si].clone()) }
+        sources.sort()
+
+        // Check ignore/waiver allowlist against canonical ID and every alias.
+        let ignored = for ai in 0..c.all_ids.len() {
+            if sa_list_contains_id(cfg.ignore_advisories.view_of(), c.all_ids[ai]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if ignored {
+            result.filtered_exposure_gate += 1
+            continue
+        }
+
+        let (eff_sev, gated, _) = sa_evaluate_exposure_gate(
+            c.raw_severity,
+            c.exposure,
+            c.in_kev,
+            c.is_malware,
+            !c.fixed_version.is_empty(),
+            cfg,
+        )
+        if gated {
+            result.filtered_exposure_gate += 1
+            continue
+        }
+
+        match eff_sev {
+            "critical" => result.critical_count += 1,
+            "warn" => result.warn_count += 1,
+            _ => result.info_count += 1,
+        }
+        if c.in_kev { result.kev_count += 1 }
+        if c.is_malware { result.malware_count += 1 }
+
+        out_advs.push(SecurityAdvisoryPayload {
+            advisory_id: canon_id,
+            aliases,
+            sources,
+            target: c.target.clone(),
+            ecosystem: c.ecosystem.clone(),
+            package: c.package.clone(),
+            installed_version: c.installed_version.clone(),
+            affected_range: c.affected_range.clone(),
+            fixed_version: c.fixed_version.clone(),
+            raw_severity: c.raw_severity.clone(),
+            severity: eff_sev,
+            exposure: c.exposure.clone(),
+            in_kev: c.in_kev,
+            kev_ransomware: c.kev_ransomware.clone(),
+            kev_due_date: c.kev_due_date.clone(),
+            is_malware: c.is_malware,
+            gated: false,
+            gate_reason: "",
+            title: c.title.clone(),
+            summary: c.summary.clone(),
+            url: c.url.clone(),
+        })
+    }
+
+    // Sort deterministically: highest severity first, then canonical ID, target, package.
+    out_advs.sort_by { a, b =>
+        let ra = fleet_core.severity_rank(a.severity)
+        let rb = fleet_core.severity_rank(b.severity)
+        if ra != rb {
+            if rb < ra { Ordering.Less } else { Ordering.Greater }
+        } else if a.advisory_id < b.advisory_id {
+            Ordering.Less
+        } else if a.advisory_id > b.advisory_id {
+            Ordering.Greater
+        } else if a.target < b.target {
+            Ordering.Less
+        } else if a.target > b.target {
+            Ordering.Greater
+        } else if a.package < b.package {
+            Ordering.Less
+        } else if a.package > b.package {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+
+    let cap = if cfg.max_findings == 0 || cfg.max_findings > MAX_SECURITY_AUDIT_FINDINGS {
+        MAX_SECURITY_AUDIT_FINDINGS
+    } else {
+        cfg.max_findings
+    }
+    while out_advs.len() > cap {
+        let _ = out_advs.pop() catch { NotFound => break }
+    }
+    result.advisories = move out_advs
+    result
+}
+
+/// Convert a `SecurityAdvisoryPayload` into an ingest `FactInput`.
+pub fn build_security_advisory_fact(adv: SecurityAdvisoryPayload) -> fleet_core.FactInput {
+    let t_seg = sanitize_entity_segment(adv.target)
+    let p_seg = sanitize_entity_segment(adv.package)
+    let id_seg = sanitize_entity_segment(adv.advisory_id)
+    fleet_core.FactInput {
+        entity_key: "security_advisory/$t_seg/$p_seg/$id_seg",
+        kind: "security_advisory",
+        payload_json: std.json.encode(adv),
+    }
+}
+
+/// Convert a `ContainerImageDriftPayload` into an ingest `FactInput`.
+pub fn build_container_image_drift_fact(drift: ContainerImageDriftPayload) -> fleet_core.FactInput {
+    let c_seg = sanitize_entity_segment(drift.container)
+    fleet_core.FactInput {
+        entity_key: "container_image/$c_seg",
+        kind: "container_image_drift",
+        payload_json: std.json.encode(drift),
+    }
+}
+
+/// Resolve the effective collector `source_id` (`cfg.source_id` or `"security-audit@<host>"`).
+pub fn security_audit_source_id(cfg: SecurityAuditCollectConfig) -> str {
+    let raw = cfg.source_id.trim()
+    if !raw.is_empty() {
+        return raw
+    }
+    let host = cfg.host.trim()
+    let eff_host = if host.is_empty() { "localhost" } else { host }
+    "security-audit@$eff_host"
+}
+
+/// Build the source-scoped summary `entity_key` (`security_audit/summary/<source-seg>`).
+/// Keeps summaries from distinct collectors on the same host (e.g. `security-audit@node-a`
+/// and `github-security-alerts@node-a`) independently queryable without overwriting each other.
+pub fn security_audit_summary_entity_key(cfg: SecurityAuditCollectConfig) -> str {
+    let source_id = security_audit_source_id(cfg)
+    let base_seg = sanitize_entity_segment(source_id)
+    if source_id.len() <= 64 {
+        return "security_audit/summary/$base_seg"
+    }
+    let cut = if base_seg.len() > 55 { 55 } else { base_seg.len() }
+    while cut > 0 && base_seg.byte(cut - 1) == '-' {
+        cut -= 1
+    }
+    let prefix = if cut == 0 { "source" } else { base_seg[0..cut].clone() }
+    let h = fleet_core.hash_payload(source_id)
+    let hash8 = if h.len() > 8 { h[0..8].clone() } else { h }
+    "security_audit/summary/$prefix-$hash8"
+}
+
+// ---------------------------------------------------------------------------
+// Config parsing (TOML + CLI flags)
+// ---------------------------------------------------------------------------
+
+priv fn sa_validate_exposure_field(section: str, key: str, raw: str) -> str fails { fleet_core.ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "public" | "internet" | "external" | "dmz" => "public",
+        "internal" | "private" | "tailnet" | "lan" => "internal",
+        "local" | "workstation" => "local",
+        "dev" | "development" | "test" | "ci" => "dev",
+        _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of public, internal, local, dev (got '$raw')" },
+    }
+}
+
+priv fn sa_validate_min_severity(section: str, key: str, raw: str) -> str fails { fleet_core.ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "info" | "low" | "medium" | "high" | "critical" => low,
+        _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be one of info, low, medium, high, critical (got '$raw')" },
+    }
+}
+
+priv fn sa_parse_repo_flag(spec: str, default_exposure: str) -> RepoAuditTarget fails { fleet_core.ConfigError } {
+    // Format: `[NAME=]PATH[:EXPOSURE]`
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        fail fleet_core.ConfigError { message: "--repo requires [NAME=]PATH[:EXPOSURE]" }
+    }
+    let name = ""
+    let rest = trimmed.clone()
+    let (eq_l, eq_r, has_eq) = sa_split_first_byte(trimmed, '=')
+    if has_eq && !eq_l.trim().is_empty() && !eq_r.trim().is_empty() {
+        name = eq_l.trim()
+        rest = eq_r.trim()
+    }
+    let exposure = default_exposure.clone()
+    let path = rest.clone()
+    let (col_l, col_r, has_col) = sa_split_last_byte(rest, ':')
+    if has_col && !col_l.is_empty() {
+        let low_r = std.text.ascii_lower_str(col_r.trim())
+        if low_r == "public" || low_r == "internet" || low_r == "internal" || low_r == "local" || low_r == "dev" {
+            path = col_l.trim()
+            exposure = sa_normalize_exposure(low_r, default_exposure)
+        }
+    }
+    if path.is_empty() {
+        fail fleet_core.ConfigError { message: "--repo path must not be empty in '$spec'" }
+    }
+    if name.is_empty() {
+        name = ms_basename_stem(path)
+    }
+    RepoAuditTarget {
+        name,
+        path,
+        exposure,
+    }
+}
+
+/// Parse a standalone TOML config for `fleet-hub collect security-audit --config PATH`.
+pub fn parse_security_audit_collector_toml(raw_toml: str) -> SecurityAuditCollectConfig fails { fleet_core.ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.ConfigError { message: "TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let cfg = default_security_audit_config()
+
+    if fleet_core.opt_table_field(doc, "root", "collector")? is .Some(col) {
+        if fleet_core.opt_str_field(col, "collector", "host")? is .Some(h) { cfg.host = h.trim() }
+        if fleet_core.opt_str_field(col, "collector", "source_id")? is .Some(s) { cfg.source_id = s.trim() }
+        if fleet_core.opt_str_field(col, "collector", "hub_url")? is .Some(u) { cfg.hub_url = u.trim() }
+        if fleet_core.opt_i64_field(col, "collector", "interval_secs")? is .Some(v) {
+            cfg.interval_secs = fleet_core.validate_range("collector", "interval_secs", v, 10, 604_800)?
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "audit")? is .Some(aud) {
+        if fleet_core.opt_str_field(aud, "audit", "default_exposure")? is .Some(v) {
+            cfg.default_exposure = sa_validate_exposure_field("audit", "default_exposure", v)?
+        }
+        if fleet_core.opt_str_field(aud, "audit", "min_severity")? is .Some(v) {
+            cfg.min_severity = sa_validate_min_severity("audit", "min_severity", v)?
+        }
+        if fleet_core.opt_bool_field(aud, "audit", "kev_always_critical")? is .Some(v) { cfg.kev_always_critical = v }
+        if fleet_core.opt_bool_field(aud, "audit", "malware_always_critical")? is .Some(v) { cfg.malware_always_critical = v }
+        if fleet_core.opt_bool_field(aud, "audit", "suppress_internal_low")? is .Some(v) { cfg.suppress_internal_low = v }
+        if fleet_core.opt_bool_field(aud, "audit", "suppress_dev_low_medium")? is .Some(v) { cfg.suppress_dev_low_medium = v }
+        if fleet_core.opt_bool_field(aud, "audit", "run_cargo_audit")? is .Some(v) { cfg.run_cargo_audit = v }
+        if fleet_core.opt_bool_field(aud, "audit", "run_bun_audit")? is .Some(v) { cfg.run_bun_audit = v }
+        if fleet_core.opt_str_list_field(aud, "audit", "ignore_advisories")? is .Some(list) { cfg.ignore_advisories = list }
+        if fleet_core.opt_i64_field(aud, "audit", "max_findings")? is .Some(v) {
+            let valid = fleet_core.validate_range("audit", "max_findings", v, 1, MAX_SECURITY_AUDIT_FINDINGS.to_i64())?
+            cfg.max_findings = valid.to_u64()
+        }
+    }
+
+    if doc.get("repos") is .Some(repos_val) {
+        match repos_val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    let sec = "repos[$i]"
+                    let entry = items[i]
+                    if !(entry is toml.Value.Table { .. }) {
+                        fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                    }
+                    let path = match fleet_core.opt_str_field(entry, sec, "path")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let cargo_json = match fleet_core.opt_str_field(entry, sec, "cargo_audit_json")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let bun_json = match fleet_core.opt_str_field(entry, sec, "bun_audit_json")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let cargo_lock = match fleet_core.opt_str_field(entry, sec, "cargo_lock")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let bun_lock = match fleet_core.opt_str_field(entry, sec, "bun_lock")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let uv_lock = match fleet_core.opt_str_field(entry, sec, "uv_lock")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let blood_lock = match fleet_core.opt_str_field(entry, sec, "blood_lock")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let github_repo = match fleet_core.opt_str_field(entry, sec, "github_repo")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let probe_gh = match fleet_core.opt_bool_field(entry, sec, "probe_github_alerts")? {
+                        .Some(b) => b,
+                        .None => cfg.probe_github_alerts,
+                    }
+                    let dep_json = match fleet_core.opt_str_field(entry, sec, "dependabot_alerts_json")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let ss_json = match fleet_core.opt_str_field(entry, sec, "secret_scanning_alerts_json")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    if path.is_empty() && cargo_json.is_empty() && bun_json.is_empty() && cargo_lock.is_empty() && bun_lock.is_empty() && uv_lock.is_empty() && blood_lock.is_empty() && github_repo.is_empty() && dep_json.is_empty() && ss_json.is_empty() {
+                        fail fleet_core.ConfigError { message: "config section '$sec' must set 'path' or at least one lockfile/audit/GitHub alert source" }
+                    }
+                    let name = match fleet_core.opt_str_field(entry, sec, "name")? {
+                        .Some(s) => s.trim(),
+                        .None => if !path.is_empty() { ms_basename_stem(path) } else if !github_repo.is_empty() { github_repo.clone() } else { "repo-$i" },
+                    }
+                    let exposure = match fleet_core.opt_str_field(entry, sec, "exposure")? {
+                        .Some(s) => sa_validate_exposure_field(sec, "exposure", s)?,
+                        .None => cfg.default_exposure.clone(),
+                    }
+                    let run_cargo = match fleet_core.opt_bool_field(entry, sec, "run_cargo_audit")? {
+                        .Some(b) => b,
+                        .None => cfg.run_cargo_audit,
+                    }
+                    let run_bun = match fleet_core.opt_bool_field(entry, sec, "run_bun_audit")? {
+                        .Some(b) => b,
+                        .None => cfg.run_bun_audit,
+                    }
+                    cfg.repos.push(RepoAuditTarget {
+                        name,
+                        path,
+                        exposure,
+                        run_cargo_audit: run_cargo,
+                        run_bun_audit: run_bun,
+                        cargo_audit_json: cargo_json,
+                        bun_audit_json: bun_json,
+                        cargo_lock,
+                        bun_lock,
+                        uv_lock,
+                        blood_lock,
+                        github_repo,
+                        probe_github_alerts: probe_gh,
+                        dependabot_alerts_json: dep_json,
+                        secret_scanning_alerts_json: ss_json,
+                    })
+                }
+            },
+            _ => fail fleet_core.ConfigError { message: "config field 'repos' must be an array of tables" },
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "host_packages")? is .Some(hp) {
+        if fleet_core.opt_bool_field(hp, "host_packages", "probe_dpkg")? is .Some(v) { cfg.probe_dpkg = v }
+        if fleet_core.opt_str_field(hp, "host_packages", "dpkg_file")? is .Some(v) { cfg.dpkg_file = v.trim() }
+        if fleet_core.opt_str_field(hp, "host_packages", "os_release_file")? is .Some(v) { cfg.os_release_file = v.trim() }
+        if fleet_core.opt_str_field(hp, "host_packages", "os_distro")? is .Some(v) { cfg.os_distro = std.text.ascii_lower_str(v.trim()) }
+        if fleet_core.opt_str_field(hp, "host_packages", "os_codename")? is .Some(v) { cfg.os_codename = std.text.ascii_lower_str(v.trim()) }
+        if fleet_core.opt_bool_field(hp, "host_packages", "probe_pacman")? is .Some(v) { cfg.probe_pacman = v }
+        if fleet_core.opt_str_field(hp, "host_packages", "pacman_file")? is .Some(v) { cfg.pacman_file = v.trim() }
+        if fleet_core.opt_bool_field(hp, "host_packages", "probe_softwareupdate")? is .Some(v) { cfg.probe_softwareupdate = v }
+        if fleet_core.opt_str_field(hp, "host_packages", "softwareupdate_file")? is .Some(v) { cfg.softwareupdate_file = v.trim() }
+        if fleet_core.opt_str_field(hp, "host_packages", "macos_version")? is .Some(v) { cfg.macos_version = v.trim() }
+        if fleet_core.opt_bool_field(hp, "host_packages", "probe_homebrew")? is .Some(v) { cfg.probe_homebrew = v }
+        if fleet_core.opt_str_field(hp, "host_packages", "homebrew_file")? is .Some(v) { cfg.homebrew_file = v.trim() }
+        if fleet_core.opt_str_list_field(hp, "host_packages", "brew_watch_packages")? is .Some(list) { cfg.brew_watch_packages = list }
+        if fleet_core.opt_str_field(hp, "host_packages", "exposure")? is .Some(v) {
+            cfg.host_exposure = sa_validate_exposure_field("host_packages", "exposure", v)?
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "homebrew")? is .Some(hb) {
+        if fleet_core.opt_bool_field(hb, "homebrew", "enabled")? is .Some(v) { cfg.probe_homebrew = v }
+        if fleet_core.opt_bool_field(hb, "homebrew", "probe_live")? is .Some(v) { cfg.probe_homebrew = v }
+        if fleet_core.opt_str_field(hb, "homebrew", "file")? is .Some(v) { cfg.homebrew_file = v.trim() }
+        if fleet_core.opt_str_list_field(hb, "homebrew", "watch_packages")? is .Some(list) { cfg.brew_watch_packages = list }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "macos_posture")? is .Some(mp) {
+        if fleet_core.opt_bool_field(mp, "macos_posture", "enabled")? is .Some(v) { cfg.probe_macos_posture = v }
+        if fleet_core.opt_bool_field(mp, "macos_posture", "probe_live")? is .Some(v) { cfg.probe_macos_posture = v }
+        if fleet_core.opt_str_field(mp, "macos_posture", "posture_file")? is .Some(v) { cfg.macos_posture_file = v.trim() }
+        if fleet_core.opt_i64_field(mp, "macos_posture", "xprotect_max_age_days")? is .Some(v) {
+            cfg.xprotect_max_age_days = fleet_core.validate_range("macos_posture", "xprotect_max_age_days", v, 0, 3650)?
+        }
+    }
+
+    cfg.tcc_hooks = parse_tcc_hooks_toml(doc)?
+    let (ci_targets, ci_state, ci_manifest) = parse_config_integrity_toml(doc)?
+    cfg.integrity_targets = ci_targets
+    if !ci_state.is_empty() { cfg.integrity_state_file = ci_state }
+    if !ci_manifest.is_empty() { cfg.integrity_manifest_file = ci_manifest }
+
+    if doc.get("github_repos") is .Some(gh_val) {
+        match gh_val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    let sec = "github_repos[$i]"
+                    let entry = items[i]
+                    if !(entry is toml.Value.Table { .. }) {
+                        fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                    }
+                    let .Some(repo_raw) = fleet_core.opt_str_field(entry, sec, "repo")? else {
+                        fail fleet_core.ConfigError { message: "config field '$sec.repo' is required" }
+                    }
+                    let repo = repo_raw.trim()
+                    if repo.is_empty() {
+                        fail fleet_core.ConfigError { message: "config field '$sec.repo' must not be empty" }
+                    }
+                    let exposure = match fleet_core.opt_str_field(entry, sec, "exposure")? {
+                        .Some(s) => sa_validate_exposure_field(sec, "exposure", s)?,
+                        .None => cfg.default_exposure.clone(),
+                    }
+                    let probe_live = fleet_core.opt_bool_field(entry, sec, "probe_live")? ?? false
+                    let ss_file = (fleet_core.opt_str_field(entry, sec, "secret_scanning_json")? ?? "").trim()
+                    let dep_file = (fleet_core.opt_str_field(entry, sec, "dependabot_json")? ?? "").trim()
+                    cfg.github_repos.push(GithubRepoSecurityTarget {
+                        repo,
+                        exposure,
+                        probe_live: probe_live || (ss_file.is_empty() && dep_file.is_empty()),
+                        secret_scanning_file: ss_file,
+                        dependabot_file: dep_file,
+                    })
+                }
+            },
+            _ => fail fleet_core.ConfigError { message: "config field 'github_repos' must be an array of tables" },
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "docker")? is .Some(dk) {
+        if fleet_core.opt_bool_field(dk, "docker", "probe_docker")? is .Some(v) { cfg.probe_docker = v }
+        if fleet_core.opt_str_field(dk, "docker", "images_file")? is .Some(v) { cfg.docker_images_file = v.trim() }
+        if fleet_core.opt_str_field(dk, "docker", "reference_file")? is .Some(v) { cfg.docker_reference_file = v.trim() }
+        if fleet_core.opt_str_field(dk, "docker", "exposure")? is .Some(v) {
+            cfg.docker_exposure = sa_validate_exposure_field("docker", "exposure", v)?
+        }
+    }
+
+    if fleet_core.opt_table_field(doc, "root", "feeds")? is .Some(fd) {
+        if fleet_core.opt_str_field(fd, "feeds", "kev_file")? is .Some(v) { cfg.kev_file = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "kev_url")? is .Some(v) { cfg.kev_url = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "usn_file")? is .Some(v) { cfg.usn_file = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "usn_url")? is .Some(v) { cfg.usn_url = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "dsa_file")? is .Some(v) { cfg.dsa_file = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "dsa_url")? is .Some(v) { cfg.dsa_url = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "arch_file")? is .Some(v) { cfg.arch_file = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "arch_url")? is .Some(v) { cfg.arch_url = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "malware_file")? is .Some(v) { cfg.malware_file = v.trim() }
+        if fleet_core.opt_str_field(fd, "feeds", "malware_url")? is .Some(v) { cfg.malware_url = v.trim() }
+        if fleet_core.opt_str_list_field(fd, "feeds", "advisory_files")? is .Some(list) { cfg.advisory_files = list }
+        if fleet_core.opt_str_list_field(fd, "feeds", "cargo_audit_files")? is .Some(list) { cfg.cargo_audit_files = list }
+        if fleet_core.opt_str_list_field(fd, "feeds", "bun_audit_files")? is .Some(list) { cfg.bun_audit_files = list }
+        if fleet_core.opt_i64_field(fd, "feeds", "fetch_timeout_secs")? is .Some(v) {
+            cfg.fetch_timeout_secs = fleet_core.validate_range("feeds", "fetch_timeout_secs", v, 1, 120)?
+        }
+    }
+
+    cfg
+}
+
+/// Load a TOML config file for `fleet-hub collect security-audit`.
+pub fn load_security_audit_collector_config(path: str) -> SecurityAuditCollectConfig needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail fleet_core.ConfigError { message: "unable to read security-audit config file '$path'" },
+        std.Malformed { .. } => fail fleet_core.ConfigError { message: "security-audit config file '$path' is not valid UTF-8" },
+    }
+    parse_security_audit_collector_toml(text)?
+}
+
+/// Parse `fleet-hub collect security-audit` CLI arguments (slice after `"security-audit"`).
+pub fn build_security_audit_collect_config(
+    sa_args: [str],
+) -> (SecurityAuditCollectConfig, bool) needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_source_id: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_default_exposure: Option<str> = .None
+    let cli_min_severity: Option<str> = .None
+    let cli_ignore = Vec.new<str>()
+    let cli_repos = Vec.new<str>()
+    let cli_cargo_audit_files = Vec.new<str>()
+    let cli_bun_audit_files = Vec.new<str>()
+    let cli_run_cargo: Option<bool> = .None
+    let cli_run_bun: Option<bool> = .None
+    let cli_probe_dpkg: Option<bool> = .None
+    let cli_dpkg_file: Option<str> = .None
+    let cli_os_release_file: Option<str> = .None
+    let cli_os_distro: Option<str> = .None
+    let cli_os_codename: Option<str> = .None
+    let cli_probe_pacman: Option<bool> = .None
+    let cli_pacman_file: Option<str> = .None
+    let cli_probe_sw: Option<bool> = .None
+    let cli_sw_file: Option<str> = .None
+    let cli_macos_ver: Option<str> = .None
+    let cli_probe_docker: Option<bool> = .None
+    let cli_docker_images_file: Option<str> = .None
+    let cli_docker_ref_file: Option<str> = .None
+    let cli_kev_file: Option<str> = .None
+    let cli_usn_file: Option<str> = .None
+    let cli_dsa_file: Option<str> = .None
+    let cli_arch_file: Option<str> = .None
+    let cli_malware_file: Option<str> = .None
+    let cli_advisory_files = Vec.new<str>()
+    let cli_probe_homebrew: Option<bool> = .None
+    let cli_homebrew_file: Option<str> = .None
+    let cli_brew_watch = Vec.new<str>()
+    let cli_probe_macos_posture: Option<bool> = .None
+    let cli_macos_posture_file: Option<str> = .None
+    let cli_xprotect_max_age: Option<i64> = .None
+    let cli_integrity_files = Vec.new<str>()
+    let cli_integrity_manifest: Option<str> = .None
+    let cli_integrity_state: Option<str> = .None
+    let cli_probe_github_alerts: Option<bool> = .None
+    let cli_github_repos = Vec.new<str>()
+    let cli_dependabot_files = Vec.new<str>()
+    let cli_secret_scanning_files = Vec.new<str>()
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < sa_args.len {
+        let a = sa_args[i]
+        if a == "--config" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--config requires a file path" } }
+            config_path = sa_args[i + 1].clone()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--host requires a hostname" } }
+            cli_host = .Some(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--source-id requires an identifier" } }
+            cli_source_id = .Some(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--hub requires a URL" } }
+            cli_hub = .Some(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--interval requires an integer" } }
+            let n = std.num.parse_i64(sa_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --interval '${sa_args[i + 1]}'" },
+            }
+            if n < 10 || n > 604_800 {
+                fail fleet_core.ConfigError { message: "--interval must be between 10 and 604800 (got $n)" }
+            }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--default-exposure" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--default-exposure requires public|internal|local|dev" } }
+            cli_default_exposure = .Some(sa_validate_exposure_field("cli", "default-exposure", sa_args[i + 1])?)
+            i += 2
+        } else if a == "--min-severity" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--min-severity requires info|low|medium|high|critical" } }
+            cli_min_severity = .Some(sa_validate_min_severity("cli", "min-severity", sa_args[i + 1])?)
+            i += 2
+        } else if a == "--ignore-advisory" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--ignore-advisory requires an advisory ID" } }
+            cli_ignore.push(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--repo" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--repo requires [NAME=]PATH[:EXPOSURE]" } }
+            cli_repos.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--run-cargo-audit" {
+            cli_run_cargo = .Some(true)
+            i += 1
+        } else if a == "--run-bun-audit" {
+            cli_run_bun = .Some(true)
+            i += 1
+        } else if a == "--cargo-audit-json" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--cargo-audit-json requires [NAME=]PATH" } }
+            cli_cargo_audit_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--bun-audit-json" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--bun-audit-json requires [NAME=]PATH" } }
+            cli_bun_audit_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--probe-dpkg" {
+            cli_probe_dpkg = .Some(true)
+            i += 1
+        } else if a == "--dpkg-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--dpkg-file requires a path" } }
+            cli_dpkg_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--os-release-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--os-release-file requires a path" } }
+            cli_os_release_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--os-distro" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--os-distro requires a distro id" } }
+            cli_os_distro = .Some(std.text.ascii_lower_str(sa_args[i + 1].trim()))
+            i += 2
+        } else if a == "--os-codename" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--os-codename requires a release codename" } }
+            cli_os_codename = .Some(std.text.ascii_lower_str(sa_args[i + 1].trim()))
+            i += 2
+        } else if a == "--probe-pacman" {
+            cli_probe_pacman = .Some(true)
+            i += 1
+        } else if a == "--pacman-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--pacman-file requires a path" } }
+            cli_pacman_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--probe-softwareupdate" {
+            cli_probe_sw = .Some(true)
+            i += 1
+        } else if a == "--softwareupdate-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--softwareupdate-file requires a path" } }
+            cli_sw_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--macos-version" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--macos-version requires a version string" } }
+            cli_macos_ver = .Some(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--probe-docker" {
+            cli_probe_docker = .Some(true)
+            i += 1
+        } else if a == "--docker-images-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--docker-images-file requires a path" } }
+            cli_docker_images_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--docker-reference-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--docker-reference-file requires a path" } }
+            cli_docker_ref_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--kev-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--kev-file requires a path" } }
+            cli_kev_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--usn-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--usn-file requires a path" } }
+            cli_usn_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--dsa-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--dsa-file requires a path" } }
+            cli_dsa_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--arch-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--arch-file requires a path" } }
+            cli_arch_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--malware-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--malware-file requires a path" } }
+            cli_malware_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--advisory-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--advisory-file requires a path" } }
+            cli_advisory_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--probe-homebrew" {
+            cli_probe_homebrew = .Some(true)
+            i += 1
+        } else if a == "--homebrew-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--homebrew-file requires a path" } }
+            cli_homebrew_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--brew-watch" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--brew-watch requires a package name" } }
+            cli_brew_watch.push(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--probe-macos-posture" {
+            cli_probe_macos_posture = .Some(true)
+            i += 1
+        } else if a == "--macos-posture-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--macos-posture-file requires a path" } }
+            cli_macos_posture_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--xprotect-max-age-days" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--xprotect-max-age-days requires an integer" } }
+            let n = std.num.parse_i64(sa_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --xprotect-max-age-days '${sa_args[i + 1]}'" },
+            }
+            cli_xprotect_max_age = .Some(fleet_core.validate_range("cli", "xprotect-max-age-days", n, 0, 3650)?)
+            i += 2
+        } else if a == "--integrity-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--integrity-file requires [NAME=]PATH[:EXPECTED_SHA256]" } }
+            cli_integrity_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--integrity-manifest" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--integrity-manifest requires a file path" } }
+            cli_integrity_manifest = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--integrity-state-file" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--integrity-state-file requires a file path" } }
+            cli_integrity_state = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--probe-github-alerts" {
+            cli_probe_github_alerts = .Some(true)
+            i += 1
+        } else if a == "--github-repo" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--github-repo requires OWNER/REPO" } }
+            cli_github_repos.push(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--dependabot-json" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--dependabot-json requires [OWNER/REPO=]PATH" } }
+            cli_dependabot_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--secret-scanning-json" {
+            if i + 1 >= sa_args.len { fail fleet_core.ConfigError { message: "--secret-scanning-json requires [OWNER/REPO=]PATH" } }
+            cli_secret_scanning_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail fleet_core.ConfigError { message: "unknown collect security-audit option: '$a'" }
+        }
+    }
+
+    let cfg = if !config_path.is_empty() {
+        load_security_audit_collector_config(config_path)?
+    } else {
+        default_security_audit_config()
+    }
+    if cli_host is .Some(v) { cfg.host = v }
+    if cli_source_id is .Some(v) { cfg.source_id = v }
+    if cli_hub is .Some(v) { cfg.hub_url = v }
+    if cli_interval is .Some(v) { cfg.interval_secs = v }
+    if cli_default_exposure is .Some(v) { cfg.default_exposure = v }
+    if cli_min_severity is .Some(v) { cfg.min_severity = v }
+    if cli_run_cargo is .Some(v) { cfg.run_cargo_audit = v }
+    if cli_run_bun is .Some(v) { cfg.run_bun_audit = v }
+    if cli_probe_dpkg is .Some(v) { cfg.probe_dpkg = v }
+    if cli_dpkg_file is .Some(v) { cfg.dpkg_file = v }
+    if cli_os_release_file is .Some(v) { cfg.os_release_file = v }
+    if cli_os_distro is .Some(v) { cfg.os_distro = v }
+    if cli_os_codename is .Some(v) { cfg.os_codename = v }
+    if cli_probe_pacman is .Some(v) { cfg.probe_pacman = v }
+    if cli_pacman_file is .Some(v) { cfg.pacman_file = v }
+    if cli_probe_sw is .Some(v) { cfg.probe_softwareupdate = v }
+    if cli_sw_file is .Some(v) { cfg.softwareupdate_file = v }
+    if cli_macos_ver is .Some(v) { cfg.macos_version = v }
+    if cli_probe_docker is .Some(v) { cfg.probe_docker = v }
+    if cli_docker_images_file is .Some(v) { cfg.docker_images_file = v }
+    if cli_docker_ref_file is .Some(v) { cfg.docker_reference_file = v }
+    if cli_kev_file is .Some(v) { cfg.kev_file = v }
+    if cli_usn_file is .Some(v) { cfg.usn_file = v }
+    if cli_dsa_file is .Some(v) { cfg.dsa_file = v }
+    if cli_arch_file is .Some(v) { cfg.arch_file = v }
+    if cli_malware_file is .Some(v) { cfg.malware_file = v }
+    if cli_probe_homebrew is .Some(v) { cfg.probe_homebrew = v }
+    if cli_homebrew_file is .Some(v) { cfg.homebrew_file = v }
+    if cli_probe_macos_posture is .Some(v) { cfg.probe_macos_posture = v }
+    if cli_macos_posture_file is .Some(v) { cfg.macos_posture_file = v }
+    if cli_xprotect_max_age is .Some(v) { cfg.xprotect_max_age_days = v }
+    if cli_integrity_manifest is .Some(v) { cfg.integrity_manifest_file = v }
+    if cli_integrity_state is .Some(v) { cfg.integrity_state_file = v }
+    if cli_probe_github_alerts is .Some(v) { cfg.probe_github_alerts = v }
+
+    for k in 0..cli_brew_watch.len() { cfg.brew_watch_packages.push(cli_brew_watch[k].clone()) }
+    for k in 0..cli_integrity_files.len() {
+        cfg.integrity_targets.push(parse_integrity_file_flag(cli_integrity_files[k])?)
+    }
+    for k in 0..cli_github_repos.len() {
+        cfg.github_repos.push(GithubRepoSecurityTarget {
+            repo: cli_github_repos[k].clone(),
+            exposure: cfg.default_exposure.clone(),
+            probe_live: true,
+        })
+    }
+    for k in 0..cli_dependabot_files.len() {
+        let (rname, fpath) = sa_split_named_path(cli_dependabot_files[k])
+        let merged = for j in 0..cfg.github_repos.len() {
+            if cfg.github_repos[j].repo == rname {
+                cfg.github_repos[j].dependabot_file = fpath.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            cfg.github_repos.push(GithubRepoSecurityTarget {
+                repo: rname,
+                exposure: cfg.default_exposure.clone(),
+                probe_live: false,
+                dependabot_file: fpath,
+            })
+        }
+    }
+    for k in 0..cli_secret_scanning_files.len() {
+        let (rname, fpath) = sa_split_named_path(cli_secret_scanning_files[k])
+        let merged = for j in 0..cfg.github_repos.len() {
+            if cfg.github_repos[j].repo == rname {
+                cfg.github_repos[j].secret_scanning_file = fpath.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            cfg.github_repos.push(GithubRepoSecurityTarget {
+                repo: rname,
+                exposure: cfg.default_exposure.clone(),
+                probe_live: false,
+                secret_scanning_file: fpath,
+            })
+        }
+    }
+
+    for k in 0..cli_ignore.len() { cfg.ignore_advisories.push(cli_ignore[k].clone()) }
+    for k in 0..cli_repos.len() {
+        let rt = sa_parse_repo_flag(cli_repos[k], cfg.default_exposure)?
+        rt.run_cargo_audit = cfg.run_cargo_audit
+        rt.run_bun_audit = cfg.run_bun_audit
+        cfg.repos.push(rt)
+    }
+    for k in 0..cli_cargo_audit_files.len() { cfg.cargo_audit_files.push(cli_cargo_audit_files[k].clone()) }
+    for k in 0..cli_bun_audit_files.len() { cfg.bun_audit_files.push(cli_bun_audit_files[k].clone()) }
+    for k in 0..cli_advisory_files.len() { cfg.advisory_files.push(cli_advisory_files[k].clone()) }
+
+    if cfg.host.is_empty() {
+        fail fleet_core.ConfigError { message: "--host must not be empty" }
+    }
+    (cfg, dry_run)
+}
+
+// ---------------------------------------------------------------------------
+// Bounded file / URL loading & live host/tool collection
+// ---------------------------------------------------------------------------
+
+priv fn sa_extend_vec<T>(mut dst: Vec<T>, move src: Vec<T>) {
+    let rev = Vec.with_capacity<T>(src.len())
+    loop {
+        let item = src.pop() catch { NotFound => break }
+        rev.push(move item)
+    }
+    loop {
+        let item = rev.pop() catch { NotFound => break }
+        dst.push(move item)
+    }
+}
+
+priv fn sa_read_bounded_text(path: str) -> str needs { std.sys.Fs } fails { fleet_core.CollectorError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SECURITY_AUDIT_INPUT_BYTES) catch {
+        e => fail fleet_core.CollectorError { message: "unable to read '$path': $e" },
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail fleet_core.CollectorError { message: "file '$path' is not valid UTF-8" },
+    }
+}
+
+priv fn sa_fetch_url_text(url: str, timeout_secs: i64) -> str needs { std.sys.Process } fails { fleet_core.CollectorError } {
+    let clean = url.trim()
+    if !clean.starts_with("http://") && !clean.starts_with("https://") {
+        fail fleet_core.CollectorError { message: "invalid feed URL '${sanitize_url_for_display(clean)}' (must start with http:// or https://)" }
+    }
+    let t_str = "$timeout_secs"
+    match run_cmd_exec("curl", ["-fsSL", "--max-time", t_str, "--max-filesize", "$MAX_SECURITY_AUDIT_INPUT_BYTES", clean.clone()]) {
+        CmdExecResult.Ok { stdout, .. } => stdout,
+        CmdExecResult.Nonzero { exit_code, stderr, .. } => fail fleet_core.CollectorError {
+            message: "curl feed '${sanitize_url_for_display(clean)}' failed (exit $exit_code): ${stderr.trim()}",
+        },
+        CmdExecResult.Missing => fail fleet_core.CollectorError { message: "curl binary not found in PATH" },
+    }
+}
+
+priv fn sa_load_feed_text(
+    file_path: str,
+    url: str,
+    timeout_secs: i64,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { fleet_core.CollectorError } {
+    if !file_path.is_empty() {
+        return .Some(sa_read_bounded_text(file_path)?)
+    }
+    if !url.is_empty() {
+        return .Some(sa_fetch_url_text(url, timeout_secs)?)
+    }
+    .None
+}
+
+priv fn sa_split_named_path(spec: str) -> (str, str) {
+    let (l, r, ok) = sa_split_first_byte(spec.trim(), '=')
+    if ok && !l.trim().is_empty() && !r.trim().is_empty() {
+        return (l.trim(), r.trim())
+    }
+    (ms_basename_stem(spec), spec.trim())
+}
+
+priv fn sa_probe_live_docker_json() -> str needs { std.sys.Process } fails { fleet_core.CollectorError } {
+    let ps_res = run_cmd_exec("docker", ["ps", "--format", "{{.Names}}\t{{.Image}}"])
+    let stdout = match ps_res {
+        CmdExecResult.Ok { stdout, .. } => stdout,
+        CmdExecResult.Nonzero { exit_code, stderr, .. } => fail fleet_core.CollectorError {
+            message: "docker ps failed (exit $exit_code): ${stderr.trim()}",
+        },
+        CmdExecResult.Missing => fail fleet_core.CollectorError { message: "docker binary not found in PATH" },
+    }
+    let entries = Vec.new<str>()
+    let lines = stdout.lines()
+    for i in 0..lines.len() {
+        let cols = lines[i].split("\t")
+        if cols.len() < 2 { continue }
+        let cname = cols[0].trim()
+        let img = cols[1].trim()
+        if cname.is_empty() || img.is_empty() { continue }
+        let digest = ""
+        if run_cmd_exec("docker", ["image", "inspect", "--format", "{{index .RepoDigests 0}}", img.clone()]) is CmdExecResult.Ok { stdout: d_out, .. } {
+            let trimmed = d_out.trim()
+            let (_, rhs, has_at) = sa_split_first_byte(trimmed, '@')
+            digest = if has_at { rhs } else { trimmed }
+        }
+        let esc_c = std.json.encode(cname)
+        let esc_i = std.json.encode(img)
+        let esc_d = std.json.encode(digest)
+        entries.push("{\"container\":$esc_c,\"image\":$esc_i,\"live_digest\":$esc_d}")
+    }
+    "[${std.text.join(entries, ",")}]"
+}
+
+/// Collect security-audit facts across configured repos, live/fixture host packages,
+/// Docker container images, Homebrew outdated packages, macOS security/TCC posture,
+/// hash-only config integrity drift, GitHub security alerts, and advisory feeds.
+/// Returns `(facts, next_integrity_state, any_probe_failed)` without mutating state on disk.
+pub fn collect_security_audit_facts_with_state(
+    cfg: SecurityAuditCollectConfig,
+    _now_secs: i64,
+) -> (Vec<fleet_core.FactInput>, ConfigIntegrityState, bool) needs { std.sys.Host } {
+    let packages = Vec.new<InstalledPackage>()
+    let advisories = Vec.new<AdvisorySpec>()
+    let direct_findings = Vec.new<RawAuditFinding>()
+    let kev_map = Map.new<str, KevEntry>()
+    let docker_drifts = Vec.new<ContainerImageDriftPayload>()
+    let probe_errors = Vec.new<str>()
+    let any_probe_failed = false
+    let host_exp = sa_normalize_exposure(cfg.host_exposure, cfg.default_exposure)
+    let docker_exp = sa_normalize_exposure(cfg.docker_exposure, cfg.default_exposure)
+
+    // 1. Load advisory feeds (CISA KEV, Ubuntu USN, Debian DSA, Arch Security Tracker, GHSA/Malware, extra bundles)
+    match (try sa_load_feed_text(cfg.kev_file, cfg.kev_url, cfg.fetch_timeout_secs)) {
+        .Ok(.Some(raw)) => match (try parse_cisa_kev_json(raw)) {
+            .Ok(km) => kev_map = move km,
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        },
+        .Ok(.None) => (),
+        .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+    }
+    match (try sa_load_feed_text(cfg.usn_file, cfg.usn_url, cfg.fetch_timeout_secs)) {
+        .Ok(.Some(raw)) => match (try parse_ubuntu_usn_json(raw)) {
+            .Ok(list) => sa_extend_vec(mut advisories, move list),
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        },
+        .Ok(.None) => (),
+        .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+    }
+    match (try sa_load_feed_text(cfg.dsa_file, cfg.dsa_url, cfg.fetch_timeout_secs)) {
+        .Ok(.Some(raw)) => match (try parse_debian_dsa_json(raw)) {
+            .Ok(list) => sa_extend_vec(mut advisories, move list),
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        },
+        .Ok(.None) => (),
+        .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+    }
+    match (try sa_load_feed_text(cfg.arch_file, cfg.arch_url, cfg.fetch_timeout_secs)) {
+        .Ok(.Some(raw)) => match (try parse_arch_security_json(raw)) {
+            .Ok(list) => sa_extend_vec(mut advisories, move list),
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        },
+        .Ok(.None) => (),
+        .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+    }
+    match (try sa_load_feed_text(cfg.malware_file, cfg.malware_url, cfg.fetch_timeout_secs)) {
+        .Ok(.Some(raw)) => match (try parse_ghsa_or_osv_json(raw, "ghsa-malware")) {
+            .Ok(list) => sa_extend_vec(mut advisories, move list),
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        },
+        .Ok(.None) => (),
+        .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+    }
+    for fi in 0..cfg.advisory_files.len() {
+        match (try sa_read_bounded_text(cfg.advisory_files[fi])) {
+            .Ok(raw) => match (try parse_ghsa_or_osv_json(raw, "advisory-feed")) {
+                .Ok(list) => sa_extend_vec(mut advisories, move list),
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            },
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    }
+
+    // 2. Scan configured repos (Cargo.lock, bun.lock, uv.lock, Blood package.lock + cargo-audit / bun audit)
+    let repos_scanned: i64 = 0
+    for ri in 0..cfg.repos.len() {
+        let repo = cfg.repos[ri]
+        repos_scanned += 1
+        let repo_exp = sa_normalize_exposure(repo.exposure, cfg.default_exposure)
+        let repo_npm_versions = Map.new<str, str>()
+
+        let cargo_lock_path = if !repo.cargo_lock.is_empty() {
+            repo.cargo_lock.clone()
+        } else if !repo.path.is_empty() {
+            std.path.join(repo.path, "Cargo.lock")
+        } else {
+            ""
+        }
+        if !cargo_lock_path.is_empty() && (std.sys.Fs.exists(cargo_lock_path) catch { std.sys.IoError { .. } => false }) {
+            match (try sa_read_bounded_text(cargo_lock_path)) {
+                .Ok(raw) => match (try parse_cargo_lock(repo.name, repo_exp, raw)) {
+                    .Ok(list) => sa_extend_vec(mut packages, move list),
+                    .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+                },
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            }
+        }
+
+        let bun_lock_path = if !repo.bun_lock.is_empty() {
+            repo.bun_lock.clone()
+        } else if !repo.path.is_empty() {
+            std.path.join(repo.path, "bun.lock")
+        } else {
+            ""
+        }
+        if !bun_lock_path.is_empty() && (std.sys.Fs.exists(bun_lock_path) catch { std.sys.IoError { .. } => false }) {
+            match (try sa_read_bounded_text(bun_lock_path)) {
+                .Ok(raw) => match (try parse_bun_lock(repo.name, repo_exp, raw)) {
+                    .Ok(list) => {
+                        for k in 0..list.len() {
+                            repo_npm_versions.insert(sa_normalize_pkg_name("npm", list[k].name), list[k].version.clone())
+                        }
+                        sa_extend_vec(mut packages, move list)
+                    },
+                    .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+                },
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            }
+        }
+
+        let uv_lock_path = if !repo.uv_lock.is_empty() {
+            repo.uv_lock.clone()
+        } else if !repo.path.is_empty() {
+            std.path.join(repo.path, "uv.lock")
+        } else {
+            ""
+        }
+        if !uv_lock_path.is_empty() && (std.sys.Fs.exists(uv_lock_path) catch { std.sys.IoError { .. } => false }) {
+            match (try sa_read_bounded_text(uv_lock_path)) {
+                .Ok(raw) => match (try parse_uv_lock(repo.name, repo_exp, raw)) {
+                    .Ok(list) => sa_extend_vec(mut packages, move list),
+                    .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+                },
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            }
+        }
+
+        let blood_lock_path = if !repo.blood_lock.is_empty() {
+            repo.blood_lock.clone()
+        } else if !repo.path.is_empty() {
+            std.path.join(repo.path, "package.lock")
+        } else {
+            ""
+        }
+        if !blood_lock_path.is_empty() && (std.sys.Fs.exists(blood_lock_path) catch { std.sys.IoError { .. } => false }) {
+            match (try sa_read_bounded_text(blood_lock_path)) {
+                .Ok(raw) => {
+                    let list = parse_blood_package_lock(repo.name, repo_exp, raw)
+                    sa_extend_vec(mut packages, move list)
+                },
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            }
+        }
+
+        // Pre-captured or live `cargo audit --json`
+        if !repo.cargo_audit_json.is_empty() {
+            match (try sa_read_bounded_text(repo.cargo_audit_json)) {
+                .Ok(raw) => match (try parse_cargo_audit_json(repo.name, repo_exp, raw)) {
+                    .Ok(list) => sa_extend_vec(mut direct_findings, move list),
+                    .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+                },
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            }
+        } else if repo.run_cargo_audit && !cargo_lock_path.is_empty() && (std.sys.Fs.exists(cargo_lock_path) catch { std.sys.IoError { .. } => false }) {
+            match run_cmd_exec("cargo-audit", ["audit", "--json", "--file", cargo_lock_path]) {
+                CmdExecResult.Ok { stdout, .. } | CmdExecResult.Nonzero { stdout, .. } => {
+                    if !stdout.trim().is_empty() {
+                        match (try parse_cargo_audit_json(repo.name, repo_exp, stdout)) {
+                            .Ok(list) => sa_extend_vec(mut direct_findings, move list),
+                            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+                        }
+                    }
+                },
+                CmdExecResult.Missing => {
+                    any_probe_failed = true
+                    probe_errors.push("cargo-audit binary not found in PATH")
+                },
+            }
+        }
+
+        // Pre-captured or live `bun audit --json`
+        if !repo.bun_audit_json.is_empty() {
+            match (try sa_read_bounded_text(repo.bun_audit_json)) {
+                .Ok(raw) => match (try parse_bun_audit_json(repo.name, repo_exp, raw, repo_npm_versions)) {
+                    .Ok(list) => sa_extend_vec(mut direct_findings, move list),
+                    .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+                },
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            }
+        } else if repo.run_bun_audit && !bun_lock_path.is_empty() && (std.sys.Fs.exists(bun_lock_path) catch { std.sys.IoError { .. } => false }) {
+            match run_cmd_exec("bun", ["audit", "--json", "--cwd", repo.path.clone()]) {
+                CmdExecResult.Ok { stdout, .. } | CmdExecResult.Nonzero { stdout, .. } => {
+                    if !stdout.trim().is_empty() {
+                        match (try parse_bun_audit_json(repo.name, repo_exp, stdout, repo_npm_versions)) {
+                            .Ok(list) => sa_extend_vec(mut direct_findings, move list),
+                            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+                        }
+                    }
+                },
+                CmdExecResult.Missing => {
+                    any_probe_failed = true
+                    probe_errors.push("bun binary not found in PATH")
+                },
+            }
+        }
+    }
+
+    // Standalone `--cargo-audit-json` and `--bun-audit-json` files
+    for ci in 0..cfg.cargo_audit_files.len() {
+        let (tname, fpath) = sa_split_named_path(cfg.cargo_audit_files[ci])
+        match (try sa_read_bounded_text(fpath)) {
+            .Ok(raw) => match (try parse_cargo_audit_json(tname, cfg.default_exposure, raw)) {
+                .Ok(list) => sa_extend_vec(mut direct_findings, move list),
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            },
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    }
+    let empty_npm_map = Map.new<str, str>()
+    for bi in 0..cfg.bun_audit_files.len() {
+        let (tname, fpath) = sa_split_named_path(cfg.bun_audit_files[bi])
+        match (try sa_read_bounded_text(fpath)) {
+            .Ok(raw) => match (try parse_bun_audit_json(tname, cfg.default_exposure, raw, empty_npm_map)) {
+                .Ok(list) => sa_extend_vec(mut direct_findings, move list),
+                .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+            },
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    }
+
+    // 3. Host OS package snapshots (dpkg Ubuntu/Debian, pacman Arch, softwareupdate macOS)
+    let distro = cfg.os_distro.clone()
+    let codename = cfg.os_codename.clone()
+    let os_rel_path = if !cfg.os_release_file.is_empty() {
+        cfg.os_release_file.clone()
+    } else if cfg.probe_dpkg || cfg.probe_pacman {
+        "/etc/os-release"
+    } else {
+        ""
+    }
+    if !os_rel_path.is_empty() && (std.sys.Fs.exists(os_rel_path) catch { std.sys.IoError { .. } => false }) {
+        if (try sa_read_bounded_text(os_rel_path)) is .Ok(raw_rel) {
+            let (d, c) = parse_os_release(raw_rel)
+            if distro.is_empty() { distro = d }
+            if codename.is_empty() { codename = c }
+        }
+    }
+
+    if !cfg.dpkg_file.is_empty() {
+        match (try sa_read_bounded_text(cfg.dpkg_file)) {
+            .Ok(raw) => {
+                let eco = if distro == "ubuntu" || (distro.is_empty() && (raw.contains("ubuntu") || (!cfg.usn_file.is_empty() && cfg.dsa_file.is_empty()))) {
+                    "ubuntu"
+                } else {
+                    "debian"
+                }
+                let list = parse_dpkg_packages(HostPackageContext {
+                    host: cfg.host.clone(),
+                    ecosystem: eco,
+                    codename: codename.clone(),
+                    exposure: host_exp.clone(),
+                }, raw)
+                sa_extend_vec(mut packages, move list)
+            },
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    } else if cfg.probe_dpkg {
+        match run_cmd_exec("dpkg-query", ["-W", r"-f=${Package}\t${Version}\t${Status}\n"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                let eco = if distro == "ubuntu" || (distro.is_empty() && stdout.contains("ubuntu")) {
+                    "ubuntu"
+                } else {
+                    "debian"
+                }
+                let list = parse_dpkg_packages(HostPackageContext {
+                    host: cfg.host.clone(),
+                    ecosystem: eco,
+                    codename: codename.clone(),
+                    exposure: host_exp.clone(),
+                }, stdout)
+                sa_extend_vec(mut packages, move list)
+            },
+            CmdExecResult.Nonzero { stderr, .. } => { any_probe_failed = true; probe_errors.push("dpkg-query failed: ${stderr.trim()}") },
+            CmdExecResult.Missing => { any_probe_failed = true; probe_errors.push("dpkg-query binary not found in PATH") },
+        }
+    }
+
+    if !cfg.pacman_file.is_empty() {
+        match (try sa_read_bounded_text(cfg.pacman_file)) {
+            .Ok(raw) => {
+                let list = parse_pacman_packages(cfg.host, host_exp, raw)
+                sa_extend_vec(mut packages, move list)
+            },
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    } else if cfg.probe_pacman {
+        match run_cmd_exec("pacman", ["-Q"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                let list = parse_pacman_packages(cfg.host, host_exp, stdout)
+                sa_extend_vec(mut packages, move list)
+            },
+            CmdExecResult.Nonzero { stderr, .. } => { any_probe_failed = true; probe_errors.push("pacman -Q failed: ${stderr.trim()}") },
+            CmdExecResult.Missing => { any_probe_failed = true; probe_errors.push("pacman binary not found in PATH") },
+        }
+    }
+
+    let mac_ver = cfg.macos_version.clone()
+    if mac_ver.is_empty() && cfg.probe_softwareupdate {
+        if run_cmd_exec("sw_vers", ["-productVersion"]) is CmdExecResult.Ok { stdout, .. } {
+            mac_ver = stdout.trim()
+        }
+    }
+    if !mac_ver.is_empty() {
+        packages.push(InstalledPackage {
+            target: cfg.host.clone(),
+            ecosystem: "macos",
+            name: "macos",
+            version: mac_ver.clone(),
+            exposure: host_exp.clone(),
+        })
+    }
+    if !cfg.softwareupdate_file.is_empty() {
+        match (try sa_read_bounded_text(cfg.softwareupdate_file)) {
+            .Ok(raw) => {
+                let list = parse_softwareupdate_findings(HostPackageContext {
+                    host: cfg.host.clone(),
+                    exposure: host_exp.clone(),
+                    os_version: mac_ver.clone(),
+                }, raw)
+                sa_extend_vec(mut direct_findings, move list)
+            },
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    } else if cfg.probe_softwareupdate {
+        match run_cmd_exec("softwareupdate", ["-l", "--no-scan"]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                let list = parse_softwareupdate_findings(HostPackageContext {
+                    host: cfg.host.clone(),
+                    exposure: host_exp.clone(),
+                    os_version: mac_ver.clone(),
+                }, stdout)
+                sa_extend_vec(mut direct_findings, move list)
+            },
+            CmdExecResult.Nonzero { stderr, .. } => { any_probe_failed = true; probe_errors.push("softwareupdate failed: ${stderr.trim()}") },
+            CmdExecResult.Missing => { any_probe_failed = true; probe_errors.push("softwareupdate binary not found in PATH") },
+        }
+    }
+
+    // 4. Docker container image base-OS & digest drift
+    let ref_json = ""
+    if !cfg.docker_reference_file.is_empty() {
+        match (try sa_read_bounded_text(cfg.docker_reference_file)) {
+            .Ok(raw) => ref_json = raw,
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    }
+    let docker_json_opt: Option<str> = if !cfg.docker_images_file.is_empty() {
+        match (try sa_read_bounded_text(cfg.docker_images_file)) {
+            .Ok(raw) => .Some(raw),
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message); .None },
+        }
+    } else if cfg.probe_docker {
+        match (try sa_probe_live_docker_json()) {
+            .Ok(raw) => .Some(raw),
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message); .None },
+        }
+    } else {
+        .None
+    }
+    if docker_json_opt is .Some(d_raw) {
+        match (try parse_docker_images_json(d_raw, ref_json, docker_exp)) {
+            .Ok((drifts, c_pkgs)) => {
+                sa_extend_vec(mut docker_drifts, move drifts)
+                sa_extend_vec(mut packages, move c_pkgs)
+            },
+            .Err(e) => { any_probe_failed = true; probe_errors.push(e.message) },
+        }
+    }
+
+    // 5. Run correlation, version gating, deduplication, and exposure gating.
+    let audit_res = correlate_and_gate_findings(
+        packages.view_of(),
+        advisories.view_of(),
+        direct_findings.view_of(),
+        kev_map,
+        cfg,
+    )
+
+    let facts = Vec.new<fleet_core.FactInput>()
+    for i in 0..audit_res.advisories.len() {
+        facts.push(build_security_advisory_fact(audit_res.advisories[i]))
+    }
+    let docker_drift_count: i64 = 0
+    for i in 0..docker_drifts.len() {
+        if docker_drifts[i].digest_drifted || docker_drifts[i].base_os_eol || docker_drifts[i].base_os_outdated {
+            docker_drift_count += 1
+        }
+        facts.push(build_container_image_drift_fact(docker_drifts[i]))
+    }
+
+    // 6. macOS Homebrew security-relevant package updates
+    let homebrew_watched_outdated: i64 = 0
+    if cfg.probe_homebrew || !cfg.homebrew_file.is_empty() {
+        match (try probe_homebrew_outdated_fact(cfg.homebrew_file, cfg.probe_homebrew, cfg.brew_watch_packages.view_of())) {
+            .Ok(.Some((hb_fact, w_cnt))) => {
+                homebrew_watched_outdated = w_cnt
+                facts.push(move hb_fact)
+            },
+            .Ok(.None) => (),
+            .Err(e) => {
+                any_probe_failed = true
+                probe_errors.push(e.message)
+            },
+        }
+    }
+
+    // 7. macOS host security & TCC posture
+    if cfg.probe_macos_posture || !cfg.macos_posture_file.is_empty() || !cfg.tcc_hooks.is_empty() {
+        match (try probe_macos_security_posture_fact(
+            cfg.macos_posture_file,
+            cfg.probe_macos_posture,
+            cfg.tcc_hooks.view_of(),
+            cfg.xprotect_max_age_days,
+        )) {
+            .Ok(.Some(mp_fact)) => facts.push(move mp_fact),
+            .Ok(.None) => (),
+            .Err(e) => {
+                any_probe_failed = true
+                probe_errors.push(e.message)
+            },
+        }
+    }
+
+    // 8. Host access config-integrity hash drift (SHA-256 hash-only)
+    let prev_integrity_state = load_config_integrity_state(cfg.integrity_state_file)
+    let next_integrity_state = ConfigIntegrityState {}
+    let config_integrity_drifts: i64 = 0
+    if !cfg.integrity_targets.is_empty() {
+        let (ci_facts, ci_next, ci_drifts) = collect_config_integrity_facts(
+            cfg.integrity_targets.view_of(),
+            cfg.integrity_manifest_file,
+            prev_integrity_state,
+        )
+        next_integrity_state = move ci_next
+        config_integrity_drifts = ci_drifts
+        for i in 0..ci_facts.len() {
+            facts.push(fleet_core.FactInput {
+                entity_key: ci_facts[i].entity_key.clone(),
+                kind: ci_facts[i].kind.clone(),
+                payload_json: ci_facts[i].payload_json.clone(),
+            })
+        }
+    } else {
+        next_integrity_state = move prev_integrity_state
+    }
+
+    // 9. GitHub repository security alerts (Secret Scanning + Dependabot)
+    let gh_targets = Vec.new<GithubRepoSecurityTarget>()
+    for i in 0..cfg.github_repos.len() {
+        gh_targets.push(GithubRepoSecurityTarget {
+            repo: cfg.github_repos[i].repo.clone(),
+            exposure: cfg.github_repos[i].exposure.clone(),
+            probe_live: cfg.github_repos[i].probe_live,
+            secret_scanning_file: cfg.github_repos[i].secret_scanning_file.clone(),
+            dependabot_file: cfg.github_repos[i].dependabot_file.clone(),
+        })
+    }
+    for ri in 0..cfg.repos.len() {
+        let r = cfg.repos[ri]
+        let has_gh = !r.github_repo.is_empty() || !r.dependabot_alerts_json.is_empty() || !r.secret_scanning_alerts_json.is_empty()
+        if !has_gh {
+            continue
+        }
+        let repo_slug = if !r.github_repo.is_empty() { r.github_repo.clone() } else { r.name.clone() }
+        let repo_exp = sa_normalize_exposure(r.exposure, cfg.default_exposure)
+        gh_targets.push(GithubRepoSecurityTarget {
+            repo: repo_slug,
+            exposure: repo_exp,
+            probe_live: r.probe_github_alerts || cfg.probe_github_alerts,
+            secret_scanning_file: r.secret_scanning_alerts_json.clone(),
+            dependabot_file: r.dependabot_alerts_json.clone(),
+        })
+    }
+    let github_alert_repos: i64 = 0
+    for gi in 0..gh_targets.len() {
+        let (gh_fact, gh_failed) = probe_github_security_alerts_fact(gh_targets[gi])
+        if gh_failed {
+            any_probe_failed = true
+            probe_errors.push("github security alerts probe failed for ${gh_targets[gi].repo}")
+        }
+        github_alert_repos += 1
+        facts.push(move gh_fact)
+    }
+
+    facts.push(fleet_core.FactInput {
+        entity_key: security_audit_summary_entity_key(cfg),
+        kind: "security_audit_summary",
+        payload_json: std.json.encode(SecurityAuditSummaryPayload {
+            repos_scanned,
+            packages_scanned: packages.len().to_i64(),
+            containers_scanned: docker_drifts.len().to_i64(),
+            raw_matches: audit_res.raw_matches,
+            filtered_version_gate: audit_res.filtered_version_gate,
+            filtered_exposure_gate: audit_res.filtered_exposure_gate,
+            deduplicated_count: audit_res.deduplicated_count,
+            active_advisories: audit_res.advisories.len().to_i64(),
+            critical_count: audit_res.critical_count,
+            warn_count: audit_res.warn_count,
+            info_count: audit_res.info_count,
+            kev_count: audit_res.kev_count,
+            malware_count: audit_res.malware_count,
+            docker_drift_count,
+            homebrew_watched_outdated,
+            config_integrity_drifts,
+            github_alert_repos,
+            probe_errors,
+        }),
+    })
+
+    sort_facts_by_key(mut facts)
+    (facts, next_integrity_state, any_probe_failed)
+}
+
+/// Collect security-audit facts (convenience wrapper preserving the original 2-tuple return).
+pub fn collect_security_audit_facts(
+    cfg: SecurityAuditCollectConfig,
+    now_secs: i64,
+) -> (Vec<fleet_core.FactInput>, bool) needs { std.sys.Host } {
+    let (facts, _, failed) = collect_security_audit_facts_with_state(cfg, now_secs)
+    (facts, failed)
+}
+
+/// CLI entry point for `fleet-hub collect security-audit`.
+pub fn run_collect_security_audit(
+    cfg: SecurityAuditCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let need_integrity_state = !cfg.integrity_state_file.is_empty() && !cfg.integrity_targets.is_empty()
+    let (facts, next_integrity_state, any_probe_failed) = if need_integrity_state {
+        collect_security_audit_facts_with_state(cfg, now_secs)
+    } else {
+        let (f, failed) = collect_security_audit_facts(cfg, now_secs)
+        (f, ConfigIntegrityState {}, failed)
+    }
+    let source_id = security_audit_source_id(cfg)
+    let envelope = fleet_core.build_ingest_json(
+        source_id,
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !any_probe_failed,
+        facts.view_of(),
+    )
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = fleet_core.post_ingest_json(cfg.hub_url, token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect security-audit error: ${e.message}")
+            return 1
+        },
+    }
+    if !cfg.integrity_state_file.is_empty() && !cfg.integrity_targets.is_empty() {
+        save_config_integrity_state(cfg.integrity_state_file, next_integrity_state) catch {
+            e => std.sys.Stdio.eprintln("collect security-audit warning: ${e.message}"),
+        }
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

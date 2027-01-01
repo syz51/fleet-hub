@@ -1,12 +1,12 @@
 #!/usr/bin/env bun
 /**
- * Deterministically packages `web/dist/` into `src/ui_assets.blood` as pre-gzipped,
+ * Deterministically packages `web/dist/` into `pkg/hub/src/ui_assets.blood` as pre-gzipped,
  * SHA-256 ETag-keyed embedded assets for single-binary Blood deployment, or emits
  * deterministic `.gz` sidecars alongside `web/dist/` for `--ui-dir` static deploys.
  *
  * Usage:
- *   bun run scripts/embed_ui.ts                       # generate src/ui_assets.blood & print bundle profile
- *   bun run scripts/embed_ui.ts --check               # verify src/ui_assets.blood matches web/dist/
+ *   bun run scripts/embed_ui.ts                       # generate pkg/hub/src/ui_assets.blood & print bundle profile
+ *   bun run scripts/embed_ui.ts --check               # verify pkg/hub/src/ui_assets.blood matches web/dist/
  *   bun run scripts/embed_ui.ts --emit-gz [--dist-dir DIR]
  *                                                     # write deterministic .gz sidecars next to static dist assets
  */
@@ -16,7 +16,7 @@ import { dirname, extname, join, relative, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const DEFAULT_DIST_DIR = join(REPO_ROOT, "web", "dist");
-const OUT_FILE = join(REPO_ROOT, "src", "ui_assets.blood");
+const OUT_FILE = join(REPO_ROOT, "pkg", "hub", "src", "ui_assets.blood");
 
 const MIME_MAP: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -248,18 +248,18 @@ if (checkOnly) {
   const expectedMarker = `// ui-source-sha256: ${sourceHash}`;
   if (!existing.includes(expectedMarker)) {
     console.error(
-      "error: src/ui_assets.blood is out of sync with web/ sources. Run `bun run --cwd web build:embed`.",
+      "error: pkg/hub/src/ui_assets.blood is out of sync with web/ sources. Run `bun run --cwd web build:embed`.",
     );
     process.exit(1);
   }
   const countMatch = existing.match(/pub fn ui_assets_count\(\) -> u64 \{\s*(\d+)u64/);
   if (!countMatch || Number(countMatch[1]) !== assets.length) {
     console.error(
-      `error: src/ui_assets.blood asset count (${countMatch?.[1] ?? "missing"}) != web/dist/ (${assets.length}). Run \`bun run --cwd web build:embed\`.`,
+      `error: pkg/hub/src/ui_assets.blood asset count (${countMatch?.[1] ?? "missing"}) != web/dist/ (${assets.length}). Run \`bun run --cwd web build:embed\`.`,
     );
     process.exit(1);
   }
-  console.log(`ok: src/ui_assets.blood matches web/ sources (${sourceHash.slice(0, 12)}, ${assets.length} assets)`);
+  console.log(`ok: pkg/hub/src/ui_assets.blood matches web/ sources (${sourceHash.slice(0, 12)}, ${assets.length} assets)`);
   process.exit(0);
 }
 

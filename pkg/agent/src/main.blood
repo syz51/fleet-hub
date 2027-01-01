@@ -1,0 +1,558 @@
+namespace fleet_agent
+
+pub fn format_banner() -> str {
+    "fleet-agent ${fleet_core.version()}\n"
+}
+
+/// Parsed options for `fleet-agent source retire` (remote hub API only).
+pub struct RemoteSourceRetireConfig {
+    pub host: str,
+    pub source_id: str,
+    pub hub_url: str,
+    pub token_env: str = "FLEET_HUB_INGEST_TOKEN",
+}
+
+/// Parse `fleet-agent source retire` CLI arguments (slice after `"retire"`).
+pub fn build_remote_source_retire_config(
+    retire_args: [str],
+) -> RemoteSourceRetireConfig fails { fleet_core.ConfigError } {
+    let host = ""
+    let source_id = ""
+    let hub_url = ""
+    let token_env = "FLEET_HUB_INGEST_TOKEN"
+
+    let i: u64 = 0
+    while i < retire_args.len {
+        let a = retire_args[i]
+        if a == "--host" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--host requires a hostname" }
+            }
+            host = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--source-id requires a source id" }
+            }
+            source_id = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--hub requires a URL" }
+            }
+            hub_url = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--token-env" {
+            if i + 1 >= retire_args.len {
+                fail fleet_core.ConfigError { message: "--token-env requires an environment variable name" }
+            }
+            token_env = retire_args[i + 1].clone()
+            i += 2
+        } else if a == "--db" || a == "--config" {
+            fail fleet_core.ConfigError {
+                message: "local SQLite --db/--config retirement requires the fleet-hub binary; pass --hub <URL> with fleet-agent",
+            }
+        } else {
+            fail fleet_core.ConfigError { message: "unknown source retire option: '$a'" }
+        }
+    }
+
+    if host.trim().is_empty() || source_id.trim().is_empty() {
+        fail fleet_core.ConfigError { message: "source retire requires --host <NAME> and --source-id <ID>" }
+    }
+    if hub_url.trim().is_empty() {
+        fail fleet_core.ConfigError { message: "source retire requires --hub <URL>" }
+    }
+
+    RemoteSourceRetireConfig {
+        host,
+        source_id,
+        hub_url,
+        token_env,
+    }
+}
+
+priv fn dispatch_source(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.len < 2 || args[1] == "--help" || args[1] == "-h" {
+        std.sys.Stdio.eprintln("usage: fleet-agent source retire --host NAME --source-id ID --hub URL [--token-env ENV]")
+        return if args.len >= 2 { 0 } else { 2 }
+    }
+    if args[1] != "retire" {
+        std.sys.Stdio.eprintln("unknown source subcommand: ${args[1]} (expected retire)")
+        return 2
+    }
+    let retire_args = Vec.new<str>()
+    for i in 2..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.eprintln("usage: fleet-agent source retire --host NAME --source-id ID --hub URL [--token-env ENV]")
+            return 0
+        }
+        retire_args.push(args[i].clone())
+    }
+    let cfg = build_remote_source_retire_config(retire_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    let token = if cfg.token_env.is_empty() {
+        ""
+    } else {
+        std.sys.Env.var(cfg.token_env) ?? ""
+    }
+    let body = fleet_core.delete_source_http_url(fleet_core.DeleteSourceRequest {
+        hub_url: cfg.hub_url.clone(),
+        host: cfg.host.clone(),
+        source_id: cfg.source_id.clone(),
+        token,
+    }) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$body\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+/// Parsed configuration for `fleet-agent mcp` (read-only remote hub client).
+pub struct RemoteMcpCliConfig {
+    pub target: fleet_core.QueryTarget,
+    pub default_max_bytes: u64 = fleet_core.QUERY_DEFAULT_MAX_BYTES,
+}
+
+@derive(std.Json)
+priv struct McpAnomaliesArgs {
+    state: str = "active",
+    severity: str = "",
+    category: str = "",
+    host: str = "",
+    limit: i64 = fleet_core.QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    max_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct McpEntityArgs {
+    host: str = "",
+    key: str = "",
+    kind: str = "",
+    source_id: str = "",
+    q: str = "",
+    limit: i64 = fleet_core.QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    transitions_limit: i64 = fleet_core.QUERY_DEFAULT_TRANSITIONS_LIMIT,
+    max_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct McpDiffArgs {
+    host: str = "",
+    key: str = "",
+    source_id: str = "",
+    kind: str = "",
+    since_secs: i64 = 0,
+    since_ts: i64 = 0,
+    limit: i64 = fleet_core.QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    max_bytes: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct McpSourcesArgs {
+    host: str = "",
+    source_id: str = "",
+    stale_only: bool = false,
+    limit: i64 = fleet_core.QUERY_DEFAULT_LIMIT,
+    offset: i64 = 0,
+    max_bytes: u64 = 0,
+}
+
+priv fn readonly_tool_annotations(title: str) -> mcp.Tool.Annotations {
+    mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(true),
+        destructive_hint: .Some(false),
+        idempotent_hint: .Some(true),
+        open_world_hint: .Some(false),
+    }
+}
+
+priv fn anomalies_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"state":{"type":"string","description":"Anomaly state filter: active (default), open, acked, snoozed, suppressed, resolved, or all"},"severity":{"type":"string","description":"Optional severity filter: critical, warn, or info"},"category":{"type":"string","description":"Optional category filter"},"host":{"type":"string","description":"Optional host filter"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max rows returned (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+priv fn entity_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"host":{"type":"string","description":"Host name (required together with key for single-entity detail)"},"key":{"type":"string","description":"Exact entity_key to inspect with recent transitions; omit to list/search entities"},"kind":{"type":"string","description":"Optional kind filter for list mode"},"source_id":{"type":"string","description":"Optional source_id filter"},"q":{"type":"string","description":"Optional case-insensitive substring search across host, key, and payload"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max rows returned in list mode (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset in list mode"},"transitions_limit":{"type":"integer","minimum":1,"maximum":50,"description":"Max transitions returned in detail mode (default 10, max 50)"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+priv fn diff_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"host":{"type":"string","description":"Optional host filter"},"key":{"type":"string","description":"Optional entity_key filter"},"source_id":{"type":"string","description":"Optional source_id filter"},"kind":{"type":"string","description":"Optional entity kind filter"},"since_secs":{"type":"integer","minimum":0,"description":"Relative lookback window in seconds from now"},"since_ts":{"type":"integer","minimum":0,"description":"Absolute Unix epoch timestamp lower bound (seconds)"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max transitions returned (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+priv fn sources_tool_schema() -> str {
+    """
+    {"type":"object","properties":{"host":{"type":"string","description":"Optional host filter"},"source_id":{"type":"string","description":"Optional source_id filter"},"stale_only":{"type":"boolean","description":"When true, return only stale collector sources"},"limit":{"type":"integer","minimum":1,"maximum":200,"description":"Max sources returned (default 50, max 200)"},"offset":{"type":"integer","minimum":0,"description":"Pagination offset"},"max_bytes":{"type":"integer","minimum":512,"maximum":262144,"description":"Output JSON byte budget (default 32768)"}},"additionalProperties":false}
+    """
+}
+
+/// Build the read-only remote MCP tool catalog for `fleet-agent mcp`.
+pub fn build_remote_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let t_anomalies = mcp.Tool.new(
+        "fleet_anomalies",
+        "Query compact, bounded JSON of active (or filtered) fleet anomalies.",
+        mcp.Schema.parse(anomalies_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Query Fleet Anomalies"))
+
+    let t_entity = mcp.Tool.new(
+        "fleet_entity",
+        "Inspect one entity's latest payload and transitions (host + key), or list/search tracked entities.",
+        mcp.Schema.parse(entity_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Inspect Fleet Entities"))
+
+    let t_diff = mcp.Tool.new(
+        "fleet_diff",
+        "Query recent entity payload change diffs across the fleet or for a specific host/key.",
+        mcp.Schema.parse(diff_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Query Fleet Diffs"))
+
+    let t_sources = mcp.Tool.new(
+        "fleet_sources",
+        "Inspect collector heartbeat freshness and stale sources across the fleet.",
+        mcp.Schema.parse(sources_tool_schema())?,
+    ).with_annotations(readonly_tool_annotations("Query Fleet Sources"))
+
+    let tools = [t_anomalies, t_entity, t_diff, t_sources].to_vec()
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+/// Create a sans-I/O `mcp.Session` configured for read-only remote `fleet-agent` queries.
+pub fn create_remote_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("fleet-agent", fleet_core.version())
+    cfg.instructions = .Some(
+        "Read-only fleet-agent remote query server. Use fleet_anomalies, fleet_entity, fleet_diff, and fleet_sources to inspect fleet state in bounded compact JSON.",
+    )
+    let catalog = build_remote_mcp_catalog()?
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+priv fn effective_mcp_max_bytes(requested: u64, default_max_bytes: u64) -> u64 {
+    let base = fleet_core.clamp_query_max_bytes(default_max_bytes)
+    if requested == 0 {
+        return base
+    }
+    let clamped = fleet_core.clamp_query_max_bytes(requested)
+    if clamped > base { base } else { clamped }
+}
+
+priv fn structured_tool_result<T: std.Json>(value: T) -> mcp.Tool.Result {
+    mcp.Tool.Result.structured(value) catch {
+        e => mcp.Tool.Result.error("failed to encode tool result: $e"),
+    }
+}
+
+priv fn dispatch_remote_mcp_tool_call(
+    target: fleet_core.QueryTarget,
+    default_max_bytes: u64,
+    call: mcp.Tool.Call,
+    now_secs: i64,
+) -> mcp.Tool.Result needs { std.sys.Host } {
+    match call.name {
+        "fleet_anomalies" => {
+            let args = call.decode<McpAnomaliesArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_anomalies"),
+            }
+            let opts = fleet_core.AnomaliesQueryOptions {
+                state: args.state,
+                severity: args.severity,
+                category: args.category,
+                host: args.host,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = fleet_core.execute_remote_anomalies_query(target, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_entity" => {
+            let args = call.decode<McpEntityArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_entity"),
+            }
+            let opts = fleet_core.EntityQueryOptions {
+                host: args.host,
+                key: args.key,
+                kind: args.kind,
+                source_id: args.source_id,
+                query: args.q,
+                limit: args.limit,
+                offset: args.offset,
+                transitions_limit: args.transitions_limit,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = fleet_core.execute_remote_entity_query(target, opts) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_diff" => {
+            let args = call.decode<McpDiffArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_diff"),
+            }
+            let opts = fleet_core.DiffQueryOptions {
+                host: args.host,
+                key: args.key,
+                source_id: args.source_id,
+                kind: args.kind,
+                since_secs: args.since_secs,
+                since_ts: args.since_ts,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = fleet_core.execute_remote_diff_query(target, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        "fleet_sources" => {
+            let args = call.decode<McpSourcesArgs>() catch {
+                std.json.Bad { .. } => return mcp.Tool.Result.error("invalid arguments for fleet_sources"),
+            }
+            let opts = fleet_core.SourcesQueryOptions {
+                host: args.host,
+                source_id: args.source_id,
+                stale_only: args.stale_only,
+                limit: args.limit,
+                offset: args.offset,
+                max_bytes: effective_mcp_max_bytes(args.max_bytes, default_max_bytes),
+            }
+            let res = fleet_core.execute_remote_sources_query(target, opts, now_secs) catch {
+                e => return mcp.Tool.Result.error(e.message),
+            }
+            structured_tool_result(res)
+        },
+        _ => mcp.Tool.Result.error("unknown tool: '${call.name}'"),
+    }
+}
+
+/// Parse `fleet-agent mcp [options]` CLI arguments (slice after `"mcp"`).
+pub fn parse_remote_mcp_cli(
+    mcp_args: [str],
+) -> RemoteMcpCliConfig needs { std.sys.Env } fails { fleet_core.ConfigError } {
+    let db_path = ""
+    let config_path = ""
+    let hub_url = ""
+    let token_env: Option<str> = .None
+    let max_bytes: u64 = fleet_core.QUERY_DEFAULT_MAX_BYTES
+
+    let i: u64 = 0
+    while i < mcp_args.len {
+        let a = mcp_args[i]
+        if a == "--db" {
+            if i + 1 >= mcp_args.len { fail fleet_core.ConfigError { message: "--db requires a path" } }
+            db_path = mcp_args[i + 1].clone()
+            i += 2
+        } else if a == "--config" {
+            if i + 1 >= mcp_args.len { fail fleet_core.ConfigError { message: "--config requires a path" } }
+            config_path = mcp_args[i + 1].clone()
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= mcp_args.len { fail fleet_core.ConfigError { message: "--hub requires a URL" } }
+            hub_url = mcp_args[i + 1].clone()
+            i += 2
+        } else if a == "--token-env" {
+            if i + 1 >= mcp_args.len { fail fleet_core.ConfigError { message: "--token-env requires an env var name" } }
+            token_env = .Some(mcp_args[i + 1].clone())
+            i += 2
+        } else if a == "--max-bytes" {
+            if i + 1 >= mcp_args.len { fail fleet_core.ConfigError { message: "--max-bytes requires an integer" } }
+            let v = std.num.parse_u64(mcp_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --max-bytes '${mcp_args[i + 1]}'" },
+            }
+            if v < fleet_core.QUERY_MIN_MAX_BYTES || v > fleet_core.QUERY_HARD_MAX_BYTES {
+                fail fleet_core.ConfigError {
+                    message: "--max-bytes must be between ${fleet_core.QUERY_MIN_MAX_BYTES} and ${fleet_core.QUERY_HARD_MAX_BYTES} (got $v)",
+                }
+            }
+            max_bytes = v
+            i += 2
+        } else {
+            fail fleet_core.ConfigError { message: "unknown mcp option: '$a'" }
+        }
+    }
+
+    let target = fleet_core.resolve_remote_query_target(db_path, config_path, hub_url, token_env)?
+    RemoteMcpCliConfig { target, default_max_bytes: max_bytes }
+}
+
+priv fn mcp_usage_text() -> str {
+    let text = """
+    Usage:
+      fleet-agent mcp [--hub URL] [--token-env ENV] [--max-bytes N]
+
+    Starts a read-only MCP (Model Context Protocol) server over stdio querying a remote fleet-hub:
+      fleet_anomalies   Query active/filtered fleet anomalies
+      fleet_entity      Inspect one entity + transitions, or list/search entities
+      fleet_diff        Query recent entity payload change diffs
+      fleet_sources     Inspect collector heartbeat freshness and stale sources
+    """
+    "$text\n"
+}
+
+priv fn run_remote_mcp_stdio(cfg: RemoteMcpCliConfig) -> u8 needs { std.sys.Host } {
+    let session = create_remote_mcp_session() catch {
+        e => {
+            std.sys.Stdio.eprintln("fleet-agent mcp: failed to initialize session: $e")
+            return 1
+        },
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let ev_opt = runner.next(mut session) catch {
+            e => {
+                std.sys.Stdio.eprintln("fleet-agent mcp: stdio I/O error: $e")
+                return 1
+            },
+        }
+        let .Some(ev) = ev_opt else {
+            break
+        }
+        match ev {
+            mcp.Event.CallTool { call } => {
+                let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+                let res = dispatch_remote_mcp_tool_call(cfg.target, cfg.default_max_bytes, call, now_secs)
+                let _ = session.reply_tool(call.id, move res)
+            },
+            _ => (),
+        }
+        let _ = runner.flush(mut session) catch {
+            e => {
+                std.sys.Stdio.eprintln("fleet-agent mcp: stdio flush error: $e")
+                return 1
+            },
+        }
+    }
+    let _ = runner.flush(mut session) catch {
+        e => {
+            std.sys.Stdio.eprintln("fleet-agent mcp: final stdio flush error: $e")
+            return 1
+        },
+    }
+    0
+}
+
+priv fn run_mcp_cli(args: [str]) -> u8 needs { std.sys.Host } {
+    let mcp_args = Vec.new<str>()
+    for i in 1..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.write_out(mcp_usage_text()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        mcp_args.push(args[i].clone())
+    }
+    let cfg = parse_remote_mcp_cli(mcp_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    run_remote_mcp_stdio(cfg)
+}
+
+pub fn usage_text() -> str {
+    let host_line = fleet_collectors.collect_subcommand_usage_line("host") ?? ""
+    let ws_line = fleet_collectors.collect_subcommand_usage_line("workstation") ?? ""
+    let sched_line = fleet_collectors.collect_subcommand_usage_line("schedule") ?? ""
+    let prof_line = fleet_collectors.collect_subcommand_usage_line("profiler") ?? ""
+    let repo_line = fleet_collectors.collect_subcommand_usage_line("repo") ?? ""
+    let sec_line = fleet_collectors.collect_subcommand_usage_line("security") ?? ""
+    let sa_line = fleet_collectors.collect_subcommand_usage_line("security-audit") ?? ""
+    let prom_line = fleet_collectors.collect_subcommand_usage_line("prometheus") ?? ""
+    let ab_line = fleet_collectors.collect_subcommand_usage_line("agent-board") ?? ""
+    let budget_line = fleet_collectors.collect_subcommand_usage_line("budget") ?? ""
+    let ms_line = fleet_collectors.collect_subcommand_usage_line("mesh-storage") ?? ""
+    let drift_line = fleet_collectors.collect_subcommand_usage_line("drift") ?? ""
+    let ck_line = fleet_collectors.collect_subcommand_usage_line("cockpit") ?? ""
+    let probe_line = fleet_collectors.collect_subcommand_usage_line("probe") ?? ""
+    let mp_line = fleet_collectors.collect_subcommand_usage_line("meta-process") ?? ""
+    let text = """
+    fleet-agent ${fleet_core.version()} — lightweight fleet collector and read-only query CLI
+
+    Usage:
+      fleet-agent collect --help | -h
+      $host_line
+      $ws_line
+      $sched_line
+      $prof_line
+      $repo_line
+      $sec_line
+      $sa_line
+      $prom_line
+      $ab_line
+      $budget_line
+      $ms_line
+      $drift_line
+      $ck_line
+      $probe_line
+      $mp_line
+      fleet-agent query <anomalies|entity|diff|sources> [--hub URL] [options]
+      fleet-agent mcp [--hub URL] [--token-env ENV] [--max-bytes N]
+      fleet-agent source retire --host NAME --source-id ID --hub URL [--token-env ENV]
+      fleet-agent --version | -V
+      fleet-agent --help | -h
+
+    Environment:
+      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest and DELETE /v1/sources
+      FLEET_HUB_READ_TOKEN     Optional bearer token used by read-only `query` and `mcp` clients against `--hub`
+      FLEET_HUB_URL            Default remote hub URL for `query` and `mcp` when `--hub` is omitted
+    """
+    "$text\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.write_out(usage_text()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        if args[0] == "--version" || args[0] == "-V" {
+            std.sys.Stdio.write_out(format_banner()) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        if args[0] == "collect" {
+            return fleet_collectors.dispatch_collect(args.view_of())
+        }
+        if args[0] == "query" {
+            return fleet_core.run_remote_query_cli("fleet-agent", args.view_of())
+        }
+        if args[0] == "mcp" {
+            return run_mcp_cli(args.view_of())
+        }
+        if args[0] == "source" {
+            return dispatch_source(args.view_of())
+        }
+        if args[0] == "serve" || args[0] == "init-db" {
+            std.sys.Stdio.eprintln("error: '${args[0]}' belongs to the 'fleet-hub' server binary, not 'fleet-agent'")
+            return 2
+        }
+        std.sys.Stdio.eprintln("unknown command: ${args[0]}")
+        2
+    }
+}

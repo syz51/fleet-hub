@@ -1,0 +1,95 @@
+namespace fleet_core
+
+/// Read an optional TOML table field from `tbl`, failing with `ConfigError` on type mismatch.
+pub fn opt_table_field(tbl: toml.Value, section: str, key: str) -> Option<toml.Value> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Table { .. } => .Some(val),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a table" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Read an optional TOML string field from `tbl`, failing with `ConfigError` on type mismatch.
+pub fn opt_str_field(tbl: toml.Value, section: str, key: str) -> Option<str> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Str { v } => .Some(v),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Read an optional TOML integer field from `tbl`, failing with `ConfigError` on type mismatch.
+pub fn opt_i64_field(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Int { v } => .Some(v),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Read an optional TOML boolean field from `tbl`, failing with `ConfigError` on type mismatch.
+pub fn opt_bool_field(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Bool { v } => .Some(v),
+            _ => fail ConfigError { message: "config field '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Read an optional TOML string-array field from `tbl`, failing with `ConfigError` on type mismatch.
+pub fn opt_str_list_field(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { ConfigError } {
+    if tbl.get(key) is .Some(val) {
+        match val {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v } => out.push(v.clone()),
+                        _ => fail ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+/// Validate an integer config field is within `[1, 100]`.
+pub fn validate_pct(section: str, key: str, v: i64) -> i64 fails { ConfigError } {
+    if v < 1 || v > 100 {
+        fail ConfigError { message: "config field '${section}.$key' must be between 1 and 100 (got $v)" }
+    }
+    v
+}
+
+/// Validate an integer config field is within `[lo, hi]`.
+pub fn validate_range(section: str, key: str, v: i64, lo: i64, hi: i64) -> i64 fails { ConfigError } {
+    if v < lo || v > hi {
+        fail ConfigError { message: "config field '${section}.$key' must be between $lo and $hi (got $v)" }
+    }
+    v
+}
+
+/// Validate a severity config field (`info`, `warn`, or `critical`).
+pub fn validate_severity(section: str, key: str, raw: str) -> str fails { ConfigError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low != "info" && low != "warn" && low != "critical" {
+        fail ConfigError { message: "config field '${section}.$key' must be one of info, warn, critical (got '$raw')" }
+    }
+    low
+}

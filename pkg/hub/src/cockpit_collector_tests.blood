@@ -1,0 +1,1109 @@
+namespace fleet_hub
+
+test "is_offlimits_cockpit_path blocks raw cockpit SQLite DBs, WAL/SHM, vaults, keys, and custom excludes" {
+    let empty_ex = Vec.new<str>()
+    // Raw cockpit SQLite DBs & sidecars must always be refused.
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/.t3/userdata/statev2.sqlite", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/.t3/userdata/statev2.sqlite-wal", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/.t3/userdata/statev2.sqlite-shm", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/profiles/local-default/profile-state.db", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/agent-session-domain.db", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/orchestration.db-wal", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/var/tmp/any-cache.sqlite3", empty_ex.view_of()) == true
+
+    // Vaults, keypairs, and secrets must always be refused.
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/antigravity-accounts/vault/acct.json", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/orca-e2ee-keypair.json", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/Library/Application Support/orca/agent-session-authority.key", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/.local/state/agent-board/secrets/token.txt", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/project/.env", empty_ex.view_of()) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/.ssh/id_ed25519", empty_ex.view_of()) == true
+
+    // Allowed transcript and schedule artifact paths pass.
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/.gemini/antigravity-cli/brain/s1/.system_generated/logs/transcript.jsonl", empty_ex.view_of()) == false
+    assert fleet_collectors.is_offlimits_cockpit_path("/home/alice/.local/state/agent-schedules/runs/nightly/latest.json", empty_ex.view_of()) == false
+
+    // Custom exclude_paths block matching prefixes.
+    let custom_ex = ["/srv/private-vault", "/tmp/restricted"]
+    assert fleet_collectors.is_offlimits_cockpit_path("/srv/private-vault/run.jsonl", custom_ex) == true
+    assert fleet_collectors.is_offlimits_cockpit_path("/srv/public-logs/run.jsonl", custom_ex) == false
+}
+
+test "redact_cockpit_text strips bearer tokens, API keys, URL userinfo, PEM blocks, k=v secrets, and home paths" {
+    // Construct realistic test tokens dynamically so public-hygiene scanners never flag test source.
+    let gh_tok = "ghp"
+    gh_tok.push("_0123456789abcdefghij9876")
+    let aws_key = "AKIA"
+    aws_key.push("0123456789ABCDEF")
+    let api_tok = "sk-proj-"
+    api_tok.push("abcdefghijkl123456")
+    let pem_hdr = "-----BEGIN "
+    pem_hdr.push("RSA PRIVATE KEY-----")
+    let pem_end = "-----END "
+    pem_end.push("RSA PRIVATE KEY-----")
+
+    let raw_auth = "Authorization: Bearer super-secret-jwt-value failed at https://alice:hunter2@git.example.com/org/repo.git"
+    let red_auth = fleet_collectors.redact_cockpit_text(raw_auth, 300)
+    assert !red_auth.contains("super-secret-jwt-value")
+    assert !red_auth.contains("hunter2")
+    assert !red_auth.contains("alice:")
+    assert red_auth.contains("Bearer [REDACTED]")
+    assert red_auth.contains("https://[REDACTED]@git.example.com/org/repo.git")
+
+    let raw_tokens = "token=$gh_tok aws=$aws_key api_key=$api_tok password=topsecret /Users/alice/work/app"
+    let red_tokens = fleet_collectors.redact_cockpit_text(raw_tokens, 300)
+    assert !red_tokens.contains(gh_tok)
+    assert !red_tokens.contains(aws_key)
+    assert !red_tokens.contains(api_tok)
+    assert !red_tokens.contains("topsecret")
+    assert !red_tokens.contains("/Users/alice/")
+    assert red_tokens.contains("~/work/app")
+    assert red_tokens.contains("[REDACTED]")
+
+    let raw_pem = "error loading key $pem_hdr MIIEowIBAAKCAQEAtmp $pem_end in /home/bob/config"
+    let red_pem = fleet_collectors.redact_cockpit_text(raw_pem, 300)
+    assert !red_pem.contains("PRIVATE KEY")
+    assert !red_pem.contains("MIIEowIBAAKCAQEAtmp")
+    assert !red_pem.contains("/home/bob/")
+    assert red_pem.contains("[REDACTED_KEY]")
+    assert red_pem.contains("~/config")
+
+    // Bound length safely without splitting multi-byte UTF-8.
+    let long_utf8 = "warn: 日本語メッセージ repeated failure with extra context beyond limit"
+    let bounded = fleet_collectors.redact_cockpit_text(long_utf8, 28)
+    assert bounded.ends_with("...")
+    assert bounded.len() <= 31
+}
+
+test "read_cockpit_file_safe refuses off-limits SQLite files and symlinks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ck-safe-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("statev2.sqlite")?
+        std.sys.write_text(db_path, "SQLite format 3 dummy")?
+        let ok_path = tmp.join("transcript.jsonl")?
+        std.sys.write_text(ok_path, "{\"type\":\"PLANNER_RESPONSE\",\"status\":\"ok\"}\n")?
+
+        let empty_ex = Vec.new<str>()
+        assert fleet_collectors.read_cockpit_file_safe(db_path, 4096, empty_ex.view_of()).is_none()
+        assert fleet_collectors.read_cockpit_transcript_tail_safe(db_path, 4096, empty_ex.view_of()).is_none()
+        let ok_res = fleet_collectors.read_cockpit_file_safe(ok_path, 4096, empty_ex.view_of())
+        assert ok_res is .Some(txt) && txt.contains("PLANNER_RESPONSE")
+
+        // Verify tail reader preserves the final completion line of an oversized transcript.
+        let big_path = tmp.join("big_transcript.jsonl")?
+        let big_txt = "{\"step_index\":1,\"type\":\"TOOL_ERROR\",\"status\":\"failed\",\"exit_code\":1,\"content\":\"early transient error padding 0123456789abcdefghijklmnopqrstuvwxyz\"}\n"
+        big_txt.push("{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"ok\",\"content\":\"middle filler line padding 0123456789abcdefghijklmnopqrstuvwxyz\"}\n")
+        big_txt.push("{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"response\":\"Recovered cleanly!\"}\n")
+        std.sys.write_text(big_path, big_txt)?
+        let tail_res = fleet_collectors.read_cockpit_transcript_tail_safe(big_path, 140, empty_ex.view_of())
+        assert tail_res is .Some(tail_txt) && tail_txt.contains("Recovered cleanly!")
+        let .Some(tail_s) = tail_res else {
+            assert false
+            return
+        }
+        let a_big = fleet_collectors.analyze_transcript_jsonl(tail_s, 1_767_000_000, 1800, 3)
+        assert a_big.failed == false
+    }
+}
+
+test "parse_session_search_json and analyze_transcript_jsonl detect failed, stuck, and error-loop sessions" {
+    let ss_json = """
+        {
+          "query": null,
+          "sources": ["agy-cli", "board", "orca"],
+          "count": 4,
+          "results": [
+            {
+              "session_id": "sess-healthy",
+              "source": "agy-cli",
+              "timestamp": "2026-12-30T10:00:00Z",
+              "project": "example/app",
+              "snippet": "All tests passed",
+              "transcript_path": "/tmp/sess-healthy/transcript.jsonl"
+            },
+            {
+              "session_id": "sess-failed",
+              "source": "board",
+              "timestamp": "2026-12-30T09:50:00Z",
+              "project": "example/app",
+              "snippet": "Crash during build",
+              "transcript_path": "/tmp/sess-failed/transcript.jsonl"
+            },
+            {
+              "session_id": "sess-stuck",
+              "source": "orca",
+              "timestamp": "2026-12-30T08:00:00Z",
+              "project": "example/worker",
+              "snippet": "Running command",
+              "transcript_path": "/tmp/sess-stuck/transcript.jsonl"
+            },
+            {
+              "session_id": "sess-loop",
+              "source": "agy-cli",
+              "timestamp": "2026-12-30T09:55:00Z",
+              "project": "example/app",
+              "snippet": "Hook retries",
+              "transcript_path": "/tmp/sess-loop/transcript.jsonl"
+            }
+          ]
+        }
+    """
+    let entries = fleet_collectors.parse_session_search_json(ss_json)?
+    assert entries.len() == 4
+    assert entries[0].session_id == "sess-healthy"
+    assert entries[1].source == "board"
+
+    // 2026-12-30T10:15:00Z in Unix seconds.
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:15:00Z")?.ns / 1_000_000_000
+
+    // 1. Healthy session with one transient non-zero command that recovered cleanly -> no failure, no loop.
+    let tr_healthy = """
+        {"step_index":1,"type":"USER_INPUT","status":"ok","created_at":"2026-12-30T09:58:00Z","content":"Run tests"}
+        {"step_index":2,"type":"GENERIC","status":"error","exit_code":1,"created_at":"2026-12-30T09:59:00Z","tool_name":"run_command","content":"compile error on line 12"}
+        {"step_index":3,"type":"PLANNER_RESPONSE","status":"ok","created_at":"2026-12-30T10:00:00Z","content":"Fixed the typo and all tests passed."}
+    """
+    let a_healthy = fleet_collectors.analyze_transcript_jsonl(tr_healthy, now_secs, 1800, 3)
+    assert a_healthy.failed == false
+    assert a_healthy.stuck == false
+    assert a_healthy.has_error_loop == false
+    assert a_healthy.error_event_count == 1
+
+    // 2. Failed session ending on terminal error with secret token -> failed=true and secret redacted.
+    let tr_failed = """
+        {"step_index":1,"type":"USER_INPUT","status":"ok","created_at":"2026-12-30T09:49:00Z","content":"Deploy service"}
+        {"step_index":2,"type":"TOOL_ERROR","status":"failed","exit_code":1,"created_at":"2026-12-30T09:50:00Z","error":"HTTP 401 Authorization: Bearer leak-token-xyz123"}
+    """
+    let a_failed = fleet_collectors.analyze_transcript_jsonl(tr_failed, now_secs, 1800, 3)
+    assert a_failed.failed == true
+    assert !a_failed.failure_reason.contains("leak-token-xyz123")
+    assert a_failed.failure_reason.contains("Bearer [REDACTED]")
+
+    // 3. Stuck session left waiting on a tool call > 30m ago -> stuck=true.
+    let tr_stuck = """
+        {"step_index":1,"type":"USER_INPUT","status":"ok","created_at":"2026-12-30T07:59:00Z","content":"Check host"}
+        {"step_index":2,"type":"PLANNER_RESPONSE","status":"running","created_at":"2026-12-30T08:00:00Z","tool_calls":[{"name":"run_command"}],"content":""}
+    """
+    let a_stuck = fleet_collectors.analyze_transcript_jsonl(tr_stuck, now_secs, 1800, 3)
+    assert a_stuck.failed == false
+    assert a_stuck.stuck == true
+
+    // Young in-progress session (< stuck_age_secs) is NOT falsely flagged as stuck.
+    let young_now = std.time.parse_rfc3339("2026-12-30T08:05:00Z")?.ns / 1_000_000_000
+    let a_young = fleet_collectors.analyze_transcript_jsonl(tr_stuck, young_now, 1800, 3)
+    assert a_young.stuck == false
+
+    // 4. Repeated hook error loop (4 identical guard denials with varying line numbers) -> has_error_loop=true.
+    let tr_loop = """
+        {"step_index":1,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:51:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 10"}
+        {"step_index":2,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:52:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 24"}
+        {"step_index":3,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:53:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 39"}
+        {"step_index":4,"type":"GENERIC","status":"blocked","hook":"guard-main-checkout","created_at":"2026-12-30T09:54:00Z","content":"Pre-tool hook blocked edit at /Users/alice/repo line 51"}
+        {"step_index":5,"type":"PLANNER_RESPONSE","status":"ok","created_at":"2026-12-30T09:55:00Z","content":"Stopped trying to edit main checkout."}
+    """
+    let a_loop = fleet_collectors.analyze_transcript_jsonl(tr_loop, now_secs, 1800, 3)
+    assert a_loop.failed == false
+    assert a_loop.has_error_loop == true
+    assert a_loop.loop_kind == "hook"
+    assert a_loop.loop_count == 4
+    assert !a_loop.redacted_sample.contains("/Users/alice/")
+    assert a_loop.redacted_sample.contains("~/repo")
+
+    // 5. Distinct TDD command failures with Antigravity "Created At: ... Completed At: ... Command exited with code 1. Command output:"
+    // wrapper and USER_INPUT mentioning "guard-" do NOT falsely trigger an error loop.
+    let tr_tdd = """
+        {"step_index":1,"type":"USER_INPUT","status":"DONE","created_at":"2026-12-30T09:50:00Z","content":"Respect guard-main-checkout block rules"}
+        {"step_index":2,"type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-30T09:51:00Z","content":"Created At: 2026-12-30T19:01:00+08:00 Completed At: 2026-12-30T19:01:02+08:00 Command exited with code 1. Command output: unknown field value on toml.Value"}
+        {"step_index":3,"type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-30T09:52:00Z","content":"Created At: 2026-12-30T19:02:00+08:00 Completed At: 2026-12-30T19:02:02+08:00 Command exited with code 1. Command output: lint[needless_clone] on build_schedule_facts"}
+        {"step_index":4,"type":"GENERIC","status":"DONE","exit_code":1,"created_at":"2026-12-30T09:53:00Z","content":"Created At: 2026-12-30T19:03:00+08:00 Completed At: 2026-12-30T19:03:02+08:00 Command exited with code 1. Command output: assert failed in redact test"}
+        {"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:54:00Z","response":"All tests now pass."}
+    """
+    let a_tdd = fleet_collectors.analyze_transcript_jsonl(tr_tdd, now_secs, 1800, 3)
+    assert a_tdd.failed == false
+    assert a_tdd.has_error_loop == false
+
+    let analyses = [
+        Option.Some(a_healthy),
+        Option.Some(a_failed),
+        Option.Some(a_stuck),
+        Option.Some(a_loop),
+    ]
+    let cfg = fleet_collectors.default_cockpit_config()
+    let facts = fleet_collectors.build_session_facts("node-a", entries.view_of(), analyses, now_secs, cfg, 1)
+    // Expect: failed alert + stuck alert + error-loop alert + summary = 4 facts.
+    assert facts.len() == 4
+}
+
+test "parse_orca_index_status_json and parse_orca_search_json handle disabled, degraded, and error-hit payloads" {
+    let disabled_json = """
+        {
+          "ok": true,
+          "result": {
+            "enabled": false,
+            "phase": "idle",
+            "filesIndexed": 0,
+            "filesFailed": 0,
+            "degradedRoots": []
+          }
+        }
+    """
+    let dis = fleet_collectors.parse_orca_index_status_json(disabled_json)?
+    assert dis.enabled == false
+    let cfg = fleet_collectors.default_cockpit_config()
+    let dis_facts = fleet_collectors.build_orca_facts("node-a", .Some(dis), [], cfg)
+    assert dis_facts.len() == 1
+    assert dis_facts[0].payload_json.contains("\"active\":false")
+
+    let degraded_json = """
+        {
+          "ok": true,
+          "result": {
+            "enabled": true,
+            "phase": "ready",
+            "filesIndexed": 120,
+            "filesDue": 0,
+            "filesFailed": 3,
+            "degradedRoots": ["/tmp/broken-root"]
+          }
+        }
+    """
+    let deg = fleet_collectors.parse_orca_index_status_json(degraded_json)?
+    assert deg.enabled == true
+    assert deg.files_failed == 3
+    assert deg.degraded_roots.len() == 1
+
+    let search_json = """
+        {
+          "ok": true,
+          "result": {
+            "kind": "hits",
+            "truncated": { "candidates": false },
+            "hits": [
+              {
+                "sessionId": "orca-sess-1",
+                "agent": "antigravity",
+                "path": "/Users/alice/dev/example",
+                "updatedAt": "2026-12-30T10:00:00Z",
+                "snippet": "Pre-tool hook blocked push with password=secretpass"
+              }
+            ]
+          }
+        }
+    """
+    let sr = fleet_collectors.parse_orca_search_json(search_json, "hook blocked")?
+    assert sr.unavailable == false
+    assert sr.hits.len() == 1
+    let deg_facts = fleet_collectors.build_orca_facts("node-a", .Some(deg), [sr], cfg)
+    assert deg_facts.len() == 2
+    assert deg_facts[0].payload_json.contains("\"active\":true")
+    assert deg_facts[1].entity_key == "cockpit/orca/orca-sess-1"
+    assert !deg_facts[1].payload_json.contains("secretpass")
+    assert !deg_facts[1].payload_json.contains("/Users/alice/")
+}
+
+test "evaluate_worktree_entry and scan_worktree_root detect stranded, dirty, and broken-gitdir worktrees" {
+    let now_secs: i64 = 1_767_000_000
+
+    // Fresh worktree -> not stranded.
+    let fresh = fleet_collectors.evaluate_worktree_entry(fleet_collectors.WorktreeInspectInfo {
+        root: "/var/worktrees",
+        name: "run-active",
+        path: "/var/worktrees/run-active",
+        branch: "task/fleet-hub-10",
+        porcelain: " M src/main.blood\n",
+        last_activity_ts: now_secs - 600,
+        ahead_count: 1,
+        gitdir_missing: false,
+    }, now_secs, 86_400)
+    assert fresh.stranded == false
+
+    // Stale dirty + unpushed worktree (> 24h) -> stranded warn.
+    let stale_dirty = fleet_collectors.evaluate_worktree_entry(fleet_collectors.WorktreeInspectInfo {
+        root: "/var/worktrees",
+        name: "run-old-dirty",
+        path: "/Users/alice/worktrees/run-old-dirty",
+        branch: "task/old-1",
+        porcelain: " M README.md\n?? scratch.txt\n",
+        last_activity_ts: now_secs - 100_000,
+        ahead_count: 2,
+        gitdir_missing: false,
+    }, now_secs, 86_400)
+    assert stale_dirty.stranded == true
+    assert stale_dirty.reason == "stale_dirty_or_unpushed"
+    assert stale_dirty.dirty_files == 2
+    assert stale_dirty.severity == "warn"
+    assert !stale_dirty.summary.contains("/Users/alice/")
+
+    // Broken .git gitdir link -> stranded even if young.
+    let broken = fleet_collectors.evaluate_worktree_entry(fleet_collectors.WorktreeInspectInfo {
+        root: "/var/worktrees",
+        name: "run-orphan",
+        path: "/var/worktrees/run-orphan",
+        last_activity_ts: now_secs - 120,
+        gitdir_missing: true,
+    }, now_secs, 86_400)
+    assert broken.stranded == true
+    assert broken.reason == "broken_gitdir"
+
+    // Two distinct stranded worktrees under a long home-dir root produce distinct, username-free entity keys.
+    let wfacts = fleet_collectors.build_worktree_facts(
+        "node-a",
+        1,
+        [
+            fleet_collectors.WorktreeInspectInfo {
+                root: "/Users/alice/.local/share/agent-board/worktrees",
+                name: "example-repo/run-aaa111",
+                path: "/Users/alice/.local/share/agent-board/worktrees/example-repo/run-aaa111",
+                branch: "task/a",
+                last_activity_ts: now_secs - 100_000,
+            },
+            fleet_collectors.WorktreeInspectInfo {
+                root: "/Users/alice/.local/share/agent-board/worktrees",
+                name: "example-repo/run-bbb222",
+                path: "/Users/alice/.local/share/agent-board/worktrees/example-repo/run-bbb222",
+                branch: "task/b",
+                last_activity_ts: now_secs - 100_000,
+            },
+        ],
+        now_secs,
+        86_400,
+    )
+    assert wfacts.len() == 3
+    assert wfacts[0].entity_key != wfacts[1].entity_key
+    assert !wfacts[0].entity_key.contains("alice")
+    assert !wfacts[1].entity_key.contains("alice")
+
+    // Live tempdir scan verifies 2-level nested worktree root + broken gitdir detection.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-wt-scan-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let repo_dir = tmp.join("example-repo")?
+        let wt_dir = std.path.join(repo_dir, "run-broken-1")
+        std.sys.Fs.make_dir_all(wt_dir)?
+        std.sys.write_text(std.path.join(wt_dir, ".git"), "gitdir: /nonexistent/path/.git/worktrees/run-broken-1\n")?
+
+        let empty_ex = Vec.new<str>()
+        let found = fleet_collectors.scan_worktree_root(tmp.path(), 50, empty_ex.view_of())
+        assert found.len() == 1
+        assert found[0].name == "example-repo/run-broken-1"
+        assert found[0].gitdir_missing == true
+    }
+}
+
+test "agent-schedule status/artifact parsing and detect_semantic_warnings catch silent exit-0 warnings and suppress zero-warning lines" {
+    let status_json = """
+        [
+          {
+            "id": "nightly-audit",
+            "title": "Nightly Audit",
+            "enabled": true,
+            "schedule": "daily 08:00",
+            "loaded": true,
+            "lastStatus": "ok",
+            "lastRunAt": "2026-12-30T08:00:00Z",
+            "consecutiveFailures": 0
+          },
+          {
+            "id": "clean-check",
+            "title": "Clean Check",
+            "enabled": true,
+            "schedule": "every 1h",
+            "loaded": true,
+            "lastStatus": "ok",
+            "lastRunAt": "2026-12-30T09:50:00Z",
+            "consecutiveFailures": 0
+          },
+          {
+            "id": "overdue-sync",
+            "title": "Overdue Sync",
+            "enabled": true,
+            "schedule": "every 1h",
+            "loaded": true,
+            "lastStatus": "ok",
+            "lastRunAt": "2026-12-30T05:00:00Z",
+            "consecutiveFailures": 0
+          },
+          {
+            "id": "broken-job",
+            "title": "Broken Job",
+            "enabled": true,
+            "schedule": "daily 07:00",
+            "loaded": true,
+            "lastStatus": "failed",
+            "lastRunAt": "2026-12-30T07:00:00Z",
+            "consecutiveFailures": 2
+          }
+        ]
+    """
+    let jobs = fleet_collectors.parse_agent_schedule_status_json(status_json)?
+    assert jobs.len() == 4
+
+    // Exit-0 job containing semantic warnings and a secret token -> warnings detected + redacted.
+    let art_warn_json = """
+        {
+          "run_id": "20261230T080000Z-abc123",
+          "job_id": "nightly-audit",
+          "status": "ok",
+          "exit_code": 0,
+          "finished_at": "2026-12-30T08:02:00Z",
+          "stdout_text": "Summary: 0 errors in local repo\\nWARNING: rate limit exceeded talking to api (Bearer secret-abc-999)\\nSkipped due to permission denied on /Users/alice/protected\\n",
+          "stderr_tail": "",
+          "git_fetch_retries": [{"attempt": 1}]
+        }
+    """
+    let art_warn = fleet_collectors.parse_schedule_run_artifact_json(art_warn_json)?
+    assert art_warn.exit_code == 0
+    assert art_warn.git_fetch_retry_count == 1
+
+    // Clean exit-0 job whose output says "0 warnings" and "no errors" -> zero false positives!
+    let art_clean_json = """
+        {
+          "run_id": "20261230T095000Z-def456",
+          "job_id": "clean-check",
+          "status": "ok",
+          "exit_code": 0,
+          "finished_at": "2026-12-30T09:50:30Z",
+          "stdout_text": "All checks passed with 0 warnings and no errors found.\\nWarnings: 0\\n",
+          "stderr_tail": ""
+        }
+    """
+    let art_clean = fleet_collectors.parse_schedule_run_artifact_json(art_clean_json)?
+    let clean_warns = fleet_collectors.detect_semantic_warnings(art_clean.stdout_text, art_clean.stderr_tail, 0, "", "", [])
+    assert clean_warns.is_empty()
+
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:00:00Z")?.ns / 1_000_000_000
+    let arts = [
+        Option.Some(art_warn),
+        Option.Some(art_clean),
+        Option.None,
+        Option.None,
+    ]
+    let sched_facts = fleet_collectors.build_schedule_facts("node-a", jobs.view_of(), arts, now_secs, true)
+    // 4 schedule_run facts + 1 summary fact
+    assert sched_facts.len() == 5
+
+    // Verify end-to-end anomaly engine integration for ALL 4 signal classes!
+    let entities = Vec.new<fleet_core.EntityRecord>()
+    for i in 0..sched_facts.len() {
+        let f = sched_facts[i]
+        entities.push(fleet_core.EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: fleet_core.hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+
+    let findings = evaluate_anomalies([], entities.view_of(), now_secs, fleet_core.default_thresholds())
+    let saw_silent_warn = false
+    let saw_failed = false
+    let saw_overdue = false
+    let saw_clean = false
+    for i in 0..findings.len() {
+        let fl = findings[i]
+        if fl.dedup_key == "schedule_warning:node-a:nightly-audit" {
+            saw_silent_warn = true
+            assert fl.severity == "warn"
+            assert !fl.summary.contains("secret-abc-999")
+            assert !fl.summary.contains("/Users/alice/")
+            assert fl.summary.contains("Bearer [REDACTED]")
+        } else if fl.dedup_key == "schedule_failed:node-a:broken-job" {
+            saw_failed = true
+            assert fl.severity == "critical"
+        } else if fl.dedup_key == "schedule_overdue:node-a:overdue-sync" {
+            saw_overdue = true
+            assert fl.severity == "warn"
+        } else if fl.dedup_key.contains("clean-check") {
+            saw_clean = true
+        }
+    }
+    assert saw_silent_warn == true
+    assert saw_failed == true
+    assert saw_overdue == true
+    assert saw_clean == false
+}
+
+test "end-to-end evaluate_anomalies turns cockpit session, loop, worktree, and schedule facts into anomalies" {
+    let now_secs: i64 = 1_767_000_000
+    let cfg = fleet_collectors.default_cockpit_config()
+
+    let sess_entries = [
+        fleet_collectors.SessionSearchEntry {
+            session_id: "s-fail",
+            source: "board",
+            status: "failed",
+            error: "fatal error with token=ghp_dummy_not_real",
+            exit_code: 1,
+        },
+        fleet_collectors.SessionSearchEntry {
+            session_id: "s-loop",
+            source: "agy-cli",
+        },
+    ]
+    let loop_analysis = fleet_collectors.TranscriptAnalysis {
+        event_count: 5,
+        error_event_count: 3,
+        has_error_loop: true,
+        loop_kind: "tool",
+        loop_signature: "tool:run_command:permission denied",
+        loop_count: 3,
+        redacted_sample: "permission denied",
+    }
+    let sfacts = fleet_collectors.build_session_facts(
+        "node-a",
+        sess_entries,
+        [Option.None, Option.Some(loop_analysis)],
+        now_secs,
+        cfg,
+        0,
+    )
+    let wfacts = fleet_collectors.build_worktree_facts(
+        "node-a",
+        1,
+        [fleet_collectors.WorktreeInspectInfo {
+            root: "/var/worktrees",
+            name: "run-stranded",
+            path: "/var/worktrees/run-stranded",
+            branch: "task/old",
+            porcelain: " M file.txt\n",
+            last_activity_ts: now_secs - 200_000,
+            ahead_count: 1,
+        }],
+        now_secs,
+        86_400,
+    )
+
+    let entities = Vec.new<fleet_core.EntityRecord>()
+    for i in 0..sfacts.len() {
+        let f = sfacts[i]
+        entities.push(fleet_core.EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: fleet_core.hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+    for i in 0..wfacts.len() {
+        let f = wfacts[i]
+        entities.push(fleet_core.EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: fleet_core.hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+
+    let findings = evaluate_anomalies([], entities.view_of(), now_secs, fleet_core.default_thresholds())
+    assert findings.len() == 3
+    let has_sess = false
+    let has_loop = false
+    let has_wt = false
+    for i in 0..findings.len() {
+        let dk = findings[i].dedup_key
+        if dk == "external_alert:node-a:cockpit/session/board/s-fail" { has_sess = true }
+        if dk == "external_alert:node-a:cockpit/error-loop/agy-cli/s-loop" { has_loop = true }
+        if dk.starts_with("external_alert:node-a:cockpit/worktree/") { has_wt = true }
+    }
+    assert has_sess && has_loop && has_wt
+}
+
+test "parse_cockpit_collector_toml and since_spec_to_rfc3339 parse valid inputs and reject invalid bounds" {
+    let raw = """
+        [collector]
+        host = "node-a"
+        interval_secs = 180
+        since = "12h"
+        session_limit = 25
+        sources = ["agy-cli", "board"]
+        stuck_age_secs = 900
+        loop_threshold = 4
+        worktree_roots = ["/var/lib/worktrees"]
+        worktree_stale_secs = 43200
+        orca_queries = ["hook blocked", "timed out"]
+        exclude_paths = ["/srv/secrets"]
+        check_orca = false
+    """
+    let cfg = fleet_collectors.parse_cockpit_collector_toml(raw)?
+    assert cfg.host == "node-a"
+    assert cfg.interval_secs == 180
+    assert cfg.since == "12h"
+    assert cfg.session_limit == 25
+    assert cfg.sources.len() == 2
+    assert cfg.stuck_age_secs == 900
+    assert cfg.loop_threshold == 4
+    assert cfg.worktree_roots.len() == 1
+    assert cfg.worktree_stale_secs == 43_200
+    assert cfg.orca_queries.len() == 2
+    assert cfg.exclude_paths.len() == 1
+    assert cfg.check_orca == false
+
+    assert (try fleet_collectors.parse_cockpit_collector_toml("[collector]\nloop_threshold = 1\n")).is_err()
+    assert (try fleet_collectors.parse_cockpit_collector_toml("[collector]\ninterval_secs = 5\n")).is_err()
+
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:00:00Z")?.ns / 1_000_000_000
+    let iso = fleet_collectors.since_spec_to_rfc3339("24h", now_secs)
+    assert iso.starts_with("2026-12-29T10:00:00")
+    assert fleet_collectors.since_spec_to_rfc3339("2026-12-28T00:00:00Z", now_secs) == "2026-12-28T00:00:00Z"
+}
+
+test "scan_worktree_root enforces exclude_paths on level-1 and level-2 nested subdirectories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-wt-ex-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+
+        // Level-1 allowed worktree and level-1 excluded worktree.
+        let allowed_l1 = tmp.join("allowed-wt")?
+        let excluded_l1 = tmp.join("excluded-wt")?
+        std.sys.Fs.make_dir_all(allowed_l1)?
+        std.sys.Fs.make_dir_all(excluded_l1)?
+        std.sys.write_text(std.path.join(allowed_l1, ".git"), "gitdir: /nonexistent/path/allowed-l1\n")?
+        std.sys.write_text(std.path.join(excluded_l1, ".git"), "gitdir: /nonexistent/path/excluded-l1\n")?
+
+        // Level-1 excluded repo container whose child worktree must never be entered.
+        let excluded_repo = tmp.join("excluded-repo")?
+        let hidden_child = std.path.join(excluded_repo, "run-hidden")
+        std.sys.Fs.make_dir_all(hidden_child)?
+        std.sys.write_text(std.path.join(hidden_child, ".git"), "gitdir: /nonexistent/path/hidden-child\n")?
+
+        // Unexcluded level-1 repo container with one allowed and one excluded level-2 worktree.
+        let shared_repo = tmp.join("example-repo")?
+        let allowed_l2 = std.path.join(shared_repo, "run-allowed")
+        let excluded_l2 = std.path.join(shared_repo, "run-excluded")
+        std.sys.Fs.make_dir_all(allowed_l2)?
+        std.sys.Fs.make_dir_all(excluded_l2)?
+        std.sys.write_text(std.path.join(allowed_l2, ".git"), "gitdir: /nonexistent/path/allowed-l2\n")?
+        std.sys.write_text(std.path.join(excluded_l2, ".git"), "gitdir: /nonexistent/path/excluded-l2\n")?
+
+        // Built-in off-limits directory name under an unexcluded root.
+        let secrets_dir = tmp.join("secrets")?
+        std.sys.Fs.make_dir_all(secrets_dir)?
+        std.sys.write_text(std.path.join(secrets_dir, ".git"), "gitdir: /nonexistent/path/secrets\n")?
+
+        let excludes = [excluded_l1, excluded_repo, excluded_l2]
+        let found = fleet_collectors.scan_worktree_root(tmp.path(), 50, excludes)
+        assert found.len() == 2
+        let saw_l1 = false
+        let saw_l2 = false
+        for i in 0..found.len() {
+            let n = found[i].name
+            if n == "allowed-wt" { saw_l1 = true }
+            if n == "example-repo/run-allowed" { saw_l2 = true }
+            assert !n.contains("excluded")
+            assert !n.contains("hidden")
+            assert !n.contains("secrets")
+        }
+        assert saw_l1 && saw_l2
+    }
+}
+
+test "build_orca_facts redacts degraded_roots home paths and secrets in both enabled and disabled payloads" {
+    let cfg = fleet_collectors.default_cockpit_config()
+
+    // Enabled degraded status with home paths and an inline secret token in degraded_roots.
+    let deg_enabled = fleet_collectors.OrcaIndexStatus {
+        ok: true,
+        enabled: true,
+        phase: "ready",
+        files_indexed: 42,
+        files_failed: 1,
+        degraded_roots: [
+            "/Users/alice/dev/example-app",
+            "/home/bob/work/repo Bearer orca-secret-9876",
+        ],
+    }
+    let facts_en = fleet_collectors.build_orca_facts("node-a", .Some(deg_enabled), [], cfg)
+    assert facts_en.len() == 1
+    let p_en = facts_en[0].payload_json
+    assert p_en.contains("\"active\":true")
+    assert !p_en.contains("/Users/alice/")
+    assert !p_en.contains("/home/bob/")
+    assert !p_en.contains("orca-secret-9876")
+    assert p_en.contains("~/dev/example-app")
+    assert p_en.contains("~/work/repo")
+    assert p_en.contains("Bearer [REDACTED]")
+
+    // Disabled status also redacts degraded_roots if present.
+    let deg_disabled = fleet_collectors.OrcaIndexStatus {
+        ok: true,
+        enabled: false,
+        phase: "idle",
+        degraded_roots: ["/Users/alice/Library/Application Support/example"],
+    }
+    let facts_dis = fleet_collectors.build_orca_facts("node-a", .Some(deg_disabled), [], cfg)
+    assert facts_dis.len() == 1
+    let p_dis = facts_dis[0].payload_json
+    assert p_dis.contains("\"active\":false")
+    assert !p_dis.contains("/Users/alice/")
+    assert p_dis.contains("~/Library/Application Support/example")
+}
+
+test "analyze_transcript_jsonl parses board ACP JSON-RPC frames for healthy, failed, stuck, and loop sessions" {
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:15:00Z")?.ns / 1_000_000_000
+
+    // 1. Healthy board ACP session: prompt mentions guard-main-checkout, transient tool error recovers, ends with end_turn.
+    let acp_healthy = """
+        {"at":"2026-12-30T09:55:00.100Z","dir":"client","payload":{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"Respect guard-main-checkout rules"}]}}}
+        {"at":"2026-12-30T09:56:00.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:56:05.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"failed","rawOutput":{"exit_code":1,"output":"compile error on line 42"}}}}}
+        {"at":"2026-12-30T09:57:00.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":0,"output":"all tests passed"}}}}}
+        {"at":"2026-12-30T09:57:10.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fixed and verified."}}}}}
+        {"at":"2026-12-30T09:57:11.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":1024,"size":4096}}}}
+        {"at":"2026-12-30T09:57:12.000Z","dir":"agent","payload":{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_ok = fleet_collectors.analyze_transcript_jsonl(acp_healthy, now_secs, 1800, 3)
+    assert a_ok.failed == false
+    assert a_ok.stuck == false
+    assert a_ok.has_error_loop == false
+    assert a_ok.error_event_count == 1
+
+    // 2. Failed board ACP session ending on JSON-RPC payload.error with a secret token.
+    let acp_rpc_err = """
+        {"at":"2026-12-30T09:49:00.000Z","dir":"client","payload":{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"Run job"}]}}}
+        {"at":"2026-12-30T09:50:00.000Z","dir":"agent","payload":{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Upstream rejected Authorization: Bearer acp-leak-tok-999","data":{"details":"expired in /Users/alice/config"}}}}
+    """
+    let a_err = fleet_collectors.analyze_transcript_jsonl(acp_rpc_err, now_secs, 1800, 3)
+    assert a_err.failed == true
+    assert a_err.stuck == false
+    assert a_err.error_event_count == 1
+    assert !a_err.failure_reason.contains("acp-leak-tok-999")
+    assert !a_err.failure_reason.contains("/Users/alice/")
+    assert a_err.failure_reason.contains("Bearer [REDACTED]")
+    assert a_err.failure_reason.contains("~/config")
+
+    // 3. Repeated JSON-RPC payload.error hook loop -> has_error_loop=true, loop_kind=hook.
+    let acp_hook_loop = """
+        {"at":"2026-12-30T09:51:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":10,"error":{"code":-32001,"message":"Pre-tool hook blocked edit at /Users/alice/repo line 11"}}}
+        {"at":"2026-12-30T09:52:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":11,"error":{"code":-32001,"message":"Pre-tool hook blocked edit at /Users/alice/repo line 27"}}}
+        {"at":"2026-12-30T09:53:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":12,"error":{"code":-32001,"message":"Pre-tool hook blocked edit at /Users/alice/repo line 44"}}}
+    """
+    let a_hloop = fleet_collectors.analyze_transcript_jsonl(acp_hook_loop, now_secs, 1800, 3)
+    assert a_hloop.failed == true
+    assert a_hloop.has_error_loop == true
+    assert a_hloop.loop_kind == "hook"
+    assert a_hloop.loop_count == 3
+    assert !a_hloop.redacted_sample.contains("/Users/alice/")
+    assert a_hloop.redacted_sample.contains("~/repo")
+
+    // 4. Repeated ACP tool_call_update non-zero failures followed by clean end_turn -> loop detected, not failed.
+    let acp_tool_loop = """
+        {"at":"2026-12-30T09:51:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:51:05Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":1,"output":"permission denied on /Users/alice/app port 8081"}}}}}
+        {"at":"2026-12-30T09:52:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:52:05Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":1,"output":"permission denied on /Users/alice/app port 8082"}}}}}
+        {"at":"2026-12-30T09:53:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:53:05Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"run_command","status":"completed","rawOutput":{"exit_code":1,"output":"permission denied on /Users/alice/app port 8083"}}}}}
+        {"at":"2026-12-30T09:54:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Stopped retrying."}}}}}
+        {"at":"2026-12-30T09:54:01Z","dir":"agent","payload":{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_tloop = fleet_collectors.analyze_transcript_jsonl(acp_tool_loop, now_secs, 1800, 3)
+    assert a_tloop.failed == false
+    assert a_tloop.has_error_loop == true
+    assert a_tloop.loop_kind == "tool"
+    assert a_tloop.loop_count == 3
+    assert !a_tloop.redacted_sample.contains("/Users/alice/")
+    assert a_tloop.redacted_sample.contains("~/app")
+
+    // 5. Direct JSON-RPC params error notification (`payload.method` + `payload.params.error`).
+    let acp_params_err = """
+        {"at":"2026-12-30T09:55:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/error","params":{"error":"rate limit exceeded in /Users/alice/project"}}}
+    """
+    let a_perr = fleet_collectors.analyze_transcript_jsonl(acp_params_err, now_secs, 1800, 3)
+    assert a_perr.failed == true
+    assert !a_perr.failure_reason.contains("/Users/alice/")
+    assert a_perr.failure_reason.contains("~/project")
+
+    // 6. Stuck board ACP session waiting on in_progress tool_call (even if followed by usage_update).
+    let acp_stuck = """
+        {"at":"2026-12-30T08:00:00Z","dir":"client","payload":{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"prompt":[{"type":"text","text":"Check host"}]}}}
+        {"at":"2026-12-30T08:01:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"run_command","status":"in_progress"}}}}
+        {"at":"2026-12-30T08:01:01Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":512,"size":4096}}}}
+    """
+    let a_stuck = fleet_collectors.analyze_transcript_jsonl(acp_stuck, now_secs, 1800, 3)
+    assert a_stuck.failed == false
+    assert a_stuck.stuck == true
+
+    let young_now = std.time.parse_rfc3339("2026-12-30T08:05:00Z")?.ns / 1_000_000_000
+    let a_young = fleet_collectors.analyze_transcript_jsonl(acp_stuck, young_now, 1800, 3)
+    assert a_young.stuck == false
+}
+
+test "analyze_transcript_jsonl ignores read_file hook source text and still catches real hook error loops" {
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:15:00Z")?.ns / 1_000_000_000
+
+    // 1. Repeated flat read_file outputs returning hook source code (no error marker) -> NOT an error loop.
+    let tr_read_hook_src = """
+        {"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:50:00Z","tool_calls":[{"name":"read_file"}],"content":""}
+        {"step_index":2,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:01Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by guard-main-checkout';"}
+        {"step_index":3,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:02Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Pre-tool hook blocked edit on main checkout';"}
+        {"step_index":4,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:03Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by guard-main-checkout';"}
+        {"step_index":5,"type":"GENERIC","status":"DONE","tool_name":"read_file","created_at":"2026-12-30T09:50:04Z","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by guard-main-checkout';"}
+        {"step_index":6,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":7,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":8,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":9,"type":"GENERIC","status":"DONE","content":"// Claude Code PreToolUse hook\\nconst msg = 'Tool call denied by pre-tool hook: blocked by the guard-asks';"}
+        {"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:51:00Z","response":"Finished reading hook scripts."}
+    """
+    let a_flat = fleet_collectors.analyze_transcript_jsonl(tr_read_hook_src, now_secs, 1800, 3)
+    assert a_flat.failed == false
+    assert a_flat.has_error_loop == false
+    assert a_flat.error_event_count == 0
+
+    // 2. Repeated ACP tool_call_update read_file outputs with completed status -> NOT an error loop.
+    let acp_read_hook_src = """
+        {"at":"2026-12-30T09:50:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"read_file","status":"in_progress"}}}}
+        {"at":"2026-12-30T09:50:01Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:02Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:03Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:04Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"read_file","status":"completed","rawOutput":{"output":"// Claude Code PreToolUse hook\\n// Pre-tool hook blocked edit; denied by hook"}}}}}
+        {"at":"2026-12-30T09:50:05Z","dir":"agent","payload":{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_acp_read = fleet_collectors.analyze_transcript_jsonl(acp_read_hook_src, now_secs, 1800, 3)
+    assert a_acp_read.failed == false
+    assert a_acp_read.has_error_loop == false
+    assert a_acp_read.error_event_count == 0
+
+    // 3. Real hook denial loop marked with is_error=true (without explicit hook field) IS still detected.
+    let tr_real_hook = """
+        {"step_index":1,"type":"GENERIC","status":"DONE","is_error":true,"tool_name":"edit_file","created_at":"2026-12-30T09:51:00Z","content":"Tool call denied by pre-tool hook: blocked by guard-main-checkout at line 10"}
+        {"step_index":2,"type":"GENERIC","status":"DONE","is_error":true,"tool_name":"edit_file","created_at":"2026-12-30T09:52:00Z","content":"Tool call denied by pre-tool hook: blocked by guard-main-checkout at line 20"}
+        {"step_index":3,"type":"GENERIC","status":"DONE","is_error":true,"tool_name":"edit_file","created_at":"2026-12-30T09:53:00Z","content":"Tool call denied by pre-tool hook: blocked by guard-main-checkout at line 30"}
+        {"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-30T09:54:00Z","response":"Switched to a worktree."}
+    """
+    let a_real = fleet_collectors.analyze_transcript_jsonl(tr_real_hook, now_secs, 1800, 3)
+    assert a_real.failed == false
+    assert a_real.has_error_loop == true
+    assert a_real.loop_kind == "hook"
+    assert a_real.loop_count == 3
+
+    // 4. Real ACP tool_call_update hook denial with status=failed IS still detected.
+    let acp_real_hook = """
+        {"at":"2026-12-30T09:51:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"edit_file","status":"failed","rawOutput":{"is_error":true,"output":"Pre-tool hook blocked edit in /Users/alice/repo line 12"}}}}}
+        {"at":"2026-12-30T09:52:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"edit_file","status":"failed","rawOutput":{"is_error":true,"output":"Pre-tool hook blocked edit in /Users/alice/repo line 24"}}}}}
+        {"at":"2026-12-30T09:53:00Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","name":"edit_file","status":"failed","rawOutput":{"is_error":true,"output":"Pre-tool hook blocked edit in /Users/alice/repo line 36"}}}}}
+        {"at":"2026-12-30T09:54:00Z","dir":"agent","payload":{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}}
+    """
+    let a_acp_real = fleet_collectors.analyze_transcript_jsonl(acp_real_hook, now_secs, 1800, 3)
+    assert a_acp_real.failed == false
+    assert a_acp_real.has_error_loop == true
+    assert a_acp_real.loop_kind == "hook"
+    assert a_acp_real.loop_count == 3
+}
+
+test "detect_semantic_warnings ignores negated 'No ... findings' summaries while keeping genuine warnings" {
+    let benign_stdout = """
+        # Daily Security Review
+        - **No P1 / actively exploited / supply-chain breach findings.**
+        - **No P1 / actively exploited / supply-chain breach findings.** (checked unauthorized logins, degraded units, stale data)
+        - **Findings:** 0
+        - **Findings:** None
+        - **Warning:** None
+        - No critical or high-severity findings detected (0 warnings).
+        - All checks passed (12 hosts, 0 warnings).
+        - No degraded services or unreachable hosts observed.
+        - No new unauthorized access attempts found.
+        - ⚠ - **No P1 / actively exploited / supply-chain breach findings.**
+    """
+    let explicit_benign = [
+        "- **No P1 / actively exploited / supply-chain breach findings.**",
+        "0 warnings",
+    ]
+    let clean = fleet_collectors.detect_semantic_warnings(benign_stdout, "", 0, "", "", explicit_benign)
+    assert clean.is_empty()
+
+    // Genuine warnings containing 'no' or '0' or a contrasting 'but' clause or non-zero count must NOT be suppressed.
+    let mixed_stdout = """
+        - **No P1 / actively exploited / supply-chain breach findings.**
+        WARNING: no space left on device /var/log
+        Could not connect to peer: no route to host
+        ERROR: failed to write report (0 findings written)
+        No P1 findings, but permission denied on /Users/alice/audit.log
+        No P0 findings, 2 critical P1 findings (degraded service)
+    """
+    let warns = fleet_collectors.detect_semantic_warnings(mixed_stdout, "", 0, "", "", [])
+    assert warns.len() == 5
+    assert warns[0].contains("no space left on device")
+    assert warns[1].contains("no route to host")
+    assert warns[2].contains("failed to write report")
+    assert warns[3].contains("permission denied")
+    assert !warns[3].contains("/Users/alice/")
+    assert warns[3].contains("~/audit.log")
+    assert warns[4].contains("2 critical P1 findings")
+
+    // End-to-end schedule evaluation confirms exit-0 job with negated summary raises no anomaly.
+    let now_secs = std.time.parse_rfc3339("2026-12-30T10:00:00Z")?.ns / 1_000_000_000
+    let job = fleet_collectors.ScheduleJobStatus {
+        id: "daily-security-review",
+        title: "Daily Security Review",
+        enabled: true,
+        schedule: "daily 08:00",
+        loaded: true,
+        last_status: "ok",
+        last_run_at: "2026-12-30T08:00:00Z",
+    }
+    let art = fleet_collectors.ScheduleRunArtifact {
+        run_id: "20261230T080000Z-sec01",
+        job_id: "daily-security-review",
+        status: "ok",
+        exit_code: 0,
+        finished_at: "2026-12-30T08:01:00Z",
+        stdout_text: benign_stdout,
+        explicit_warnings: ["- **No P1 / actively exploited / supply-chain breach findings.**"],
+    }
+    let sfacts = fleet_collectors.build_schedule_facts("node-a", [job], [Option.Some(art)], now_secs, true)
+    let entities = Vec.new<fleet_core.EntityRecord>()
+    for i in 0..sfacts.len() {
+        let f = sfacts[i]
+        entities.push(fleet_core.EntityRecord {
+            host: "node-a",
+            entity_key: f.entity_key.clone(),
+            source_id: "cockpit@node-a",
+            kind: f.kind.clone(),
+            payload_json: f.payload_json.clone(),
+            payload_hash: fleet_core.hash_payload(f.payload_json),
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+    let findings = evaluate_anomalies([], entities.view_of(), now_secs, fleet_core.default_thresholds())
+    assert findings.is_empty()
+}
+
+test "glob_match_name and glob/prefix worktree_roots discover ad-hoc worktrees beside main repos" {
+    assert fleet_collectors.glob_match_name("*-wt-*", "app-wt-fix")
+    assert fleet_collectors.glob_match_name("*-wt-*", "fleet-hub-wt-123")
+    assert !fleet_collectors.glob_match_name("*-wt-*", "fleet-hub")
+    assert fleet_collectors.glob_match_name("wt-*", "wt-alpha")
+    assert !fleet_collectors.glob_match_name("wt-*", "my-wt-alpha")
+    assert fleet_collectors.glob_match_name("app-wt-?", "app-wt-1")
+    assert !fleet_collectors.glob_match_name("app-wt-?", "app-wt-12")
+    assert fleet_collectors.glob_match_name("*", "anything")
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-wt-glob-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let home_dir = tmp.path()
+        let dev_dir = tmp.join("dev")?
+        std.sys.Fs.make_dir_all(dev_dir)?
+
+        // Main repo checkout under ~/dev/app (must NOT match *-wt-*).
+        let main_repo = std.path.join(dev_dir, "app")
+        std.sys.Fs.make_dir_all(main_repo)?
+        assert fleet_collectors.run_cmd_exec("git", ["-C", main_repo.clone(), "init", "-q"]) is fleet_collectors.CmdExecResult.Ok { .. }
+        assert fleet_collectors.run_cmd_exec("git", ["-C", main_repo.clone(), "config", "user.email", "test@example.com"]) is fleet_collectors.CmdExecResult.Ok { .. }
+        assert fleet_collectors.run_cmd_exec("git", ["-C", main_repo.clone(), "config", "user.name", "Test Bot"]) is fleet_collectors.CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(main_repo, "README.md"), "hello\n")?
+        assert fleet_collectors.run_cmd_exec("git", ["-C", main_repo.clone(), "add", "README.md"]) is fleet_collectors.CmdExecResult.Ok { .. }
+        assert fleet_collectors.run_cmd_exec("git", ["-C", main_repo.clone(), "commit", "-q", "-m", "init"]) is fleet_collectors.CmdExecResult.Ok { .. }
+
+        // Real ad-hoc linked worktree beside main repo: ~/dev/app-wt-feat (dirty).
+        let adhoc_wt = std.path.join(dev_dir, "app-wt-feat")
+        assert fleet_collectors.run_cmd_exec("git", ["-C", main_repo.clone(), "worktree", "add", "-q", "-b", "feat/adhoc", adhoc_wt.clone()]) is fleet_collectors.CmdExecResult.Ok { .. }
+        std.sys.write_text(std.path.join(adhoc_wt, "scratch.txt"), "wip\n")?
+
+        // Broken ad-hoc worktree matching *-wt-*.
+        let broken_wt = std.path.join(dev_dir, "svc-wt-orphan")
+        std.sys.Fs.make_dir_all(broken_wt)?
+        std.sys.write_text(std.path.join(broken_wt, ".git"), "gitdir: /nonexistent/svc/.git/worktrees/svc-wt-orphan\n")?
+
+        // Excluded ad-hoc worktree matching ~/dev/archived-wt-*.
+        let excluded_wt = std.path.join(dev_dir, "archived-wt-old")
+        std.sys.Fs.make_dir_all(excluded_wt)?
+        std.sys.write_text(std.path.join(excluded_wt, ".git"), "gitdir: /nonexistent/arch/.git/worktrees/archived-wt-old\n")?
+
+        // Prefix-matched ad-hoc worktree: ~/dev/wt-hotfix.
+        let prefix_wt = std.path.join(dev_dir, "wt-hotfix")
+        std.sys.Fs.make_dir_all(prefix_wt)?
+        std.sys.write_text(std.path.join(prefix_wt, ".git"), "gitdir: /nonexistent/hotfix/.git/worktrees/wt-hotfix\n")?
+
+        // Multi-segment container glob: ~/work/*/worktrees/<wt>.
+        let nested_wt = tmp.join("work/team-a/worktrees/run-nested")?
+        std.sys.Fs.make_dir_all(nested_wt)?
+        std.sys.write_text(std.path.join(nested_wt, ".git"), "gitdir: /nonexistent/nested/.git/worktrees/run-nested\n")?
+
+        // 1. Infix glob `~/dev/*-wt-*` with `~/dev/archived-wt-*` excluded finds app-wt-feat + svc-wt-orphan only.
+        let excludes = ["~/dev/archived-wt-*"]
+        let found_infix = fleet_collectors.scan_worktree_root_with_home("~/dev/*-wt-*", home_dir, 50, excludes)
+        assert found_infix.len() == 2
+        assert found_infix[0].name == "app-wt-feat"
+        assert found_infix[0].branch == "feat/adhoc"
+        assert found_infix[0].gitdir_missing == false
+        assert found_infix[0].porcelain.contains("scratch.txt")
+        assert found_infix[1].name == "svc-wt-orphan"
+        assert found_infix[1].gitdir_missing == true
+
+        // Verify stale evaluation flags both the real ad-hoc worktree and the broken one as stranded.
+        let future_now = found_infix[0].last_activity_ts + 200_000
+        let wfacts = fleet_collectors.build_worktree_facts("node-b", 1, found_infix.view_of(), future_now, 86_400)
+        // 2 stranded worktree alert facts + 1 summary fact = 3
+        assert wfacts.len() == 3
+        assert wfacts[0].payload_json.contains("\"reason\":\"stale_dirty_or_unpushed\"")
+        assert wfacts[1].payload_json.contains("\"reason\":\"broken_gitdir\"")
+
+        // 2. Prefix glob `~/dev/wt-*` discovers wt-hotfix only.
+        let found_prefix = fleet_collectors.scan_worktree_root_with_home("~/dev/wt-*", home_dir, 50, [])
+        assert found_prefix.len() == 1
+        assert found_prefix[0].name == "wt-hotfix"
+
+        // 3. Multi-segment container glob `~/work/*/worktrees` discovers nested worktrees inside matched containers.
+        let found_nested = fleet_collectors.scan_worktree_root_with_home("~/work/*/worktrees", home_dir, 50, [])
+        assert found_nested.len() == 1
+        assert found_nested[0].name == "team-a/worktrees/run-nested"
+
+        // 4. Direct scan_worktree_root works with absolute glob pattern and run_collect_cockpit deduplicates overlapping globs.
+        let abs_glob = "$dev_dir/*-wt-*"
+        let direct = fleet_collectors.scan_worktree_root(abs_glob, 50, [excluded_wt.clone()])
+        assert direct.len() == 2
+
+        let ck_cfg = fleet_collectors.CockpitCollectConfig {
+            host: "node-b",
+            worktree_roots: [abs_glob.clone(), "$dev_dir/app-wt-*"].to_vec(),
+            exclude_paths: [excluded_wt].to_vec(),
+            worktree_stale_secs: 86_400,
+            check_session_search: false,
+            check_orca: false,
+            check_worktrees: true,
+            check_schedule: false,
+        }
+        let env_out = provide { std.sys.Stdio.Capture } {
+            let code = fleet_collectors.run_collect_cockpit(ck_cfg, "", true)
+            assert code == 0
+            std.sys.Stdio.Capture.stdout_text()?
+        }
+        // 2 unique worktrees (app-wt-feat deduplicated across overlapping globs, svc-wt-orphan stranded).
+        assert env_out.contains("\"worktrees_total\":2")
+        assert env_out.contains("\"stranded_count\":1")
+        assert env_out.contains("svc-wt-orphan")
+    }
+}

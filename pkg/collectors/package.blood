@@ -1,0 +1,9 @@
+Package {
+    name: "fleet_collectors"
+    version: "0.3.0"
+    src: "src"
+    deps: [
+        Dep { name: "fleet_core" }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

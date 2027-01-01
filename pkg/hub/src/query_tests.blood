@@ -1,0 +1,767 @@
+namespace fleet_hub
+
+priv fn seed_sample_fleet_db(db_path: str, base_now: i64) needs { std.sys.Fs } fails { StoreError } {
+    let store = init_store(db_path)?
+    defer { close_store(move store) }
+
+    begin_tx(mut store)?
+    upsert_source(mut store, "host@node-a", "node-a", 300, base_now - 60, "ok", "{}")?
+    upsert_source(mut store, "host@node-b", "node-b", 300, base_now - 900, "ok", "{}")?
+    upsert_source(mut store, "repo@node-a", "node-a", 600, base_now - 120, "ok", "{}")?
+
+    let _ = upsert_entity(mut store, "node-a", "host@node-a", fleet_core.FactInput {
+        entity_key: "host/resources",
+        kind: "host_resources",
+        payload_json: "{\"disk_used_pct\":72,\"mem_used_pct\":60,\"oom_kills_delta\":0}",
+    }, base_now - 400)?
+    let _ = upsert_entity(mut store, "node-a", "host@node-a", fleet_core.FactInput {
+        entity_key: "host/resources",
+        kind: "host_resources",
+        payload_json: "{\"disk_used_pct\":94,\"mem_used_pct\":64,\"oom_kills_delta\":0}",
+    }, base_now - 60)?
+    let _ = upsert_entity(mut store, "node-a", "host@node-a", fleet_core.FactInput {
+        entity_key: "service/docker:api",
+        kind: "service",
+        payload_json: "{\"name\":\"api\",\"manager\":\"docker\",\"status\":\"running\",\"healthy\":true}",
+    }, base_now - 300)?
+    let _ = upsert_entity(mut store, "node-a", "host@node-a", fleet_core.FactInput {
+        entity_key: "service/docker:api",
+        kind: "service",
+        payload_json: "{\"name\":\"api\",\"manager\":\"docker\",\"status\":\"restarting\",\"healthy\":false}",
+    }, base_now - 50)?
+    let _ = upsert_entity(mut store, "node-b", "host@node-b", fleet_core.FactInput {
+        entity_key: "tool/blood",
+        kind: "tool_version",
+        payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.27\"}",
+    }, base_now - 900)?
+    let _ = upsert_entity(mut store, "node-a", "repo@node-a", fleet_core.FactInput {
+        entity_key: "repo/example/app",
+        kind: "repo_state",
+        payload_json: "{\"repo\":\"example/app\",\"open_prs\":2,\"stalled_prs\":1,\"failing_ci\":0,\"dirty_main\":false}",
+    }, base_now - 120)?
+
+    let sources = list_sources(mut store)?
+    let entities = list_all_entities(mut store)?
+    let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), base_now, fleet_core.default_thresholds())
+    reconcile_anomalies(mut store, findings.view_of(), base_now)?
+    commit_tx(mut store)?
+}
+
+test "truncate_utf8_bytes preserves UTF-8 boundaries and caps byte length" {
+    let (ok_s, ok_cut) = fleet_core.truncate_utf8_bytes("hello", 10)
+    assert ok_s == "hello"
+    assert !ok_cut
+
+    let (ascii_s, ascii_cut) = fleet_core.truncate_utf8_bytes("abcdefghij", 7)
+    assert ascii_cut
+    assert ascii_s == "abcd..."
+    assert ascii_s.len() <= 7
+
+    // Multi-byte UTF-8 characters (3 bytes each) must never split mid-codepoint.
+    let cjk = "你好世界测试文本"
+    let (cut_s, was_cut) = fleet_core.truncate_utf8_bytes(cjk, 11)
+    assert was_cut
+    assert cut_s.len() <= 11
+    assert cut_s.ends_with("...")
+    let encoded = std.json.encode(cut_s)
+    let decoded = std.json.decode<str>(encoded)?
+    assert decoded == cut_s
+}
+
+test "read-only SQLite queries return compact structured JSON with zero writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-query-ro-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        let now_secs: i64 = 1_767_000_000
+        seed_sample_fleet_db(db_path, now_secs)?
+
+        let ro = open_readonly_store(db_path)?
+        defer { close_store(move ro) }
+
+        // 1. Anomalies query (active by default, ordered critical -> warn -> info)
+        let anom = query_anomalies_store(mut ro, fleet_core.AnomaliesQueryOptions {}, now_secs)?
+        assert anom.query == "anomalies"
+        assert anom.state == "active"
+        assert anom.count >= 3
+        assert anom.critical >= 1
+        assert anom.items[0].severity == "critical"
+        let anom_json = std.json.encode(anom)
+        let anom_rt = std.json.decode<fleet_core.AnomaliesQueryResult>(anom_json)?
+        assert anom_rt.count == anom.count
+
+        // Filter anomalies by host and severity
+        let crit_a = query_anomalies_store(mut ro, fleet_core.AnomaliesQueryOptions {
+            host: "node-a",
+            severity: "critical",
+        }, now_secs)?
+        assert crit_a.count >= 1
+        for i in 0..crit_a.items.len() {
+            assert crit_a.items[i].host == "node-a"
+            assert crit_a.items[i].severity == "critical"
+        }
+
+        // 2. Entity detail query with recent transitions
+        let ent_detail = query_entity_store(mut ro, fleet_core.EntityQueryOptions {
+            host: "node-a",
+            key: "service/docker:api",
+        })?
+        assert ent_detail.mode == "detail"
+        assert ent_detail.found
+        assert ent_detail.count == 1
+        assert ent_detail.items[0].entity_key == "service/docker:api"
+        assert ent_detail.items[0].payload.contains("restarting")
+        assert ent_detail.transitions.len() == 2
+        assert ent_detail.transitions[0].changed_at > ent_detail.transitions[1].changed_at
+
+        // Missing entity returns found=false cleanly
+        let missing = query_entity_store(mut ro, fleet_core.EntityQueryOptions {
+            host: "node-a",
+            key: "service/does-not-exist",
+        })?
+        assert missing.mode == "detail"
+        assert !missing.found
+        assert missing.count == 0
+
+        // Entity list & search mode
+        let ent_list = query_entity_store(mut ro, fleet_core.EntityQueryOptions {
+            host: "node-a",
+            query: "docker:api",
+        })?
+        assert ent_list.mode == "list"
+        assert ent_list.found
+        assert ent_list.count == 1
+        assert ent_list.items[0].entity_key == "service/docker:api"
+
+        // 3. Diff query across entire fleet + since_secs window
+        let diffs_all = query_diff_store(mut ro, fleet_core.DiffQueryOptions {}, now_secs)?
+        assert diffs_all.query == "diff"
+        assert diffs_all.count == 6
+        assert diffs_all.items[0].changed_at >= diffs_all.items[1].changed_at
+
+        let diffs_recent = query_diff_store(mut ro, fleet_core.DiffQueryOptions {
+            host: "node-a",
+            since_secs: 100,
+        }, now_secs)?
+        assert diffs_recent.count == 2
+        for i in 0..diffs_recent.items.len() {
+            assert diffs_recent.items[i].host == "node-a"
+            assert diffs_recent.items[i].changed_at >= now_secs - 100
+        }
+
+        // 4. Sources query + stale_only filter
+        let sources_all = query_sources_store(mut ro, fleet_core.SourcesQueryOptions {}, now_secs, 30)?
+        assert sources_all.query == "sources"
+        assert sources_all.total == 3
+        assert sources_all.stale_count == 1
+        assert sources_all.count == 3
+
+        let sources_stale = query_sources_store(mut ro, fleet_core.SourcesQueryOptions {
+            stale_only: true,
+        }, now_secs, 30)?
+        assert sources_stale.total == 1
+        assert sources_stale.count == 1
+        assert sources_stale.items[0].source_id == "host@node-b"
+        assert sources_stale.items[0].stale
+        assert sources_stale.items[0].age_secs == 900
+
+        // Zero SQLite writes performed across all read-only queries.
+        assert store_total_changes(ro) == 0
+    }
+}
+
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count {
+        out.push(chunk)
+    }
+    out
+}
+
+test "all query endpoints enforce strict max_bytes output bounds on large fleet data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-query-bound-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        let now_secs: i64 = 1_767_100_000
+
+        {
+            let store = init_store(db_path)?
+            defer { close_store(move store) }
+            begin_tx(mut store)?
+            let big_blob = repeat_str("payload-data-0123456789abcdef-", 120)
+            for h in 0..12 {
+                let host = "node-$h"
+                let src = "host@$host"
+                let seen = if h % 2 == 0 { now_secs - 1200 } else { now_secs - 20 }
+                upsert_source(mut store, src, host, 300, seen, "ok", "{}")?
+                for k in 0..8 {
+                    let key = "service/docker:svc-$k"
+                    let p1 = "{\"name\":\"svc-$k\",\"manager\":\"docker\",\"status\":\"running\",\"healthy\":true,\"detail\":\"v1-$big_blob\"}"
+                    let p2 = "{\"name\":\"svc-$k\",\"manager\":\"docker\",\"status\":\"failed\",\"healthy\":false,\"detail\":\"v2-$big_blob\"}"
+                    let _ = upsert_entity(mut store, host, src, fleet_core.FactInput {
+                        entity_key: key.clone(),
+                        kind: "service",
+                        payload_json: p1,
+                    }, now_secs - 300 + k.to_i64())?
+                    let _ = upsert_entity(mut store, host, src, fleet_core.FactInput {
+                        entity_key: key,
+                        kind: "service",
+                        payload_json: p2,
+                    }, now_secs - 100 + k.to_i64())?
+                }
+            }
+            let sources = list_sources(mut store)?
+            let entities = list_all_entities(mut store)?
+            let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, fleet_core.default_thresholds())
+            reconcile_anomalies(mut store, findings.view_of(), now_secs)?
+            commit_tx(mut store)?
+        }
+
+        let target = fleet_core.QueryTarget { db_path }
+        let budgets = [1024u64, 2048u64, 4096u64].to_vec()
+        for bi in 0..budgets.len() {
+            let budget = budgets[bi]
+
+            let a_res = execute_anomalies_query(target, fleet_core.AnomaliesQueryOptions {
+                limit: 100,
+                max_bytes: budget,
+            }, now_secs)?
+            let a_json = std.json.encode(a_res)
+            assert a_json.len() <= budget
+            assert a_res.truncated
+            assert a_res.omitted > 0
+            let _ = std.json.decode<fleet_core.AnomaliesQueryResult>(a_json)?
+
+            let e_list = execute_entity_query(target, fleet_core.EntityQueryOptions {
+                limit: 100,
+                max_bytes: budget,
+            })?
+            let el_json = std.json.encode(e_list)
+            assert el_json.len() <= budget
+            assert e_list.truncated
+            assert e_list.omitted > 0
+            let _ = std.json.decode<fleet_core.EntityQueryResult>(el_json)?
+
+            let e_det = execute_entity_query(target, fleet_core.EntityQueryOptions {
+                host: "node-0",
+                key: "service/docker:svc-0",
+                transitions_limit: 10,
+                max_bytes: budget,
+            })?
+            let ed_json = std.json.encode(e_det)
+            assert ed_json.len() <= budget
+            assert e_det.found
+            assert e_det.truncated
+            let _ = std.json.decode<fleet_core.EntityQueryResult>(ed_json)?
+
+            let d_res = execute_diff_query(target, fleet_core.DiffQueryOptions {
+                limit: 100,
+                max_bytes: budget,
+            }, now_secs)?
+            let d_json = std.json.encode(d_res)
+            assert d_json.len() <= budget
+            assert d_res.truncated
+            assert d_res.omitted > 0
+            let _ = std.json.decode<fleet_core.DiffQueryResult>(d_json)?
+
+            let s_res = execute_sources_query(target, fleet_core.SourcesQueryOptions {
+                limit: 50,
+                max_bytes: 512,
+            }, now_secs)?
+            let s_json = std.json.encode(s_res)
+            assert s_json.len() <= 512
+            assert s_res.truncated
+            assert s_res.omitted > 0
+            let _ = std.json.decode<fleet_core.SourcesQueryResult>(s_json)?
+        }
+    }
+}
+
+test "integration latency: agent queries complete rapidly against a populated WAL database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-query-lat-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        let now_secs: i64 = 1_767_200_000
+
+        // Seed realistic multi-host fleet: 20 hosts, 20 sources, 240 entities, 360 transitions, 60 anomalies.
+        {
+            let store = init_store(db_path)?
+            defer { close_store(move store) }
+            begin_tx(mut store)?
+            for h in 0..20 {
+                let host = "fleet-node-$h"
+                let src = "host@$host"
+                let seen = if h < 4 { now_secs - 1000 } else { now_secs - 30 }
+                upsert_source(mut store, src, host, 300, seen, "ok", "{}")?
+                for k in 0..12 {
+                    let key = "service/systemd:unit-$k"
+                    let healthy_v1 = "{\"name\":\"unit-$k\",\"manager\":\"systemd\",\"status\":\"active\",\"healthy\":true}"
+                    let _ = upsert_entity(mut store, host, src, fleet_core.FactInput {
+                        entity_key: key.clone(),
+                        kind: "service",
+                        payload_json: healthy_v1,
+                    }, now_secs - 600 + k.to_i64())?
+                    if k < 3 {
+                        let bad_v2 = "{\"name\":\"unit-$k\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false}"
+                        let _ = upsert_entity(mut store, host, src, fleet_core.FactInput {
+                            entity_key: key,
+                            kind: "service",
+                            payload_json: bad_v2,
+                        }, now_secs - 60 + k.to_i64())?
+                    }
+                }
+            }
+            let sources = list_sources(mut store)?
+            let entities = list_all_entities(mut store)?
+            let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now_secs, fleet_core.default_thresholds())
+            reconcile_anomalies(mut store, findings.view_of(), now_secs)?
+            commit_tx(mut store)?
+        }
+
+        let target = fleet_core.QueryTarget { db_path }
+
+        let t_anom = std.time.Timer.start()
+        let a = execute_anomalies_query(target, fleet_core.AnomaliesQueryOptions { limit: 50, max_bytes: 16_384 }, now_secs)?
+        let a_ms = t_anom.elapsed_ms()
+        assert a.count > 0
+        assert std.json.encode(a).len() <= 16_384
+        assert a_ms < 500
+
+        let t_ent = std.time.Timer.start()
+        let e = execute_entity_query(target, fleet_core.EntityQueryOptions {
+            host: "fleet-node-5",
+            key: "service/systemd:unit-0",
+            max_bytes: 16_384,
+        })?
+        let e_ms = t_ent.elapsed_ms()
+        assert e.found
+        assert e.transitions.len() == 2
+        assert std.json.encode(e).len() <= 16_384
+        assert e_ms < 500
+
+        let t_diff = std.time.Timer.start()
+        let d = execute_diff_query(target, fleet_core.DiffQueryOptions {
+            since_secs: 300,
+            limit: 50,
+            max_bytes: 16_384,
+        }, now_secs)?
+        let d_ms = t_diff.elapsed_ms()
+        assert d.count > 0 && d.count <= 50
+        assert d.truncated
+        assert d.omitted > 0
+        assert std.json.encode(d).len() <= 16_384
+        assert d_ms < 500
+
+        let t_src = std.time.Timer.start()
+        let s = execute_sources_query(target, fleet_core.SourcesQueryOptions {
+            stale_only: true,
+            max_bytes: 16_384,
+        }, now_secs)?
+        let s_ms = t_src.elapsed_ms()
+        assert s.stale_count == 4
+        assert s.count == 4
+        assert std.json.encode(s).len() <= 16_384
+        assert s_ms < 500
+    }
+}
+
+test "parse_query_cli validates subcommands, flags, bounds, and target options" {
+    provide { std.sys.Host } {
+        let a_args = [
+            "anomalies", "--db", "/tmp/test.db", "--state", "open",
+            "--severity", "critical", "--host", "node-a",
+            "--limit", "25", "--offset", "5", "--max-bytes", "8192", "--pretty",
+        ].to_vec()
+        let parsed_a = parse_query_cli(a_args.view_of())?
+        assert parsed_a.target.db_path == "/tmp/test.db"
+        assert parsed_a.pretty
+        match parsed_a.command {
+            fleet_core.QueryCommand.Anomalies(o) => {
+                assert o.state == "open"
+                assert o.severity == "critical"
+                assert o.host == "node-a"
+                assert o.limit == 25
+                assert o.offset == 5
+                assert o.max_bytes == 8192
+            },
+            _ => assert false,
+        }
+
+        let d_args = [
+            "diff", "--config", "config.example.toml",
+            "--host", "node-a", "--key", "service/docker:app",
+            "--since", "3600", "--limit", "15",
+        ].to_vec()
+        let parsed_d = parse_query_cli(d_args.view_of())?
+        assert parsed_d.target.db_path == "./fleet-hub.db"
+        assert parsed_d.target.stale_grace_secs == 30
+        match parsed_d.command {
+            fleet_core.QueryCommand.Diff(o) => {
+                assert o.host == "node-a"
+                assert o.key == "service/docker:app"
+                assert o.since_secs == 3600
+                assert o.limit == 15
+            },
+            _ => assert false,
+        }
+
+        let s_args = ["sources", "--hub", "http://127.0.0.1:9490", "--stale-only", "--token-env", "MY_TOKEN"].to_vec()
+        let parsed_s = parse_query_cli(s_args.view_of())?
+        assert parsed_s.target.hub_url == "http://127.0.0.1:9490"
+        assert parsed_s.target.token_env == "MY_TOKEN"
+        match parsed_s.command {
+            fleet_core.QueryCommand.Sources(o) => assert o.stale_only,
+            _ => assert false,
+        }
+
+        // Reject mutually exclusive --hub and --db
+        let bad_both = ["anomalies", "--hub", "http://127.0.0.1:9490", "--db", "/tmp/a.db"].to_vec()
+        assert (try parse_query_cli(bad_both.view_of())).is_err()
+
+        // Reject out-of-range --max-bytes and --limit
+        let bad_bytes = ["anomalies", "--db", "/tmp/a.db", "--max-bytes", "100"].to_vec()
+        assert (try parse_query_cli(bad_bytes.view_of())).is_err()
+
+        let bad_limit = ["anomalies", "--db", "/tmp/a.db", "--limit", "999"].to_vec()
+        assert (try parse_query_cli(bad_limit.view_of())).is_err()
+
+        // Reject unknown subcommand and unknown flag
+        let bad_sub = ["unknown", "--db", "/tmp/a.db"].to_vec()
+        assert (try parse_query_cli(bad_sub.view_of())).is_err()
+
+        let bad_flag = ["sources", "--db", "/tmp/a.db", "--bogus"].to_vec()
+        assert (try parse_query_cli(bad_flag.view_of())).is_err()
+    }
+}
+
+test "remote URL builders encode query params and remote decoders bound output cleanly" {
+    let a_url = fleet_core.build_anomalies_query_url("http://127.0.0.1:9490/", fleet_core.AnomaliesQueryOptions {
+        state: "active",
+        severity: "critical",
+        host: "node-a",
+        limit: 20,
+        offset: 10,
+    })
+    assert a_url == "http://127.0.0.1:9490/v1/anomalies?state=active&severity=critical&host=node-a&limit=21&offset=10"
+
+    let e_url = fleet_core.build_entity_detail_url(
+        "http://127.0.0.1:9490",
+        fleet_core.EntityDetailTarget {
+            host: "node-a",
+            key: "mount//var/lib/data",
+            source_id: "host@node-a",
+            transitions_limit: 11,
+        },
+    )
+    assert e_url.starts_with("http://127.0.0.1:9490/v1/entity?host=node-a&key=mount%2F%2Fvar%2Flib%2Fdata&source_id=host%40node-a&limit=11")
+
+    let sample_anoms = std.json.encode([fleet_core.AnomalyRecord {
+        id: 7,
+        dedup_key: "disk:node-a",
+        severity: "critical",
+        category: "resource_pressure",
+        host: "node-a",
+        entity_key: "host/resources",
+        title: "Disk critical",
+        summary: "95% used",
+        evidence_json: "{\"disk_used_pct\":95}",
+        state: "active",
+        first_seen_at: 1000,
+        last_seen_at: 1200,
+        resolved_at: 0,
+        acked_at: 0,
+        snoozed_until: 0,
+    }].to_vec())
+    let decoded_a = fleet_core.decode_remote_anomalies(sample_anoms, fleet_core.AnomaliesQueryOptions {}, 1300)?
+    assert decoded_a.count == 1
+    assert decoded_a.critical == 1
+    assert decoded_a.items[0].age_secs == 300
+
+    let sample_404 = fleet_core.decode_remote_entity_detail(404, "{\"error\":\"not_found\"}", fleet_core.EntityQueryOptions {
+        host: "node-a",
+        key: "missing",
+    })?
+    assert !sample_404.found
+    assert sample_404.mode == "detail"
+
+    let d_url = fleet_core.build_diffs_query_url("http://127.0.0.1:9490", fleet_core.DiffQueryOptions {
+        host: "node-a",
+        kind: "service",
+        since_secs: 600,
+        limit: 15,
+    }, 10_000)
+    assert d_url == "http://127.0.0.1:9490/v1/diffs?host=node-a&kind=service&since_ts=9400&limit=16"
+
+    let sample_sources = std.json.encode([fleet_core.SourceRecord {
+        source_id: "host@node-a",
+        host: "node-a",
+        expected_interval_secs: 300,
+        last_seen_at: 1000,
+        last_status: "ok",
+        meta_json: "{}",
+    }].to_vec())
+    let decoded_s = fleet_core.decode_remote_sources(sample_sources, fleet_core.SourcesQueryOptions {}, 1500, 30)?
+    assert decoded_s.total == 1
+    assert decoded_s.stale_count == 1
+    assert decoded_s.items[0].stale
+}
+
+test "HTTP GET /v1/diffs returns filtered transitions and respects optional read auth" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-http-diffs-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        let now_secs: i64 = 1_767_400_000
+        seed_sample_fleet_db(db_path, now_secs)?
+
+        let ro = open_readonly_store(db_path)?
+        defer { close_store(move ro) }
+
+        let open_cfg = ServerConfig { db_path: db_path.clone() }
+        let res_open = dispatch_request(
+            mut ro,
+            open_cfg,
+            http.Method.Get,
+            "/v1/diffs",
+            "host=node-a&since_ts=${now_secs - 100}&limit=10",
+            .None,
+            "",
+            now_secs,
+        )
+        let open_wire = resp_body_str(move res_open)?
+        assert open_wire.starts_with("HTTP/1.1 200 ")
+        let sep = open_wire.find("\r\n\r\n")?
+        let body_str = open_wire[(sep + 4)..open_wire.len()].clone()
+        let decoded = fleet_core.decode_remote_diffs(body_str, fleet_core.DiffQueryOptions {
+            host: "node-a",
+            since_ts: now_secs - 100,
+            limit: 10,
+        }, now_secs)?
+        assert decoded.count == 2
+        assert decoded.items[0].host == "node-a"
+
+        // Protected mode: require_read_auth blocks missing token and allows read token.
+        let auth_cfg = ServerConfig {
+            db_path,
+            auth: AuthConfig {
+                require_read_auth: true,
+                tokens: [AuthTokenRule {
+                    id: "reader",
+                    role: "read",
+                    secrets: ["read-secret-token"].to_vec(),
+                }].to_vec(),
+            },
+        }
+        let res_unauth = dispatch_request(
+            mut ro,
+            auth_cfg,
+            http.Method.Get,
+            "/v1/diffs",
+            "limit=5",
+            .None,
+            "",
+            now_secs,
+        )
+        assert resp_body_str(move res_unauth)?.starts_with("HTTP/1.1 401 ")
+
+        let res_auth = dispatch_request(
+            mut ro,
+            auth_cfg,
+            http.Method.Get,
+            "/v1/diffs",
+            "limit=5",
+            .Some("Bearer read-secret-token"),
+            "",
+            now_secs,
+        )
+        assert resp_body_str(move res_auth)?.starts_with("HTTP/1.1 200 ")
+        assert store_total_changes(ro) == 0
+    }
+}
+
+priv fn seed_flapping_and_suppressed_db(db_path: str) needs { std.sys.Fs } fails { StoreError } {
+    let store = init_store(db_path)?
+    defer { close_store(move store) }
+
+    let cfg = fleet_core.default_thresholds()
+    cfg.flapping = fleet_core.FlappingConfig {
+        enabled: true,
+        window_secs: 600,
+        flap_threshold: 3,
+        cooldown_secs: 300,
+        hold_resolve_secs: 0,
+    }
+    cfg.maintenance_windows = [
+        fleet_core.MaintenanceWindowConfig {
+            name: "planned-reboot",
+            enabled: true,
+            start_ts: 10_000,
+            end_ts: 13_600,
+            hosts: ["node-b"],
+            categories: ["outage"],
+        },
+    ]
+
+    let steady_f = fleet_core.AnomalyFinding {
+        dedup_key: "disk:node-c:host/resources",
+        severity: "warn",
+        category: "resource_pressure",
+        host: "node-c",
+        entity_key: "host/resources",
+        title: "Disk warn",
+        summary: "88% used",
+        evidence_json: "{\"disk_used_pct\":88}",
+    }
+    let flap_f = fleet_core.AnomalyFinding {
+        dedup_key: "service_unhealthy:node-a:service/docker:api",
+        severity: "critical",
+        category: "outage",
+        host: "node-a",
+        entity_key: "service/docker:api",
+        title: "Service unhealthy: api",
+        summary: "restarting",
+        evidence_json: "{\"status\":\"restarting\"}",
+    }
+    let sup_f = fleet_core.AnomalyFinding {
+        dedup_key: "service_unhealthy:node-b:service/docker:web",
+        severity: "critical",
+        category: "outage",
+        host: "node-b",
+        entity_key: "service/docker:web",
+        title: "Service unhealthy: web",
+        summary: "failed during maintenance",
+        evidence_json: "{\"status\":\"failed\"}",
+    }
+
+    // t=9800 (before maintenance window): open steady, flap, and soon-to-be-suppressed anomalies.
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), flap_f.clone(), sup_f.clone()], 9800, cfg)?
+    // t=9860: clear flap_f (edge #1)
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), sup_f.clone()], 9860, cfg)?
+    // t=9920: re-open flap_f (edge #2)
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), flap_f.clone(), sup_f.clone()], 9920, cfg)?
+    // t=9980: clear flap_f (edge #3 == threshold -> enters flapping dampening, held open with flap_count=3)
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f.clone(), sup_f.clone()], 9980, cfg)?
+    // t=10_040 (inside maintenance window & within flapping window/cooldown):
+    // sup_f moves to state='suppressed', suppressed_by='planned-reboot';
+    // flap_f recurs (flap_count=4, flapping=true); steady_f remains normal active.
+    let _ = reconcile_anomalies_with_config(mut store, [steady_f, flap_f, sup_f], 10_040, cfg)?
+}
+
+test "query anomalies supports state=suppressed and conditionally emits flapping/suppressed_by" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fh-query-flap-sup-")?
+        defer {
+            std.r#test.TempDir.close(move dir) catch {
+                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "hub.db")
+        let now_secs: i64 = 10_090
+        seed_flapping_and_suppressed_db(db_path)?
+
+        let ro = open_readonly_store(db_path)?
+        defer { close_store(move ro) }
+
+        // 1. Active anomalies: contains flapping critical (node-a) and steady warn (node-c), excludes suppressed (node-b).
+        let active_res = query_anomalies_store(mut ro, fleet_core.AnomaliesQueryOptions { state: "active" }, now_secs)?
+        assert active_res.state == "active"
+        assert active_res.count == 2
+        let flap_item = active_res.items[0]
+        assert flap_item.host == "node-a"
+        assert flap_item.flapping == .Some(true)
+        assert flap_item.flap_count == .Some(4)
+        assert flap_item.suppressed_by == ""
+        let flap_json = std.json.encode(flap_item)
+        assert flap_json.contains("\"flapping\":true")
+        assert flap_json.contains("\"flap_count\":4")
+        assert !flap_json.contains("\"suppressed_by\"")
+
+        // Steady-state anomaly omits flapping, flap_count, and suppressed_by completely.
+        let steady_item = active_res.items[1]
+        assert steady_item.host == "node-c"
+        assert steady_item.flapping == .None
+        assert steady_item.flap_count == .None
+        assert steady_item.suppressed_by == ""
+        let steady_json = std.json.encode(steady_item)
+        assert !steady_json.contains("\"flapping\"")
+        assert !steady_json.contains("\"flap_count\"")
+        assert !steady_json.contains("\"suppressed_by\"")
+
+        // 2. Suppressed state filter returns only the maintenance-suppressed anomaly with suppressed_by set.
+        let sup_res = query_anomalies_store(mut ro, fleet_core.AnomaliesQueryOptions { state: "suppressed" }, now_secs)?
+        assert sup_res.state == "suppressed"
+        assert sup_res.count == 1
+        assert sup_res.items[0].host == "node-b"
+        assert sup_res.items[0].state == "suppressed"
+        assert sup_res.items[0].suppressed_by == "planned-reboot"
+        assert sup_res.items[0].flapping == .None
+        assert sup_res.items[0].flap_count == .None
+        let sup_json = std.json.encode(sup_res.items[0])
+        assert sup_json.contains("\"suppressed_by\":\"planned-reboot\"")
+        assert !sup_json.contains("\"flapping\"")
+        assert !sup_json.contains("\"flap_count\"")
+
+        // Round-trip decode of full envelope preserves optional fields cleanly.
+        let sup_rt = std.json.decode<fleet_core.AnomaliesQueryResult>(std.json.encode(sup_res))?
+        assert sup_rt.items[0].suppressed_by == "planned-reboot"
+        assert sup_rt.items[0].flapping == .None
+
+        // 3. CLI parsing and remote URL builder support --state suppressed and remote decode preserves fields.
+        let parsed = parse_query_cli(["anomalies", "--db", db_path.clone(), "--state", "suppressed"].to_vec().view_of())?
+        match parsed.command {
+            fleet_core.QueryCommand.Anomalies(o) => assert o.state == "suppressed",
+            _ => assert false,
+        }
+        let url = fleet_core.build_anomalies_query_url("http://127.0.0.1:9490", fleet_core.AnomaliesQueryOptions {
+            state: "suppressed",
+            limit: 10,
+        })
+        assert url == "http://127.0.0.1:9490/v1/anomalies?state=suppressed&limit=11"
+
+        let remote_rows = std.json.encode([
+            fleet_core.AnomalyRecord {
+                id: 9,
+                dedup_key: "svc:node-b",
+                severity: "critical",
+                category: "outage",
+                host: "node-b",
+                entity_key: "service/docker:web",
+                title: "Web down",
+                summary: "maintenance",
+                evidence_json: "{}",
+                state: "suppressed",
+                first_seen_at: 10_000,
+                last_seen_at: 11_000,
+                resolved_at: 0,
+                acked_at: 0,
+                snoozed_until: 0,
+                flapping: true,
+                flap_count: 5,
+                suppressed_by: "planned-reboot",
+            },
+        ].to_vec())
+        let remote_decoded = fleet_core.decode_remote_anomalies(remote_rows, fleet_core.AnomaliesQueryOptions { state: "suppressed" }, now_secs)?
+        assert remote_decoded.count == 1
+        assert remote_decoded.items[0].flapping == .Some(true)
+        assert remote_decoded.items[0].flap_count == .Some(5)
+        assert remote_decoded.items[0].suppressed_by == "planned-reboot"
+    }
+}

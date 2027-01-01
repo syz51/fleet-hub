@@ -1,0 +1,577 @@
+namespace fleet_collectors
+
+test "parse_brew_outdated_json parses v2 formulae/casks, v1 array, custom watch lists, and versioned formulae" {
+    let v2_json = """
+        {
+          "formulae": [
+            {
+              "name": "openssl@3",
+              "installed_versions": ["3.3.1"],
+              "current_version": "3.4.0",
+              "pinned": false,
+              "pinned_version": null
+            },
+            {
+              "name": "homebrew/core/curl",
+              "installed_versions": ["8.9.1"],
+              "current_version": "8.11.0",
+              "pinned": true,
+              "pinned_version": "8.9.1"
+            },
+            {
+              "name": "ripgrep",
+              "installed_versions": ["14.1.0"],
+              "current_version": "14.1.1",
+              "pinned": false
+            },
+            {
+              "name": "go@1.23",
+              "installed_versions": ["1.23.2"],
+              "current_version": "1.23.4",
+              "pinned": false
+            }
+          ],
+          "casks": [
+            {
+              "name": "tailscale",
+              "installed_versions": ["1.76.0"],
+              "current_version": "1.78.1"
+            },
+            {
+              "name": "font-jetbrains-mono",
+              "installed_versions": ["2.304"],
+              "current_version": "2.305"
+            }
+          ]
+        }
+    """
+
+    let custom_watch = ["openssl", "curl", "restic", "rclone", "gh", "tailscale", "go"]
+    let p = parse_brew_outdated_json(v2_json, custom_watch)?
+    assert p.total_outdated == 6
+    assert p.formula_outdated == 4
+    assert p.cask_outdated == 2
+    assert p.watched_outdated == 4
+    assert p.watched_packages.len() == 4
+    // Deterministically sorted by name: go@1.23, homebrew/core/curl, openssl@3, tailscale
+    assert p.watched_packages[0].name == "go@1.23"
+    assert p.watched_packages[0].installed_version == "1.23.2"
+    assert p.watched_packages[0].current_version == "1.23.4"
+    assert p.watched_packages[1].name == "homebrew/core/curl"
+    assert p.watched_packages[1].pinned == true
+    assert p.watched_packages[2].name == "openssl@3"
+    assert p.watched_packages[3].name == "tailscale"
+    assert p.watched_packages[3].kind == "cask"
+    assert p.other_packages.len() == 2
+    assert p.other_packages[0] == "font-jetbrains-mono"
+    assert p.other_packages[1] == "ripgrep"
+
+    // Default security watch list when watch_packages is empty
+    let p_default = parse_brew_outdated_json(v2_json, [])?
+    assert p_default.watched_outdated == 4
+    assert p_default.watch_list.contains("openssl")
+    assert p_default.watch_list.contains("restic")
+    assert p_default.watch_list.contains("rclone")
+
+    // Legacy v1 JSON array format
+    let v1_json = """
+        [
+          { "name": "restic", "installed_versions": ["0.16.5"], "current_version": "0.17.2", "pinned": false },
+          { "name": "tree", "installed_versions": ["2.1.1"], "current_version": "2.1.3", "pinned": false }
+        ]
+    """
+    let p_v1 = parse_brew_outdated_json(v1_json, ["restic", "gh"])?
+    assert p_v1.total_outdated == 2
+    assert p_v1.watched_outdated == 1
+    assert p_v1.watched_packages[0].name == "restic"
+
+    // Empty outdated output -> clean zero counts
+    let p_empty = parse_brew_outdated_json("{\"formulae\":[],\"casks\":[]}", custom_watch)?
+    assert p_empty.total_outdated == 0
+    assert p_empty.watched_outdated == 0
+
+    // Invalid JSON fails cleanly
+    assert (try parse_brew_outdated_json("not json", custom_watch)).is_err()
+}
+
+test "macOS posture parsers handle FileVault, socketfilterfw, XProtect/MRT freshness, and generic TCC hooks" {
+    // 1. FileVault (`fdesetup status`)
+    let fv_on = parse_macos_filevault_status("FileVault is On.\n")
+    assert fv_on.checked == true
+    assert fv_on.enabled == true
+    assert fv_on.status == "on"
+
+    let fv_enc = parse_macos_filevault_status("FileVault is On.\nEncryption in progress: Percent completed = 42\n")
+    assert fv_enc.enabled == true
+    assert fv_enc.status == "encrypting"
+
+    let fv_off = parse_macos_filevault_status("FileVault is Off.\n")
+    assert fv_off.checked == true
+    assert fv_off.enabled == false
+    assert fv_off.status == "off"
+
+    let fv_unk = parse_macos_filevault_status("Error: unable to query status")
+    assert fv_unk.checked == true
+    assert fv_unk.enabled == false
+    assert fv_unk.status == "unknown"
+
+    // 2. Application Firewall (`socketfilterfw`)
+    let fw_on = parse_macos_firewall_status(
+        "Firewall is enabled. (State = 1)",
+        "Stealth mode enabled",
+    )
+    assert fw_on.checked == true
+    assert fw_on.enabled == true
+    assert fw_on.state == 1
+    assert fw_on.status == "enabled"
+    assert fw_on.stealth_checked == true
+    assert fw_on.stealth_enabled == true
+
+    let fw_block = parse_macos_firewall_status("Firewall is enabled. (State = 2)", "Stealth mode disabled")
+    assert fw_block.enabled == true
+    assert fw_block.state == 2
+    assert fw_block.status == "block_all"
+    assert fw_block.stealth_enabled == false
+
+    let fw_off = parse_macos_firewall_status("Firewall is disabled. (State = 0)", "")
+    assert fw_off.checked == true
+    assert fw_off.enabled == false
+    assert fw_off.state == 0
+    assert fw_off.status == "disabled"
+    assert fw_off.stealth_checked == false
+
+    // 3. XProtect / MRT freshness (`pkgutil --pkg-info` + XML `Info.plist` + mtime fallback)
+    let xp_pkgutil = """
+        package-id: com.apple.pkg.XProtectPlistConfigData
+        version: 5284
+        volume: /
+        location: /
+        install-time: 1760000000
+    """
+    let mrt_plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <plist version="1.0">
+        <dict>
+          <key>CFBundleShortVersionString</key>
+          <string>148</string>
+        </dict>
+        </plist>
+    """
+    let xp = parse_macos_xprotect_status(xp_pkgutil, mrt_plist, 0, 1759900000)
+    assert xp.checked == true
+    assert xp.xprotect_version == "5284"
+    assert xp.xprotect_updated_at == 1760000000
+    assert xp.mrt_version == "148"
+    assert xp.mrt_updated_at == 1759900000
+
+    let xp_iso = parse_macos_xprotect_status("Version: 5285\nUpdated: 2026-12-20T12:00:00Z\n", "", 0, 0)
+    assert xp_iso.xprotect_version == "5285"
+    assert xp_iso.xprotect_updated_at > 1_700_000_000
+
+    // 4. Generic TCC verification hooks (JSON output & exit-code + expect_contains)
+    let tcc_spec_json = TccHookSpec {
+        name: "screen-recording",
+        permission: "screen_recording",
+        severity: "warn",
+        program: "/usr/local/bin/check-tcc",
+    }
+    let tcc_denied = parse_tcc_hook_output(
+        tcc_spec_json,
+        0,
+        "{\"granted\":false,\"permission\":\"screen_recording\",\"severity\":\"critical\",\"status\":\"denied\",\"detail\":\"ScreenCapture permission revoked\"}",
+        "",
+    )
+    assert tcc_denied.granted == false
+    assert tcc_denied.permission == "screen_recording"
+    assert tcc_denied.severity == "critical"
+    assert tcc_denied.status == "denied"
+    assert tcc_denied.detail.contains("ScreenCapture")
+
+    let tcc_spec_txt = TccHookSpec {
+        name: "accessibility",
+        permission: "accessibility",
+        severity: "warn",
+        program: "/usr/local/bin/check-ax",
+        expect_contains: "AX_OK",
+    }
+    let tcc_ok = parse_tcc_hook_output(tcc_spec_txt, 0, "AX_OK: trusted", "")
+    assert tcc_ok.granted == true
+    assert tcc_ok.status == "ok"
+    let tcc_mismatch = parse_tcc_hook_output(tcc_spec_txt, 0, "AX_DENIED", "")
+    assert tcc_mismatch.granted == false
+    assert tcc_mismatch.status == "mismatch"
+
+    // 5. Combined posture JSON snapshot parser
+    let snap = parse_macos_posture_snapshot_json("""
+        {
+          "filevault_output": "FileVault is On.",
+          "firewall_output": "Firewall is enabled. (State = 1)",
+          "firewall_stealth_output": "Stealth mode enabled",
+          "xprotect_output": "version: 5284\\ninstall-time: 1760000000",
+          "mrt_output": "version: 148\\ninstall-time: 1759900000",
+          "tcc_checks": [
+            {"name": "screen-rec", "permission": "screen_recording", "granted": false, "severity": "warn", "detail": "denied"},
+            {"name": "accessibility", "permission": "accessibility", "granted": true}
+          ]
+        }
+    """)?
+    assert snap.filevault_checked == true
+    assert snap.filevault_enabled == true
+    assert snap.firewall_checked == true
+    assert snap.firewall_enabled == true
+    assert snap.firewall_stealth_enabled == true
+    assert snap.xprotect_checked == true
+    assert snap.xprotect_version == "5284"
+    assert snap.xprotect_updated_at == 1760000000
+    assert snap.tcc_checks.len() == 2
+    assert snap.tcc_failed_count == 1
+    assert snap.tcc_checks[0].name == "accessibility"
+    assert snap.tcc_checks[1].name == "screen-rec"
+}
+
+test "config-integrity SHA-256 drift detects pinned & baseline changes while storing zero raw file contents" {
+    // Known FIPS 180-4 SHA-256 vectors
+    assert std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("abc").view_of())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("").view_of())) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-integrity-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let auth_keys = tmp.join("authorized_keys")?
+        let sshd_cfg = tmp.join("sshd_config")?
+        let sudoers_manifest = tmp.join("hashes.sha256")?
+        let state_file = tmp.join("integrity-state.json")?
+        let canary = "CANARY_ACCESS_CONFIG_LINE_DO_NOT_EMIT_987654"
+        std.sys.write_text(auth_keys, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST $canary\n")?
+        std.sys.write_text(sshd_cfg, "PermitRootLogin no\nPasswordAuthentication no\n")?
+
+        let (h_auth_initial, sz_auth, st_auth) = hash_file_sha256_streaming(auth_keys, false, MAX_CONFIG_INTEGRITY_FILE_BYTES)
+        assert st_auth == "ok"
+        assert sz_auth > 0
+        assert h_auth_initial.len() == 64
+
+        let (h_sshd_initial, _, st_sshd) = hash_file_sha256_streaming(sshd_cfg, false, MAX_CONFIG_INTEGRITY_FILE_BYTES)
+        assert st_sshd == "ok"
+
+        let sudoers_hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("root ALL=(ALL:ALL) ALL\n").view_of()))
+        std.sys.write_text(sudoers_manifest, "$sudoers_hash  /etc/sudoers\n")?
+
+        let targets = [
+            ConfigIntegrityTarget { name: "authorized_keys", path: auth_keys.clone() },
+            ConfigIntegrityTarget { name: "sshd_config", path: sshd_cfg.clone(), expected_sha256: h_sshd_initial.clone() },
+            ConfigIntegrityTarget { name: "sudoers", path: "/etc/sudoers", expected_sha256: sudoers_hash.clone() },
+            ConfigIntegrityTarget { name: "missing_optional", path: tmp.join("optional_absent")?, allow_missing: true },
+            ConfigIntegrityTarget { name: "missing_required", path: tmp.join("required_absent")?, allow_missing: false },
+        ]
+
+        // Run 1: authorized_keys initializes observed baseline; sshd_config & sudoers match pin;
+        // missing_required flags missing drift; missing_optional is ok.
+        let (facts1, state1, drifts1) = collect_config_integrity_facts(targets, sudoers_manifest, ConfigIntegrityState {})
+        assert facts1.len() == 5
+        assert drifts1 == 1
+        assert facts1[0].entity_key == "config_integrity/authorized_keys"
+        assert facts1[0].payload_json.contains("\"drifted\":false")
+        assert facts1[0].payload_json.contains(h_auth_initial)
+        // Strictly zero raw file contents in payload or state!
+        assert !facts1[0].payload_json.contains(canary)
+        assert !facts1[0].payload_json.contains("ssh-ed25519")
+        assert facts1[1].payload_json.contains("\"drifted\":false")
+        assert facts1[2].payload_json.contains("\"drifted\":false")
+        assert facts1[3].payload_json.contains("\"drifted\":false")
+        assert facts1[4].payload_json.contains("\"drifted\":true")
+        assert facts1[4].payload_json.contains("\"drift_kind\":\"missing\"")
+
+        save_config_integrity_state(state_file, state1)?
+        let persisted_text = std.sys.Fs.read_text(state_file)?
+        assert !persisted_text.contains(canary)
+        assert persisted_text.contains(h_auth_initial)
+
+        // Run 2 (unchanged): payload hash for authorized_keys is byte-for-byte identical (no transition churn).
+        let loaded_state = load_config_integrity_state(state_file)
+        let (facts2, _, drifts2) = collect_config_integrity_facts(targets, sudoers_manifest, loaded_state)
+        assert drifts2 == 1
+        assert facts2[0].payload_json == facts1[0].payload_json
+
+        // Run 3: modify both authorized_keys (baseline drift) and sshd_config (pinned mismatch).
+        std.sys.write_text(auth_keys, "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIROGUE $canary\n")?
+        std.sys.write_text(sshd_cfg, "PermitRootLogin yes\n")?
+        let loaded_state2 = load_config_integrity_state(state_file)
+        let (facts3, state3, drifts3) = collect_config_integrity_facts(targets, sudoers_manifest, loaded_state2)
+        assert drifts3 == 3
+        assert facts3[0].payload_json.contains("\"drifted\":true")
+        assert facts3[0].payload_json.contains("\"drift_kind\":\"baseline_changed\"")
+        assert facts3[0].payload_json.contains("\"baseline_sha256\":\"$h_auth_initial\"")
+        assert !facts3[0].payload_json.contains(canary)
+        assert !facts3[0].payload_json.contains("ROGUE")
+        assert facts3[1].payload_json.contains("\"drifted\":true")
+        assert facts3[1].payload_json.contains("\"drift_kind\":\"pinned_mismatch\"")
+        // Baseline must NOT be overwritten on drift so alerts stay open until remediated/reset.
+        assert state3.baselines.len() == 1
+        assert state3.baselines[0].sha256 == h_auth_initial
+
+        // Pure evaluator edge cases: symlink_refused and unreadable
+        let (sym_p, _) = evaluate_config_integrity_target(
+            ConfigIntegrityTarget { name: "sudoers", path: "/etc/sudoers" },
+            "",
+            -1,
+            "symlink_refused",
+            .None,
+        )
+        assert sym_p.drifted == true
+        assert sym_p.drift_kind == "symlink_refused"
+
+        let (unr_p, _) = evaluate_config_integrity_target(
+            ConfigIntegrityTarget { name: "sudoers", path: "/etc/sudoers" },
+            "",
+            -1,
+            "unreadable",
+            .None,
+        )
+        assert unr_p.drifted == true
+        assert unr_p.drift_kind == "unreadable"
+    }
+}
+
+test "GitHub security alert parsers aggregate Secret Scanning & Dependabot counts without storing secret values" {
+    let secret_canary = "DUMMY_CANARY_LEAKED_VALUE_MUST_NEVER_APPEAR_999"
+    let ss_json = """
+        [
+          {
+            "number": 1,
+            "state": "open",
+            "secret_type": "github_personal_access_token",
+            "secret": "$secret_canary",
+            "validity": "active",
+            "push_protection_bypassed": false
+          },
+          {
+            "number": 2,
+            "state": "open",
+            "secret_type": "aws_secret_access_key",
+            "secret": "ANOTHER_CANARY_SECRET_42",
+            "validity": "unknown",
+            "push_protection_bypassed": true
+          },
+          {
+            "number": 3,
+            "state": "resolved",
+            "secret_type": "slack_webhook_url",
+            "secret": "RESOLVED_CANARY_11",
+            "validity": "inactive",
+            "push_protection_bypassed": false
+          }
+        ]
+    """
+    let ss = parse_github_secret_scanning_json(ss_json)?
+    assert ss.open_count == 2
+    assert ss.active_count == 1
+    assert ss.bypassed_count == 1
+    assert ss.secret_types.len() == 2
+    assert ss.secret_types[0] == "aws_secret_access_key"
+    assert ss.secret_types[1] == "github_personal_access_token"
+
+    let dep_json = """
+        [
+          {
+            "number": 10,
+            "state": "open",
+            "security_advisory": { "ghsa_id": "GHSA-aaaa-bbbb-cccc", "cve_id": "CVE-2024-55555", "severity": "critical" }
+          },
+          {
+            "number": 11,
+            "state": "open",
+            "security_advisory": { "ghsa_id": "GHSA-dddd-eeee-ffff", "severity": "high" }
+          },
+          {
+            "number": 12,
+            "state": "open",
+            "security_vulnerability": { "severity": "moderate" }
+          },
+          {
+            "number": 13,
+            "state": "open",
+            "security_advisory": { "ghsa_id": "GHSA-1111-2222-3333", "severity": "low" }
+          },
+          {
+            "number": 14,
+            "state": "fixed",
+            "security_advisory": { "ghsa_id": "GHSA-9999-9999-9999", "severity": "critical" }
+          }
+        ]
+    """
+    let dep = parse_github_dependabot_json(dep_json)?
+    assert dep.total == 4
+    assert dep.critical == 1
+    assert dep.high == 1
+    assert dep.medium == 1
+    assert dep.low == 1
+    assert dep.advisories.len() == 3
+    assert dep.advisories.contains("CVE-2024-55555")
+    assert dep.advisories.contains("GHSA-dddd-eeee-ffff")
+
+    let fact = build_github_security_alerts_fact(GithubSecurityAlertsPayload {
+        repo: "example/app",
+        secret_scanning_checked: true,
+        secret_scanning_open: ss.open_count,
+        secret_scanning_active: ss.active_count,
+        secret_scanning_bypassed: ss.bypassed_count,
+        secret_types: ss.secret_types,
+        dependabot_checked: true,
+        dependabot_total: dep.total,
+        dependabot_critical: dep.critical,
+        dependabot_high: dep.high,
+        dependabot_medium: dep.medium,
+        dependabot_low: dep.low,
+        dependabot_advisories: dep.advisories,
+        exposure: "public",
+    })
+    assert fact.entity_key == "github_security/example-app"
+    assert fact.kind == "github_security_alerts"
+    assert !fact.payload_json.contains(secret_canary)
+    assert !fact.payload_json.contains("ANOTHER_CANARY_SECRET_42")
+    assert fact.payload_json.contains("\"secret_scanning_open\":2")
+    assert fact.payload_json.contains("\"dependabot_critical\":1")
+
+    // Pre-aggregated summary JSON format also parses cleanly
+    let ss_sum = parse_github_secret_scanning_json("{\"open\":1,\"active\":1,\"bypassed\":0,\"secret_types\":[\"npm_token\"]}")?
+    assert ss_sum.open_count == 1
+    assert ss_sum.secret_types[0] == "npm_token"
+    let dep_sum = parse_github_dependabot_json("{\"critical\":0,\"high\":3,\"medium\":2,\"low\":1,\"advisories\":[\"CVE-2024-1111\"]}")?
+    assert dep_sum.total == 6
+    assert dep_sum.high == 3
+}
+
+test "sp_is_github_feature_disabled_error treats archived-repo Dependabot 403 and disabled features as disabled" {
+    // Archived-repository HTTP 403 via gh stderr or JSON stdout
+    assert sp_is_github_feature_disabled_error(
+        "gh: Dependabot alerts are not available for archived repositories. (HTTP 403)",
+        "",
+    )
+    assert sp_is_github_feature_disabled_error(
+        "",
+        "{\"message\":\"Dependabot alerts are not available for archived repositories.\",\"status\":\"403\"}",
+    )
+
+    // Other disabled-feature responses
+    assert sp_is_github_feature_disabled_error("Dependabot alerts are disabled for this repository.", "")
+    assert sp_is_github_feature_disabled_error("Secret scanning is disabled on this repository.", "")
+    assert sp_is_github_feature_disabled_error("Feature is not enabled for this repository.", "")
+    assert sp_is_github_feature_disabled_error("gh: Not Found (HTTP 404)", "")
+
+    // Genuine probe failures (auth/rate-limit/server errors) must NOT be treated as disabled
+    assert !sp_is_github_feature_disabled_error(
+        "gh: Resource not accessible by personal access token (HTTP 403)",
+        "",
+    )
+    assert !sp_is_github_feature_disabled_error("gh: API rate limit exceeded (HTTP 403)", "")
+    assert !sp_is_github_feature_disabled_error("HTTP 500 Internal Server Error", "")
+}
+
+test "security-audit and workstation collectors wire all four security-posture checks end-to-end" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-posture-e2e-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let brew_file = tmp.join("brew.json")?
+        std.sys.write_text(brew_file, """
+            {"formulae":[{"name":"openssl@3","installed_versions":["3.3.0"],"current_version":"3.4.0","pinned":false}],"casks":[]}
+        """)?
+        let posture_file = tmp.join("posture.json")?
+        std.sys.write_text(posture_file, """
+            {"filevault_output":"FileVault is Off.","firewall_output":"Firewall is disabled. (State = 0)","xprotect_output":"version: 5280\\ninstall-time: 1750000000"}
+        """)?
+        let sshd_file = tmp.join("sshd_config")?
+        std.sys.write_text(sshd_file, "PermitRootLogin no\n")?
+        let wrong_pin = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("different-content").view_of()))
+
+        let dep_file = tmp.join("dependabot.json")?
+        std.sys.write_text(dep_file, """
+            [{"state":"open","security_advisory":{"ghsa_id":"GHSA-1234-5678-9999","severity":"high"}}]
+        """)?
+        let ss_file = tmp.join("secret_scanning.json")?
+        std.sys.write_text(ss_file, """
+            [{"state":"open","secret_type":"github_personal_access_token","secret":"CANARY_MUST_NOT_LEAK","validity":"active"}]
+        """)?
+
+        let sa_toml = tmp.join("security-audit.toml")?
+        std.sys.write_text(sa_toml, """
+            [collector]
+            host = "mac-node-a"
+
+            [homebrew]
+            file = "$brew_file"
+            watch_packages = ["openssl", "curl", "gh"]
+
+            [macos_posture]
+            posture_file = "$posture_file"
+            xprotect_max_age_days = 14
+
+            [config_integrity]
+            state_file = "${tmp.join("ci-state.json")?}"
+
+            [[config_integrity.files]]
+            name = "sshd_config"
+            path = "$sshd_file"
+            expected_sha256 = "$wrong_pin"
+
+            [[github_repos]]
+            repo = "example/app"
+            exposure = "public"
+            dependabot_json = "$dep_file"
+            secret_scanning_json = "$ss_file"
+        """)?
+
+        let (cfg, dry) = build_security_audit_collect_config(["--config", sa_toml, "--dry-run"])?
+        assert dry == true
+        let (facts, _, failed) = collect_security_audit_facts_with_state(cfg, 1_760_000_000)
+        assert failed == false
+
+        let has_brew = false
+        let has_posture = false
+        let has_integrity = false
+        let has_github = false
+        let has_summary = false
+        for i in 0..facts.len() {
+            assert !facts[i].payload_json.contains("CANARY_MUST_NOT_LEAK")
+            assert !facts[i].payload_json.contains("PermitRootLogin")
+            match facts[i].kind {
+                "homebrew_outdated" => has_brew = true,
+                "macos_security_posture" => has_posture = true,
+                "config_integrity" => has_integrity = true,
+                "github_security_alerts" => has_github = true,
+                "security_audit_summary" => {
+                    has_summary = true
+                    assert facts[i].payload_json.contains("\"homebrew_watched_outdated\":1")
+                    assert facts[i].payload_json.contains("\"config_integrity_drifts\":1")
+                    assert facts[i].payload_json.contains("\"github_alert_repos\":1")
+                },
+                _ => (),
+            }
+        }
+        assert has_brew && has_posture && has_integrity && has_github && has_summary
+
+        // Workstation CLI parsing for the new flags
+        let (ws_cfg, ws_dry) = build_workstation_collect_config([
+            "--host", "mac-ws-1",
+            "--homebrew-file", brew_file,
+            "--brew-watch", "openssl",
+            "--macos-posture-file", posture_file,
+            "--xprotect-max-age-days", "21",
+            "--integrity-file", "sshd=$sshd_file:$wrong_pin",
+            "--dry-run",
+        ])?
+        assert ws_dry == true
+        assert ws_cfg.brew_watch_packages.len() == 1
+        assert ws_cfg.xprotect_max_age_days == 21
+        assert ws_cfg.integrity_targets.len() == 1
+        assert ws_cfg.integrity_targets[0].name == "sshd"
+        assert ws_cfg.integrity_targets[0].expected_sha256 == wrong_pin
+    }
+}

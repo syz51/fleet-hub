@@ -1,0 +1,352 @@
+namespace fleet_hub
+
+priv fn ui_test_resp_body(move resp: http.Response) -> str fails { std.Malformed } {
+    let tx = std.bytes.Bytes.new()
+    let date = std.bytes.of_str("Wed, 30 Dec 2026 00:00:00 GMT")
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    tx.to_str()?
+}
+
+test "is_ui_route separates SPA/assets from API and metrics paths" {
+    assert is_ui_route("/")
+    assert is_ui_route("/fleet")
+    assert is_ui_route("/entities/node-a/cpu")
+    assert is_ui_route("/diffs")
+    assert is_ui_route("/sources")
+    assert is_ui_route("/assets/index-abc123.js")
+    assert !is_ui_route("/v1")
+    assert !is_ui_route("/v1/anomalies")
+    assert !is_ui_route("/v1/events")
+    assert !is_ui_route("/metrics")
+    assert !is_ui_route("/metrics/custom")
+}
+
+test "serve_ui_request serves embedded HTML with CSP, ETag 304, SPA fallback, and 404 on missing assets" {
+    provide { std.sys.Host } {
+        let root_resp = serve_ui_request("", http.Method.Get, "/", .None, .None)
+        let root_etag = root_resp.header("ETag") ?? ""
+        assert !root_etag.is_empty()
+        let root_wire = ui_test_resp_body(move root_resp)?
+        assert root_wire.starts_with("HTTP/1.1 200 ")
+        assert root_wire.contains("Content-Type: text/html; charset=utf-8")
+        assert root_wire.contains("Content-Security-Policy:")
+        assert root_wire.contains("X-Content-Type-Options: nosniff")
+        assert root_wire.contains("Referrer-Policy: no-referrer")
+        assert root_wire.contains("fleet-hub")
+
+        // Matching ETag returns 304 Not Modified without body.
+        let not_mod = serve_ui_request("", http.Method.Get, "/", .Some("gzip"), .Some(root_etag))
+        let not_mod_wire = ui_test_resp_body(move not_mod)?
+        assert not_mod_wire.starts_with("HTTP/1.1 304 ")
+
+        // Extensionless SPA routes fall back to index.html.
+        let spa_resp = serve_ui_request("", http.Method.Get, "/fleet", .None, .None)
+        let spa_wire = ui_test_resp_body(move spa_resp)?
+        assert spa_wire.starts_with("HTTP/1.1 200 ")
+        assert spa_wire.contains("Content-Type: text/html; charset=utf-8")
+
+        // Missing static asset paths return JSON 404 instead of index.html.
+        let miss_resp = serve_ui_request("", http.Method.Get, "/assets/does-not-exist.js", .None, .None)
+        let miss_wire = ui_test_resp_body(move miss_resp)?
+        assert miss_wire.starts_with("HTTP/1.1 404 ")
+
+        // Path traversal and leading double-slash absolute paths are rejected with 400.
+        let bad_resp = serve_ui_request("", http.Method.Get, "/../etc/passwd", .None, .None)
+        let bad_wire = ui_test_resp_body(move bad_resp)?
+        assert bad_wire.starts_with("HTTP/1.1 400 ")
+
+        let dbl_resp = serve_ui_request("", http.Method.Get, "//etc/passwd", .None, .None)
+        let dbl_wire = ui_test_resp_body(move dbl_resp)?
+        assert dbl_wire.starts_with("HTTP/1.1 400 ")
+    }
+}
+
+test "serve_ui_request supports --ui-dir disk override and blocks // absolute escape" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-dir-")?
+        defer {
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-dir test cleanup failed"),
+            }
+        }
+
+        let idx_path = std.path.join(dir.path(), "index.html")
+        std.sys.write_text(idx_path, "<!doctype html><title>disk-ui-override</title>")?
+
+        let resp = serve_ui_request(dir.path(), http.Method.Get, "/sources", .None, .None)
+        let wire = ui_test_resp_body(move resp)?
+        assert wire.starts_with("HTTP/1.1 200 ")
+        assert wire.contains("disk-ui-override")
+        assert wire.contains("Content-Security-Policy:")
+
+        let escape_resp = serve_ui_request(dir.path(), http.Method.Get, "//etc/passwd", .None, .None)
+        let escape_wire = ui_test_resp_body(move escape_resp)?
+        assert escape_wire.starts_with("HTTP/1.1 400 ")
+    }
+}
+
+test "serve_ui_request --ui-dir negotiates .gz sidecars, falls back uncompressed, and serves ETag/304" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-gz-")?
+        defer {
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-gz test cleanup failed"),
+            }
+        }
+
+        let assets_dir = std.path.join(dir.path(), "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+
+        let js_raw = "export const fleetHubBanner = 'anomaly-first-observability-payload-repeated-repeated-repeated';"
+        let js_gz = std.compress.gzip.compress(std.bytes.of_str(js_raw).view_of())
+        std.sys.write_text(std.path.join(assets_dir, "app-1234.js"), js_raw)?
+        std.sys.Fs.write(std.path.join(assets_dir, "app-1234.js.gz"), js_gz)?
+
+        let css_raw = "body{color:#111}"
+        std.sys.write_text(std.path.join(assets_dir, "plain.css"), css_raw)?
+
+        // 1. Client accepting gzip receives .gz sidecar with Content-Encoding, Vary, ETag, and immutable cache.
+        let gz_resp = serve_ui_request(dir.path(), http.Method.Get, "/assets/app-1234.js", .Some("deflate, gzip"), .None)
+        assert gz_resp.status == 200u16
+        assert gz_resp.content_type == "application/javascript; charset=utf-8"
+        assert (gz_resp.header("Content-Encoding") ?? "") == "gzip"
+        assert (gz_resp.header("Vary") ?? "") == "Accept-Encoding"
+        assert (gz_resp.header("Cache-Control") ?? "") == "public, max-age=31536000, immutable"
+        assert (gz_resp.header("X-Content-Type-Options") ?? "") == "nosniff"
+        assert (gz_resp.header("Referrer-Policy") ?? "") == "no-referrer"
+        let gz_etag = gz_resp.header("ETag") ?? ""
+        assert gz_etag.starts_with("\"") && gz_etag.ends_with("\"") && gz_etag.len() == 18u64
+        match gz_resp.body {
+            http.Body.Bytes(raw) => {
+                let decompressed = std.compress.gzip.decompress(raw.view_of(), 65536u64) catch {
+                    _ => {
+                        assert false
+                        return ()
+                    },
+                }
+                assert std.text.from_utf8(decompressed)? == js_raw
+            },
+            _ => assert false,
+        }
+
+        // 2. Matching If-None-Match (including weak W/ prefix) returns 304 preserving headers and empty body.
+        let not_mod_gz = serve_ui_request(
+            dir.path(),
+            http.Method.Get,
+            "/assets/app-1234.js",
+            .Some("gzip"),
+            .Some("W/$gz_etag"),
+        )
+        assert not_mod_gz.status == 304u16
+        assert (not_mod_gz.header("ETag") ?? "") == gz_etag
+        assert (not_mod_gz.header("Cache-Control") ?? "") == "public, max-age=31536000, immutable"
+        assert (not_mod_gz.header("Vary") ?? "") == "Accept-Encoding"
+        assert (not_mod_gz.header("X-Content-Type-Options") ?? "") == "nosniff"
+        assert (not_mod_gz.header("Referrer-Policy") ?? "") == "no-referrer"
+        assert not_mod_gz.body == http.Body.Empty
+
+        // 3. Without gzip acceptance (or gzip;q=0), uncompressed file is served with distinct ETag and Vary.
+        let raw_resp = serve_ui_request(dir.path(), http.Method.Get, "/assets/app-1234.js", .Some("gzip;q=0"), .None)
+        assert raw_resp.status == 200u16
+        assert raw_resp.header("Content-Encoding") is .None
+        assert (raw_resp.header("Vary") ?? "") == "Accept-Encoding"
+        let raw_etag = raw_resp.header("ETag") ?? ""
+        assert !raw_etag.is_empty() && raw_etag != gz_etag
+        let raw_wire = ui_test_resp_body(move raw_resp)?
+        assert raw_wire.contains(js_raw)
+
+        // Matching raw ETag returns 304; mismatched gzip ETag on identity request returns 200.
+        let not_mod_raw = serve_ui_request(dir.path(), http.Method.Get, "/assets/app-1234.js", .None, .Some(raw_etag))
+        assert not_mod_raw.status == 304u16
+        assert not_mod_raw.body == http.Body.Empty
+
+        let mismatch_resp = serve_ui_request(dir.path(), http.Method.Get, "/assets/app-1234.js", .None, .Some(gz_etag))
+        assert mismatch_resp.status == 200u16
+        assert mismatch_resp.header("Content-Encoding") is .None
+
+        // 4. Asset without a .gz sidecar gracefully falls back to uncompressed even when gzip is accepted.
+        let plain_resp = serve_ui_request(dir.path(), http.Method.Get, "/assets/plain.css", .Some("gzip"), .None)
+        assert plain_resp.status == 200u16
+        assert plain_resp.content_type == "text/css; charset=utf-8"
+        assert plain_resp.header("Content-Encoding") is .None
+        assert (plain_resp.header("Vary") ?? "") == "Accept-Encoding"
+        assert plain_resp.header("ETag") is .Some(_)
+        let plain_wire = ui_test_resp_body(move plain_resp)?
+        assert plain_wire.contains(css_raw)
+    }
+}
+
+test "serve_ui_request --ui-dir rejects symlinked .gz sidecars and supports SPA index.html.gz fallback" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-sym-")?
+        defer {
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-sym test cleanup failed"),
+            }
+        }
+        let outside = std.r#test.TempDir.with_prefix("fleet-hub-ui-outside-")?
+        defer {
+            outside.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-outside test cleanup failed"),
+            }
+        }
+
+        let assets_dir = std.path.join(dir.path(), "assets")
+        std.sys.Fs.make_dir_all(assets_dir)?
+
+        let secret_target = std.path.join(outside.path(), "secret.gz")
+        let secret_gz = std.compress.gzip.compress(std.bytes.of_str("TOP-SECRET-OUTSIDE-DATA").view_of())
+        std.sys.Fs.write(secret_target, secret_gz)?
+
+        // Symlinked .gz sidecar next to a real file must be ignored, falling back safely to uncompressed.
+        let safe_js = "console.log('safe-regular-file');"
+        std.sys.write_text(std.path.join(assets_dir, "safe.js"), safe_js)?
+        std.sys.Fs.symlink(secret_target, std.path.join(assets_dir, "safe.js.gz"))?
+
+        let safe_resp = serve_ui_request(dir.path(), http.Method.Get, "/assets/safe.js", .Some("gzip"), .None)
+        assert safe_resp.status == 200u16
+        assert safe_resp.header("Content-Encoding") is .None
+        let safe_wire = ui_test_resp_body(move safe_resp)?
+        assert safe_wire.contains(safe_js)
+        assert !safe_wire.contains("TOP-SECRET-OUTSIDE-DATA")
+
+        // Symlinked .gz sidecar with no regular fallback returns 404 (never follows symlink).
+        std.sys.Fs.symlink(secret_target, std.path.join(assets_dir, "only-link.js.gz"))?
+        let sym_miss = serve_ui_request(dir.path(), http.Method.Get, "/assets/only-link.js", .Some("gzip"), .None)
+        assert sym_miss.status == 404u16
+
+        // Symlinked intermediate directory containing a .gz sidecar is also rejected with 404.
+        std.sys.Fs.write(std.path.join(outside.path(), "leak.js.gz"), secret_gz)?
+        std.sys.Fs.symlink(outside.path(), std.path.join(dir.path(), "linked-dir"))?
+        let dir_sym_miss = serve_ui_request(dir.path(), http.Method.Get, "/linked-dir/leak.js", .Some("gzip"), .None)
+        assert dir_sym_miss.status == 404u16
+
+        // SPA index.html.gz fallback for extensionless routes (/fleet) with ETag/304 and CSP.
+        let idx_html = "<!doctype html><html><head><title>spa-disk-gz</title></head><body>fleet-hub</body></html>"
+        let idx_gz = std.compress.gzip.compress(std.bytes.of_str(idx_html).view_of())
+        std.sys.write_text(std.path.join(dir.path(), "index.html"), idx_html)?
+        std.sys.Fs.write(std.path.join(dir.path(), "index.html.gz"), idx_gz)?
+
+        let spa_gz = serve_ui_request(dir.path(), http.Method.Get, "/fleet", .Some("gzip"), .None)
+        assert spa_gz.status == 200u16
+        assert spa_gz.content_type == "text/html; charset=utf-8"
+        assert (spa_gz.header("Content-Encoding") ?? "") == "gzip"
+        assert (spa_gz.header("Vary") ?? "") == "Accept-Encoding"
+        assert (spa_gz.header("Cache-Control") ?? "") == "no-cache"
+        assert spa_gz.header("Content-Security-Policy") is .Some(_)
+        let spa_etag = spa_gz.header("ETag") ?? ""
+        assert !spa_etag.is_empty()
+        match spa_gz.body {
+            http.Body.Bytes(raw) => {
+                let decompressed = std.compress.gzip.decompress(raw.view_of(), 65536u64) catch {
+                    _ => {
+                        assert false
+                        return ()
+                    },
+                }
+                assert std.text.from_utf8(decompressed)? == idx_html
+            },
+            _ => assert false,
+        }
+
+        // SPA 304 preserves ETag, Cache-Control, Vary, and CSP.
+        let spa_304 = serve_ui_request(dir.path(), http.Method.Get, "/fleet", .Some("gzip"), .Some(spa_etag.clone()))
+        assert spa_304.status == 304u16
+        assert (spa_304.header("ETag") ?? "") == spa_etag
+        assert (spa_304.header("Cache-Control") ?? "") == "no-cache"
+        assert (spa_304.header("Vary") ?? "") == "Accept-Encoding"
+        assert spa_304.header("Content-Security-Policy") is .Some(_)
+        assert spa_304.body == http.Body.Empty
+
+        // Without gzip acceptance, SPA fallback serves uncompressed index.html.
+        let spa_raw = serve_ui_request(dir.path(), http.Method.Get, "/fleet", .None, .None)
+        assert spa_raw.status == 200u16
+        assert spa_raw.header("Content-Encoding") is .None
+        assert (spa_raw.header("Vary") ?? "") == "Accept-Encoding"
+        let spa_raw_wire = ui_test_resp_body(move spa_raw)?
+        assert spa_raw_wire.contains("spa-disk-gz")
+    }
+}
+
+test "SSE live event hub enforces read auth, sends hello, and publishes deltas on ingest and mutations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-sse-")?
+        defer {
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: sse test cleanup failed"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "sse.db")
+
+        let init_db = init_store(db_path) catch {
+            _ => {
+                assert false
+                return ()
+            },
+        }
+        close_store(move init_db)
+
+        let cfg = ServerConfig {
+            db_path: db_path.clone(),
+            port: 9490,
+            ingest_token: "sse-secret",
+            thresholds: fleet_core.default_thresholds(),
+            auth: AuthConfig {
+                require_read_auth: true,
+                tokens: [
+                    AuthTokenRule {
+                        id: "admin",
+                        role: "admin",
+                        secrets: ["sse-secret"].to_vec(),
+                    },
+                ].to_vec(),
+            },
+        }
+        let policy = effective_auth_policy(cfg)
+        let sse_rt = std.sync.Shared.new_mutex(SseRuntimeState {})
+        defer { std.sync.Shared.release_mutex(move sse_rt) }
+
+        let key = std.crypto.SipKey.from_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        provide { http.SseHub.MemoryWithKey(key, http.SseHubConfig {}) } {
+            let meta = http.RequestMeta {
+                conn_id: http.ConnId { slot: 7u32, gen: 1u32 },
+            }
+            // Unauthenticated SSE stream is rejected with 401.
+            let denied = handle_sse_request(cfg, policy, meta, .None, sse_rt)
+            assert denied is http.Outcome.Reply(_)
+
+            // Authenticated SSE stream subscribes and queues an immediate hello frame.
+            let ok_out = handle_sse_request(cfg, policy, meta, .Some("Bearer sse-secret"), sse_rt)
+            assert ok_out is http.Outcome.Sse { .. }
+            assert http.SseHub.subscriber_count(SSE_TOPIC_FLEET) == 1u64
+
+            let initial = http.SseHub.drain_pending()
+            assert initial.len() == 1u64
+            assert initial[0].frame.event == "hello"
+            assert initial[0].frame.data.contains("\"version\":\"${fleet_core.version()}\"")
+
+            // Publishing a fleet delta reaches the subscribed connection.
+            publish_sse_delta_event(sse_rt, SseDeltaEvent {
+                seq: 0u64,
+                kind: "ingest",
+                host: "node-a",
+                source_id: "host@node-a",
+                transitions: 1u64,
+                active_anomalies: 2u64,
+                critical_anomalies: 1u64,
+                sources_count: 1u64,
+                entities_count: 3u64,
+                ts: 1700000000,
+            })
+            let deltas = http.SseHub.drain_pending()
+            assert deltas.len() == 1u64
+            assert deltas[0].frame.event == "fleet_delta"
+            assert deltas[0].frame.data.contains("\"host\":\"node-a\"")
+            assert deltas[0].frame.data.contains("\"active_anomalies\":2")
+
+            // Closing connection unsubscribes cleanly.
+            http.SseHub.unsubscribe_all(meta.conn_id)
+            assert http.SseHub.subscriber_count(SSE_TOPIC_FLEET) == 0u64
+        }
+    }
+}

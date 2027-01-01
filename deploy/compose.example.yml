@@ -2,6 +2,7 @@ services:
   fleet-hub:
     build:
       context: .
+      target: runtime-hub
     image: fleet-hub:local
     restart: unless-stopped
     user: "11095:11095"
