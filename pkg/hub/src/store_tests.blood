@@ -1254,6 +1254,43 @@ test "run_maintenance_tick surfaces and escalates macos_xprotect for a macos_sec
     }
 }
 
+test "run_maintenance_tick opens pr_stalled for a repo_state-only store without new ingests" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t0: i64 = 1_800_000_000
+        let cfg = fleet_core.ThresholdsConfig {
+            pr_stalled_hours: 48,
+            compaction_interval_secs: 0,
+        }
+
+        // Low-frequency source stays fresh across the test window.
+        upsert_source(mut store, "repo@node-a", "node-a", 604_800, t0, "ok", "{}")?
+
+        // Store contains ONLY a repo_state entity with one open PR updated at t0 - 24h.
+        let pr_updated = t0 - (24 * 3600)
+        let _ = upsert_entity(mut store, "node-a", "repo@node-a", fleet_core.FactInput {
+            entity_key: "repo/example/app",
+            kind: "repo_state",
+            payload_json: "{\"repo\":\"example/app\",\"open_prs\":1,\"stalled_prs\":0,\"open_pr_updated_at\":[$pr_updated]}",
+        }, t0)?
+
+        // At t0 (PR is 24h old < 48h): 0 anomalies.
+        let t_init = run_maintenance_tick(mut store, t0, cfg)?
+        assert t_init.stale_findings == 0
+        assert list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?.len() == 0
+
+        // At t0 + 24h (PR is now 48h old >= 48h): opens pr_stalled without new ingests.
+        let t_stalled = run_maintenance_tick(mut store, t0 + (24 * 3600), cfg)?
+        assert t_stalled.stale_findings == 0
+        let active = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?
+        assert active.len() == 1
+        assert active[0].dedup_key == "pr_stalled:example/app"
+        assert active[0].summary.contains("48h stall threshold")
+    }
+}
+
 test "reopening resolved anomaly resets first_seen_at and digest_notified_mask while preserving id" {
     provide { std.sys.Host } {
         let store = open_memory_store()?

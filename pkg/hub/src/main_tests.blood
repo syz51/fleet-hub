@@ -1440,6 +1440,7 @@ test "collect --help and -h resolve collector list and per-subcommand usage" {
     assert repo_help.contains("--local-only")
     assert repo_help.contains("--scan-dir DIR")
     assert repo_help.contains("--stale-branch-days N")
+    assert repo_help.contains("--pr-stalled-hours N")
 
     let .Some(ck_help) = fleet_collectors.collect_subcommand_usage_text("cockpit") else {
         assert false

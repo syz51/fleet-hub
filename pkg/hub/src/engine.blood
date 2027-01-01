@@ -941,7 +941,12 @@ priv fn eval_profiler(e: fleet_core.EntityRecord, mut out: Vec<fleet_core.Anomal
     })
 }
 
-priv fn eval_repo_state(e: fleet_core.EntityRecord, mut out: Vec<fleet_core.AnomalyFinding>) {
+priv fn eval_repo_state(
+    e: fleet_core.EntityRecord,
+    now_secs: i64,
+    cfg: fleet_core.ThresholdsConfig,
+    mut out: Vec<fleet_core.AnomalyFinding>,
+) {
     let repo = json_str(e.payload_json, "repo", e.entity_key)
     let default_branch = json_str(e.payload_json, "default_branch", "")
     let failing_ci = json_i64(e.payload_json, "failing_ci", 0)
@@ -959,18 +964,35 @@ priv fn eval_repo_state(e: fleet_core.EntityRecord, mut out: Vec<fleet_core.Anom
         })
     }
 
-    let stalled_prs = json_i64(e.payload_json, "stalled_prs", 0)
-    if stalled_prs > 0 {
-        out.push(fleet_core.AnomalyFinding {
-            dedup_key: "pr_stalled:$repo",
-            severity: "warn",
-            category: "ci",
-            host: e.host.clone(),
-            entity_key: e.entity_key.clone(),
-            title: "Stalled PRs on $repo ($stalled_prs)",
-            summary: "$repo has $stalled_prs PR(s) open past the stall threshold",
-            evidence_json: e.payload_json.clone(),
-        })
+    let pr_stalled_hours = clamp_i64(cfg.pr_stalled_hours, 0, 8760)
+    if pr_stalled_hours > 0 {
+        let open_pr_updated_at = json_i64_list(e.payload_json, "open_pr_updated_at")
+        let (stalled_prs, summary) = if !open_pr_updated_at.is_empty() && now_secs > 0 {
+            let stall_secs = pr_stalled_hours * 3600
+            let count: i64 = 0
+            for i in 0..open_pr_updated_at.len() {
+                let updated_at = open_pr_updated_at[i]
+                if now_secs > updated_at && (now_secs - updated_at) >= stall_secs {
+                    count += 1
+                }
+            }
+            (count, "$repo has $count PR(s) open past the ${pr_stalled_hours}h stall threshold")
+        } else {
+            let legacy_stalled = json_i64(e.payload_json, "stalled_prs", 0)
+            (legacy_stalled, "$repo has $legacy_stalled PR(s) open past the stall threshold")
+        }
+        if stalled_prs > 0 {
+            out.push(fleet_core.AnomalyFinding {
+                dedup_key: "pr_stalled:$repo",
+                severity: "warn",
+                category: "ci",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Stalled PRs on $repo ($stalled_prs)",
+                summary,
+                evidence_json: e.payload_json.clone(),
+            })
+        }
     }
 
     let dirty_main = json_bool(e.payload_json, "dirty_main", false)
@@ -3990,6 +4012,37 @@ priv fn eval_version_skew(entities: [fleet_core.EntityRecord], cfg: fleet_core.T
     }
 }
 
+priv fn json_i64_list(payload: str, key: str) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    let raw = std.bytes.of_str(payload)
+    let cur = std.json.Cursor.new(raw.view_of())
+    let f_opt = cur.opt_field(key) catch {
+        std.json.Bad { .. } => return out,
+    }
+    let .Some(fc) = f_opt else {
+        return out
+    }
+    let kind = fc.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != std.json.Kind.Array {
+        return out
+    }
+    let arr = fc
+    loop {
+        let elem_opt = arr.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = elem_opt else { break }
+        if (try elem.as_i64()) is .Ok(v) {
+            if v > 0 {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
 priv fn json_str_list(payload: str, key: str) -> Vec<str> {
     let out = Vec.new<str>()
     let raw = std.bytes.of_str(payload)
@@ -6654,7 +6707,7 @@ pub fn evaluate_anomalies(
             "block_scheduler" => eval_block_scheduler(e, mut out),
             "os_updates" => eval_os_updates(e, mut out),
             "profiler_finding" => eval_profiler(e, mut out),
-            "repo_state" => eval_repo_state(e, mut out),
+            "repo_state" => eval_repo_state(e, now_secs, cfg, mut out),
             "deploy_target" => eval_deploy_target(e, mut out),
             "deploy_drift" => eval_deploy_drift(e, mut out),
             "schedule_run" => eval_schedule_run(e, mut out),

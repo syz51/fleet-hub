@@ -149,6 +149,8 @@ priv struct RepoStatePayload {
     default_sha: str,
     open_prs: i64,
     stalled_prs: i64,
+    @std.Json(omit_empty)
+    open_pr_updated_at: Vec<i64> = [],
     failing_ci: i64,
     failing_checks: Vec<str> = [],
     dirty_main: bool,
@@ -3325,13 +3327,22 @@ pub fn evaluate_commit_ci_json(inputs: CommitCiInputs) -> RepoCiEvaluation {
     }
 }
 
+/// Summary of open PRs parsed from `gh pr list --json number,updatedAt`.
+pub struct PrListSummary {
+    pub open_prs: i64 = 0,
+    pub stalled_prs: i64 = 0,
+    pub open_pr_updated_at: Vec<i64> = [],
+}
+
 /// Parse GitHub PR JSON array (`[{"number":1,"updatedAt":"2026-12-28T00:00:00Z"}]`,
-/// `[{"number":1,"age_hours":30}]`, or `[{"number":1,"stalled":true}]`) returning `(open_count, stalled_count)`.
-pub fn count_prs_json(prs_json: str, now_secs: i64, stall_hours: i64) -> (i64, i64) {
+/// `[{"number":1,"age_hours":30}]`, or `[{"number":1,"stalled":true}]`) returning open count,
+/// stalled count under `stall_hours` (`0` disables), and sorted `updatedAt` Unix epoch timestamps.
+pub fn summarize_prs_json(prs_json: str, now_secs: i64, stall_hours: i64) -> PrListSummary {
     let raw = std.bytes.of_str(prs_json)
     let cur = std.json.Cursor.new(raw.view_of())
     let open: i64 = 0
     let stalled: i64 = 0
+    let open_pr_updated_at = Vec.new<i64>()
     let stall_secs = if stall_hours > 0 { stall_hours * 3600 } else { 0 }
     loop {
         let elem_opt = cur.next_elem() catch {
@@ -3345,32 +3356,42 @@ pub fn count_prs_json(prs_json: str, now_secs: i64, stall_hours: i64) -> (i64, i
             let age_h = elem.i64_or("age_hours", 0) catch {
                 std.json.Bad { .. } => 0,
             }
-            let rfc_stalled = if stall_secs > 0 && now_secs > 0 {
-                let updated_opt = elem.opt_str("updatedAt") catch {
-                    std.json.Bad { .. } => .None,
-                }
-                if updated_opt is .Some(ts_str) {
-                    let parsed = try std.time.parse_rfc3339(ts_str)
-                    if parsed is .Ok(ts) {
-                        let updated_secs = ts.ns / 1_000_000_000
-                        now_secs > updated_secs && (now_secs - updated_secs) >= stall_secs
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
+            let updated_secs: i64 = 0
+            let updated_opt = elem.opt_str("updatedAt") catch {
+                std.json.Bad { .. } => .None,
             }
-            if flagged || rfc_stalled || (stall_hours > 0 && age_h >= stall_hours) {
+            if updated_opt is .Some(ts_str) {
+                let parsed = try std.time.parse_rfc3339(ts_str)
+                if parsed is .Ok(ts) {
+                    let secs = ts.ns / 1_000_000_000
+                    if secs > 0 {
+                        updated_secs = secs
+                        open_pr_updated_at.push(secs)
+                    }
+                }
+            }
+            let rfc_stalled = stall_secs > 0 && now_secs > 0 && updated_secs > 0 &&
+                now_secs > updated_secs && (now_secs - updated_secs) >= stall_secs
+            if stall_hours > 0 && (flagged || rfc_stalled || age_h >= stall_hours) {
                 stalled += 1
             }
         } else {
             break
         }
     }
-    (open, stalled)
+    open_pr_updated_at.sort()
+    PrListSummary {
+        open_prs: open,
+        stalled_prs: stalled,
+        open_pr_updated_at,
+    }
+}
+
+/// Parse GitHub PR JSON array (`[{"number":1,"updatedAt":"2026-12-28T00:00:00Z"}]`,
+/// `[{"number":1,"age_hours":30}]`, or `[{"number":1,"stalled":true}]`) returning `(open_count, stalled_count)`.
+pub fn count_prs_json(prs_json: str, now_secs: i64, stall_hours: i64) -> (i64, i64) {
+    let summary = summarize_prs_json(prs_json, now_secs, stall_hours)
+    (summary.open_prs, summary.stalled_prs)
 }
 
 /// Returns `true` when `s` is a valid GitHub owner/organization segment.
@@ -3440,6 +3461,7 @@ pub struct RepoStateSpec {
     pub default_sha: str = "",
     pub open_prs: i64 = 0,
     pub stalled_prs: i64 = 0,
+    pub open_pr_updated_at: Vec<i64> = [],
     pub failing_ci: i64 = 0,
     pub failing_checks: Vec<str> = [],
     pub dirty_main: bool = false,
@@ -3453,6 +3475,8 @@ pub struct RepoStateSpec {
 }
 
 pub fn build_repo_state_fact(move spec: RepoStateSpec) -> fleet_core.FactInput {
+    let open_pr_updated_at = spec.open_pr_updated_at
+    open_pr_updated_at.sort()
     fleet_core.FactInput {
         entity_key: "repo/${spec.repo}",
         kind: "repo_state",
@@ -3462,6 +3486,7 @@ pub fn build_repo_state_fact(move spec: RepoStateSpec) -> fleet_core.FactInput {
             default_sha: spec.default_sha,
             open_prs: spec.open_prs,
             stalled_prs: spec.stalled_prs,
+            open_pr_updated_at,
             failing_ci: spec.failing_ci,
             failing_checks: spec.failing_checks,
             dirty_main: spec.dirty_main,
@@ -5357,6 +5382,7 @@ pub struct RepoCollectOptions {
     pub exclude_dirs: Vec<str> = [],
     pub local_only: bool = false,
     pub stale_branch_days: i64 = 14,
+    pub pr_stalled_hours: i64 = 24,
     pub max_scan_repos: u64 = 200,
     pub source_id: str = "",
     pub service: str = "",
@@ -5478,6 +5504,12 @@ pub fn parse_repo_collector_toml(raw_toml: str) -> RepoCollectOptions fails { fl
             }
             opts.stale_branch_days = v
         }
+        if repo_toml_opt_i64(col_val, "collector", "pr_stalled_hours")? is .Some(v) {
+            if v < 0 || v > 8760 {
+                fail fleet_core.ConfigError { message: "repo collector config 'collector.pr_stalled_hours' must be between 0 and 8760 (got $v)" }
+            }
+            opts.pr_stalled_hours = v
+        }
         if repo_toml_opt_i64(col_val, "collector", "max_scan_repos")? is .Some(v) {
             if v < 1 || v > 2000 {
                 fail fleet_core.ConfigError { message: "repo collector config 'collector.max_scan_repos' must be between 1 and 2000 (got $v)" }
@@ -5513,6 +5545,7 @@ pub fn build_repo_collect_options(
     let cli_exclude_dirs = Vec.new<str>()
     let cli_local_only: Option<bool> = .None
     let cli_stale_days: Option<i64> = .None
+    let cli_pr_stalled_hours: Option<i64> = .None
     let cli_service: Option<str> = .None
     let cli_deployed_sha: Option<str> = .None
     let cli_expected_sha: Option<str> = .None
@@ -5586,6 +5619,16 @@ pub fn build_repo_collect_options(
             }
             cli_stale_days = .Some(n)
             i += 2
+        } else if a == "--pr-stalled-hours" {
+            if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--pr-stalled-hours requires an integer" } }
+            let n = std.num.parse_i64(repo_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --pr-stalled-hours '${repo_args[i + 1]}'" },
+            }
+            if n < 0 || n > 8760 {
+                fail fleet_core.ConfigError { message: "--pr-stalled-hours must be between 0 and 8760 (got $n)" }
+            }
+            cli_pr_stalled_hours = .Some(n)
+            i += 2
         } else if a == "--service" {
             if i + 1 >= repo_args.len { fail fleet_core.ConfigError { message: "--service requires a service name" } }
             cli_service = .Some(repo_args[i + 1].trim())
@@ -5634,6 +5677,7 @@ pub fn build_repo_collect_options(
     if cli_checkout_path is .Some(p) { opts.checkout_path = p }
     if cli_local_only is .Some(b) { opts.local_only = b }
     if cli_stale_days is .Some(d) { opts.stale_branch_days = d }
+    if cli_pr_stalled_hours is .Some(h) { opts.pr_stalled_hours = h }
     if cli_service is .Some(s) { opts.service = s }
     if cli_deployed_sha is .Some(s) { opts.deployed_sha = s }
     if cli_expected_sha is .Some(s) { opts.expected_sha = s }
@@ -5798,6 +5842,7 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
 
     let open_prs: i64 = 0
     let stalled_prs: i64 = 0
+    let open_pr_updated_at = Vec.new<i64>()
     let failing_ci: i64 = 0
     let failing_checks = Vec.new<str>()
     if !opts.local_only {
@@ -5876,9 +5921,10 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
 
             match run_cmd_probe("gh", ["pr", "list", "-R", gh_repo.clone(), "--state", "open", "--json", "number,updatedAt"]) {
                 CmdProbe.Ok(prs_out) => {
-                    let (op, st) = count_prs_json(prs_out, now_secs, 24)
-                    open_prs = op
-                    stalled_prs = st
+                    let pr_summary = summarize_prs_json(prs_out, now_secs, opts.pr_stalled_hours)
+                    open_prs = pr_summary.open_prs
+                    stalled_prs = pr_summary.stalled_prs
+                    open_pr_updated_at = pr_summary.open_pr_updated_at
                 },
                 CmdProbe.Failed(err) => {
                     any_probe_failed = true
@@ -5904,6 +5950,7 @@ pub fn run_collect_repo(opts: RepoCollectOptions) -> u8 needs { std.sys.Host } {
             default_sha: head_sha.clone(),
             open_prs,
             stalled_prs,
+            open_pr_updated_at: move open_pr_updated_at,
             failing_ci,
             failing_checks: move failing_checks,
             dirty_main,
