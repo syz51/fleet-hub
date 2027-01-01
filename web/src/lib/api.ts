@@ -128,7 +128,15 @@ export const fleetApi = {
     if (sourceId) qs.set("source_id", sourceId);
     return apiFetch<EntityDetailResponse>(`/v1/entity?${qs.toString()}`);
   },
-  diffs: (params?: { host?: string; kind?: string; source_id?: string; key?: string; since_ts?: number; limit?: number }) => {
+  diffs: (params?: {
+    host?: string;
+    kind?: string;
+    source_id?: string;
+    key?: string;
+    since_ts?: number;
+    limit?: number;
+    offset?: number;
+  }) => {
     const qs = new URLSearchParams();
     if (params?.host) qs.set("host", params.host);
     if (params?.kind) qs.set("kind", params.kind);
@@ -136,6 +144,9 @@ export const fleetApi = {
     if (params?.key) qs.set("key", params.key);
     if (params?.since_ts) qs.set("since_ts", String(params.since_ts));
     qs.set("limit", String(params?.limit ?? 100));
+    if (params?.offset !== undefined && Number.isFinite(params.offset)) {
+      qs.set("offset", String(Math.max(0, Math.trunc(params.offset))));
+    }
     return apiFetch<TransitionRecord[]>(`/v1/diffs?${qs.toString()}`);
   },
   anomalyAction: (id: number, action: "ack" | "snooze" | "resolve", durationSecs?: number) =>
