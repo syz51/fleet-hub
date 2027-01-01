@@ -236,6 +236,15 @@ priv fn max_severity(a: str, b: str) -> str {
     if severity_rank(b) > severity_rank(a) { b.clone() } else { a.clone() }
 }
 
+priv fn battery_health_fault_severity(health_low: str) -> str {
+    match health_low {
+        "dead" | "overheat" | "over voltage" | "over_voltage" | "over current" | "over_current" |
+        "safety timer expire" | "safety_timer_expire" | "watchdog timer expire" | "watchdog_timer_expire" | "hot" => "critical",
+        "unspecified failure" | "unspecified_failure" | "calibration required" | "calibration_required" | "cold" => "warn",
+        _ => "",
+    }
+}
+
 priv fn format_x100(v: i64) -> str {
     let whole = v / 100
     let frac = v % 100
@@ -492,12 +501,15 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
         })
     }
 
-    // macOS always-on runner AC power / battery health
+    // Always-on runner / host AC power, battery level, and battery wear/health
+    // (macOS `pmset -g batt` and Linux `/sys/class/power_supply/*`).
+    let os_family = std.text.ascii_lower_str(json_str(e.payload_json, "os_family", ""))
     let power_checked = json_bool(e.payload_json, "power_checked", false)
     let require_ac = json_bool(e.payload_json, "require_ac_power", false)
     let ac_power = json_bool(e.payload_json, "ac_power", true)
     let has_battery = json_bool(e.payload_json, "has_battery", false)
     let battery_pct = json_i64(e.payload_json, "battery_pct", -1)
+    let battery_state = json_str(e.payload_json, "battery_state", "")
     let battery_warn_pct = json_i64(e.payload_json, "battery_warn_pct", 50)
     let battery_crit_pct = json_i64(e.payload_json, "battery_critical_pct", 20)
     let power_source = json_str(e.payload_json, "power_source", "unknown")
@@ -507,18 +519,26 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
     let crit_batt = has_battery && battery_pct >= 0 && battery_crit_pct > 0 && battery_pct <= battery_crit_pct
     if unplugged || low_batt || crit_batt {
         let sev = if crit_batt { "critical" } else { "warn" }
-        let batt_note = if has_battery && battery_pct >= 0 { " (battery ${battery_pct}%)" } else { "" }
+        let state_note = if !battery_state.is_empty() && battery_state != "none" && battery_state != "unknown" {
+            ", $battery_state"
+        } else {
+            ""
+        }
+        let batt_note = if has_battery && battery_pct >= 0 { " (battery ${battery_pct}%$state_note)" } else { "" }
+        let host_label = if os_family == "macos" { "Runner Mac" } else { "Host" }
         let title = if unplugged && crit_batt {
-            "Runner Mac unplugged with critical battery on ${e.host} (${battery_pct}%)"
+            "$host_label unplugged with critical battery on ${e.host} (${battery_pct}%)"
         } else if unplugged {
-            "Runner Mac unplugged on ${e.host}$batt_note"
+            "$host_label unplugged on ${e.host}$batt_note"
+        } else if crit_batt {
+            "Critical battery on ${e.host} (${battery_pct}%)"
         } else {
             "Low battery on ${e.host} (${battery_pct}%)"
         }
         let summary = if unplugged {
             "Host ${e.host} is drawing from '$power_source' instead of AC power$batt_note (warn <= ${battery_warn_pct}%, critical <= ${battery_crit_pct}%)"
         } else {
-            "Host ${e.host} battery is at ${battery_pct}% (power_source='$power_source', warn <= ${battery_warn_pct}%, critical <= ${battery_crit_pct}%)"
+            "Host ${e.host} battery is at ${battery_pct}%$state_note (power_source='$power_source', warn <= ${battery_warn_pct}%, critical <= ${battery_crit_pct}%)"
         }
         out.push(AnomalyFinding {
             dedup_key: "runner_power:${e.host}",
@@ -530,6 +550,93 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
             summary,
             evidence_json: e.payload_json.clone(),
         })
+    }
+
+    let raw_wear_pct = json_i64(e.payload_json, "battery_wear_pct", -1)
+    let raw_health_pct = json_i64(e.payload_json, "battery_health_pct", -1)
+    let battery_wear_pct = if raw_wear_pct >= 0 {
+        raw_wear_pct
+    } else if raw_health_pct >= 0 && raw_health_pct <= 100 {
+        100 - raw_health_pct
+    } else {
+        -1
+    }
+    let battery_health_pct = if raw_health_pct >= 0 {
+        raw_health_pct
+    } else if battery_wear_pct >= 0 && battery_wear_pct <= 100 {
+        100 - battery_wear_pct
+    } else {
+        -1
+    }
+    let battery_health = std.text.ascii_lower_str(json_str(e.payload_json, "battery_health", "").trim())
+    let battery_cycles = json_i64(e.payload_json, "battery_cycle_count", -1)
+
+    let payload_wear_warn = json_i64(e.payload_json, "battery_wear_warn_pct", -1)
+    let payload_wear_crit = json_i64(e.payload_json, "battery_wear_critical_pct", -1)
+    let wear_warn = if payload_wear_warn >= 0 { payload_wear_warn } else { cfg.power_battery_wear_warn_pct }
+    let wear_crit = if payload_wear_crit >= 0 { payload_wear_crit } else { cfg.power_battery_wear_critical_pct }
+
+    let payload_cycles_warn = json_i64(e.payload_json, "battery_cycles_warn", -1)
+    let payload_cycles_crit = json_i64(e.payload_json, "battery_cycles_critical", -1)
+    let cycles_warn = if payload_cycles_warn >= 0 { payload_cycles_warn } else { cfg.power_battery_cycles_warn }
+    let cycles_crit = if payload_cycles_crit >= 0 { payload_cycles_crit } else { cfg.power_battery_cycles_critical }
+
+    if has_battery || battery_wear_pct >= 0 || !battery_health.is_empty() || battery_cycles >= 0 {
+        let wear_sev = if battery_wear_pct >= 0 {
+            if wear_crit > 0 && battery_wear_pct >= wear_crit {
+                "critical"
+            } else if wear_warn > 0 && battery_wear_pct >= wear_warn {
+                "warn"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        let health_sev = battery_health_fault_severity(battery_health)
+        let cycle_sev = if battery_cycles >= 0 {
+            if cycles_crit > 0 && battery_cycles >= cycles_crit {
+                "critical"
+            } else if cycles_warn > 0 && battery_cycles >= cycles_warn {
+                "warn"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+        let overall_sev = max_severity(max_severity(wear_sev, health_sev), cycle_sev)
+        if !overall_sev.is_empty() {
+            let reasons = Vec.new<str>()
+            if !wear_sev.is_empty() {
+                reasons.push("wear=${battery_wear_pct}% (capacity ${battery_health_pct}% of design; warn >= ${wear_warn}%, critical >= ${wear_crit}%)")
+            }
+            if !health_sev.is_empty() {
+                reasons.push("kernel_health='$battery_health'")
+            }
+            if !cycle_sev.is_empty() {
+                reasons.push("cycles=$battery_cycles (warn >= $cycles_warn, critical >= $cycles_crit)")
+            }
+            let extra_cycles = if cycle_sev.is_empty() && battery_cycles >= 0 { ", cycles=$battery_cycles" } else { "" }
+            let title = if !wear_sev.is_empty() {
+                "Battery wear on ${e.host} (${battery_wear_pct}% worn, ${battery_health_pct}% capacity)"
+            } else if !health_sev.is_empty() {
+                "Battery health fault on ${e.host} ($battery_health)"
+            } else {
+                "High battery cycle count on ${e.host} ($battery_cycles cycles)"
+            }
+            let summary = "Battery degradation on ${e.host}: ${std.text.join(reasons, "; ")}$extra_cycles"
+            out.push(AnomalyFinding {
+                dedup_key: "battery_wear:${e.host}",
+                severity: overall_sev,
+                category: "hardware",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title,
+                summary,
+                evidence_json: e.payload_json.clone(),
+            })
+        }
     }
 
     // macOS always-on runner sleep / power-management policy drift

@@ -34,6 +34,17 @@ pub struct ScheduleCollectConfig {
     pub apfs_snapshots_warn: i64 = 10,
     pub apfs_snapshots_critical: i64 = 25,
 
+    // Linux always-on runner AC power & battery health probing (`/sys/class/power_supply/*`)
+    pub linux_power_enabled: bool = false,
+    pub linux_power_supply_dir: str = "/sys/class/power_supply",
+    pub linux_require_ac_power: bool = true,
+    pub linux_battery_warn_pct: i64 = 50,
+    pub linux_battery_critical_pct: i64 = 20,
+    pub linux_battery_wear_warn_pct: i64 = -1,
+    pub linux_battery_wear_critical_pct: i64 = -1,
+    pub linux_battery_cycles_warn: i64 = -1,
+    pub linux_battery_cycles_critical: i64 = -1,
+
     // Linux systemd timers and oneshot/daemon units
     pub systemd_system: bool = true,
     pub systemd_user: bool = false,
@@ -1841,6 +1852,53 @@ pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fai
         }
     }
 
+    if doc.get("linux_power") is .Some(lp_val) {
+        if !(lp_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "schedule config 'linux_power' must be a table" }
+        }
+        if sc_opt_bool(lp_val, "linux_power", "enabled")? is .Some(v) { cfg.linux_power_enabled = v }
+        if sc_opt_str(lp_val, "linux_power", "power_supply_dir")? is .Some(v) {
+            if !v.trim().is_empty() { cfg.linux_power_supply_dir = v.trim() }
+        }
+        if sc_opt_bool(lp_val, "linux_power", "require_ac_power")? is .Some(v) { cfg.linux_require_ac_power = v }
+        if sc_opt_i64(lp_val, "linux_power", "battery_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'linux_power.battery_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.linux_battery_warn_pct = v
+        }
+        if sc_opt_i64(lp_val, "linux_power", "battery_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'linux_power.battery_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.linux_battery_critical_pct = v
+        }
+        if sc_opt_i64(lp_val, "linux_power", "battery_wear_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'linux_power.battery_wear_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.linux_battery_wear_warn_pct = v
+        }
+        if sc_opt_i64(lp_val, "linux_power", "battery_wear_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'linux_power.battery_wear_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.linux_battery_wear_critical_pct = v
+        }
+        if sc_opt_i64(lp_val, "linux_power", "battery_cycles_warn")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "schedule config 'linux_power.battery_cycles_warn' must be 0..100000 (got $v)" }
+            }
+            cfg.linux_battery_cycles_warn = v
+        }
+        if sc_opt_i64(lp_val, "linux_power", "battery_cycles_critical")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "schedule config 'linux_power.battery_cycles_critical' must be 0..100000 (got $v)" }
+            }
+            cfg.linux_battery_cycles_critical = v
+        }
+    }
+
     if doc.get("systemd") is .Some(sd_val) {
         if !(sd_val is toml.Value.Table { .. }) {
             fail ConfigError { message: "schedule config 'systemd' must be a table" }
@@ -1896,6 +1954,15 @@ pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fai
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "macos_runner.battery_critical_pct (${cfg.battery_critical_pct}) must not exceed battery_warn_pct (${cfg.battery_warn_pct})" }
     }
+    if cfg.linux_battery_critical_pct > cfg.linux_battery_warn_pct && cfg.linux_battery_warn_pct > 0 {
+        fail ConfigError { message: "linux_power.battery_critical_pct (${cfg.linux_battery_critical_pct}) must not exceed battery_warn_pct (${cfg.linux_battery_warn_pct})" }
+    }
+    if cfg.linux_battery_wear_warn_pct > 0 && cfg.linux_battery_wear_critical_pct > 0 && cfg.linux_battery_wear_warn_pct > cfg.linux_battery_wear_critical_pct {
+        fail ConfigError { message: "linux_power.battery_wear_warn_pct (${cfg.linux_battery_wear_warn_pct}) must not exceed battery_wear_critical_pct (${cfg.linux_battery_wear_critical_pct})" }
+    }
+    if cfg.linux_battery_cycles_warn > 0 && cfg.linux_battery_cycles_critical > 0 && cfg.linux_battery_cycles_warn > cfg.linux_battery_cycles_critical {
+        fail ConfigError { message: "linux_power.battery_cycles_warn (${cfg.linux_battery_cycles_warn}) must not exceed battery_cycles_critical (${cfg.linux_battery_cycles_critical})" }
+    }
     if cfg.apfs_snapshots_warn > 0 && cfg.apfs_snapshots_critical > 0 && cfg.apfs_snapshots_warn > cfg.apfs_snapshots_critical {
         fail ConfigError { message: "macos_runner.apfs_snapshots_warn (${cfg.apfs_snapshots_warn}) must not exceed apfs_snapshots_critical (${cfg.apfs_snapshots_critical})" }
     }
@@ -1927,9 +1994,15 @@ pub fn build_schedule_collect_config(
     let cli_launchd_schedule = Vec.new<str>()
     let cli_launchd_ignore = Vec.new<str>()
     let cli_macos_runner: Option<bool> = .None
+    let cli_linux_power: Option<bool> = .None
+    let cli_power_supply_dir: Option<str> = .None
     let cli_require_ac: Option<bool> = .None
     let cli_batt_warn: Option<i64> = .None
     let cli_batt_crit: Option<i64> = .None
+    let cli_batt_wear_warn: Option<i64> = .None
+    let cli_batt_wear_crit: Option<i64> = .None
+    let cli_batt_cycles_warn: Option<i64> = .None
+    let cli_batt_cycles_crit: Option<i64> = .None
     let cli_disksleep_zero: Option<bool> = .None
     let cli_pmset_expect = Vec.new<str>()
     let cli_container_vms = Vec.new<str>()
@@ -1998,6 +2071,13 @@ pub fn build_schedule_collect_config(
         } else if a == "--macos-runner" {
             cli_macos_runner = .Some(true)
             i += 1
+        } else if a == "--linux-power" {
+            cli_linux_power = .Some(true)
+            i += 1
+        } else if a == "--power-supply-dir" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--power-supply-dir requires a directory path" } }
+            cli_power_supply_dir = .Some(sc_args[i + 1].clone())
+            i += 2
         } else if a == "--no-require-ac" {
             cli_require_ac = .Some(false)
             i += 1
@@ -2016,6 +2096,38 @@ pub fn build_schedule_collect_config(
             }
             if n < 0 || n > 100 { fail ConfigError { message: "--battery-critical-pct must be 0..100 (got $n)" } }
             cli_batt_crit = .Some(n)
+            i += 2
+        } else if a == "--battery-wear-warn-pct" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--battery-wear-warn-pct requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-wear-warn-pct '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 { fail ConfigError { message: "--battery-wear-warn-pct must be 0..100 (got $n)" } }
+            cli_batt_wear_warn = .Some(n)
+            i += 2
+        } else if a == "--battery-wear-critical-pct" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--battery-wear-critical-pct requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-wear-critical-pct '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 { fail ConfigError { message: "--battery-wear-critical-pct must be 0..100 (got $n)" } }
+            cli_batt_wear_crit = .Some(n)
+            i += 2
+        } else if a == "--battery-cycles-warn" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--battery-cycles-warn requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-cycles-warn '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100_000 { fail ConfigError { message: "--battery-cycles-warn must be 0..100000 (got $n)" } }
+            cli_batt_cycles_warn = .Some(n)
+            i += 2
+        } else if a == "--battery-cycles-critical" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--battery-cycles-critical requires an integer" } }
+            let n = std.num.parse_i64(sc_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --battery-cycles-critical '${sc_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100_000 { fail ConfigError { message: "--battery-cycles-critical must be 0..100000 (got $n)" } }
+            cli_batt_cycles_crit = .Some(n)
             i += 2
         } else if a == "--expect-disksleep-zero" {
             cli_disksleep_zero = .Some(true)
@@ -2115,9 +2227,26 @@ pub fn build_schedule_collect_config(
     if cli_hub is .Some(u) { cfg.hub_url = u }
     if cli_interval is .Some(iv) { cfg.interval_secs = iv }
     if cli_macos_runner is .Some(b) { cfg.macos_runner_enabled = b }
-    if cli_require_ac is .Some(b) { cfg.require_ac_power = b }
-    if cli_batt_warn is .Some(v) { cfg.battery_warn_pct = v }
-    if cli_batt_crit is .Some(v) { cfg.battery_critical_pct = v }
+    if cli_linux_power is .Some(b) { cfg.linux_power_enabled = b }
+    if cli_power_supply_dir is .Some(d) {
+        if !d.trim().is_empty() { cfg.linux_power_supply_dir = d.trim() }
+    }
+    if cli_require_ac is .Some(b) {
+        cfg.require_ac_power = b
+        cfg.linux_require_ac_power = b
+    }
+    if cli_batt_warn is .Some(v) {
+        cfg.battery_warn_pct = v
+        cfg.linux_battery_warn_pct = v
+    }
+    if cli_batt_crit is .Some(v) {
+        cfg.battery_critical_pct = v
+        cfg.linux_battery_critical_pct = v
+    }
+    if cli_batt_wear_warn is .Some(v) { cfg.linux_battery_wear_warn_pct = v }
+    if cli_batt_wear_crit is .Some(v) { cfg.linux_battery_wear_critical_pct = v }
+    if cli_batt_cycles_warn is .Some(v) { cfg.linux_battery_cycles_warn = v }
+    if cli_batt_cycles_crit is .Some(v) { cfg.linux_battery_cycles_critical = v }
     if cli_disksleep_zero is .Some(b) { cfg.expect_disksleep_zero = b }
     if cli_apfs_mount is .Some(m) { cfg.apfs_mount = m }
     if cli_apfs_warn is .Some(v) { cfg.apfs_snapshots_warn = v }
@@ -2151,6 +2280,15 @@ pub fn build_schedule_collect_config(
 
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "--battery-critical-pct (${cfg.battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.battery_warn_pct})" }
+    }
+    if cfg.linux_battery_critical_pct > cfg.linux_battery_warn_pct && cfg.linux_battery_warn_pct > 0 {
+        fail ConfigError { message: "--battery-critical-pct (${cfg.linux_battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.linux_battery_warn_pct})" }
+    }
+    if cfg.linux_battery_wear_warn_pct > 0 && cfg.linux_battery_wear_critical_pct > 0 && cfg.linux_battery_wear_warn_pct > cfg.linux_battery_wear_critical_pct {
+        fail ConfigError { message: "--battery-wear-warn-pct (${cfg.linux_battery_wear_warn_pct}) must not exceed --battery-wear-critical-pct (${cfg.linux_battery_wear_critical_pct})" }
+    }
+    if cfg.linux_battery_cycles_warn > 0 && cfg.linux_battery_cycles_critical > 0 && cfg.linux_battery_cycles_warn > cfg.linux_battery_cycles_critical {
+        fail ConfigError { message: "--battery-cycles-warn (${cfg.linux_battery_cycles_warn}) must not exceed --battery-cycles-critical (${cfg.linux_battery_cycles_critical})" }
     }
     if cfg.apfs_snapshots_warn > 0 && cfg.apfs_snapshots_critical > 0 && cfg.apfs_snapshots_warn > cfg.apfs_snapshots_critical {
         fail ConfigError { message: "--apfs-warn (${cfg.apfs_snapshots_warn}) must not exceed --apfs-critical (${cfg.apfs_snapshots_critical})" }
@@ -2533,7 +2671,36 @@ priv fn probe_systemd_scope(
     any_failed
 }
 
-/// Run the full macOS LaunchAgent / Mac-runner / Linux systemd schedule collector and return `(facts, any_probe_failed)`.
+/// Live probe of Linux `/sys/class/power_supply/*` AC-power and battery health for `collect schedule`.
+pub fn probe_linux_power_supply_facts(
+    cfg: ScheduleCollectConfig,
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Fs } {
+    if !cfg.linux_power_enabled {
+        return false
+    }
+    let policy = LinuxPowerPolicy {
+        require_ac_power: cfg.linux_require_ac_power,
+        battery_warn_pct: cfg.linux_battery_warn_pct,
+        battery_critical_pct: cfg.linux_battery_critical_pct,
+        battery_wear_warn_pct: cfg.linux_battery_wear_warn_pct,
+        battery_wear_critical_pct: cfg.linux_battery_wear_critical_pct,
+        battery_cycles_warn: cfg.linux_battery_cycles_warn,
+        battery_cycles_critical: cfg.linux_battery_cycles_critical,
+    }
+    if probe_linux_power_supply_fact(cfg.linux_power_supply_dir, policy) is .Some(pf) {
+        facts.push(move pf)
+        return false
+    }
+    facts.push(build_probe_alert_fact(
+        "linux-power-supply",
+        cfg.host,
+        "no system power supplies found under '${cfg.linux_power_supply_dir}'",
+    ))
+    true
+}
+
+/// Run the full macOS LaunchAgent / Mac-runner / Linux systemd & power-supply schedule collector and return `(facts, any_probe_failed)`.
 pub fn collect_schedule_facts(
     cfg: ScheduleCollectConfig,
     now_secs: i64,
@@ -2561,6 +2728,11 @@ pub fn collect_schedule_facts(
         }
         if cfg.systemd_user {
             if probe_systemd_scope(true, cfg, now_secs, mut facts) {
+                any_probe_failed = true
+            }
+        }
+        if cfg.linux_power_enabled {
+            if probe_linux_power_supply_facts(cfg, mut facts) {
                 any_probe_failed = true
             }
         }

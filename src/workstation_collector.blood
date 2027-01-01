@@ -35,6 +35,65 @@ pub struct ThermalHealthPayload {
     pub detail: str = "",
 }
 
+/// Raw attributes read from one `/sys/class/power_supply/<name>` entry.
+pub struct LinuxPowerSupplyEntry {
+    pub name: str,
+    pub supply_type: str = "",
+    pub scope: str = "",
+    pub online: i64 = -1,
+    pub present: i64 = -1,
+    pub status: str = "",
+    pub capacity: i64 = -1,
+    pub cycle_count: i64 = -1,
+    pub health: str = "",
+    pub energy_now: i64 = -1,
+    pub energy_full: i64 = -1,
+    pub energy_full_design: i64 = -1,
+    pub charge_now: i64 = -1,
+    pub charge_full: i64 = -1,
+    pub charge_full_design: i64 = -1,
+}
+
+/// Policy and threshold overrides attached to a Linux power-supply `host_resources` fact.
+/// Wear/cycle fields set to `-1` inherit hub `[power]` defaults; `0` disables the check.
+@derive(Copy)
+pub struct LinuxPowerPolicy {
+    pub require_ac_power: bool = false,
+    pub battery_warn_pct: i64 = 50,
+    pub battery_critical_pct: i64 = 20,
+    pub battery_wear_warn_pct: i64 = -1,
+    pub battery_wear_critical_pct: i64 = -1,
+    pub battery_cycles_warn: i64 = -1,
+    pub battery_cycles_critical: i64 = -1,
+}
+
+/// Structured Linux `/sys/class/power_supply/*` AC-power and battery health payload (`kind: "host_resources"`).
+/// Volatile instantaneous readings (`voltage_now`, `current_now`, `power_now`, `energy_now`, `charge_now`, `temp`,
+/// `time_to_*`) are intentionally omitted to avoid steady-state transition churn.
+@derive(std.Json)
+pub struct LinuxPowerSupplyPayload {
+    pub os_family: str = "linux",
+    pub power_checked: bool = true,
+    pub require_ac_power: bool = false,
+    pub power_source: str = "unknown",
+    pub ac_power: bool = true,
+    pub ac_supplies: Vec<str> = [],
+    pub battery_supplies: Vec<str> = [],
+    pub has_battery: bool = false,
+    pub battery_pct: i64 = -1,
+    pub battery_state: str = "none",
+    pub battery_health: str = "",
+    pub battery_cycle_count: i64 = -1,
+    pub battery_health_pct: i64 = -1,
+    pub battery_wear_pct: i64 = -1,
+    pub battery_warn_pct: i64 = 50,
+    pub battery_critical_pct: i64 = 20,
+    pub battery_wear_warn_pct: i64 = -1,
+    pub battery_wear_critical_pct: i64 = -1,
+    pub battery_cycles_warn: i64 = -1,
+    pub battery_cycles_critical: i64 = -1,
+}
+
 /// Structured generic hardware/desktop health probe hook payload (`kind: "health_hook"`).
 @derive(std.Json)
 pub struct HealthHookPayload {
@@ -95,6 +154,15 @@ pub struct WorkstationCollectConfig {
     pub check_ufw: bool = false,
     pub check_thermal: bool = true,
     pub rapl_min_power_uw: i64 = 0,
+    pub check_power: bool = true,
+    pub power_supply_dir: str = "/sys/class/power_supply",
+    pub require_ac_power: bool = false,
+    pub battery_warn_pct: i64 = 50,
+    pub battery_critical_pct: i64 = 20,
+    pub battery_wear_warn_pct: i64 = -1,
+    pub battery_wear_critical_pct: i64 = -1,
+    pub battery_cycles_warn: i64 = -1,
+    pub battery_cycles_critical: i64 = -1,
     pub softwareupdate_full_scan: bool = false,
     pub state_file: str = "",
     pub runaway_cpu_pct: i64 = 90,
@@ -863,6 +931,284 @@ pub fn build_thermal_health_fact(payload: ThermalHealthPayload) -> FactInput {
     }
 }
 
+priv fn pct_rounded(num: i64, den: i64) -> i64 {
+    if den <= 0 || num <= 0 {
+        return 0
+    }
+    if num >= den {
+        return 100
+    }
+    let n = num
+    let d = den
+    if n > 90_000_000_000_000_000 {
+        n = n / 1000
+        d = d / 1000
+    }
+    if d <= 0 {
+        return 100
+    }
+    let pct = (n * 100 + d / 2) / d
+    if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+}
+
+priv fn is_peripheral_power_supply(name: str, scope: str) -> bool {
+    let scope_low = std.text.ascii_lower_str(scope.trim())
+    if scope_low == "device" {
+        return true
+    }
+    let name_low = std.text.ascii_lower_str(name.trim())
+    name_low.starts_with("hid-") ||
+        name_low.starts_with("hidpp_battery") ||
+        name_low.starts_with("wacom_battery") ||
+        name_low.starts_with("sony_controller_battery") ||
+        name_low.starts_with("ps-controller-battery") ||
+        name_low.starts_with("nintendo_switch_controller_battery") ||
+        name_low.starts_with("dualshock")
+}
+
+priv fn is_external_ac_supply_type(type_low: str) -> bool {
+    match type_low {
+        "mains" | "ac" | "usb" | "usb_dcp" | "usb_cdp" | "usb_aca" | "usb_c" |
+        "usb_pd" | "usb_pd_drp" | "usb_pd_pps" | "brickid" | "wireless" => true,
+        _ => false,
+    }
+}
+
+priv fn linux_battery_health_rank(health_low: str) -> i64 {
+    match health_low {
+        "dead" | "overheat" | "over voltage" | "over_voltage" | "over current" | "over_current" |
+        "safety timer expire" | "safety_timer_expire" | "watchdog timer expire" | "watchdog_timer_expire" | "hot" => 3,
+        "unspecified failure" | "unspecified_failure" | "calibration required" | "calibration_required" | "cold" => 2,
+        "good" | "normal" | "warm" | "cool" => 1,
+        _ => 0,
+    }
+}
+
+/// Pure evaluator translating raw Linux `/sys/class/power_supply/*` entries into a stable,
+/// transition-friendly `LinuxPowerSupplyPayload`. Returns `.None` when no system-scoped
+/// power supplies are present (e.g. headless VMs or desktops without power_supply telemetry).
+pub fn evaluate_linux_power_supplies(
+    entries: [LinuxPowerSupplyEntry],
+    policy: LinuxPowerPolicy,
+) -> Option<LinuxPowerSupplyPayload> {
+    let has_ac = false
+    let any_ac_online = false
+    let has_ups = false
+    let ups_online = false
+    let ac_supplies = Vec.new<str>()
+    let battery_supplies = Vec.new<str>()
+    let batt_indices = Vec.new<u64>()
+
+    for i in 0..entries.len {
+        let e = entries[i]
+        if e.name.trim().is_empty() || is_peripheral_power_supply(e.name, e.scope) {
+            continue
+        }
+        let type_low = std.text.ascii_lower_str(e.supply_type.trim())
+        if type_low == "battery" {
+            if e.present == 0 {
+                continue
+            }
+            battery_supplies.push(e.name.trim())
+            batt_indices.push(i)
+        } else if type_low == "ups" {
+            has_ups = true
+            if e.online == 1 {
+                ups_online = true
+            }
+            ac_supplies.push(e.name.trim())
+        } else if is_external_ac_supply_type(type_low) {
+            if e.online >= 0 || type_low == "mains" || type_low == "ac" {
+                has_ac = true
+                if e.online == 1 {
+                    any_ac_online = true
+                }
+                ac_supplies.push(e.name.trim())
+            }
+        }
+    }
+
+    if !has_ac && !has_ups && batt_indices.is_empty() {
+        return .None
+    }
+
+    ac_supplies.sort()
+    battery_supplies.sort()
+
+    let has_battery = !batt_indices.is_empty()
+    let any_discharging = false
+    let any_charging = false
+    let any_not_charging = false
+    let all_full = has_battery
+
+    let cap_sum: i64 = 0
+    let cap_count: i64 = 0
+    let all_have_energy = has_battery
+    let sum_energy_now: i64 = 0
+    let sum_energy_full: i64 = 0
+    let all_have_charge = has_battery
+    let sum_charge_now: i64 = 0
+    let sum_charge_full: i64 = 0
+
+    let worst_health_pct: i64 = -1
+    let worst_wear_pct: i64 = -1
+    let max_cycles: i64 = -1
+    let chosen_health = ""
+    let chosen_health_rank: i64 = -1
+
+    for bi in 0..batt_indices.len() {
+        let b = entries[batt_indices[bi]]
+        let st_low = std.text.ascii_lower_str(b.status.trim())
+        if st_low == "discharging" {
+            any_discharging = true
+            all_full = false
+        } else if st_low == "charging" {
+            any_charging = true
+            all_full = false
+        } else if st_low == "not charging" || st_low == "not_charging" {
+            any_not_charging = true
+            all_full = false
+        } else if st_low == "full" {
+            // keep all_full as-is
+        } else {
+            all_full = false
+        }
+
+        let eff_cap: i64 = if b.capacity >= 0 {
+            if b.capacity > 100 { 100 } else { b.capacity }
+        } else if b.energy_now >= 0 && b.energy_full > 0 {
+            pct_rounded(b.energy_now, b.energy_full)
+        } else if b.charge_now >= 0 && b.charge_full > 0 {
+            pct_rounded(b.charge_now, b.charge_full)
+        } else {
+            -1
+        }
+        if eff_cap >= 0 {
+            cap_sum += eff_cap
+            cap_count += 1
+        }
+
+        if b.energy_now >= 0 && b.energy_full > 0 {
+            sum_energy_now += b.energy_now
+            sum_energy_full += b.energy_full
+        } else {
+            all_have_energy = false
+        }
+        if b.charge_now >= 0 && b.charge_full > 0 {
+            sum_charge_now += b.charge_now
+            sum_charge_full += b.charge_full
+        } else {
+            all_have_charge = false
+        }
+
+        let b_health_pct: i64 = if b.energy_full > 0 && b.energy_full_design > 0 {
+            pct_rounded(b.energy_full, b.energy_full_design)
+        } else if b.charge_full > 0 && b.charge_full_design > 0 {
+            pct_rounded(b.charge_full, b.charge_full_design)
+        } else {
+            -1
+        }
+        if b_health_pct >= 0 {
+            let b_wear_pct = 100 - b_health_pct
+            if worst_wear_pct < 0 || b_wear_pct > worst_wear_pct {
+                worst_wear_pct = b_wear_pct
+                worst_health_pct = b_health_pct
+            }
+        }
+
+        if b.cycle_count >= 0 && b.cycle_count > max_cycles {
+            max_cycles = b.cycle_count
+        }
+
+        let h_low = std.text.ascii_lower_str(b.health.trim())
+        if !h_low.is_empty() {
+            let r = linux_battery_health_rank(h_low)
+            if r > chosen_health_rank || (r == chosen_health_rank && chosen_health.is_empty()) {
+                chosen_health_rank = r
+                chosen_health = h_low
+            }
+        }
+    }
+
+    let battery_pct: i64 = if !has_battery {
+        -1
+    } else if batt_indices.len() == 1 {
+        if cap_count == 1 { cap_sum } else { -1 }
+    } else if all_have_energy && sum_energy_full > 0 {
+        pct_rounded(sum_energy_now, sum_energy_full)
+    } else if all_have_charge && sum_charge_full > 0 {
+        pct_rounded(sum_charge_now, sum_charge_full)
+    } else if cap_count > 0 {
+        cap_sum / cap_count
+    } else {
+        -1
+    }
+
+    let (ac_power, power_source) = if has_ac {
+        if any_ac_online {
+            (true, "ac")
+        } else if ups_online {
+            (false, "ups")
+        } else if has_battery {
+            (false, "battery")
+        } else {
+            (false, "unknown")
+        }
+    } else if has_ups {
+        if ups_online { (false, "ups") } else { (true, "ac") }
+    } else {
+        if any_discharging { (false, "battery") } else { (true, "ac") }
+    }
+
+    let battery_state = if !has_battery {
+        "none"
+    } else if any_discharging && !ac_power {
+        "discharging"
+    } else if any_charging {
+        "charging"
+    } else if all_full {
+        "charged"
+    } else if any_not_charging {
+        "not_charging"
+    } else if any_discharging {
+        "discharging"
+    } else {
+        "unknown"
+    }
+
+    .Some(LinuxPowerSupplyPayload {
+        os_family: "linux",
+        power_checked: true,
+        require_ac_power: policy.require_ac_power,
+        power_source,
+        ac_power,
+        ac_supplies,
+        battery_supplies,
+        has_battery,
+        battery_pct,
+        battery_state,
+        battery_health: chosen_health,
+        battery_cycle_count: max_cycles,
+        battery_health_pct: worst_health_pct,
+        battery_wear_pct: worst_wear_pct,
+        battery_warn_pct: policy.battery_warn_pct,
+        battery_critical_pct: policy.battery_critical_pct,
+        battery_wear_warn_pct: policy.battery_wear_warn_pct,
+        battery_wear_critical_pct: policy.battery_wear_critical_pct,
+        battery_cycles_warn: policy.battery_cycles_warn,
+        battery_cycles_critical: policy.battery_cycles_critical,
+    })
+}
+
+/// Build the `host_resources` fact for Linux `/sys/class/power_supply` telemetry.
+pub fn build_linux_power_supply_fact(payload: LinuxPowerSupplyPayload) -> FactInput {
+    FactInput {
+        entity_key: "host/power-supply",
+        kind: "host_resources",
+        payload_json: std.json.encode(payload),
+    }
+}
+
 /// Parse `ufw status` output into a typed `health_hook` fact (`hook/ufw`, `category: "security"`).
 pub fn parse_ufw_status(ufw_out: str) -> FactInput {
     let low = std.text.ascii_lower_str(ufw_out)
@@ -1096,6 +1442,53 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
             }
             cfg.rapl_min_power_uw = v
         }
+        if ws_opt_bool(col_val, "collector", "check_power")? is .Some(v) {
+            cfg.check_power = v
+        }
+        if ws_opt_str(col_val, "collector", "power_supply_dir")? is .Some(v) {
+            if !v.trim().is_empty() {
+                cfg.power_supply_dir = v.trim()
+            }
+        }
+        if ws_opt_bool(col_val, "collector", "require_ac_power")? is .Some(v) {
+            cfg.require_ac_power = v
+        }
+        if ws_opt_i64(col_val, "collector", "battery_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'collector.battery_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_warn_pct = v
+        }
+        if ws_opt_i64(col_val, "collector", "battery_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'collector.battery_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_critical_pct = v
+        }
+        if ws_opt_i64(col_val, "collector", "battery_wear_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'collector.battery_wear_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_wear_warn_pct = v
+        }
+        if ws_opt_i64(col_val, "collector", "battery_wear_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'collector.battery_wear_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_wear_critical_pct = v
+        }
+        if ws_opt_i64(col_val, "collector", "battery_cycles_warn")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "collector config 'collector.battery_cycles_warn' must be 0..100000 (got $v)" }
+            }
+            cfg.battery_cycles_warn = v
+        }
+        if ws_opt_i64(col_val, "collector", "battery_cycles_critical")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "collector config 'collector.battery_cycles_critical' must be 0..100000 (got $v)" }
+            }
+            cfg.battery_cycles_critical = v
+        }
         if ws_opt_bool(col_val, "collector", "softwareupdate_full_scan")? is .Some(v) {
             cfg.softwareupdate_full_scan = v
         }
@@ -1114,6 +1507,69 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
             }
             cfg.runaway_min_secs = v
         }
+    }
+
+    if doc.get("power") is .Some(pwr_val) {
+        if !(pwr_val is toml.Value.Table { .. }) {
+            fail ConfigError { message: "collector config 'power' must be a table" }
+        }
+        if ws_opt_bool(pwr_val, "power", "enabled")? is .Some(v) {
+            cfg.check_power = v
+        }
+        if ws_opt_str(pwr_val, "power", "power_supply_dir")? is .Some(v) {
+            if !v.trim().is_empty() {
+                cfg.power_supply_dir = v.trim()
+            }
+        }
+        if ws_opt_bool(pwr_val, "power", "require_ac_power")? is .Some(v) {
+            cfg.require_ac_power = v
+        }
+        if ws_opt_i64(pwr_val, "power", "battery_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'power.battery_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_warn_pct = v
+        }
+        if ws_opt_i64(pwr_val, "power", "battery_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'power.battery_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_critical_pct = v
+        }
+        if ws_opt_i64(pwr_val, "power", "battery_wear_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'power.battery_wear_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_wear_warn_pct = v
+        }
+        if ws_opt_i64(pwr_val, "power", "battery_wear_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "collector config 'power.battery_wear_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.battery_wear_critical_pct = v
+        }
+        if ws_opt_i64(pwr_val, "power", "battery_cycles_warn")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "collector config 'power.battery_cycles_warn' must be 0..100000 (got $v)" }
+            }
+            cfg.battery_cycles_warn = v
+        }
+        if ws_opt_i64(pwr_val, "power", "battery_cycles_critical")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "collector config 'power.battery_cycles_critical' must be 0..100000 (got $v)" }
+            }
+            cfg.battery_cycles_critical = v
+        }
+    }
+
+    if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
+        fail ConfigError { message: "power.battery_critical_pct (${cfg.battery_critical_pct}) must not exceed battery_warn_pct (${cfg.battery_warn_pct})" }
+    }
+    if cfg.battery_wear_warn_pct > 0 && cfg.battery_wear_critical_pct > 0 && cfg.battery_wear_warn_pct > cfg.battery_wear_critical_pct {
+        fail ConfigError { message: "power.battery_wear_warn_pct (${cfg.battery_wear_warn_pct}) must not exceed battery_wear_critical_pct (${cfg.battery_wear_critical_pct})" }
+    }
+    if cfg.battery_cycles_warn > 0 && cfg.battery_cycles_critical > 0 && cfg.battery_cycles_warn > cfg.battery_cycles_critical {
+        fail ConfigError { message: "power.battery_cycles_warn (${cfg.battery_cycles_warn}) must not exceed battery_cycles_critical (${cfg.battery_cycles_critical})" }
     }
 
     if doc.get("vms") is .Some(vms_val) {
@@ -1395,6 +1851,75 @@ priv fn fs_exists_ok(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+priv fn read_opt_i64_file(path: str) -> i64 needs { std.sys.Fs } {
+    let .Some(raw) = read_opt_text_file(path) else {
+        return -1
+    }
+    std.num.parse_i64(raw.trim()) catch {
+        std.Malformed { .. } | std.Overflow => -1,
+    }
+}
+
+/// Read all entries under a Linux power_supply sysfs directory (default `/sys/class/power_supply`).
+pub fn read_linux_power_supplies(root_dir: str) -> Vec<LinuxPowerSupplyEntry> needs { std.sys.Fs } {
+    let out = Vec.new<LinuxPowerSupplyEntry>()
+    let base = if root_dir.trim().is_empty() { "/sys/class/power_supply" } else { root_dir.trim() }
+    if !fs_exists_ok(base) {
+        return out
+    }
+    let dir_entries = std.sys.Fs.list(base) catch {
+        std.sys.IoError { .. } => return out,
+    }
+    for i in 0..dir_entries.len() {
+        let name = dir_entries[i].name.trim()
+        if name.is_empty() || name == "." || name == ".." {
+            continue
+        }
+        let dir = "$base/$name"
+        let .Some(raw_type) = read_opt_text_file("$dir/type") else {
+            continue
+        }
+        let supply_type = raw_type.trim()
+        if supply_type.is_empty() {
+            continue
+        }
+        let scope = (read_opt_text_file("$dir/scope") ?? "").trim()
+        let status = (read_opt_text_file("$dir/status") ?? "").trim()
+        let health = (read_opt_text_file("$dir/health") ?? "").trim()
+        out.push(LinuxPowerSupplyEntry {
+            name,
+            supply_type,
+            scope,
+            online: read_opt_i64_file("$dir/online"),
+            present: read_opt_i64_file("$dir/present"),
+            status,
+            capacity: read_opt_i64_file("$dir/capacity"),
+            cycle_count: read_opt_i64_file("$dir/cycle_count"),
+            health,
+            energy_now: read_opt_i64_file("$dir/energy_now"),
+            energy_full: read_opt_i64_file("$dir/energy_full"),
+            energy_full_design: read_opt_i64_file("$dir/energy_full_design"),
+            charge_now: read_opt_i64_file("$dir/charge_now"),
+            charge_full: read_opt_i64_file("$dir/charge_full"),
+            charge_full_design: read_opt_i64_file("$dir/charge_full_design"),
+        })
+    }
+    out
+}
+
+/// Live Linux `/sys/class/power_supply/*` probe producing a `host_resources` fact (`host/power-supply`)
+/// when at least one system-scoped AC adapter, UPS, or battery is present.
+pub fn probe_linux_power_supply_fact(
+    root_dir: str,
+    policy: LinuxPowerPolicy,
+) -> Option<FactInput> needs { std.sys.Fs } {
+    let entries = read_linux_power_supplies(root_dir)
+    if evaluate_linux_power_supplies(entries.view_of(), policy) is .Some(payload) {
+        return .Some(build_linux_power_supply_fact(payload))
+    }
+    .None
 }
 
 /// Live CPU thermal & RAPL throttle probe (Linux sysfs or macOS `pmset -g therm`).
@@ -1761,6 +2286,28 @@ pub fn collect_workstation_facts(
     if cfg.check_thermal {
         if probe_thermal_health_fact(cfg.rapl_min_power_uw) is .Some(tf) {
             facts.push(move tf)
+        }
+    }
+
+    if cfg.check_power && (os_family == "linux" || cfg.power_supply_dir != "/sys/class/power_supply") {
+        let p_policy = LinuxPowerPolicy {
+            require_ac_power: cfg.require_ac_power,
+            battery_warn_pct: cfg.battery_warn_pct,
+            battery_critical_pct: cfg.battery_critical_pct,
+            battery_wear_warn_pct: cfg.battery_wear_warn_pct,
+            battery_wear_critical_pct: cfg.battery_wear_critical_pct,
+            battery_cycles_warn: cfg.battery_cycles_warn,
+            battery_cycles_critical: cfg.battery_cycles_critical,
+        }
+        if probe_linux_power_supply_fact(cfg.power_supply_dir, p_policy) is .Some(pf) {
+            facts.push(move pf)
+        } else if cfg.require_ac_power {
+            any_probe_failed = true
+            facts.push(build_probe_alert_fact(
+                "linux-power-supply",
+                cfg.host,
+                "no system power supplies found under '${cfg.power_supply_dir}'",
+            ))
         }
     }
 

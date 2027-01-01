@@ -1126,3 +1126,335 @@ test "workstation collector skips transient systemd-user units and ephemeral pro
     assert dfacts[1].entity_key == "service/docker:api"
     assert dfacts[1].payload_json.contains("\"healthy\":false")
 }
+
+test "evaluate_linux_power_supplies parses macsmc/AC+BAT, filters peripheral devices, computes wear, and handles multi-battery" {
+    let policy = LinuxPowerPolicy {
+        require_ac_power: true,
+        battery_warn_pct: 50,
+        battery_critical_pct: 20,
+    }
+
+    // 1. Empty / peripheral-only supplies return None (no false alerts on desktops/servers).
+    let no_sys = [
+        LinuxPowerSupplyEntry {
+            name: "hidpp_battery_0",
+            supply_type: "Battery",
+            scope: "Device",
+            present: 1,
+            capacity: 5,
+            status: "Discharging",
+        },
+        LinuxPowerSupplyEntry {
+            name: "hid-aa:bb:cc-battery",
+            supply_type: "Battery",
+            scope: "",
+            present: 1,
+            capacity: 10,
+            status: "Discharging",
+        },
+    ]
+    assert evaluate_linux_power_supplies(no_sys, policy).is_none()
+
+    // 2. macsmc-ac + macsmc-battery (charge_full + energy_full) alongside peripheral mouse battery.
+    let macsmc = [
+        LinuxPowerSupplyEntry {
+            name: "macsmc-ac",
+            supply_type: "Mains",
+            online: 1,
+        },
+        LinuxPowerSupplyEntry {
+            name: "macsmc-battery",
+            supply_type: "Battery",
+            scope: "System",
+            present: 1,
+            status: "Not charging",
+            capacity: 80,
+            cycle_count: 204,
+            health: "Good",
+            energy_now: 52_159_027,
+            energy_full: 65_198_784,
+            energy_full_design: 85_655_136,
+            charge_full: 5_584_000,
+            charge_full_design: 7_336_000,
+        },
+        LinuxPowerSupplyEntry {
+            name: "hidpp_battery_0",
+            supply_type: "Battery",
+            scope: "Device",
+            present: 1,
+            capacity: 3,
+            status: "Discharging",
+        },
+    ]
+    let .Some(p1) = evaluate_linux_power_supplies(macsmc, policy) else {
+        assert false
+        return
+    }
+    assert p1.ac_power == true
+    assert p1.power_source == "ac"
+    assert p1.has_battery == true
+    assert p1.battery_pct == 80
+    assert p1.battery_state == "not_charging"
+    assert p1.battery_cycle_count == 204
+    assert p1.battery_health == "good"
+    assert p1.battery_health_pct == 76
+    assert p1.battery_wear_pct == 24
+    assert p1.ac_supplies.len() == 1
+    assert p1.ac_supplies[0] == "macsmc-ac"
+    assert p1.battery_supplies.len() == 1
+    assert p1.battery_supplies[0] == "macsmc-battery"
+
+    // 3. Unplugged AC0 + BAT0 using charge_full fallback (when energy_full is absent) and capacity fallback.
+    let charge_only = [
+        LinuxPowerSupplyEntry {
+            name: "AC0",
+            supply_type: "Mains",
+            online: 0,
+        },
+        LinuxPowerSupplyEntry {
+            name: "BAT0",
+            supply_type: "Battery",
+            present: 1,
+            status: "Discharging",
+            capacity: -1,
+            cycle_count: 512,
+            charge_now: 900_000,
+            charge_full: 3_000_000,
+            charge_full_design: 5_000_000,
+        },
+    ]
+    let .Some(p2) = evaluate_linux_power_supplies(charge_only, policy) else {
+        assert false
+        return
+    }
+    assert p2.ac_power == false
+    assert p2.power_source == "battery"
+    assert p2.battery_pct == 30
+    assert p2.battery_state == "discharging"
+    assert p2.battery_health_pct == 60
+    assert p2.battery_wear_pct == 40
+    assert p2.battery_cycle_count == 512
+
+    // 4. Brand-new battery with full > design clamps to 100% health / 0% wear.
+    let brand_new = [
+        LinuxPowerSupplyEntry {
+            name: "ACAD",
+            supply_type: "Mains",
+            online: 1,
+        },
+        LinuxPowerSupplyEntry {
+            name: "BAT1",
+            supply_type: "Battery",
+            present: 1,
+            status: "Full",
+            capacity: 100,
+            cycle_count: 0,
+            energy_full: 52_000_000,
+            energy_full_design: 50_000_000,
+        },
+    ]
+    let .Some(p3) = evaluate_linux_power_supplies(brand_new, policy) else {
+        assert false
+        return
+    }
+    assert p3.battery_state == "charged"
+    assert p3.battery_health_pct == 100
+    assert p3.battery_wear_pct == 0
+    assert p3.battery_cycle_count == 0
+
+    // 5. Dual-battery laptop aggregates weighted capacity, worst wear, max cycles, and skips absent battery slot.
+    let dual = [
+        LinuxPowerSupplyEntry {
+            name: "AC",
+            supply_type: "Mains",
+            online: 1,
+        },
+        LinuxPowerSupplyEntry {
+            name: "BAT1",
+            supply_type: "Battery",
+            present: 1,
+            status: "Charging",
+            capacity: 40,
+            cycle_count: 450,
+            energy_now: 20_000_000,
+            energy_full: 50_000_000,
+            energy_full_design: 80_000_000,
+        },
+        LinuxPowerSupplyEntry {
+            name: "BAT0",
+            supply_type: "Battery",
+            present: 1,
+            status: "Full",
+            capacity: 100,
+            cycle_count: 120,
+            energy_now: 50_000_000,
+            energy_full: 50_000_000,
+            energy_full_design: 50_000_000,
+        },
+        LinuxPowerSupplyEntry {
+            name: "BAT2",
+            supply_type: "Battery",
+            present: 0,
+            capacity: 0,
+        },
+    ]
+    let .Some(p4) = evaluate_linux_power_supplies(dual, policy) else {
+        assert false
+        return
+    }
+    assert p4.battery_supplies.len() == 2
+    assert p4.battery_supplies[0] == "BAT0"
+    assert p4.battery_supplies[1] == "BAT1"
+    assert p4.battery_pct == 70
+    assert p4.battery_state == "charging"
+    assert p4.battery_cycle_count == 450
+    // Worst wear comes from BAT1: 50/80 = 63% health -> 37% wear.
+    assert p4.battery_health_pct == 63
+    assert p4.battery_wear_pct == 37
+}
+
+test "collect workstation probes Linux /sys/class/power_supply via MemFs and keeps steady-state payload hash stable" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs(), FakeLinuxWorkstationProcess } {
+            std.sys.Fs.make_dir_all("/proc/pressure")?
+            std.sys.write_text("/proc/mounts", "/dev/nvme0n1p2 / btrfs rw,relatime,ssd 0 0\n")?
+            std.sys.write_text("/proc/meminfo", "MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\nSwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n")?
+            std.sys.write_text("/proc/vmstat", "nr_free_pages 12345\noom_kill 0\n")?
+            std.sys.write_text("/proc/cpuinfo", "processor\t: 0\nprocessor\t: 1\n")?
+            std.sys.write_text("/proc/loadavg", "0.25 0.30 0.20 1/200 1234\n")?
+            std.sys.Fs.make_dir_all("/sys/class/power_supply/macsmc-ac")?
+            std.sys.Fs.make_dir_all("/sys/class/power_supply/macsmc-battery")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-ac/type", "Mains\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-ac/online", "0\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-ac/voltage_now", "19776973\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/type", "Battery\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/scope", "System\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/present", "1\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/status", "Discharging\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/capacity", "38\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/cycle_count", "310\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/health", "Good\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/energy_full", "55000000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/energy_full_design", "85000000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/voltage_now", "11676000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/power_now", "20981771\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/temp", "325\n")?
+
+            let cfg = WorkstationCollectConfig {
+                host: "linux-runner-a",
+                systemd_user: false,
+                check_thermal: false,
+                check_power: true,
+                require_ac_power: true,
+                battery_warn_pct: 50,
+                battery_critical_pct: 20,
+                state_file: "/tmp/ws-state/linux-pwr.json",
+            }
+            let (facts1, _, failed1) = collect_workstation_facts(cfg, 1798632000)
+            assert failed1 == false
+
+            let pwr_payload1 = ""
+            for i in 0..facts1.len() {
+                if facts1[i].entity_key == "host/power-supply" {
+                    assert facts1[i].kind == "host_resources"
+                    pwr_payload1 = facts1[i].payload_json.clone()
+                }
+            }
+            assert !pwr_payload1.is_empty()
+            assert pwr_payload1.contains("\"ac_power\":false")
+            assert pwr_payload1.contains("\"require_ac_power\":true")
+            assert pwr_payload1.contains("\"battery_pct\":38")
+            assert pwr_payload1.contains("\"battery_state\":\"discharging\"")
+            assert pwr_payload1.contains("\"battery_cycle_count\":310")
+            assert pwr_payload1.contains("\"battery_health_pct\":65")
+            assert pwr_payload1.contains("\"battery_wear_pct\":35")
+
+            // Mutate volatile instantaneous sysfs values -> payload hash must remain identical!
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/voltage_now", "11400000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/power_now", "14000000\n")?
+            std.sys.write_text("/sys/class/power_supply/macsmc-battery/temp", "380\n")?
+            let (facts2, _, _) = collect_workstation_facts(cfg, 1798632300)
+            let pwr_payload2 = ""
+            for i in 0..facts2.len() {
+                if facts2[i].entity_key == "host/power-supply" {
+                    pwr_payload2 = facts2[i].payload_json.clone()
+                }
+            }
+            assert hash_payload(pwr_payload1) == hash_payload(pwr_payload2)
+
+            // Evaluate the emitted fact through the pure anomaly engine -> both runner_power + battery_wear fire.
+            let entities = [
+                EntityRecord {
+                    host: "linux-runner-a",
+                    source_id: "host-workstation@linux-runner-a",
+                    entity_key: "host/power-supply",
+                    kind: "host_resources",
+                    payload_json: pwr_payload1,
+                    payload_hash: "0000",
+                    first_seen_at: 1798632000,
+                    last_seen_at: 1798632000,
+                    updated_at: 1798632000,
+                },
+            ]
+            let no_sources: Vec<SourceRecord> = []
+            let anoms = evaluate_anomalies(no_sources.view_of(), entities, 1798632000, default_thresholds())
+            assert anoms.len() == 2
+            assert anoms[0].dedup_key == "runner_power:linux-runner-a"
+            assert anoms[0].severity == "warn"
+            assert anoms[1].dedup_key == "battery_wear:linux-runner-a"
+            assert anoms[1].severity == "warn"
+
+            // When require_ac_power=true and power_supply_dir has no system supplies, emit probe alert and mark failed.
+            let missing_cfg = WorkstationCollectConfig {
+                host: "linux-runner-missing",
+                systemd_user: false,
+                check_thermal: false,
+                check_power: true,
+                power_supply_dir: "/sys/class/power_supply_empty",
+                require_ac_power: true,
+                state_file: "/tmp/ws-state/linux-pwr-missing.json",
+            }
+            let (m_facts, _, m_failed) = collect_workstation_facts(missing_cfg, 1798632300)
+            assert m_failed == true
+            let saw_alert = false
+            for i in 0..m_facts.len() {
+                if m_facts[i].entity_key == "probe/linux-power-supply" {
+                    saw_alert = true
+                }
+            }
+            assert saw_alert
+        }
+    }
+}
+
+test "parse_workstation_collector_toml parses [power] section and rejects inverted bounds" {
+    let raw = """
+        [collector]
+        host = "linux-laptop-a"
+        interval_secs = 120
+
+        [power]
+        enabled = true
+        power_supply_dir = "/sys/class/power_supply"
+        require_ac_power = true
+        battery_warn_pct = 45
+        battery_critical_pct = 15
+        battery_wear_warn_pct = 25
+        battery_wear_critical_pct = 45
+        battery_cycles_warn = 600
+        battery_cycles_critical = 1000
+    """
+    let cfg = parse_workstation_collector_toml(raw)?
+    assert cfg.check_power == true
+    assert cfg.require_ac_power == true
+    assert cfg.battery_warn_pct == 45
+    assert cfg.battery_critical_pct == 15
+    assert cfg.battery_wear_warn_pct == 25
+    assert cfg.battery_wear_critical_pct == 45
+    assert cfg.battery_cycles_warn == 600
+    assert cfg.battery_cycles_critical == 1000
+
+    assert (try parse_workstation_collector_toml("[power]\nbattery_warn_pct = 20\nbattery_critical_pct = 40\n")).is_err()
+    assert (try parse_workstation_collector_toml("[power]\nbattery_wear_warn_pct = 60\nbattery_wear_critical_pct = 30\n")).is_err()
+    assert (try parse_workstation_collector_toml("[power]\nbattery_cycles_warn = 900\nbattery_cycles_critical = 500\n")).is_err()
+}
