@@ -1230,3 +1230,247 @@ test "parse_mesh_storage_collector_toml and CLI parse Tailscale RTT and DERP fal
         assert (try fleet_collectors.build_mesh_storage_collect_config(["--derp-fallback-warn-pct", "80", "--derp-fallback-critical-pct", "50"])).is_err()
     }
 }
+
+priv fn ms_find_peer_payload(facts: [fleet_core.FactInput], entity_key: str) -> fleet_collectors.TailscalePeerPayload {
+    for i in 0..facts.len {
+        if facts[i].entity_key == entity_key {
+            return std.json.decode<fleet_collectors.TailscalePeerPayload>(facts[i].payload_json) catch {
+                std.json.Bad { .. } => fleet_collectors.TailscalePeerPayload { name: "" },
+            }
+        }
+    }
+    fleet_collectors.TailscalePeerPayload { name: "" }
+}
+
+test "apply_tailscale_rtt_and_state rolls DERP window across ticks for live 3-pong ping samples while preserving pre-aggregated JSON" {
+    let now_secs: i64 = 1_798_632_000
+    let idle_status = """
+    {
+      "Version": "1.78.1",
+      "BackendState": "Running",
+      "Health": [],
+      "Self": { "HostName": "node-a", "DNSName": "node-a.mesh.example.", "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+      "Peer": {
+        "nodekey:1": { "HostName": "node-b", "DNSName": "node-b.mesh.example.", "Online": true, "Active": false, "CurAddr": "", "Relay": "tok", "KeyExpiry": "0001-01-01T00:00:00Z" }
+      }
+    }
+    """
+    let derp_ping_3 = """
+    pong from node-b (192.0.2.20) via DERP(tok) in 185ms
+    pong from node-b (192.0.2.20) via DERP(tok) in 192ms
+    pong from node-b (192.0.2.20) via DERP(tok) in 201ms
+    """
+    let direct_ping_3 = """
+    pong from node-b (192.0.2.20) via 198.51.100.20:41641 in 15ms
+    pong from node-b (192.0.2.20) via 198.51.100.20:41641 in 18ms
+    pong from node-b (192.0.2.20) via 198.51.100.20:41641 in 22ms
+    """
+
+    let cfg = fleet_collectors.MeshStorageCollectConfig {
+        host: "node-a",
+        tailscale_enabled: true,
+        probe_rtt: true,
+        rtt_ping_count: 3,
+    }
+    let empty_sources: Vec<fleet_core.SourceRecord> = []
+    let state = fleet_collectors.MeshStorageState {}
+
+    // Ticks 1..4: default 3-pong DERP ping output fed through apply_tailscale_rtt_and_state with use_state=true.
+    for tick_u in 1..5 {
+        let tick = tick_u.to_i64()
+        let base_facts = fleet_collectors.parse_tailscale_status_json(idle_status, cfg, now_secs + tick * 60)?
+        let sample = fleet_collectors.parse_tailscale_ping_output("node-b", derp_ping_3) ?? fleet_collectors.TailscalePeerRttSample {}
+        assert sample.from_ping
+        assert sample.derp_window_samples == 3
+        assert sample.derp_fallback_pct == 100
+
+        let rtt_map = Map.new<str, fleet_collectors.TailscalePeerRttSample>()
+        rtt_map.insert("node-b", move sample)
+        let facts = fleet_collectors.apply_tailscale_rtt_and_state(base_facts.view_of(), rtt_map, mut state, cfg, true)
+        let peer = ms_find_peer_payload(facts.view_of(), "mesh/peer:node-b")
+        let status = std.json.decode<fleet_collectors.TailscaleStatusPayload>(facts[0].payload_json)?
+        assert peer.derp_samples == tick
+        assert peer.derp_window_samples == tick
+        assert peer.derp_fallback_pct == 100
+        assert peer.high_rtt_streak == tick
+
+        let findings = evaluate_anomalies(
+            empty_sources.view_of(),
+            ms_test_entities("node-a", facts.view_of(), now_secs + tick * 60).view_of(),
+            now_secs + tick * 60,
+            fleet_core.default_thresholds(),
+        )
+        if tick < 3 {
+            assert !ms_has_finding(findings.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+        } else {
+            assert ms_has_finding(findings.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+            assert status.high_rtt_peers_count == 1
+        }
+        if tick < 4 {
+            assert !ms_has_finding(findings.view_of(), "tailscale_derp_fallback:node-a:node-b", "critical")
+            assert status.frequent_derp_peers_count == 0
+        } else {
+            // Tick 4 reaches default derp_fallback_min_samples=4 -> fires critical tailscale_derp_fallback!
+            assert ms_has_finding(findings.view_of(), "tailscale_derp_fallback:node-a:node-b", "critical")
+            assert status.frequent_derp_peers_count == 1
+        }
+    }
+
+    // Tick 5: direct 3-pong ping updates rolling window to 4/5 = 80% and resets high_rtt_streak to 0.
+    let base5 = fleet_collectors.parse_tailscale_status_json(idle_status, cfg, now_secs + 300)?
+    let direct_sample = fleet_collectors.parse_tailscale_ping_output("node-b", direct_ping_3) ?? fleet_collectors.TailscalePeerRttSample {}
+    let map5 = Map.new<str, fleet_collectors.TailscalePeerRttSample>()
+    map5.insert("node-b", move direct_sample)
+    let facts5 = fleet_collectors.apply_tailscale_rtt_and_state(base5.view_of(), map5, mut state, cfg, true)
+    let peer5 = ms_find_peer_payload(facts5.view_of(), "mesh/peer:node-b")
+    assert peer5.derp_samples == 4
+    assert peer5.derp_window_samples == 5
+    assert peer5.derp_fallback_pct == 80
+    assert peer5.high_rtt_streak == 0
+
+    // Without state (use_state=false), single-tick ping stats remain intact.
+    let base_nostate = fleet_collectors.parse_tailscale_status_json(idle_status, cfg, now_secs + 360)?
+    let ping_nostate = fleet_collectors.parse_tailscale_ping_output("node-b", derp_ping_3) ?? fleet_collectors.TailscalePeerRttSample {}
+    let map_nostate = Map.new<str, fleet_collectors.TailscalePeerRttSample>()
+    map_nostate.insert("node-b", move ping_nostate)
+    let unused_state = fleet_collectors.MeshStorageState {}
+    let facts_nostate = fleet_collectors.apply_tailscale_rtt_and_state(base_nostate.view_of(), map_nostate, mut unused_state, cfg, false)
+    let peer_nostate = ms_find_peer_payload(facts_nostate.view_of(), "mesh/peer:node-b")
+    assert peer_nostate.derp_samples == 3
+    assert peer_nostate.derp_window_samples == 3
+    assert peer_nostate.derp_fallback_pct == 100
+
+    // Explicit pre-aggregated JSON DERP metrics still override rolling state when use_state=true.
+    let preagg_map = fleet_collectors.parse_tailscale_rtt_json(
+        "{\"peers\":[{\"peer\":\"node-b\",\"rtt_ms\":30,\"derp_samples\":2,\"derp_window_samples\":10,\"derp_fallback_pct\":20}]}"
+    )?
+    let base_preagg = fleet_collectors.parse_tailscale_status_json(idle_status, cfg, now_secs + 420)?
+    let facts_preagg = fleet_collectors.apply_tailscale_rtt_and_state(base_preagg.view_of(), preagg_map, mut state, cfg, true)
+    let peer_preagg = ms_find_peer_payload(facts_preagg.view_of(), "mesh/peer:node-b")
+    assert peer_preagg.derp_samples == 2
+    assert peer_preagg.derp_window_samples == 10
+    assert peer_preagg.derp_fallback_pct == 20
+}
+
+test "apply_tailscale_rtt_and_state respects 0-disabled RTT and DERP warn/critical thresholds" {
+    let now_secs: i64 = 1_798_632_000
+    let status_derp = """
+    {
+      "Version": "1.78.1",
+      "BackendState": "Running",
+      "Health": [],
+      "Self": { "HostName": "node-a", "DNSName": "node-a.mesh.example.", "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+      "Peer": {
+        "nodekey:1": { "HostName": "node-b", "DNSName": "node-b.mesh.example.", "Online": true, "Active": true, "CurAddr": "", "Relay": "tok", "KeyExpiry": "0001-01-01T00:00:00Z" }
+      }
+    }
+    """
+    let status_direct = """
+    {
+      "Version": "1.78.1",
+      "BackendState": "Running",
+      "Health": [],
+      "Self": { "HostName": "node-a", "DNSName": "node-a.mesh.example.", "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+      "Peer": {
+        "nodekey:1": { "HostName": "node-b", "DNSName": "node-b.mesh.example.", "Online": true, "Active": true, "CurAddr": "198.51.100.20:41641", "Relay": "tok", "KeyExpiry": "0001-01-01T00:00:00Z" }
+      }
+    }
+    """
+    let empty_sources: Vec<fleet_core.SourceRecord> = []
+
+    // Case 1: Critical-only config (warn=0 disabled, critical=300ms / 60%).
+    // RTT=200ms (> default 150ms, < critical 300ms) must NOT build high_rtt_streak or count high_rtt_peers_count.
+    // DERP=50% (> default 25%, < critical 60%) must NOT count frequent_derp_peers_count or fire warn.
+    let crit_only_cfg = fleet_collectors.MeshStorageCollectConfig {
+        host: "node-a",
+        tailscale_enabled: true,
+        rtt_warn_ms: 0,
+        rtt_critical_ms: 300,
+        rtt_sustained_samples: 3,
+        derp_fallback_warn_pct: 0,
+        derp_fallback_critical_pct: 60,
+        derp_fallback_min_samples: 4,
+        derp_window_samples: 10,
+    }
+    let st1 = fleet_collectors.MeshStorageState {}
+    let statuses = [status_derp.clone(), status_direct.clone(), status_derp.clone(), status_direct.clone()]
+    for i in 0..4 {
+        let ts_now = now_secs + (i.to_i64() + 1) * 60
+        let base = fleet_collectors.parse_tailscale_status_json(statuses[i], crit_only_cfg, ts_now)?
+        let rtt_map = fleet_collectors.parse_tailscale_rtt_json("{\"peers\":[{\"peer\":\"node-b\",\"rtt_ms\":200,\"rtt_samples\":3}]}")?
+        let facts = fleet_collectors.apply_tailscale_rtt_and_state(base.view_of(), rtt_map, mut st1, crit_only_cfg, true)
+        let peer = ms_find_peer_payload(facts.view_of(), "mesh/peer:node-b")
+        let status = std.json.decode<fleet_collectors.TailscaleStatusPayload>(facts[0].payload_json)?
+        assert peer.high_rtt_streak == 0
+        assert status.high_rtt_peers_count == 0
+        assert status.frequent_derp_peers_count == 0
+        let findings = evaluate_anomalies(
+            empty_sources.view_of(),
+            ms_test_entities("node-a", facts.view_of(), ts_now).view_of(),
+            ts_now,
+            fleet_core.default_thresholds(),
+        )
+        assert !ms_has_finding(findings.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+        assert !ms_has_finding(findings.view_of(), "tailscale_peer_rtt:node-a:node-b", "critical")
+        assert !ms_has_finding(findings.view_of(), "tailscale_derp_fallback:node-a:node-b", "warn")
+        assert !ms_has_finding(findings.view_of(), "tailscale_derp_fallback:node-a:node-b", "critical")
+    }
+
+    // Crossing the critical thresholds (320ms for 3 ticks, DERP reaching 5/7=71%) triggers critical counts and alerts.
+    for j in 0..3 {
+        let ts_now = now_secs + (5 + j.to_i64()) * 60
+        let base = fleet_collectors.parse_tailscale_status_json(status_derp, crit_only_cfg, ts_now)?
+        let rtt_map = fleet_collectors.parse_tailscale_rtt_json("{\"peers\":[{\"peer\":\"node-b\",\"rtt_ms\":320,\"rtt_samples\":3}]}")?
+        let facts = fleet_collectors.apply_tailscale_rtt_and_state(base.view_of(), rtt_map, mut st1, crit_only_cfg, true)
+        let peer = ms_find_peer_payload(facts.view_of(), "mesh/peer:node-b")
+        let status = std.json.decode<fleet_collectors.TailscaleStatusPayload>(facts[0].payload_json)?
+        assert peer.high_rtt_streak == j.to_i64() + 1
+        if j == 2 {
+            assert status.high_rtt_peers_count == 1
+            assert status.frequent_derp_peers_count == 1
+            let findings = evaluate_anomalies(
+                empty_sources.view_of(),
+                ms_test_entities("node-a", facts.view_of(), ts_now).view_of(),
+                ts_now,
+                fleet_core.default_thresholds(),
+            )
+            assert ms_has_finding(findings.view_of(), "tailscale_peer_rtt:node-a:node-b", "critical")
+            assert ms_has_finding(findings.view_of(), "tailscale_derp_fallback:node-a:node-b", "critical")
+        }
+    }
+
+    // Case 2: Fully disabled config (warn=0, critical=0 for both RTT and DERP fallback).
+    let disabled_cfg = fleet_collectors.MeshStorageCollectConfig {
+        host: "node-a",
+        tailscale_enabled: true,
+        rtt_warn_ms: 0,
+        rtt_critical_ms: 0,
+        rtt_sustained_samples: 3,
+        derp_fallback_warn_pct: 0,
+        derp_fallback_critical_pct: 0,
+        derp_fallback_min_samples: 4,
+        derp_window_samples: 10,
+    }
+    let st2 = fleet_collectors.MeshStorageState {}
+    for k in 0..4 {
+        let ts_now = now_secs + (k.to_i64() + 1) * 60
+        let base = fleet_collectors.parse_tailscale_status_json(status_derp, disabled_cfg, ts_now)?
+        let rtt_map = fleet_collectors.parse_tailscale_rtt_json("{\"peers\":[{\"peer\":\"node-b\",\"rtt_ms\":500,\"rtt_samples\":3}]}")?
+        let facts = fleet_collectors.apply_tailscale_rtt_and_state(base.view_of(), rtt_map, mut st2, disabled_cfg, true)
+        let peer = ms_find_peer_payload(facts.view_of(), "mesh/peer:node-b")
+        let status = std.json.decode<fleet_collectors.TailscaleStatusPayload>(facts[0].payload_json)?
+        assert peer.high_rtt_streak == 0
+        assert status.high_rtt_peers_count == 0
+        assert status.frequent_derp_peers_count == 0
+        let findings = evaluate_anomalies(
+            empty_sources.view_of(),
+            ms_test_entities("node-a", facts.view_of(), ts_now).view_of(),
+            ts_now,
+            fleet_core.default_thresholds(),
+        )
+        assert !ms_has_finding(findings.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+        assert !ms_has_finding(findings.view_of(), "tailscale_peer_rtt:node-a:node-b", "critical")
+        assert !ms_has_finding(findings.view_of(), "tailscale_derp_fallback:node-a:node-b", "warn")
+        assert !ms_has_finding(findings.view_of(), "tailscale_derp_fallback:node-a:node-b", "critical")
+    }
+}

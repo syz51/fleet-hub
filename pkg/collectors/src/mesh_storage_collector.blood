@@ -166,6 +166,7 @@ pub struct TailscalePeerRttSample {
     pub derp_relay: str = "",
     pub via_derp: bool = false,
     pub has_via_derp: bool = false,
+    pub from_ping: bool = false,
 }
 
 /// Rolling per-peer RTT streak and DERP fallback history persisted in `tailscale_state_file`.
@@ -1124,6 +1125,7 @@ pub fn parse_tailscale_ping_output(peer: str, raw: str) -> Option<TailscalePeerR
         derp_relay: last_relay,
         via_derp,
         has_via_derp: true,
+        from_ping: true,
     })
 }
 
@@ -1332,10 +1334,42 @@ pub fn apply_tailscale_rtt_and_state(
     use_state: bool,
 ) -> Vec<fleet_core.FactInput> {
     let out = Vec.with_capacity<fleet_core.FactInput>(facts.len)
-    let local_rtt_warn = if cfg.rtt_warn_ms > 0 { cfg.rtt_warn_ms } else { 150 }
-    let local_rtt_sustained = if cfg.rtt_sustained_samples > 0 { cfg.rtt_sustained_samples } else { 3 }
-    let local_derp_warn = if cfg.derp_fallback_warn_pct > 0 { cfg.derp_fallback_warn_pct } else { 25 }
-    let local_derp_min = if cfg.derp_fallback_min_samples > 0 { cfg.derp_fallback_min_samples } else { 4 }
+    let eff_rtt_warn = if cfg.rtt_warn_ms < 0 { 150 } else { cfg.rtt_warn_ms }
+    let eff_rtt_crit = if cfg.rtt_critical_ms < 0 { 350 } else { cfg.rtt_critical_ms }
+    let local_rtt_threshold = if eff_rtt_warn > 0 && eff_rtt_crit > 0 {
+        if eff_rtt_warn <= eff_rtt_crit { eff_rtt_warn } else { eff_rtt_crit }
+    } else if eff_rtt_warn > 0 {
+        eff_rtt_warn
+    } else if eff_rtt_crit > 0 {
+        eff_rtt_crit
+    } else {
+        0
+    }
+    let local_rtt_sustained = if cfg.rtt_sustained_samples < 0 {
+        3
+    } else if cfg.rtt_sustained_samples == 0 {
+        1
+    } else {
+        cfg.rtt_sustained_samples
+    }
+    let eff_derp_warn = if cfg.derp_fallback_warn_pct < 0 { 25 } else { cfg.derp_fallback_warn_pct }
+    let eff_derp_crit = if cfg.derp_fallback_critical_pct < 0 { 60 } else { cfg.derp_fallback_critical_pct }
+    let local_derp_threshold = if eff_derp_warn > 0 && eff_derp_crit > 0 {
+        if eff_derp_warn <= eff_derp_crit { eff_derp_warn } else { eff_derp_crit }
+    } else if eff_derp_warn > 0 {
+        eff_derp_warn
+    } else if eff_derp_crit > 0 {
+        eff_derp_crit
+    } else {
+        0
+    }
+    let local_derp_min = if cfg.derp_fallback_min_samples < 0 {
+        4
+    } else if cfg.derp_fallback_min_samples == 0 {
+        1
+    } else {
+        cfg.derp_fallback_min_samples
+    }
     let max_win = if cfg.derp_window_samples < 1 {
         1
     } else if cfg.derp_window_samples > 100 {
@@ -1401,7 +1435,9 @@ pub fn apply_tailscale_rtt_and_state(
                     p.derp_fallback_pct = s.derp_fallback_pct
                     p.derp_samples = s.derp_samples
                     p.derp_window_samples = s.derp_window_samples
-                    sample_had_derp_pct = true
+                    if !s.from_ping {
+                        sample_had_derp_pct = true
+                    }
                 }
                 if s.has_via_derp {
                     sample_has_via_derp = true
@@ -1420,14 +1456,19 @@ pub fn apply_tailscale_rtt_and_state(
                 let peer_key = std.text.ascii_lower_str(ms_trim_trailing_dot(p.name))
                 if !peer_key.is_empty() {
                     let ridx = ms_find_or_add_roll_state(mut state, peer_key)
-                    if p.rtt_ms >= 0 {
-                        if p.rtt_ms >= local_rtt_warn {
+                    if local_rtt_threshold > 0 && p.rtt_ms >= 0 {
+                        if p.rtt_ms >= local_rtt_threshold {
                             state.peers[ridx].high_rtt_streak += 1
                         } else {
                             state.peers[ridx].high_rtt_streak = 0
                         }
                         if !sample_had_streak {
                             p.high_rtt_streak = state.peers[ridx].high_rtt_streak
+                        }
+                    } else if local_rtt_threshold <= 0 {
+                        state.peers[ridx].high_rtt_streak = 0
+                        if !sample_had_streak && p.rtt_ms >= 0 {
+                            p.high_rtt_streak = 0
                         }
                     }
                     if p.online {
@@ -1469,10 +1510,10 @@ pub fn apply_tailscale_rtt_and_state(
             if p.unexpected_derp && p.online && !p.key_expiry_only {
                 unexpected_derp_peers += 1
             }
-            if !p.key_expiry_only && p.online && p.rtt_ms >= local_rtt_warn && ((p.high_rtt_streak >= local_rtt_sustained) || (p.high_rtt_streak < 0 && p.rtt_samples >= local_rtt_sustained)) {
+            if local_rtt_threshold > 0 && !p.key_expiry_only && p.online && p.rtt_ms >= local_rtt_threshold && ((p.high_rtt_streak >= local_rtt_sustained) || (p.high_rtt_streak < 0 && p.rtt_samples >= local_rtt_sustained)) {
                 high_rtt_peers += 1
             }
-            if !p.key_expiry_only && p.online && !p.allow_derp && p.derp_fallback_pct >= local_derp_warn && (p.derp_window_samples <= 0 || p.derp_window_samples >= local_derp_min) {
+            if local_derp_threshold > 0 && !p.key_expiry_only && p.online && !p.allow_derp && p.derp_fallback_pct >= local_derp_threshold && (p.derp_window_samples <= 0 || p.derp_window_samples >= local_derp_min) {
                 frequent_derp_peers += 1
             }
         }
