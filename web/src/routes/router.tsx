@@ -1,0 +1,76 @@
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  lazyRouteComponent,
+} from "@tanstack/solid-router";
+import { Shell } from "../components/Shell";
+import { TriagePage, type TriageSearch } from "./TriagePage";
+import { VALID_STATES, type AnomalyState } from "../lib/types";
+
+const rootRoute = createRootRoute({
+  component: Shell,
+});
+
+const triageRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/",
+  validateSearch: (raw: Record<string, unknown>): TriageSearch => {
+    const out: TriageSearch = {};
+    if (typeof raw.state === "string" && VALID_STATES.includes(raw.state as AnomalyState)) {
+      out.state = raw.state as AnomalyState;
+    }
+    if (typeof raw.severity === "string" && raw.severity) out.severity = raw.severity;
+    if (typeof raw.category === "string" && raw.category) out.category = raw.category;
+    if (typeof raw.host === "string" && raw.host) out.host = raw.host;
+    if (raw.grouped === false || raw.grouped === "false" || raw.grouped === "0") {
+      out.grouped = false;
+    }
+    return out;
+  },
+  component: TriagePage,
+});
+
+// Code-split secondary views so initial `/` page load stays minimal.
+const fleetRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/fleet",
+  component: lazyRouteComponent(() => import("./FleetPage"), "FleetPage"),
+});
+
+const entitiesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/entities",
+  component: lazyRouteComponent(() => import("./EntitiesPage"), "EntitiesPage"),
+});
+
+const diffsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/diffs",
+  component: lazyRouteComponent(() => import("./DiffsPage"), "DiffsPage"),
+});
+
+const sourcesRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/sources",
+  component: lazyRouteComponent(() => import("./SourcesPage"), "SourcesPage"),
+});
+
+const routeTree = rootRoute.addChildren([
+  triageRoute,
+  fleetRoute,
+  entitiesRoute,
+  diffsRoute,
+  sourcesRoute,
+]);
+
+export const router = createRouter({
+  routeTree,
+  defaultPreload: "intent",
+});
+
+declare module "@tanstack/solid-router" {
+  interface Register {
+    router: typeof router;
+  }
+}

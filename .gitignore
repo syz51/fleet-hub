@@ -14,6 +14,10 @@ config.local.toml
 .env
 .env.*
 
+# Frontend build artifacts & dependencies
+web/node_modules/
+web/dist/
+
 # Python & OS noise
 __pycache__/
 *.pyc

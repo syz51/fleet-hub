@@ -1,0 +1,36 @@
+{
+  "name": "fleet-hub-web",
+  "private": true,
+  "version": "0.3.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "build:embed": "vp build && bun run ../scripts/embed_ui.ts",
+    "embed:check": "bun run ../scripts/embed_ui.ts --check",
+    "typecheck": "tsc --noEmit",
+    "lint": "vp lint src",
+    "check": "tsc --noEmit && vp lint src",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "@kobalte/core": "^2.2.0",
+    "@solidjs/web": "^2.0.6",
+    "@tanstack/db": "^1.0.0-rc.1.10",
+    "@tanstack/solid-router": "^2.0.0-rc.12",
+    "@tanstack/virtual-core": "^3.14.7",
+    "solid-js": "^2.0.6"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.28.0",
+    "@fontsource-variable/inter": "^6.0.2",
+    "@fontsource-variable/jetbrains-mono": "^6.0.2",
+    "@solidjs/babel-plugin": "^2.0.0",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.4.5000",
+    "vite-plus": "^1.12.0"
+  }
+}

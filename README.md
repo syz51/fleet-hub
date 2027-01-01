@@ -81,9 +81,22 @@ docker run --rm -p 127.0.0.1:9490:9490 ghcr.io/syz51/fleet-hub@sha256:<digest>
 | `GET /v1/diffs` | List recent fleet-wide or filtered change-diff transitions (`host`, `key`, `source_id`, `kind`, `since_ts`, `limit`, `offset`) |
 | `GET /v1/sources` | Inspect collector freshness and missed heartbeats |
 | `DELETE /v1/sources?host=H&source_id=S` | Atomically retire a source, prune its entities, and resolve its open anomalies (optional bearer auth) |
+| `GET /v1/events` | Real-time Server-Sent Events (`hello`, `fleet_delta`, `ping`) backed by Blood `http.SseHub` (supports Bearer read auth) |
 | `GET /v1/healthz` | Liveness and store health check |
 | `GET /metrics` | Prometheus exposition metrics for self-monitoring |
-| `GET /` | Minimal anomaly-only web UI |
+| `GET /` (and SPA routes `/fleet`, `/entities`, `/diffs`, `/sources`) | Anomaly-first web UI (Solid 2.0, TanStack DB/Router, Kobalte 2, Tailwind v4) served pre-gzipped from embedded binary assets with `ETag`/`304` and CSP (or live disk override via `--ui-dir`) |
+
+## Web UI Development & Packaging
+
+Production assets are pre-gzipped and embedded in `src/ui_assets.blood`, so `blood build -o ./fleet-hub` produces a self-contained single binary with zero runtime JS/Bun dependency. To develop or rebuild the UI under `web/`:
+
+```sh
+bun install --cwd web --frozen-lockfile
+bun run --cwd web dev           # Vite+ HMR on :5173 proxying /v1/* to 127.0.0.1:9490
+bun run --cwd web check         # TypeScript 7 (tsgo) + Oxlint
+bun run --cwd web test          # Vitest unit tests
+bun run --cwd web build:embed   # Vite+ (Rolldown) production build -> src/ui_assets.blood + bundle profile
+```
 
 ## Agent Query CLI & MCP
 
