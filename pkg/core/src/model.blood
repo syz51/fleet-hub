@@ -1,0 +1,530 @@
+namespace fleet_core
+
+/// Shared version constant for both `fleet-hub` and `fleet-agent`.
+pub fn version() -> str {
+    "0.3.0"
+}
+
+/// Configuration loading or validation failure shared across hub and collectors.
+pub struct ConfigError {
+    pub message: str,
+}
+
+/// Collector execution or HTTP ingest/retire client failure.
+pub struct CollectorError {
+    pub message: str,
+}
+
+/// Per-tool version-skew policy override configured under `[skew.tools.<tool>]` or `[skew.pins]`.
+@derive(std.Json)
+pub struct ToolSkewPolicy {
+    pub tool: str,
+    pub ignore: bool = false,
+    pub compare: str = "",
+    pub has_group_by_os: bool = false,
+    pub group_by_os: bool = false,
+    pub pin: str = "",
+    pub severity: str = "",
+}
+
+/// Per-mount disk threshold override configured under `[mounts.overrides."/path"]`.
+/// A value of `-1` for optional floor/inode fields inherits the global threshold.
+@derive(std.Json)
+pub struct MountThresholdOverride {
+    pub mount: str,
+    pub disk_warn_pct: i64 = 85,
+    pub disk_critical_pct: i64 = 92,
+    pub disk_free_warn_gib: i64 = -1,
+    pub disk_free_critical_gib: i64 = -1,
+    pub inode_warn_pct: i64 = -1,
+    pub inode_critical_pct: i64 = -1,
+}
+
+/// Flapping dampening configuration (`[flapping]`) preventing repeated open/resolve churn.
+@derive(std.Json, Copy)
+pub struct FlappingConfig {
+    pub enabled: bool = false,
+    pub window_secs: i64 = 900,
+    pub flap_threshold: i64 = 3,
+    pub cooldown_secs: i64 = 600,
+    pub hold_resolve_secs: i64 = 0,
+}
+
+/// Scheduled maintenance or silence window (`[[maintenance_windows]]`).
+/// Suppresses matching anomalies while raw facts and transitions continue to be recorded.
+@derive(std.Json)
+pub struct MaintenanceWindowConfig {
+    pub name: str,
+    pub reason: str = "",
+    pub enabled: bool = true,
+    pub start_ts: i64 = 0,
+    pub end_ts: i64 = 0,
+    pub days: Vec<str> = [],
+    pub start_minute: i64 = -1,
+    pub end_minute: i64 = -1,
+    pub tz_offset_mins: i64 = 0,
+    pub hosts: Vec<str> = [],
+    pub categories: Vec<str> = [],
+    pub severities: Vec<str> = [],
+    pub entity_keys: Vec<str> = [],
+    pub dedup_keys: Vec<str> = [],
+}
+
+/// Optional webhook digest channel (`[notifications.webhook]`).
+@derive(std.Json)
+pub struct WebhookDigestConfig {
+    pub enabled: bool = false,
+    pub url: str = "",
+    pub bearer_token_env: str = "",
+    pub timeout_secs: i64 = 10,
+}
+
+/// Optional email digest channel (`[notifications.email]`) delivered via sendmail-compatible stdin.
+@derive(std.Json)
+pub struct EmailDigestConfig {
+    pub enabled: bool = false,
+    pub to: Vec<str> = [],
+    pub from: str = "fleet-hub@localhost",
+    pub subject_prefix: str = "[fleet-hub]",
+    pub sendmail_path: str = "/usr/sbin/sendmail",
+    pub sendmail_args: Vec<str> = [],
+}
+
+/// Digest notification settings (`[notifications]`) for newly opened critical anomalies.
+@derive(std.Json)
+pub struct NotificationsConfig {
+    pub digest_interval_secs: i64 = 300,
+    pub max_items: i64 = 50,
+    pub min_severity: str = "critical",
+    pub webhook: WebhookDigestConfig = WebhookDigestConfig {},
+    pub email: EmailDigestConfig = EmailDigestConfig {},
+}
+
+/// Threshold, skew, mount, and retention configuration for deterministic anomaly evaluation.
+@derive(std.Json)
+pub struct ThresholdsConfig {
+    pub disk_warn_pct: i64 = 85,
+    pub disk_critical_pct: i64 = 92,
+    pub disk_free_warn_gib: i64 = 10,
+    pub disk_free_critical_gib: i64 = 5,
+    pub inode_warn_pct: i64 = 85,
+    pub inode_critical_pct: i64 = 95,
+    pub btrfs_metadata_warn_pct: i64 = 85,
+    pub btrfs_metadata_critical_pct: i64 = 95,
+    pub btrfs_unallocated_warn_gib: i64 = 5,
+    pub btrfs_unallocated_critical_gib: i64 = 2,
+    pub docker_reclaimable_warn_mb: i64 = 5120,
+    pub docker_reclaimable_critical_mb: i64 = 20480,
+    pub docker_images_reclaimable_warn_mb: i64 = 0,
+    pub docker_images_reclaimable_critical_mb: i64 = 0,
+    pub docker_containers_reclaimable_warn_mb: i64 = 0,
+    pub docker_containers_reclaimable_critical_mb: i64 = 0,
+    pub docker_volumes_reclaimable_warn_mb: i64 = 0,
+    pub docker_volumes_reclaimable_critical_mb: i64 = 0,
+    pub docker_build_cache_reclaimable_warn_mb: i64 = 0,
+    pub docker_build_cache_reclaimable_critical_mb: i64 = 0,
+    pub journald_warn_mb: i64 = 1024,
+    pub journald_critical_mb: i64 = 4096,
+    pub memory_warn_pct: i64 = 90,
+    pub memory_critical_pct: i64 = 96,
+    pub swap_warn_pct: i64 = 80,
+    pub swap_critical_pct: i64 = 95,
+    pub load_warn_per_cpu_pct: i64 = 200,
+    pub load_critical_per_cpu_pct: i64 = 400,
+    pub psi_io_warn_pct: i64 = 20,
+    pub psi_io_critical_pct: i64 = 50,
+    pub psi_mem_warn_pct: i64 = 15,
+    pub psi_mem_critical_pct: i64 = 40,
+    pub stale_grace_secs: i64 = 30,
+    pub pr_stalled_hours: i64 = 24,
+    pub transition_retention_days: i64 = 30,
+    pub resolved_anomaly_retention_days: i64 = 90,
+    pub retention_prune_batch_size: i64 = 5000,
+    pub wal_autocheckpoint_pages: i64 = 1000,
+    pub compaction_interval_secs: i64 = 3600,
+    pub vacuum_freelist_pages: i64 = 256,
+    pub vacuum_max_pages: i64 = 65536,
+    pub skew_enabled: bool = true,
+    pub skew_severity: str = "warn",
+    pub skew_compare: str = "exact",
+    pub skew_group_by_os: bool = false,
+    pub skew_ignore_tools: Vec<str> = [],
+    pub skew_require_tools: Vec<str> = [],
+    pub skew_tool_policies: Vec<ToolSkewPolicy> = [],
+    pub ignore_mounts: Vec<str> = [],
+    pub mount_overrides: Vec<MountThresholdOverride> = [],
+    pub expected_stopped_services: Vec<str> = [],
+    pub vm_max_running_secs: i64 = 14_400,
+    pub vm_eval_license_warn_days: i64 = 14,
+    pub thermal_warn_c: i64 = 85,
+    pub thermal_critical_c: i64 = 95,
+    pub cpu_speed_limit_warn_pct: i64 = 95,
+    pub power_battery_wear_warn_pct: i64 = 30,
+    pub power_battery_wear_critical_pct: i64 = 50,
+    pub power_battery_cycles_warn: i64 = 0,
+    pub power_battery_cycles_critical: i64 = 0,
+    pub power_min_charger_watts: i64 = 0,
+    pub smart_wear_warn_pct: i64 = 80,
+    pub smart_wear_critical_pct: i64 = 95,
+    pub smart_spare_warn_pct: i64 = 20,
+    pub smart_spare_critical_pct: i64 = 10,
+    pub smart_temp_warn_c: i64 = 70,
+    pub smart_temp_critical_c: i64 = 80,
+    pub smart_unsafe_shutdowns_warn: i64 = 1,
+    pub smart_unsafe_shutdowns_critical: i64 = 5,
+    pub snapper_snapshots_warn: i64 = 50,
+    pub snapper_snapshots_critical: i64 = 100,
+    pub snapper_used_warn_gib: i64 = 50,
+    pub snapper_used_critical_gib: i64 = 100,
+    pub ntp_offset_warn_ms: i64 = 100,
+    pub ntp_offset_critical_ms: i64 = 1000,
+    pub kernel_reboot_required_severity: str = "warn",
+    pub kernel_error_burst_warn: i64 = 5,
+    pub kernel_error_burst_critical: i64 = 20,
+    pub stability_unexpected_reboot_enabled: bool = false,
+    pub stability_unexpected_reboot_severity: str = "warn",
+    pub stability_panic_burst_warn: i64 = 0,
+    pub stability_panic_burst_critical: i64 = 0,
+    pub stability_crash_burst_warn: i64 = 0,
+    pub stability_crash_burst_critical: i64 = 0,
+    pub security_sshd_warn: i64 = 5,
+    pub security_sshd_critical: i64 = 25,
+    pub security_vault_denials_warn: i64 = 1,
+    pub security_vault_denials_critical: i64 = 10,
+    pub security_ci_guard_refusals_warn: i64 = 1,
+    pub security_ci_guard_refusals_critical: i64 = 10,
+    pub security_hub_auth_errors_warn: i64 = 3,
+    pub security_hub_auth_errors_critical: i64 = 20,
+    pub security_firewall_drop_warn: i64 = 10,
+    pub security_firewall_drop_critical: i64 = 100,
+    pub security_audit_min_severity: str = "warn",
+    pub security_audit_kev_always_critical: bool = true,
+    pub security_audit_malware_always_critical: bool = true,
+    pub security_audit_ignore_advisories: Vec<str> = [],
+    pub security_audit_homebrew_warn_count: i64 = 1,
+    pub security_audit_homebrew_critical_count: i64 = 0,
+    pub security_audit_xprotect_max_age_days: i64 = 30,
+    pub security_audit_xprotect_critical_age_days: i64 = 60,
+    pub security_audit_config_integrity_severity: str = "critical",
+    pub security_audit_github_dependabot_min_severity: str = "high",
+    pub budget_token_spike_warn_pct: i64 = 200,
+    pub budget_token_spike_critical_pct: i64 = 400,
+    pub budget_token_spike_min_tokens: i64 = 0,
+    pub budget_cost_spike_min_cents: i64 = 0,
+    pub budget_daily_tokens_warn: i64 = 50_000_000,
+    pub budget_daily_tokens_critical: i64 = 150_000_000,
+    pub budget_daily_cost_warn_cents: i64 = 5000,
+    pub budget_daily_cost_critical_cents: i64 = 15000,
+    pub budget_ai_429_warn_count: i64 = 5,
+    pub budget_ai_429_critical_count: i64 = 20,
+    pub budget_ai_quota_warn_pct: i64 = 80,
+    pub budget_ai_quota_critical_pct: i64 = 95,
+    pub budget_ci_remaining_warn_pct: i64 = 20,
+    pub budget_ci_remaining_critical_pct: i64 = 10,
+    pub budget_cloud_warn_pct: i64 = 80,
+    pub budget_cloud_critical_pct: i64 = 95,
+    pub budget_cloud_noncurrent_warn_pct: i64 = 30,
+    pub budget_cloud_noncurrent_critical_pct: i64 = 60,
+    pub budget_telemetry_max_age_secs: i64 = 86_400,
+    pub mesh_key_expiry_warn_days: i64 = 14,
+    pub mesh_key_expiry_critical_days: i64 = 3,
+    pub backup_max_age_secs: i64 = 86_400,
+    pub backup_critical_age_secs: i64 = 172_800,
+    pub backup_integrity_max_age_secs: i64 = 0,
+    pub backup_integrity_critical_age_secs: i64 = 0,
+    pub storage_pool_warn_pct: i64 = 80,
+    pub storage_pool_critical_pct: i64 = 92,
+    pub storage_pool_max_age_secs: i64 = 86_400,
+    pub sqlite_db_warn_mb: i64 = 512,
+    pub sqlite_db_critical_mb: i64 = 2048,
+    pub sqlite_wal_warn_mb: i64 = 64,
+    pub sqlite_wal_critical_mb: i64 = 256,
+    pub state_dir_entries_warn: i64 = 500,
+    pub state_dir_entries_critical: i64 = 2000,
+    pub state_dir_size_warn_mb: i64 = 0,
+    pub state_dir_size_critical_mb: i64 = 0,
+    pub config_sync_max_age_secs: i64 = 86_400,
+    pub config_sync_critical_age_secs: i64 = 172_800,
+    pub terraform_max_age_secs: i64 = 86_400,
+    pub terraform_critical_age_secs: i64 = 172_800,
+    pub terraform_drift_severity: str = "warn",
+    pub probe_cert_warn_days: i64 = 14,
+    pub probe_cert_critical_days: i64 = 3,
+    pub probe_http_latency_warn_ms: i64 = 0,
+    pub probe_auth_warn_days: i64 = 7,
+    pub probe_auth_critical_days: i64 = 1,
+    pub probe_secret_template_max_age_secs: i64 = 86_400,
+    pub probe_secret_template_critical_age_secs: i64 = 172_800,
+    pub probe_postgres_conn_warn_pct: i64 = 80,
+    pub probe_postgres_conn_critical_pct: i64 = 95,
+    pub probe_postgres_db_size_warn_mb: i64 = 0,
+    pub probe_postgres_db_size_critical_mb: i64 = 0,
+    pub probe_postgres_dead_tuple_warn_pct: i64 = 20,
+    pub probe_postgres_dead_tuple_critical_pct: i64 = 40,
+    pub probe_postgres_autovacuum_max_age_secs: i64 = 86_400,
+    pub probe_postgres_autovacuum_critical_age_secs: i64 = 259_200,
+    pub probe_postgres_restore_drill_max_age_secs: i64 = 2_592_000,
+    pub probe_postgres_restore_drill_critical_age_secs: i64 = 5_184_000,
+    pub probe_expiry_warn_days: i64 = 14,
+    pub probe_expiry_critical_days: i64 = 3,
+    pub probe_expiry_usage_warn_pct: i64 = 80,
+    pub probe_expiry_usage_critical_pct: i64 = 95,
+    pub probe_domain_warn_days: i64 = 30,
+    pub probe_domain_critical_days: i64 = 14,
+    pub probe_cloudflared_min_ha_connections: i64 = 4,
+    pub probe_proxy_latency_warn_ms: i64 = 0,
+    pub meta_process_mode: str = "enforce_autopilot",
+    pub meta_process_warn_only_severity: str = "info",
+    pub meta_process_enforce_severity: str = "warn",
+    pub meta_process_exclude_boards: Vec<str> = [],
+    pub meta_process_exclude_repos: Vec<str> = [],
+    pub flapping: FlappingConfig = FlappingConfig {},
+    pub maintenance_windows: Vec<MaintenanceWindowConfig> = [],
+}
+
+pub fn default_thresholds() -> ThresholdsConfig {
+    ThresholdsConfig {}
+}
+
+/// Collector heartbeat & freshness record.
+@derive(std.Json)
+pub struct SourceRecord {
+    pub source_id: str,
+    pub host: str,
+    pub expected_interval_secs: i64,
+    pub last_seen_at: i64,
+    pub last_status: str,
+    pub meta_json: str,
+}
+
+/// One fact submitted inside an ingest envelope.
+pub struct FactInput {
+    pub entity_key: str,
+    pub kind: str,
+    pub payload_json: str,
+    pub host: str = "",
+}
+
+/// Latest granular state for a tracked entity on a host.
+@derive(std.Json)
+pub struct EntityRecord {
+    pub host: str,
+    pub entity_key: str,
+    pub source_id: str,
+    pub kind: str,
+    pub payload_json: str,
+    pub payload_hash: str,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub updated_at: i64,
+}
+
+/// Append-only change-diff record emitted when an entity payload hash changes.
+@derive(std.Json)
+pub struct TransitionRecord {
+    pub id: i64,
+    pub host: str,
+    pub source_id: str = "",
+    pub entity_key: str,
+    pub kind: str,
+    pub prev_hash: str,
+    pub next_hash: str,
+    pub prev_payload_json: str,
+    pub next_payload_json: str,
+    pub changed_at: i64,
+}
+
+/// Output of the pure anomaly evaluator before reconciling against storage.
+@derive(std.Json)
+pub struct AnomalyFinding {
+    pub dedup_key: str,
+    pub severity: str,
+    pub category: str,
+    pub host: str,
+    pub entity_key: str,
+    pub title: str,
+    pub summary: str,
+    pub evidence_json: str,
+}
+
+pub const DEFAULT_QUERY_LIMIT: i64 = 200
+pub const MAX_QUERY_LIMIT: i64 = 1000
+
+/// Filter parameters for listing anomalies without positional string confusion.
+pub struct AnomalyFilter {
+    pub state: str = "active",
+    pub severity: str = "",
+    pub category: str = "",
+    pub host: str = "",
+    pub limit: i64 = DEFAULT_QUERY_LIMIT,
+    pub offset: i64 = 0,
+}
+
+/// Filter parameters for listing tracked entities.
+pub struct EntityFilter {
+    pub host: str = "",
+    pub kind: str = "",
+    pub source_id: str = "",
+    pub query: str = "",
+    pub limit: i64 = DEFAULT_QUERY_LIMIT,
+    pub offset: i64 = 0,
+}
+
+/// O(1)-memory aggregate counts for `/v1/healthz` and `/metrics`.
+@derive(Copy)
+pub struct StoreStats {
+    pub sources_count: u64 = 0,
+    pub entities_count: u64 = 0,
+    pub active_anomalies: u64 = 0,
+    pub critical_anomalies: u64 = 0,
+    pub warn_anomalies: u64 = 0,
+    pub info_anomalies: u64 = 0,
+}
+
+/// Summary counters returned by `reconcile_anomalies_with_config`.
+@derive(Copy)
+pub struct ReconcileResult {
+    pub active_findings: u64 = 0,
+    pub suppressed_findings: u64 = 0,
+    pub flapping_held: u64 = 0,
+}
+
+/// Summary counters returned by `dispatch_critical_digests`.
+@derive(std.Json)
+pub struct DigestDispatchResult {
+    pub webhook_sent: u64 = 0,
+    pub email_sent: u64 = 0,
+    pub webhook_error: str = "",
+    pub email_error: str = "",
+}
+
+/// Summary counters returned by `run_maintenance_tick`.
+@derive(Copy)
+pub struct MaintenanceTickResult {
+    pub stale_findings: u64 = 0,
+    pub suppressed_findings: u64 = 0,
+    pub flapping_held: u64 = 0,
+    pub snoozes_expired: i64 = 0,
+    pub transitions_pruned: i64 = 0,
+    pub resolved_anomalies_pruned: i64 = 0,
+    pub compaction_ran: bool = false,
+    pub wal_checkpointed_pages: i64 = 0,
+    pub vacuumed: bool = false,
+}
+
+/// Summary of a bounded SQLite WAL checkpoint and freelist compaction pass.
+@derive(Copy, std.Json)
+pub struct CompactionResult {
+    pub ran: bool = false,
+    pub wal_busy: i64 = 0,
+    pub wal_log_pages: i64 = 0,
+    pub wal_checkpointed_pages: i64 = 0,
+    pub freelist_before: i64 = 0,
+    pub freelist_after: i64 = 0,
+    pub page_count_before: i64 = 0,
+    pub page_count_after: i64 = 0,
+    pub vacuumed: bool = false,
+}
+
+/// Result of atomically retiring a source, pruning its entities, and resolving its anomalies.
+@derive(std.Json)
+pub struct RetireSourceResult {
+    pub found: bool = false,
+    pub host: str = "",
+    pub source_id: str = "",
+    pub source_removed: bool = false,
+    pub entities_pruned: i64 = 0,
+    pub anomalies_resolved: i64 = 0,
+    pub active_anomalies: u64 = 0,
+}
+
+/// Persistent anomaly lifecycle record.
+@derive(std.Json)
+pub struct AnomalyRecord {
+    pub id: i64,
+    pub dedup_key: str,
+    pub severity: str,
+    pub category: str,
+    pub host: str,
+    pub entity_key: str,
+    pub title: str,
+    pub summary: str,
+    pub evidence_json: str,
+    pub state: str,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+    pub resolved_at: i64,
+    pub acked_at: i64,
+    pub snoozed_until: i64,
+    pub flapping: bool = false,
+    pub flap_count: i64 = 0,
+    pub suppressed_by: str = "",
+}
+
+/// Metadata-only (`stat()`/`lstat()`) rendered secret template freshness record.
+@derive(std.Json)
+pub struct RenderedTemplateStatus {
+    pub name: str = "",
+    pub path: str = "",
+    pub exists: bool = true,
+    pub broken_symlink: bool = false,
+    pub size_bytes: i64 = 0,
+    pub min_bytes: i64 = 1,
+    pub mtime_ts: i64 = 0,
+    pub age_secs: i64 = 0,
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+    pub optional: bool = false,
+    pub status: str = "ok",
+    pub error: str = "",
+}
+
+/// Vault seal/health, secret-agent unit health, and rendered template freshness (`kind: "secret_delivery"`).
+@derive(std.Json)
+pub struct SecretDeliveryPayload {
+    pub name: str = "",
+    pub healthy: bool = true,
+    pub vault_checked: bool = false,
+    pub vault_reachable: bool = true,
+    pub vault_http_status: i64 = 0,
+    pub vault_initialized: bool = true,
+    pub vault_sealed: bool = false,
+    pub vault_standby: bool = false,
+    pub vault_allow_standby: bool = true,
+    pub vault_version: str = "",
+    pub vault_cluster_name: str = "",
+    pub vault_error: str = "",
+    pub agent_checked: bool = false,
+    pub agent_unit: str = "",
+    pub agent_manager: str = "",
+    pub agent_active: bool = true,
+    pub agent_state: str = "",
+    pub agent_error: str = "",
+    pub templates_checked: i64 = 0,
+    pub templates_stale: i64 = 0,
+    pub templates_missing: i64 = 0,
+    pub templates_empty: i64 = 0,
+    pub templates: Vec<RenderedTemplateStatus> = [],
+    pub error: str = "",
+}
+
+/// Severity rank for escalation checks (`info` < `warn` < `critical`).
+pub fn severity_rank(severity: str) -> i64 {
+    match severity {
+        "critical" => 3,
+        "warn" => 2,
+        "info" => 1,
+        _ => 0,
+    }
+}
+
+/// Deterministic fast 64-bit hex digest for payload diff detection.
+pub fn hash_payload(payload: str) -> str {
+    let raw = std.bytes.of_str(payload)
+    let h = std.hash.xxh64(raw.view_of(), 0)
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_hex(h, 16, std.enc.Case.Lower)
+    out.to_str() catch {
+        std.Malformed { .. } => "0000000000000000",
+    }
+}

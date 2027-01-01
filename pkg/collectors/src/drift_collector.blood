@@ -1,0 +1,2933 @@
+namespace fleet_collectors
+
+/// Maximum size read from a single drift collector JSON/TOML/version fixture file (2 MiB).
+pub const MAX_DRIFT_INPUT_BYTES: u64 = 2_097_152
+
+/// Safety cap on directory entries scanned per state directory target to bound latency.
+pub const MAX_STATE_DIR_SCAN_ENTRIES: i64 = 20_000
+
+/// Default recursion depth when recursive size thresholds (`size_warn_mb` / `size_critical_mb`)
+/// are enabled without an explicit `max_depth`.
+pub const DEFAULT_STATE_DIR_RECURSIVE_MAX_DEPTH: i64 = 8
+
+/// Maximum allowed recursion depth for `[[state_bloat.dirs]]` metadata walks.
+pub const MAX_STATE_DIR_MAX_DEPTH: i64 = 16
+
+/// Maximum sample entries retained in parity/drift lists to keep payloads compact.
+pub const MAX_DRIFT_SAMPLE_ITEMS: u64 = 32
+
+// ============================================================================
+// 1. Collector Configuration Structs
+// ============================================================================
+
+/// Configured SQLite database and `-wal` target measured strictly via `stat()`/`lstat()`.
+pub struct SqliteTargetSpec {
+    pub name: str,
+    pub path: str,
+    pub db_warn_mb: i64 = 0,
+    pub db_critical_mb: i64 = 0,
+    pub wal_warn_mb: i64 = 0,
+    pub wal_critical_mb: i64 = 0,
+    pub optional: bool = false,
+}
+
+/// Configured temp/state directory target checked for top-level entry/inode and optional
+/// bounded recursive stat-walk size / stale bloat.
+/// `max_depth = 0` (default) auto-selects depth 1 for entry-only checks and
+/// `DEFAULT_STATE_DIR_RECURSIVE_MAX_DEPTH` when `size_warn_mb` or `size_critical_mb` is set.
+pub struct StateDirTargetSpec {
+    pub name: str,
+    pub path: str,
+    pub max_depth: i64 = 0,
+    pub entries_warn: i64 = 0,
+    pub entries_critical: i64 = 0,
+    pub size_warn_mb: i64 = 0,
+    pub size_critical_mb: i64 = 0,
+    pub stale_age_secs: i64 = 0,
+    pub stale_entries_warn: i64 = 0,
+    pub stale_entries_critical: i64 = 0,
+    pub optional: bool = false,
+}
+
+/// Per-role exceptions and additions on top of the shared Runner Parity Matrix baseline.
+pub struct RoleParityException {
+    pub role: str,
+    pub exempt_tools: Vec<str> = [],
+    pub extra_tools: Vec<str> = [],
+    pub exempt_skills: Vec<str> = [],
+    pub extra_skills: Vec<str> = [],
+    pub exempt_boards: Vec<str> = [],
+    pub extra_boards: Vec<str> = [],
+    pub skip_config_sync: bool = false,
+    pub skip_projects: bool = false,
+}
+
+/// Explicit skill directory and expected symlink set (`[[parity.skill_sets]]`).
+pub struct SkillSetSpec {
+    pub dir: str,
+    pub required_skills: Vec<str> = [],
+    pub check_broken_symlinks: bool = true,
+}
+
+/// Configured managed dotfiles / `config-sync` target (supports direct and symlinked checkouts).
+pub struct ConfigSyncTargetSpec {
+    pub name: str = "dotfiles",
+    pub checkout_path: str = "",
+    pub status_file: str = "",
+    pub expected_sha: str = "",
+    pub expected_branch: str = "",
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+    pub check_dirty: bool = true,
+    pub align_across_hosts: bool = true,
+}
+
+/// Runner `[projects]` mapping and active-board coverage check configuration.
+pub struct RunnerProjectsSpec {
+    pub enabled: bool = false,
+    pub runner_config_path: str = "",
+    pub runner_name: str = "",
+    pub active_boards_file: str = "",
+    pub active_boards: Vec<str> = [],
+    pub retired_boards: Vec<str> = [],
+    pub ignore_projects: Vec<str> = [],
+    pub flag_unmapped_projects: bool = true,
+    pub check_git_dir: bool = true,
+}
+
+/// Configured deploy or upstream release drift target (`[[deploy.targets]]`).
+pub struct DeployDriftTargetSpec {
+    pub name: str,
+    pub target_kind: str = "service", // "container" | "service" | "binary"
+    pub repo: str = "",
+    pub container_name: str = "",
+    pub binary: str = "",
+    pub version_args: Vec<str> = [],
+    pub running_version: str = "",
+    pub running_file: str = "",
+    pub expected_version: str = "",
+    pub expected_file: str = "",
+    pub upstream_json_file: str = "",
+    pub repo_path: str = "",
+    pub expected_ref: str = "origin/main",
+    pub compare_mode: str = "auto", // "auto" | "exact" | "prefix" | "version"
+    pub severity: str = "warn",
+}
+
+/// Top-level configuration for `fleet-hub collect drift`.
+pub struct DriftCollectConfig {
+    pub host: str = "localhost",
+    pub role: str = "",
+    pub source_id: str = "",
+    pub hub_url: str = "",
+    pub interval_secs: i64 = 300,
+
+    // State bloat defaults & targets
+    pub sqlite_db_warn_mb: i64 = 512,
+    pub sqlite_db_critical_mb: i64 = 2048,
+    pub sqlite_wal_warn_mb: i64 = 64,
+    pub sqlite_wal_critical_mb: i64 = 256,
+    pub state_dir_entries_warn: i64 = 500,
+    pub state_dir_entries_critical: i64 = 2000,
+    pub state_dir_size_warn_mb: i64 = 0,
+    pub state_dir_size_critical_mb: i64 = 0,
+    pub sqlite_targets: Vec<SqliteTargetSpec> = [],
+    pub state_dir_targets: Vec<StateDirTargetSpec> = [],
+
+    // Declarative Runner Parity Matrix
+    pub required_tools: Vec<str> = [],
+    pub path_override: str = "",
+    pub non_interactive_shell: str = "sh",
+    pub skill_dirs: Vec<str> = [],
+    pub required_skills: Vec<str> = [],
+    pub check_broken_symlinks: bool = true,
+    pub skill_sets: Vec<SkillSetSpec> = [],
+    pub role_exceptions: Vec<RoleParityException> = [],
+    pub config_sync_max_age_secs: i64 = 86_400,
+    pub config_sync_critical_age_secs: i64 = 172_800,
+    pub config_sync_targets: Vec<ConfigSyncTargetSpec> = [],
+    pub projects: RunnerProjectsSpec = RunnerProjectsSpec {},
+
+    // Deploy & upstream release drift targets
+    pub deploy_targets: Vec<DeployDriftTargetSpec> = [],
+
+    // Terraform plan drift ingestion targets
+    pub terraform_max_age_secs: i64 = 86_400,
+    pub terraform_critical_age_secs: i64 = 172_800,
+    pub terraform_roots: Vec<TerraformRootSpec> = [],
+}
+
+pub fn default_drift_config() -> DriftCollectConfig {
+    DriftCollectConfig {}
+}
+
+// ============================================================================
+// 2. Typed Fact Payloads
+// ============================================================================
+
+/// Metadata-only (`stat()`/`lstat()`) SQLite database and `-wal` size snapshot (`kind: "sqlite_state"`).
+@derive(std.Json)
+pub struct SqliteStatePayload {
+    pub name: str,
+    pub path: str,
+    pub exists: bool = true,
+    pub is_symlink: bool = false,
+    pub db_size_bytes: i64 = 0,
+    pub db_size_mb: i64 = 0,
+    pub wal_exists: bool = false,
+    pub wal_size_bytes: i64 = 0,
+    pub wal_size_mb: i64 = 0,
+    pub shm_exists: bool = false,
+    pub shm_size_bytes: i64 = 0,
+    pub db_warn_mb: i64 = 0,
+    pub db_critical_mb: i64 = 0,
+    pub wal_warn_mb: i64 = 0,
+    pub wal_critical_mb: i64 = 0,
+    pub optional: bool = false,
+    pub error: str = "",
+}
+
+/// Temp/state directory top-level entry/inode and optional bounded recursive size/stale bloat snapshot (`kind: "state_dir"`).
+@derive(std.Json)
+pub struct StateDirPayload {
+    pub name: str,
+    pub path: str,
+    pub exists: bool = true,
+    pub entry_count: i64 = 0,
+    pub scanned_entries: i64 = 0,
+    pub stale_entry_count: i64 = 0,
+    pub total_bytes: i64 = 0,
+    pub total_mb: i64 = 0,
+    pub truncated: bool = false,
+    pub entries_warn: i64 = 0,
+    pub entries_critical: i64 = 0,
+    pub size_warn_mb: i64 = 0,
+    pub size_critical_mb: i64 = 0,
+    pub stale_age_secs: i64 = 0,
+    pub stale_entries_warn: i64 = 0,
+    pub stale_entries_critical: i64 = 0,
+    pub optional: bool = false,
+    pub error: str = "",
+}
+
+/// Non-interactive shell `PATH` CLI/toolchain parity matrix result (`kind: "runner_parity_tools"`).
+@derive(std.Json)
+pub struct RunnerParityToolsPayload {
+    pub role: str = "",
+    pub path_source: str = "",
+    pub healthy: bool = true,
+    pub required_count: i64 = 0,
+    pub present_count: i64 = 0,
+    pub missing_count: i64 = 0,
+    pub missing_tools: Vec<str> = [],
+    pub exempt_tools: Vec<str> = [],
+    pub error: str = "",
+}
+
+/// Agent skill symlink parity result (`kind: "runner_parity_skills"`).
+@derive(std.Json)
+pub struct RunnerParitySkillsPayload {
+    pub role: str = "",
+    pub healthy: bool = true,
+    pub checked_dirs: i64 = 0,
+    pub required_count: i64 = 0,
+    pub missing_dirs: Vec<str> = [],
+    pub missing_skills: Vec<str> = [],
+    pub broken_symlinks: Vec<str> = [],
+    pub exempt_skills: Vec<str> = [],
+    pub error: str = "",
+}
+
+/// Managed dotfiles / `config-sync` freshness and commit SHA payload (`kind: "config_sync"`).
+@derive(std.Json)
+pub struct ConfigSyncPayload {
+    pub name: str = "dotfiles",
+    pub role: str = "",
+    pub checkout_path: str = "",
+    pub resolved_path: str = "",
+    pub is_symlink: bool = false,
+    pub broken_symlink: bool = false,
+    pub healthy: bool = true,
+    pub status: str = "ok",
+    pub commit_sha: str = "",
+    pub branch: str = "",
+    pub expected_sha: str = "",
+    pub upstream_sha: str = "",
+    pub dirty: bool = false,
+    pub check_dirty: bool = true,
+    pub align_across_hosts: bool = true,
+    pub freshness_tracked: bool = false,
+    pub last_sync_at: str = "",
+    pub last_sync_ts: i64 = 0,
+    pub max_age_secs: i64 = 0,
+    pub critical_age_secs: i64 = 0,
+    pub error: str = "",
+}
+
+/// Agent runner `[projects]` mapping and on-disk git checkout coverage vs active boards (`kind: "runner_parity_projects"`).
+@derive(std.Json)
+pub struct RunnerParityProjectsPayload {
+    pub role: str = "",
+    pub runner_name: str = "",
+    pub runner_config_path: str = "",
+    pub healthy: bool = true,
+    pub active_boards_count: i64 = 0,
+    pub mapped_projects_count: i64 = 0,
+    pub missing_boards: Vec<str> = [],
+    pub missing_checkouts: Vec<str> = [],
+    pub non_git_checkouts: Vec<str> = [],
+    pub stale_projects: Vec<str> = [],
+    pub exempt_boards: Vec<str> = [],
+    pub error: str = "",
+}
+
+/// Running container image digest / service build commit / installed binary version vs target (`kind: "deploy_drift"`).
+@derive(std.Json)
+pub struct DeployDriftPayload {
+    pub name: str,
+    pub target_kind: str = "service",
+    pub repo: str = "",
+    pub expected_ref: str = "",
+    pub expected_version: str = "",
+    pub running_version: str = "",
+    pub drifted: bool = false,
+    pub compare_mode: str = "auto",
+    pub severity: str = "warn",
+    pub detail: str = "",
+    pub error: str = "",
+}
+
+// ============================================================================
+// 3. Shared Helpers & Role Matrix Resolution
+// ============================================================================
+
+priv fn dr_list_contains_ci(items: [str], needle: str) -> bool {
+    let want = std.text.ascii_lower_str(needle.trim())
+    if want.is_empty() {
+        return false
+    }
+    for i in 0..items.len {
+        if std.text.ascii_lower_str(items[i].trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dr_push_unique(mut items: Vec<str>, value: str) {
+    let clean = value.trim()
+    if clean.is_empty() {
+        return
+    }
+    if !dr_list_contains_ci(items.view_of(), clean) {
+        items.push(clean)
+    }
+}
+
+priv fn dr_push_bounded_unique(mut items: Vec<str>, value: str) {
+    if items.len() >= MAX_DRIFT_SAMPLE_ITEMS {
+        return
+    }
+    dr_push_unique(mut items, value)
+}
+
+priv fn dr_basename(path: str) -> str {
+    let clean = path.trim()
+    let end = clean.len()
+    while end > 1 && clean.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = clean[0..end].clone()
+    let last_slash: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    if last_slash is .Some(idx) {
+        if idx + 1 < trimmed.len() {
+            return trimmed[(idx + 1)..trimmed.len()].clone()
+        }
+    }
+    trimmed
+}
+
+priv fn dr_read_bounded_text(path: str) -> str needs { std.sys.Fs } fails { fleet_core.CollectorError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_DRIFT_INPUT_BYTES) catch {
+        std.sys.IoError { .. } => fail fleet_core.CollectorError { message: "unable to read file '$path'" },
+    }
+    bytes.to_str() catch {
+        std.Malformed { .. } => fail fleet_core.CollectorError { message: "file '$path' is not valid UTF-8" },
+    }
+}
+
+priv fn dr_cur_str(obj: std.json.Cursor, key: str, fallback: str) -> str {
+    let v = obj.opt_str(key) catch {
+        std.json.Bad { .. } => return fallback.clone(),
+    }
+    if v is .Some(s) { s } else { fallback.clone() }
+}
+
+priv fn dr_cur_first_str(obj: std.json.Cursor, keys: [str]) -> str {
+    for i in 0..keys.len {
+        let s = dr_cur_str(obj, keys[i], "").trim()
+        if !s.is_empty() {
+            return s
+        }
+    }
+    ""
+}
+
+priv fn dr_cur_opt_bool(obj: std.json.Cursor, key: str) -> Option<bool> {
+    obj.opt_bool(key) catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn dr_cur_has_nonempty_timestamp(obj: std.json.Cursor, key: str) -> bool {
+    let f_opt = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(fc) = f_opt else {
+        return false
+    }
+    let k = fc.kind() catch {
+        std.json.Bad { .. } => return false,
+    }
+    match k {
+        std.json.Kind.Str => {
+            let s = (try fc.as_str()).ok() ?? ""
+            !s.trim().is_empty()
+        },
+        std.json.Kind.Number => {
+            if (try fc.as_i64()) is .Ok(n) {
+                n > 0
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn dr_cur_first_timestamp(obj: std.json.Cursor, keys: [str]) -> (i64, str) {
+    for i in 0..keys.len {
+        let f_opt = obj.opt_field(keys[i]) catch {
+            std.json.Bad { .. } => continue,
+        }
+        let .Some(fc) = f_opt else {
+            continue
+        }
+        let k = fc.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        match k {
+            std.json.Kind.Str => {
+                let s = (try fc.as_str()).ok() ?? ""
+                let trimmed = s.trim()
+                if !trimmed.is_empty() {
+                    let ts = fleet_core.parse_timestamp_secs(trimmed)
+                    if ts > 0 {
+                        return (ts, trimmed)
+                    }
+                }
+            },
+            std.json.Kind.Number => {
+                if (try fc.as_i64()) is .Ok(n) {
+                    if n > 0 {
+                        let secs = if n > 1_000_000_000_000 { n / 1000 } else { n }
+                        let formatted = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+                        return (secs, formatted)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    (0, "")
+}
+
+/// Resolved per-host parity requirements after applying optional host-role exceptions.
+pub struct ResolvedRoleParity {
+    pub required_tools: Vec<str> = [],
+    pub exempt_tools: Vec<str> = [],
+    pub required_skills: Vec<str> = [],
+    pub exempt_skills: Vec<str> = [],
+    pub exempt_boards: Vec<str> = [],
+    pub extra_boards: Vec<str> = [],
+    pub skip_config_sync: bool = false,
+    pub skip_projects: bool = false,
+}
+
+/// Apply role-specific exemptions and additions to the declarative parity baseline.
+pub fn resolve_role_parity(
+    role: str,
+    base_tools: [str],
+    base_skills: [str],
+    exceptions: [RoleParityException],
+) -> ResolvedRoleParity {
+    let want_role = std.text.ascii_lower_str(role.trim())
+    let exempt_tools = Vec.new<str>()
+    let extra_tools = Vec.new<str>()
+    let exempt_skills = Vec.new<str>()
+    let extra_skills = Vec.new<str>()
+    let exempt_boards = Vec.new<str>()
+    let extra_boards = Vec.new<str>()
+    let skip_config_sync = false
+    let skip_projects = false
+
+    if !want_role.is_empty() {
+        for i in 0..exceptions.len {
+            let ex = exceptions[i]
+            if std.text.ascii_lower_str(ex.role.trim()) == want_role {
+                for j in 0..ex.exempt_tools.len() { dr_push_unique(mut exempt_tools, ex.exempt_tools[j]) }
+                for j in 0..ex.extra_tools.len() { dr_push_unique(mut extra_tools, ex.extra_tools[j]) }
+                for j in 0..ex.exempt_skills.len() { dr_push_unique(mut exempt_skills, ex.exempt_skills[j]) }
+                for j in 0..ex.extra_skills.len() { dr_push_unique(mut extra_skills, ex.extra_skills[j]) }
+                for j in 0..ex.exempt_boards.len() { dr_push_unique(mut exempt_boards, ex.exempt_boards[j]) }
+                for j in 0..ex.extra_boards.len() { dr_push_unique(mut extra_boards, ex.extra_boards[j]) }
+                if ex.skip_config_sync { skip_config_sync = true }
+                if ex.skip_projects { skip_projects = true }
+            }
+        }
+    }
+
+    let eff_tools = Vec.new<str>()
+    for i in 0..base_tools.len {
+        if !dr_list_contains_ci(exempt_tools.view_of(), base_tools[i]) {
+            dr_push_unique(mut eff_tools, base_tools[i])
+        }
+    }
+    for i in 0..extra_tools.len() {
+        dr_push_unique(mut eff_tools, extra_tools[i])
+    }
+    eff_tools.sort()
+    exempt_tools.sort()
+
+    let eff_skills = Vec.new<str>()
+    for i in 0..base_skills.len {
+        if !dr_list_contains_ci(exempt_skills.view_of(), base_skills[i]) {
+            dr_push_unique(mut eff_skills, base_skills[i])
+        }
+    }
+    for i in 0..extra_skills.len() {
+        dr_push_unique(mut eff_skills, extra_skills[i])
+    }
+    eff_skills.sort()
+    exempt_skills.sort()
+    exempt_boards.sort()
+    extra_boards.sort()
+
+    ResolvedRoleParity {
+        required_tools: eff_tools,
+        exempt_tools,
+        required_skills: eff_skills,
+        exempt_skills,
+        exempt_boards,
+        extra_boards,
+        skip_config_sync,
+        skip_projects,
+    }
+}
+
+// ============================================================================
+// 4. Pillar 1: SQLite/WAL & State Directory Bloat (stat/lstat metadata only)
+// ============================================================================
+
+@derive(Copy)
+priv struct MetaStatResult {
+    exists: bool,
+    is_symlink: bool,
+    broken_symlink: bool,
+    is_dir: bool,
+    size_bytes: i64,
+    mtime_secs: i64,
+}
+
+/// Inspect file metadata strictly via `lstat()` / `stat()` without ever opening the file.
+priv fn dr_stat_metadata_only(path: str) -> MetaStatResult needs { std.sys.Fs } {
+    let lst = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return MetaStatResult {
+            exists: false,
+            is_symlink: false,
+            broken_symlink: false,
+            is_dir: false,
+            size_bytes: 0,
+            mtime_secs: 0,
+        },
+    }
+    if lst.kind == std.sys.FileKind.Symlink {
+        let followed = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+            std.sys.IoError { .. } => return MetaStatResult {
+                exists: false,
+                is_symlink: true,
+                broken_symlink: true,
+                is_dir: false,
+                size_bytes: 0,
+                mtime_secs: 0,
+            },
+        }
+        return MetaStatResult {
+            exists: true,
+            is_symlink: true,
+            broken_symlink: false,
+            is_dir: followed.kind == std.sys.FileKind.Dir,
+            size_bytes: followed.len.to_i64(),
+            mtime_secs: followed.modified.ns / 1_000_000_000,
+        }
+    }
+    MetaStatResult {
+        exists: true,
+        is_symlink: false,
+        broken_symlink: false,
+        is_dir: lst.kind == std.sys.FileKind.Dir,
+        size_bytes: lst.len.to_i64(),
+        mtime_secs: lst.modified.ns / 1_000_000_000,
+    }
+}
+
+priv fn bytes_to_mib(bytes: i64) -> i64 {
+    if bytes <= 0 { 0 } else { bytes / 1_048_576 }
+}
+
+/// Measure a configured SQLite database and its `-wal`/`-shm` sidecars via `stat()`/`lstat()` only.
+/// Never opens the database file or executes any SQLite calls.
+pub fn probe_sqlite_target(
+    spec: SqliteTargetSpec,
+    default_db_warn_mb: i64,
+    default_db_crit_mb: i64,
+    default_wal_warn_mb: i64,
+    default_wal_crit_mb: i64,
+) -> fleet_core.FactInput needs { std.sys.Fs } {
+    let name = if spec.name.trim().is_empty() { dr_basename(spec.path) } else { spec.name.trim() }
+    let eff_db_warn = if spec.db_warn_mb > 0 { spec.db_warn_mb } else { default_db_warn_mb }
+    let eff_db_crit = if spec.db_critical_mb > 0 { spec.db_critical_mb } else { default_db_crit_mb }
+    let eff_wal_warn = if spec.wal_warn_mb > 0 { spec.wal_warn_mb } else { default_wal_warn_mb }
+    let eff_wal_crit = if spec.wal_critical_mb > 0 { spec.wal_critical_mb } else { default_wal_crit_mb }
+
+    let db_meta = dr_stat_metadata_only(spec.path)
+    let wal_meta = dr_stat_metadata_only("${spec.path}-wal")
+    let shm_meta = dr_stat_metadata_only("${spec.path}-shm")
+
+    let err = if db_meta.broken_symlink {
+        "broken symlink at '${spec.path}'"
+    } else if db_meta.exists && db_meta.is_dir {
+        "expected SQLite file at '${spec.path}', found directory"
+    } else if !db_meta.exists && !spec.optional {
+        "SQLite database not found at '${spec.path}'"
+    } else {
+        ""
+    }
+
+    fleet_core.FactInput {
+        entity_key: "state/sqlite:${sanitize_entity_segment(name)}",
+        kind: "sqlite_state",
+        payload_json: std.json.encode(SqliteStatePayload {
+            name,
+            path: spec.path.clone(),
+            exists: db_meta.exists && !db_meta.is_dir,
+            is_symlink: db_meta.is_symlink,
+            db_size_bytes: if db_meta.exists && !db_meta.is_dir { db_meta.size_bytes } else { 0 },
+            db_size_mb: if db_meta.exists && !db_meta.is_dir { bytes_to_mib(db_meta.size_bytes) } else { 0 },
+            wal_exists: wal_meta.exists && !wal_meta.is_dir,
+            wal_size_bytes: if wal_meta.exists && !wal_meta.is_dir { wal_meta.size_bytes } else { 0 },
+            wal_size_mb: if wal_meta.exists && !wal_meta.is_dir { bytes_to_mib(wal_meta.size_bytes) } else { 0 },
+            shm_exists: shm_meta.exists && !shm_meta.is_dir,
+            shm_size_bytes: if shm_meta.exists && !shm_meta.is_dir { shm_meta.size_bytes } else { 0 },
+            db_warn_mb: eff_db_warn,
+            db_critical_mb: eff_db_crit,
+            wal_warn_mb: eff_wal_warn,
+            wal_critical_mb: eff_wal_crit,
+            optional: spec.optional,
+            error: err,
+        }),
+    }
+}
+
+@derive(Copy)
+priv struct DirScanAcc {
+    entry_count: i64 = 0,
+    scanned_entries: i64 = 0,
+    stale_entry_count: i64 = 0,
+    total_bytes: i64 = 0,
+    truncated: bool = false,
+}
+
+/// Bounded breadth-first metadata walk using `list()` + `lstat()` only (never reads files or follows symlinks).
+/// Counts top-level entries at `depth == 1` in `acc.entry_count` and accumulates recursive file sizes up to
+/// `max_depth` and `max_scan_entries` total visited entries.
+priv fn scan_dir_bounded(
+    root_dir: str,
+    max_depth: i64,
+    need_stat: bool,
+    stale_age_secs: i64,
+    now_secs: i64,
+    max_scan_entries: i64,
+    mut acc: DirScanAcc,
+) needs { std.sys.Fs } {
+    let cap = if max_scan_entries < 1 { MAX_STATE_DIR_SCAN_ENTRIES } else { max_scan_entries }
+    let q_dirs = Vec.new<str>()
+    let q_depths = Vec.new<i64>()
+    q_dirs.push(root_dir.clone())
+    q_depths.push(1)
+
+    let head: u64 = 0
+    while head < q_dirs.len() {
+        if acc.truncated {
+            return
+        }
+        let dir = q_dirs[head].clone()
+        let depth = q_depths[head]
+        head += 1
+
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for i in 0..entries.len() {
+            if acc.scanned_entries >= cap {
+                acc.truncated = true
+                return
+            }
+            let ent = entries[i]
+            acc.scanned_entries += 1
+            if depth == 1 {
+                acc.entry_count += 1
+            }
+            let child = std.path.join(dir, ent.name)
+            let is_real_dir = false
+            if need_stat {
+                if (try std.sys.Fs.lstat(child)) is .Ok(st) {
+                    if st.kind == std.sys.FileKind.File {
+                        acc.total_bytes += st.len.to_i64()
+                    } else if st.kind == std.sys.FileKind.Dir {
+                        is_real_dir = true
+                    }
+                    if depth == 1 && stale_age_secs > 0 && now_secs > 0 {
+                        let mtime = st.modified.ns / 1_000_000_000
+                        if mtime > 0 && now_secs - mtime >= stale_age_secs {
+                            acc.stale_entry_count += 1
+                        }
+                    }
+                }
+            } else if ent.kind == std.sys.FileKind.Dir {
+                is_real_dir = true
+            }
+            if is_real_dir && depth < max_depth {
+                q_dirs.push(child)
+                q_depths.push(depth + 1)
+            }
+        }
+    }
+}
+
+/// Measure temp/state directory top-level entry/inode count and optional bounded recursive
+/// stat-walk size/stale bloat via `lstat()`/`list()` only (no file reads).
+pub fn probe_state_dir_target(
+    spec: StateDirTargetSpec,
+    default_entries_warn: i64,
+    default_entries_crit: i64,
+    now_secs: i64,
+    default_size_warn_mb: i64 = 0,
+    default_size_crit_mb: i64 = 0,
+    max_scan_entries: i64 = MAX_STATE_DIR_SCAN_ENTRIES,
+) -> fleet_core.FactInput needs { std.sys.Fs } {
+    let name = if spec.name.trim().is_empty() { dr_basename(spec.path) } else { spec.name.trim() }
+    let eff_warn = if spec.entries_warn > 0 { spec.entries_warn } else { default_entries_warn }
+    let eff_crit = if spec.entries_critical > 0 { spec.entries_critical } else { default_entries_crit }
+    let eff_size_warn = if spec.size_warn_mb > 0 { spec.size_warn_mb } else { default_size_warn_mb }
+    let eff_size_crit = if spec.size_critical_mb > 0 { spec.size_critical_mb } else { default_size_crit_mb }
+    let has_size_check = eff_size_warn > 0 || eff_size_crit > 0
+    let max_depth = if spec.max_depth <= 0 {
+        if has_size_check { DEFAULT_STATE_DIR_RECURSIVE_MAX_DEPTH } else { 1 }
+    } else if spec.max_depth > MAX_STATE_DIR_MAX_DEPTH {
+        MAX_STATE_DIR_MAX_DEPTH
+    } else {
+        spec.max_depth
+    }
+
+    let meta = dr_stat_metadata_only(spec.path)
+    if !meta.exists {
+        let err = if meta.broken_symlink {
+            "broken symlink at '${spec.path}'"
+        } else if !spec.optional {
+            "state directory not found at '${spec.path}'"
+        } else {
+            ""
+        }
+        return fleet_core.FactInput {
+            entity_key: "state/dir:${sanitize_entity_segment(name)}",
+            kind: "state_dir",
+            payload_json: std.json.encode(StateDirPayload {
+                name,
+                path: spec.path.clone(),
+                exists: false,
+                entries_warn: eff_warn,
+                entries_critical: eff_crit,
+                size_warn_mb: eff_size_warn,
+                size_critical_mb: eff_size_crit,
+                stale_age_secs: spec.stale_age_secs,
+                stale_entries_warn: spec.stale_entries_warn,
+                stale_entries_critical: spec.stale_entries_critical,
+                optional: spec.optional,
+                error: err,
+            }),
+        }
+    }
+    if !meta.is_dir {
+        return fleet_core.FactInput {
+            entity_key: "state/dir:${sanitize_entity_segment(name)}",
+            kind: "state_dir",
+            payload_json: std.json.encode(StateDirPayload {
+                name,
+                path: spec.path.clone(),
+                exists: true,
+                entries_warn: eff_warn,
+                entries_critical: eff_crit,
+                size_warn_mb: eff_size_warn,
+                size_critical_mb: eff_size_crit,
+                stale_age_secs: spec.stale_age_secs,
+                stale_entries_warn: spec.stale_entries_warn,
+                stale_entries_critical: spec.stale_entries_critical,
+                optional: spec.optional,
+                error: "expected directory at '${spec.path}'",
+            }),
+        }
+    }
+
+    let need_stat = has_size_check || spec.stale_age_secs > 0 || max_depth > 1
+    let acc = DirScanAcc {}
+    scan_dir_bounded(spec.path, max_depth, need_stat, spec.stale_age_secs, now_secs, max_scan_entries, mut acc)
+
+    fleet_core.FactInput {
+        entity_key: "state/dir:${sanitize_entity_segment(name)}",
+        kind: "state_dir",
+        payload_json: std.json.encode(StateDirPayload {
+            name,
+            path: spec.path.clone(),
+            exists: true,
+            entry_count: acc.entry_count,
+            scanned_entries: acc.scanned_entries,
+            stale_entry_count: acc.stale_entry_count,
+            total_bytes: acc.total_bytes,
+            total_mb: bytes_to_mib(acc.total_bytes),
+            truncated: acc.truncated,
+            entries_warn: eff_warn,
+            entries_critical: eff_crit,
+            size_warn_mb: eff_size_warn,
+            size_critical_mb: eff_size_crit,
+            stale_age_secs: spec.stale_age_secs,
+            stale_entries_warn: spec.stale_entries_warn,
+            stale_entries_critical: spec.stale_entries_critical,
+            optional: spec.optional,
+            error: "",
+        }),
+    }
+}
+
+// ============================================================================
+// 5. Pillar 2: Declarative Runner Parity Matrix
+// ============================================================================
+
+priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if st.kind != std.sys.FileKind.File {
+        return false
+    }
+    // `mode == 0` on virtual/in-memory filesystems; on POSIX check any execute bit (`0o111` = 73).
+    st.mode == 0 || (st.mode & 73) != 0
+}
+
+/// Resolve the non-interactive shell `PATH` string (or explicit override).
+pub fn resolve_non_interactive_path(
+    path_override: str,
+    shell_bin: str,
+) -> (str, str) needs { std.sys.Env, std.sys.Process } {
+    if !path_override.trim().is_empty() {
+        return (path_override.trim(), "override")
+    }
+    let sh = if shell_bin.trim().is_empty() { "sh" } else { shell_bin.trim() }
+    match run_cmd_exec(sh, ["-c", "printf %s \"$$PATH\""]) {
+        CmdExecResult.Ok { stdout, .. } => {
+            if !stdout.trim().is_empty() {
+                return (stdout.trim(), "non-interactive:$sh")
+            }
+        },
+        _ => (),
+    }
+    let env_path = std.sys.Env.var("PATH") ?? ""
+    (env_path, "env")
+}
+
+/// Check required CLIs/toolchains against a colon-separated `PATH` string.
+pub fn probe_parity_tools(
+    role: str,
+    required_tools: [str],
+    exempt_tools: [str],
+    path_value: str,
+    path_source: str,
+) -> fleet_core.FactInput needs { std.sys.Fs } {
+    let dirs = Vec.new<str>()
+    let raw_dirs = path_value.split(":")
+    for i in 0..raw_dirs.len() {
+        let d = raw_dirs[i].trim()
+        if !d.is_empty() {
+            dirs.push(d)
+        }
+    }
+
+    let missing = Vec.new<str>()
+    let present: i64 = 0
+    for i in 0..required_tools.len {
+        let tool = required_tools[i].trim()
+        if tool.is_empty() {
+            continue
+        }
+        let found = if tool.contains("/") {
+            is_executable_file(tool)
+        } else {
+            for di in 0..dirs.len() {
+                let candidate = std.path.join(dirs[di], tool)
+                if is_executable_file(candidate) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if found {
+            present += 1
+        } else {
+            dr_push_unique(mut missing, tool)
+        }
+    }
+    missing.sort()
+
+    let exempt_copy = Vec.with_capacity<str>(exempt_tools.len)
+    for i in 0..exempt_tools.len {
+        exempt_copy.push(exempt_tools[i].clone())
+    }
+
+    let req_count = required_tools.len.to_i64()
+    let miss_count = missing.len().to_i64()
+    fleet_core.FactInput {
+        entity_key: "parity/tools",
+        kind: "runner_parity_tools",
+        payload_json: std.json.encode(RunnerParityToolsPayload {
+            role: role.clone(),
+            path_source: path_source.clone(),
+            healthy: miss_count == 0,
+            required_count: req_count,
+            present_count: present,
+            missing_count: miss_count,
+            missing_tools: missing,
+            exempt_tools: exempt_copy,
+            error: "",
+        }),
+    }
+}
+
+/// Inspect configured skill directories for missing expected skills and broken/dangling symlinks.
+pub fn probe_parity_skills(
+    role: str,
+    skill_dirs: [str],
+    required_skills: [str],
+    exempt_skills: [str],
+    skill_sets: [SkillSetSpec],
+    check_broken_symlinks: bool,
+) -> fleet_core.FactInput needs { std.sys.Fs } {
+    let sets = Vec.new<SkillSetSpec>()
+    for i in 0..skill_dirs.len {
+        let d = skill_dirs[i].trim()
+        if !d.is_empty() {
+            let skills_copy = Vec.with_capacity<str>(required_skills.len)
+            for j in 0..required_skills.len {
+                skills_copy.push(required_skills[j].clone())
+            }
+            sets.push(SkillSetSpec {
+                dir: d,
+                required_skills: skills_copy,
+                check_broken_symlinks,
+            })
+        }
+    }
+    for i in 0..skill_sets.len {
+        let s = skill_sets[i]
+        let filtered = Vec.new<str>()
+        for j in 0..s.required_skills.len() {
+            if !dr_list_contains_ci(exempt_skills, s.required_skills[j]) {
+                dr_push_unique(mut filtered, s.required_skills[j])
+            }
+        }
+        filtered.sort()
+        sets.push(SkillSetSpec {
+            dir: s.dir.trim(),
+            required_skills: filtered,
+            check_broken_symlinks: s.check_broken_symlinks,
+        })
+    }
+
+    let missing_dirs = Vec.new<str>()
+    let missing_skills = Vec.new<str>()
+    let broken_symlinks = Vec.new<str>()
+    let total_required: i64 = 0
+    let checked_dirs: i64 = 0
+
+    for si in 0..sets.len() {
+        let set = sets[si]
+        if set.dir.is_empty() {
+            continue
+        }
+        checked_dirs += 1
+        total_required += set.required_skills.len().to_i64()
+
+        let dir_meta = dr_stat_metadata_only(set.dir)
+        if !dir_meta.exists || !dir_meta.is_dir {
+            dr_push_bounded_unique(mut missing_dirs, set.dir)
+            continue
+        }
+
+        // Check every required skill under this directory.
+        for ri in 0..set.required_skills.len() {
+            let sk = set.required_skills[ri]
+            let entry_path = std.path.join(set.dir, sk)
+            let lst_res = try std.sys.Fs.lstat(entry_path)
+            match lst_res {
+                .Err(_) => {
+                    let label = if sets.len() > 1 { "${set.dir}/$sk" } else { sk.clone() }
+                    dr_push_bounded_unique(mut missing_skills, label)
+                },
+                .Ok(st) => {
+                    if st.kind == std.sys.FileKind.Symlink {
+                        let follow_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry_path))
+                        if follow_res.is_err() {
+                            let target = (try std.sys.Fs.read_link(entry_path)).ok() ?? "?"
+                            let label = if sets.len() > 1 { "${set.dir}/$sk->$target" } else { "$sk->$target" }
+                            dr_push_bounded_unique(mut broken_symlinks, label)
+                        }
+                    }
+                },
+            }
+        }
+
+        // Also scan all symlinks in the skill directory to detect any broken/dangling symlinks.
+        if set.check_broken_symlinks {
+            if (try std.sys.Fs.list(set.dir)) is .Ok(entries) {
+                for ei in 0..entries.len() {
+                    let ent = entries[ei]
+                    let entry_path = std.path.join(set.dir, ent.name)
+                    if (try std.sys.Fs.lstat(entry_path)) is .Ok(st) {
+                        if st.kind == std.sys.FileKind.Symlink {
+                            if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(entry_path))).is_err() {
+                                let target = (try std.sys.Fs.read_link(entry_path)).ok() ?? "?"
+                                let label = if sets.len() > 1 { "${set.dir}/${ent.name}->$target" } else { "${ent.name}->$target" }
+                                dr_push_bounded_unique(mut broken_symlinks, label)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    missing_dirs.sort()
+    missing_skills.sort()
+    broken_symlinks.sort()
+
+    let exempt_copy = Vec.with_capacity<str>(exempt_skills.len)
+    for i in 0..exempt_skills.len {
+        exempt_copy.push(exempt_skills[i].clone())
+    }
+
+    let healthy = missing_dirs.is_empty() && missing_skills.is_empty() && broken_symlinks.is_empty()
+    fleet_core.FactInput {
+        entity_key: "parity/skills",
+        kind: "runner_parity_skills",
+        payload_json: std.json.encode(RunnerParitySkillsPayload {
+            role: role.clone(),
+            healthy,
+            checked_dirs,
+            required_count: total_required,
+            missing_dirs,
+            missing_skills,
+            broken_symlinks,
+            exempt_skills: exempt_copy,
+            error: "",
+        }),
+    }
+}
+
+priv struct ParsedConfigSyncStatus {
+    commit_sha: str = "",
+    branch: str = "",
+    expected_sha: str = "",
+    upstream_sha: str = "",
+    status: str = "ok",
+    healthy: bool = true,
+    has_healthy: bool = false,
+    dirty: bool = false,
+    has_dirty: bool = false,
+    last_sync_ts: i64 = 0,
+    last_sync_at: str = "",
+    error: str = "",
+}
+
+/// Parse a `config-sync` JSON status file (or plain timestamp/epoch text).
+pub fn parse_config_sync_status_text(raw: str) -> ParsedConfigSyncStatus {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ParsedConfigSyncStatus {}
+    }
+    if trimmed.starts_with("{") {
+        let bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let sha = dr_cur_first_str(cur, ["commit_sha", "head_sha", "sha", "commit", "revision"])
+        let branch = dr_cur_first_str(cur, ["branch", "ref"])
+        let expected_sha = dr_cur_first_str(cur, ["expected_sha", "target_sha"])
+        let upstream_sha = dr_cur_first_str(cur, ["upstream_sha", "origin_sha", "remote_sha"])
+        let status = dr_cur_first_str(cur, ["status", "state"])
+        let err = dr_cur_first_str(cur, ["error", "err", "message"])
+        let (ts, ts_str) = dr_cur_first_timestamp(cur, ["last_sync_ts", "last_sync_at", "synced_at", "updated_at", "timestamp", "observed_at"])
+        let healthy_opt = dr_cur_opt_bool(cur, "healthy")
+        let ok_opt = dr_cur_opt_bool(cur, "ok")
+        let dirty_opt = dr_cur_opt_bool(cur, "dirty")
+        let has_healthy = healthy_opt.is_some() || ok_opt.is_some()
+        let healthy_val = if healthy_opt is .Some(b) {
+            b
+        } else if ok_opt is .Some(b) {
+            b
+        } else {
+            true
+        }
+        return ParsedConfigSyncStatus {
+            commit_sha: sha,
+            branch,
+            expected_sha,
+            upstream_sha,
+            status: if status.is_empty() { "ok" } else { status },
+            healthy: healthy_val,
+            has_healthy,
+            dirty: dirty_opt ?? false,
+            has_dirty: dirty_opt.is_some(),
+            last_sync_ts: ts,
+            last_sync_at: ts_str,
+            error: err,
+        }
+    }
+    let ts = fleet_core.parse_timestamp_secs(trimmed)
+    if ts > 0 {
+        let ts_str = std.time.format_rfc3339(std.time.Timestamp { ns: ts * 1_000_000_000 })
+        return ParsedConfigSyncStatus {
+            last_sync_ts: ts,
+            last_sync_at: ts_str,
+        }
+    }
+    ParsedConfigSyncStatus {}
+}
+
+/// Inspect a managed dotfiles / `config-sync` target (supporting both direct and symlinked checkouts).
+pub fn probe_config_sync_target(
+    spec: ConfigSyncTargetSpec,
+    role: str,
+    default_max_age: i64,
+    default_crit_age: i64,
+) -> (fleet_core.FactInput, bool) needs { std.sys.Fs, std.sys.Process } {
+    let name = if spec.name.trim().is_empty() { "dotfiles" } else { spec.name.trim() }
+    let eff_max = if spec.max_age_secs > 0 { spec.max_age_secs } else { default_max_age }
+    let eff_crit = if spec.critical_age_secs > 0 {
+        spec.critical_age_secs
+    } else if spec.max_age_secs > 0 {
+        spec.max_age_secs * 2
+    } else {
+        default_crit_age
+    }
+
+    let is_symlink = false
+    let broken_symlink = false
+    let resolved_path = spec.checkout_path.clone()
+    let commit_sha = ""
+    let branch = ""
+    let expected_sha = spec.expected_sha.trim()
+    let upstream_sha = ""
+    let dirty = false
+    let status = "ok"
+    let healthy = true
+    let freshness_tracked = false
+    let last_sync_ts: i64 = 0
+    let last_sync_at = ""
+    let err = ""
+    let probe_failed = false
+
+    // 1. Inspect checkout_path (direct or symlinked git checkout).
+    if !spec.checkout_path.trim().is_empty() {
+        let meta = dr_stat_metadata_only(spec.checkout_path)
+        is_symlink = meta.is_symlink
+        broken_symlink = meta.broken_symlink
+        if meta.broken_symlink {
+            healthy = false
+            status = "broken_symlink"
+            let link_target = (try std.sys.Fs.read_link(spec.checkout_path)).ok() ?? "?"
+            err = "broken dotfiles/config-sync symlink '${spec.checkout_path}' -> '$link_target'"
+        } else if !meta.exists {
+            healthy = false
+            status = "missing"
+            err = "dotfiles/config-sync checkout missing at '${spec.checkout_path}'"
+        } else if !meta.is_dir {
+            healthy = false
+            status = "error"
+            err = "dotfiles/config-sync path '${spec.checkout_path}' is not a directory"
+        } else {
+            resolved_path = (try std.sys.Fs.resolve(spec.checkout_path)).ok() ?? spec.checkout_path.clone()
+            match run_cmd_exec("git", ["-C", resolved_path.clone(), "rev-parse", "HEAD"]) {
+                CmdExecResult.Ok { stdout, .. } => {
+                    commit_sha = stdout.trim()
+                },
+                CmdExecResult.Nonzero { stderr, .. } => {
+                    healthy = false
+                    status = "error"
+                    probe_failed = true
+                    err = if stderr.trim().is_empty() { "git rev-parse HEAD failed for '$resolved_path'" } else { stderr.trim() }
+                },
+                CmdExecResult.Missing => {
+                    healthy = false
+                    status = "error"
+                    probe_failed = true
+                    err = "git binary not found in PATH"
+                },
+            }
+            if err.is_empty() {
+                if run_cmd_exec("git", ["-C", resolved_path.clone(), "rev-parse", "--abbrev-ref", "HEAD"]) is CmdExecResult.Ok { stdout, .. } {
+                    branch = stdout.trim()
+                }
+                if spec.check_dirty {
+                    if run_cmd_exec("git", ["-C", resolved_path.clone(), "status", "--porcelain"]) is CmdExecResult.Ok { stdout, .. } {
+                        dirty = !stdout.trim().is_empty()
+                    }
+                }
+                if !spec.expected_branch.trim().is_empty() {
+                    let ref_name = if spec.expected_branch.contains("/") {
+                        spec.expected_branch.trim()
+                    } else {
+                        "origin/${spec.expected_branch.trim()}"
+                    }
+                    if run_cmd_exec("git", ["-C", resolved_path.clone(), "rev-parse", ref_name]) is CmdExecResult.Ok { stdout, .. } {
+                        upstream_sha = stdout.trim()
+                    }
+                }
+                // If no explicit status_file is configured, check `.git/FETCH_HEAD` mtime when present.
+                if spec.status_file.trim().is_empty() {
+                    let fetch_head = std.path.join(std.path.join(resolved_path, ".git"), "FETCH_HEAD")
+                    let fh_meta = dr_stat_metadata_only(fetch_head)
+                    if fh_meta.exists && fh_meta.mtime_secs > 0 {
+                        freshness_tracked = true
+                        last_sync_ts = fh_meta.mtime_secs
+                        last_sync_at = std.time.format_rfc3339(std.time.Timestamp { ns: fh_meta.mtime_secs * 1_000_000_000 })
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Inspect optional config-sync status/stamp file.
+    if !spec.status_file.trim().is_empty() {
+        freshness_tracked = true
+        let read_res = try dr_read_bounded_text(spec.status_file)
+        match read_res {
+            .Ok(text) => {
+                let parsed = parse_config_sync_status_text(text)
+                if commit_sha.is_empty() && !parsed.commit_sha.is_empty() {
+                    commit_sha = parsed.commit_sha
+                }
+                if branch.is_empty() && !parsed.branch.is_empty() {
+                    branch = parsed.branch
+                }
+                if expected_sha.is_empty() && !parsed.expected_sha.is_empty() {
+                    expected_sha = parsed.expected_sha
+                }
+                if upstream_sha.is_empty() && !parsed.upstream_sha.is_empty() {
+                    upstream_sha = parsed.upstream_sha
+                }
+                if parsed.has_dirty {
+                    dirty = dirty || parsed.dirty
+                }
+                if parsed.has_healthy && !parsed.healthy {
+                    healthy = false
+                }
+                let low_st = std.text.ascii_lower_str(parsed.status)
+                if low_st == "failed" || low_st == "error" || low_st == "unhealthy" {
+                    healthy = false
+                    status = parsed.status
+                }
+                if !parsed.error.is_empty() {
+                    healthy = false
+                    if err.is_empty() { err = parsed.error }
+                }
+                if parsed.last_sync_ts > 0 {
+                    last_sync_ts = parsed.last_sync_ts
+                    last_sync_at = parsed.last_sync_at
+                } else {
+                    let st_meta = dr_stat_metadata_only(spec.status_file)
+                    if st_meta.exists && st_meta.mtime_secs > 0 {
+                        last_sync_ts = st_meta.mtime_secs
+                        last_sync_at = std.time.format_rfc3339(std.time.Timestamp { ns: st_meta.mtime_secs * 1_000_000_000 })
+                    }
+                }
+            },
+            .Err(e) => {
+                healthy = false
+                status = "error"
+                probe_failed = true
+                if err.is_empty() {
+                    err = "config-sync status file unreadable: ${e.message}"
+                }
+            },
+        }
+    }
+
+    let fact = fleet_core.FactInput {
+        entity_key: "parity/config_sync:${sanitize_entity_segment(name)}",
+        kind: "config_sync",
+        payload_json: std.json.encode(ConfigSyncPayload {
+            name,
+            role: role.clone(),
+            checkout_path: spec.checkout_path.clone(),
+            resolved_path,
+            is_symlink,
+            broken_symlink,
+            healthy,
+            status,
+            commit_sha,
+            branch,
+            expected_sha,
+            upstream_sha,
+            dirty,
+            check_dirty: spec.check_dirty,
+            align_across_hosts: spec.align_across_hosts,
+            freshness_tracked,
+            last_sync_at,
+            last_sync_ts,
+            max_age_secs: eff_max,
+            critical_age_secs: eff_crit,
+            error: err,
+        }),
+    }
+    (fact, probe_failed)
+}
+
+/// One parsed `[projects]` entry from an agent runner config TOML.
+pub struct RunnerProjectEntry {
+    pub slug: str,
+    pub path: str,
+    pub retired: bool = false,
+}
+
+/// Parse `[projects]` entries from an agent runner TOML config.
+/// Supports both `slug = "/path/to/repo"` and `[projects.slug] path = "/path/to/repo"`.
+pub fn parse_runner_projects_toml(raw_toml: str) -> Vec<RunnerProjectEntry> fails { fleet_core.ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.ConfigError { message: "runner config TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let out = Vec.new<RunnerProjectEntry>()
+    let Some_proj = doc.get("projects")
+    let .Some(proj_val) = Some_proj else {
+        return out
+    }
+    let toml.Value.Table { entries } = proj_val else {
+        fail fleet_core.ConfigError { message: "runner config field 'projects' must be a table" }
+    }
+    for i in 0..entries.len() {
+        let slug = entries[i].key.trim()
+        if slug.is_empty() {
+            continue
+        }
+        match entries[i].value {
+            toml.Value.Str { v } => {
+                out.push(RunnerProjectEntry {
+                    slug,
+                    path: v.trim(),
+                    retired: false,
+                })
+            },
+            toml.Value.Table { entries: sub } => {
+                let p = ""
+                let retired = false
+                for j in 0..sub.len() {
+                    let k = sub[j].key.trim()
+                    if k == "path" || k == "checkout" || k == "dir" || k == "repo_path" {
+                        if sub[j].value is toml.Value.Str { v } {
+                            p = v.trim()
+                        }
+                    } else if k == "retired" || k == "archived" || k == "closed" {
+                        if sub[j].value is toml.Value.Bool { v } {
+                            retired = retired || v
+                        }
+                    } else if k == "enabled" {
+                        if sub[j].value is toml.Value.Bool { v } {
+                            if !v { retired = true }
+                        }
+                    }
+                }
+                out.push(RunnerProjectEntry {
+                    slug,
+                    path: p,
+                    retired,
+                })
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv struct ParsedBoardsInventory {
+    active: Vec<str> = [],
+    retired: Vec<str> = [],
+}
+
+priv fn board_obj_matches_runner(obj: std.json.Cursor, runner_name: str, host: str) -> bool {
+    let single = dr_cur_first_str(obj, ["runner", "device", "host"])
+    let has_filter = !single.is_empty()
+    if !single.is_empty() {
+        if std.text.ascii_lower_str(single) == std.text.ascii_lower_str(runner_name) ||
+            std.text.ascii_lower_str(single) == std.text.ascii_lower_str(host) ||
+            single == "*" {
+            return true
+        }
+    }
+    let list_keys = ["runners", "devices", "hosts"]
+    for ki in 0..list_keys.len() {
+        if (try obj.opt_field(list_keys[ki])) is .Ok(.Some(fc)) {
+            if (try fc.kind()) is .Ok(std.json.Kind.Array) {
+                let cur = fc
+                let any_entry = false
+                let matched = false
+                loop {
+                    let elem_opt = cur.next_elem() catch {
+                        std.json.Bad { .. } => break,
+                    }
+                    let .Some(elem) = elem_opt else { break }
+                    let s = (try elem.as_str()).ok() ?? ""
+                    let clean = s.trim()
+                    if !clean.is_empty() {
+                        any_entry = true
+                        if clean == "*" ||
+                            std.text.ascii_lower_str(clean) == std.text.ascii_lower_str(runner_name) ||
+                            std.text.ascii_lower_str(clean) == std.text.ascii_lower_str(host) {
+                            matched = true
+                        }
+                    }
+                }
+                if any_entry {
+                    has_filter = true
+                    if matched { return true }
+                }
+            }
+        }
+    }
+    !has_filter
+}
+
+/// Parse an active/retired boards inventory JSON array or `{"boards": [...]}` object.
+pub fn parse_active_boards_json(
+    raw_json: str,
+    runner_name: str,
+    host: str,
+) -> ParsedBoardsInventory fails { fleet_core.CollectorError } {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind = root.kind() catch {
+        std.json.Bad { .. } => fail fleet_core.CollectorError { message: "invalid active boards JSON" },
+    }
+    let arr_cur = match kind {
+        std.json.Kind.Array => root,
+        std.json.Kind.Object => {
+            let f_opt = root.opt_field("boards") catch {
+                std.json.Bad { .. } => fail fleet_core.CollectorError { message: "invalid active boards JSON object" },
+            }
+            let .Some(fc) = f_opt else {
+                fail fleet_core.CollectorError { message: "active boards JSON object missing 'boards' array" }
+            }
+            fc
+        },
+        _ => fail fleet_core.CollectorError { message: "active boards JSON must be an array or object with 'boards'" },
+    }
+    let arr_kind = arr_cur.kind() catch {
+        std.json.Bad { .. } => fail fleet_core.CollectorError { message: "invalid 'boards' array in active boards JSON" },
+    }
+    if arr_kind != std.json.Kind.Array {
+        fail fleet_core.CollectorError { message: "'boards' field must be an array" }
+    }
+
+    let active = Vec.new<str>()
+    let retired = Vec.new<str>()
+    loop {
+        let elem_opt = arr_cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = elem_opt else { break }
+        let ek = elem.kind() catch {
+            std.json.Bad { .. } => continue,
+        }
+        if ek == std.json.Kind.Str {
+            let s = (try elem.as_str()).ok() ?? ""
+            dr_push_unique(mut active, s)
+        } else if ek == std.json.Kind.Object {
+            let slug = dr_cur_first_str(elem, ["slug", "board", "name", "id"])
+            if slug.is_empty() {
+                continue
+            }
+            let st = std.text.ascii_lower_str(dr_cur_first_str(elem, ["status", "state"]))
+            let is_archived = (dr_cur_opt_bool(elem, "archived") ?? false) ||
+                (dr_cur_opt_bool(elem, "retired") ?? false) ||
+                (dr_cur_opt_bool(elem, "closed") ?? false) ||
+                dr_cur_has_nonempty_timestamp(elem, "closed_at") ||
+                st == "archived" || st == "retired" || st == "closed" || st == "inactive" || st == "deleted"
+            if is_archived {
+                dr_push_unique(mut retired, slug)
+            } else if board_obj_matches_runner(elem, runner_name, host) {
+                dr_push_unique(mut active, slug)
+            }
+        }
+    }
+    active.sort()
+    retired.sort()
+    ParsedBoardsInventory { active, retired }
+}
+
+/// Evaluate runner `[projects]` mappings and on-disk git checkouts against active/retired boards.
+pub fn probe_runner_projects(
+    spec: RunnerProjectsSpec,
+    host: str,
+    role: str,
+    role_exempt_boards: [str],
+    role_extra_boards: [str],
+) -> (fleet_core.FactInput, bool) needs { std.sys.Fs } {
+    let runner_name = if spec.runner_name.trim().is_empty() { host.clone() } else { spec.runner_name.trim() }
+    let exempt_copy = Vec.with_capacity<str>(role_exempt_boards.len)
+    for i in 0..role_exempt_boards.len {
+        exempt_copy.push(role_exempt_boards[i].clone())
+    }
+
+    if spec.runner_config_path.trim().is_empty() {
+        return (
+            fleet_core.FactInput {
+                entity_key: "parity/projects",
+                kind: "runner_parity_projects",
+                payload_json: std.json.encode(RunnerParityProjectsPayload {
+                    role: role.clone(),
+                    runner_name,
+                    runner_config_path: "",
+                    healthy: false,
+                    exempt_boards: exempt_copy,
+                    error: "runner_config_path is required when projects parity check is enabled",
+                }),
+            },
+            true,
+        )
+    }
+
+    let raw_runner = dr_read_bounded_text(spec.runner_config_path) catch {
+        e => return (
+            fleet_core.FactInput {
+                entity_key: "parity/projects",
+                kind: "runner_parity_projects",
+                payload_json: std.json.encode(RunnerParityProjectsPayload {
+                    role: role.clone(),
+                    runner_name,
+                    runner_config_path: spec.runner_config_path.clone(),
+                    healthy: false,
+                    exempt_boards: exempt_copy,
+                    error: "unable to read runner config '${spec.runner_config_path}': ${e.message}",
+                }),
+            },
+            true,
+        ),
+    }
+
+    let projects = parse_runner_projects_toml(raw_runner) catch {
+        e => return (
+            fleet_core.FactInput {
+                entity_key: "parity/projects",
+                kind: "runner_parity_projects",
+                payload_json: std.json.encode(RunnerParityProjectsPayload {
+                    role: role.clone(),
+                    runner_name,
+                    runner_config_path: spec.runner_config_path.clone(),
+                    healthy: false,
+                    exempt_boards: exempt_copy,
+                    error: e.message,
+                }),
+            },
+            true,
+        ),
+    }
+
+    let active_boards = Vec.new<str>()
+    let retired_boards = Vec.new<str>()
+    for i in 0..spec.active_boards.len() {
+        if !dr_list_contains_ci(role_exempt_boards, spec.active_boards[i]) {
+            dr_push_unique(mut active_boards, spec.active_boards[i])
+        }
+    }
+    for i in 0..role_extra_boards.len {
+        if !dr_list_contains_ci(role_exempt_boards, role_extra_boards[i]) {
+            dr_push_unique(mut active_boards, role_extra_boards[i])
+        }
+    }
+    for i in 0..spec.retired_boards.len() {
+        dr_push_unique(mut retired_boards, spec.retired_boards[i])
+    }
+
+    if !spec.active_boards_file.trim().is_empty() {
+        let raw_boards = dr_read_bounded_text(spec.active_boards_file) catch {
+            e => return (
+                fleet_core.FactInput {
+                    entity_key: "parity/projects",
+                    kind: "runner_parity_projects",
+                    payload_json: std.json.encode(RunnerParityProjectsPayload {
+                        role: role.clone(),
+                        runner_name,
+                        runner_config_path: spec.runner_config_path.clone(),
+                        healthy: false,
+                        mapped_projects_count: projects.len().to_i64(),
+                        exempt_boards: exempt_copy,
+                        error: "unable to read active boards file '${spec.active_boards_file}': ${e.message}",
+                    }),
+                },
+                true,
+            ),
+        }
+        let inv = parse_active_boards_json(raw_boards, runner_name, host) catch {
+            e => return (
+                fleet_core.FactInput {
+                    entity_key: "parity/projects",
+                    kind: "runner_parity_projects",
+                    payload_json: std.json.encode(RunnerParityProjectsPayload {
+                        role: role.clone(),
+                        runner_name,
+                        runner_config_path: spec.runner_config_path.clone(),
+                        healthy: false,
+                        mapped_projects_count: projects.len().to_i64(),
+                        exempt_boards: exempt_copy,
+                        error: e.message,
+                    }),
+                },
+                true,
+            ),
+        }
+        for i in 0..inv.active.len() {
+            if !dr_list_contains_ci(role_exempt_boards, inv.active[i]) {
+                dr_push_unique(mut active_boards, inv.active[i])
+            }
+        }
+        for i in 0..inv.retired.len() {
+            dr_push_unique(mut retired_boards, inv.retired[i])
+        }
+    }
+    active_boards.sort()
+    retired_boards.sort()
+
+    let mapped_slugs = Vec.with_capacity<str>(projects.len())
+    for i in 0..projects.len() {
+        mapped_slugs.push(projects[i].slug.clone())
+    }
+
+    let missing_boards = Vec.new<str>()
+    for i in 0..active_boards.len() {
+        if !dr_list_contains_ci(mapped_slugs.view_of(), active_boards[i]) {
+            dr_push_bounded_unique(mut missing_boards, active_boards[i])
+        }
+    }
+
+    let missing_checkouts = Vec.new<str>()
+    let non_git_checkouts = Vec.new<str>()
+    let stale_projects = Vec.new<str>()
+
+    for i in 0..projects.len() {
+        let p = projects[i]
+        let ignored = dr_list_contains_ci(spec.ignore_projects.view_of(), p.slug)
+        let is_retired = p.retired || dr_list_contains_ci(retired_boards.view_of(), p.slug)
+        let is_unmapped = spec.flag_unmapped_projects && !active_boards.is_empty() && !ignored &&
+            !dr_list_contains_ci(active_boards.view_of(), p.slug)
+        if is_retired || is_unmapped {
+            dr_push_bounded_unique(mut stale_projects, p.slug)
+            continue
+        }
+        if p.path.is_empty() {
+            dr_push_bounded_unique(mut missing_checkouts, "${p.slug}:<empty>")
+            continue
+        }
+        let meta = dr_stat_metadata_only(p.path)
+        if !meta.exists || !meta.is_dir {
+            dr_push_bounded_unique(mut missing_checkouts, "${p.slug}:${p.path}")
+            continue
+        }
+        if spec.check_git_dir {
+            let resolved = (try std.sys.Fs.resolve(p.path)).ok() ?? p.path.clone()
+            let git_marker = std.path.join(resolved, ".git")
+            let git_meta = dr_stat_metadata_only(git_marker)
+            if !git_meta.exists {
+                dr_push_bounded_unique(mut non_git_checkouts, "${p.slug}:${p.path}")
+            }
+        }
+    }
+
+    missing_boards.sort()
+    missing_checkouts.sort()
+    non_git_checkouts.sort()
+    stale_projects.sort()
+
+    let healthy = missing_boards.is_empty() &&
+        missing_checkouts.is_empty() &&
+        non_git_checkouts.is_empty() &&
+        stale_projects.is_empty()
+
+    (
+        fleet_core.FactInput {
+            entity_key: "parity/projects",
+            kind: "runner_parity_projects",
+            payload_json: std.json.encode(RunnerParityProjectsPayload {
+                role: role.clone(),
+                runner_name,
+                runner_config_path: spec.runner_config_path.clone(),
+                healthy,
+                active_boards_count: active_boards.len().to_i64(),
+                mapped_projects_count: projects.len().to_i64(),
+                missing_boards,
+                missing_checkouts,
+                non_git_checkouts,
+                stale_projects,
+                exempt_boards: exempt_copy,
+                error: "",
+            }),
+        },
+        false,
+    )
+}
+
+// ============================================================================
+// 6. Pillar 3: Deploy & Upstream Release Drift
+// ============================================================================
+
+/// Parse an upstream/expected/running text or JSON file into a clean version, SHA, or digest string.
+pub fn parse_deploy_version_text(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.starts_with("{") {
+        let bytes = std.bytes.of_str(trimmed)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let found = dr_cur_first_str(cur, [
+            "digest",
+            "image_digest",
+            "repo_digest",
+            "sha",
+            "commit_sha",
+            "commit",
+            "tag_name",
+            "release",
+            "version",
+            "expected_sha",
+            "expected_version",
+            "running_version",
+            "deployed_sha",
+        ])
+        if !found.is_empty() {
+            return found
+        }
+        // GitHub commit/tag API nested object `{ "object": { "sha": "..." } }`.
+        if (try cur.opt_field("object")) is .Ok(.Some(obj_cur)) {
+            let nested = dr_cur_first_str(obj_cur, ["sha", "tag_name", "version"])
+            if !nested.is_empty() {
+                return nested
+            }
+        }
+    }
+    // Single-line SHA/digest or CLI `--version` output.
+    let lines = trimmed.lines()
+    let first = ""
+    for i in 0..lines.len() {
+        let l = lines[i].trim()
+        if !l.is_empty() {
+            first = l
+            break
+        }
+    }
+    if first.is_empty() {
+        return ""
+    }
+    let hex_cand = fleet_core.strip_digest_prefix(first)
+    if fleet_core.is_hex_sha_str(hex_cand) {
+        return first
+    }
+    // Single token release tag like `v1.2.3` or `0.0.27`.
+    if !first.contains(" ") && !first.contains("\t") {
+        return first
+    }
+    extract_version_token(trimmed)
+}
+
+priv fn probe_live_binary_version(binary: str, version_args: [str]) -> str needs { std.sys.Process } fails { fleet_core.CollectorError } {
+    if version_args.len > 0 {
+        match run_cmd_exec(binary, version_args) {
+            CmdExecResult.Ok { stdout, stderr } => {
+                let raw = if !stdout.trim().is_empty() { stdout } else { stderr }
+                let parsed = parse_deploy_version_text(raw)
+                if !parsed.is_empty() { return parsed }
+                fail fleet_core.CollectorError { message: "'$binary' returned empty version output" }
+            },
+            CmdExecResult.Nonzero { exit_code, stderr, .. } => {
+                let detail = if stderr.trim().is_empty() { "exit code $exit_code" } else { stderr.trim() }
+                fail fleet_core.CollectorError { message: "'$binary' version probe failed: $detail" }
+            },
+            CmdExecResult.Missing => fail fleet_core.CollectorError { message: "binary '$binary' not found in PATH" },
+        }
+    }
+    match run_cmd_exec(binary, ["--version"]) {
+        CmdExecResult.Ok { stdout, stderr } => {
+            let raw = if !stdout.trim().is_empty() { stdout } else { stderr }
+            let parsed = parse_deploy_version_text(raw)
+            if !parsed.is_empty() { return parsed }
+        },
+        CmdExecResult.Missing => fail fleet_core.CollectorError { message: "binary '$binary' not found in PATH" },
+        CmdExecResult.Nonzero { .. } => (),
+    }
+    match run_cmd_exec(binary, ["version"]) {
+        CmdExecResult.Ok { stdout, stderr } => {
+            let raw = if !stdout.trim().is_empty() { stdout } else { stderr }
+            let parsed = parse_deploy_version_text(raw)
+            if !parsed.is_empty() { return parsed }
+            fail fleet_core.CollectorError { message: "'$binary version' returned empty output" }
+        },
+        CmdExecResult.Nonzero { exit_code, stderr, .. } => {
+            let detail = if stderr.trim().is_empty() { "exit code $exit_code" } else { stderr.trim() }
+            fail fleet_core.CollectorError { message: "'$binary --version' and '$binary version' failed ($detail)" }
+        },
+        CmdExecResult.Missing => fail fleet_core.CollectorError { message: "binary '$binary' not found in PATH" },
+    }
+}
+
+/// Evaluate one container/service/binary deploy or upstream release drift target and emit a `deploy_drift` fact.
+pub fn probe_deploy_drift_target(
+    spec: DeployDriftTargetSpec,
+) -> (fleet_core.FactInput, bool) needs { std.sys.Fs, std.sys.Process } {
+    let target_kind = std.text.ascii_lower_str(spec.target_kind.trim())
+    let kind_norm = if target_kind.is_empty() { "service" } else { target_kind }
+    let running = spec.running_version.trim()
+    let expected = spec.expected_version.trim()
+    let err = ""
+    let probe_failed = false
+
+    // 1. Resolve live running version / commit / container digest.
+    if running.is_empty() && !spec.running_file.trim().is_empty() {
+        match (try dr_read_bounded_text(spec.running_file)) {
+            .Ok(text) => {
+                running = parse_deploy_version_text(text)
+                if running.is_empty() {
+                    probe_failed = true
+                    err = "running version file '${spec.running_file}' contained no parseable version/digest"
+                }
+            },
+            .Err(e) => {
+                probe_failed = true
+                err = "running version file unreadable: ${e.message}"
+            },
+        }
+    } else if running.is_empty() && kind_norm == "container" && !spec.container_name.trim().is_empty() {
+        match run_cmd_exec("docker", ["inspect", "--format", "{{.Image}}", spec.container_name.trim()]) {
+            CmdExecResult.Ok { stdout, .. } => {
+                running = stdout.trim()
+                if running.is_empty() {
+                    probe_failed = true
+                    err = "docker inspect returned empty image digest for '${spec.container_name}'"
+                }
+            },
+            CmdExecResult.Nonzero { stderr, .. } => {
+                probe_failed = true
+                err = if stderr.trim().is_empty() {
+                    "docker inspect failed for '${spec.container_name}'"
+                } else {
+                    stderr.trim()
+                }
+            },
+            CmdExecResult.Missing => {
+                probe_failed = true
+                err = "docker binary not found in PATH"
+            },
+        }
+    } else if running.is_empty() && !spec.binary.trim().is_empty() {
+        match (try probe_live_binary_version(spec.binary.trim(), spec.version_args.view_of())) {
+            .Ok(v) => running = v,
+            .Err(e) => {
+                probe_failed = true
+                err = e.message
+            },
+        }
+    }
+
+    // 2. Resolve configured expected commit / digest / upstream release.
+    if expected.is_empty() && !spec.expected_file.trim().is_empty() {
+        match (try dr_read_bounded_text(spec.expected_file)) {
+            .Ok(text) => {
+                expected = parse_deploy_version_text(text)
+                if expected.is_empty() && err.is_empty() {
+                    probe_failed = true
+                    err = "expected version file '${spec.expected_file}' contained no parseable version/digest"
+                }
+            },
+            .Err(e) => {
+                probe_failed = true
+                if err.is_empty() { err = "expected version file unreadable: ${e.message}" }
+            },
+        }
+    } else if expected.is_empty() && !spec.upstream_json_file.trim().is_empty() {
+        match (try dr_read_bounded_text(spec.upstream_json_file)) {
+            .Ok(text) => {
+                expected = parse_deploy_version_text(text)
+                if expected.is_empty() && err.is_empty() {
+                    probe_failed = true
+                    err = "upstream release file '${spec.upstream_json_file}' contained no parseable tag/sha/digest"
+                }
+            },
+            .Err(e) => {
+                probe_failed = true
+                if err.is_empty() { err = "upstream release file unreadable: ${e.message}" }
+            },
+        }
+    } else if expected.is_empty() && !spec.repo_path.trim().is_empty() {
+        let ref_name = if spec.expected_ref.trim().is_empty() { "origin/main" } else { spec.expected_ref.trim() }
+        let resolved_repo = (try std.sys.Fs.resolve(spec.repo_path)).ok() ?? spec.repo_path.clone()
+        match run_cmd_exec("git", ["-C", resolved_repo.clone(), "rev-parse", ref_name.clone()]) {
+            CmdExecResult.Ok { stdout, .. } => expected = stdout.trim(),
+            CmdExecResult.Nonzero { stderr, .. } => {
+                probe_failed = true
+                if err.is_empty() {
+                    err = if stderr.trim().is_empty() {
+                        "git rev-parse $ref_name failed in '$resolved_repo'"
+                    } else {
+                        stderr.trim()
+                    }
+                }
+            },
+            CmdExecResult.Missing => {
+                probe_failed = true
+                if err.is_empty() { err = "git binary not found in PATH" }
+            },
+        }
+    }
+
+    if err.is_empty() && (running.is_empty() || expected.is_empty()) {
+        probe_failed = true
+        err = "incomplete deploy drift target '${spec.name}' (running='$running', expected='$expected')"
+    }
+
+    let drifted = err.is_empty() && !fleet_core.deploy_versions_match(running, expected, spec.compare_mode)
+    let sev = if spec.severity.trim().is_empty() { "warn" } else { std.text.ascii_lower_str(spec.severity.trim()) }
+    let detail = if !err.is_empty() {
+        err.clone()
+    } else if drifted {
+        "running $kind_norm '${spec.name}' ($running) lags expected ${spec.expected_ref} ($expected)"
+    } else {
+        "running $kind_norm '${spec.name}' ($running) matches expected ($expected)"
+    }
+
+    let fact = fleet_core.FactInput {
+        entity_key: "deploy_drift/${sanitize_entity_segment(spec.name)}",
+        kind: "deploy_drift",
+        payload_json: std.json.encode(DeployDriftPayload {
+            name: spec.name.clone(),
+            target_kind: kind_norm,
+            repo: spec.repo.clone(),
+            expected_ref: spec.expected_ref.clone(),
+            expected_version: expected,
+            running_version: running,
+            drifted,
+            compare_mode: spec.compare_mode.clone(),
+            severity: sev,
+            detail,
+            error: err,
+        }),
+    }
+    (fact, probe_failed)
+}
+
+// ============================================================================
+// 7. TOML Config & CLI Argument Parsing
+// ============================================================================
+
+priv fn dr_toml_table(tbl: toml.Value, section: str, key: str) -> Option<toml.Value> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Table { .. } => .Some(v),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be a table" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn dr_toml_str(tbl: toml.Value, section: str, key: str) -> Option<str> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Str { v: s } => .Some(s),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be a string" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn dr_toml_i64(tbl: toml.Value, section: str, key: str) -> Option<i64> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Int { v: n } => .Some(n),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an integer" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn dr_toml_bool(tbl: toml.Value, section: str, key: str) -> Option<bool> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Bool { v: b } => .Some(b),
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be a boolean" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn dr_toml_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec<str>> fails { fleet_core.ConfigError } {
+    if tbl.get(key) is .Some(v) {
+        match v {
+            toml.Value.Array { items } => {
+                let out = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    match items[i] {
+                        toml.Value.Str { v: s } => out.push(s.clone()),
+                        _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+                    }
+                }
+                .Some(out)
+            },
+            _ => fail fleet_core.ConfigError { message: "config field '${section}.$key' must be an array of strings" },
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn dr_validate_range(section: str, key: str, v: i64, lo: i64, hi: i64) -> i64 fails { fleet_core.ConfigError } {
+    if v < lo || v > hi {
+        fail fleet_core.ConfigError { message: "config field '${section}.$key' must be between $lo and $hi (got $v)" }
+    }
+    v
+}
+
+/// Parse a `fleet-hub collect drift` TOML configuration file.
+pub fn parse_drift_collector_toml(raw_toml: str) -> DriftCollectConfig fails { fleet_core.ConfigError } {
+    let doc = toml.parse(raw_toml) catch {
+        e => fail fleet_core.ConfigError { message: "drift collector TOML parse error at line ${e.line}, col ${e.col}: ${e.msg}" },
+    }
+    let cfg = default_drift_config()
+
+    if dr_toml_table(doc, "root", "collector")? is .Some(col) {
+        if dr_toml_str(col, "collector", "host")? is .Some(v) {
+            if v.trim().is_empty() { fail fleet_core.ConfigError { message: "collector.host must not be empty" } }
+            cfg.host = v.trim()
+        }
+        if dr_toml_str(col, "collector", "role")? is .Some(v) {
+            cfg.role = v.trim()
+        }
+        if dr_toml_str(col, "collector", "source_id")? is .Some(v) {
+            cfg.source_id = v.trim()
+        }
+        if dr_toml_str(col, "collector", "hub_url")? is .Some(v) {
+            cfg.hub_url = v.trim()
+        }
+        if dr_toml_i64(col, "collector", "interval_secs")? is .Some(v) {
+            cfg.interval_secs = dr_validate_range("collector", "interval_secs", v, 10, 86_400)?
+        }
+    }
+
+    if dr_toml_table(doc, "root", "state_bloat")? is .Some(sb) {
+        if dr_toml_i64(sb, "state_bloat", "sqlite_db_warn_mb")? is .Some(v) {
+            cfg.sqlite_db_warn_mb = dr_validate_range("state_bloat", "sqlite_db_warn_mb", v, 0, 1_000_000)?
+        }
+        if dr_toml_i64(sb, "state_bloat", "sqlite_db_critical_mb")? is .Some(v) {
+            cfg.sqlite_db_critical_mb = dr_validate_range("state_bloat", "sqlite_db_critical_mb", v, 0, 1_000_000)?
+        }
+        if dr_toml_i64(sb, "state_bloat", "sqlite_wal_warn_mb")? is .Some(v) {
+            cfg.sqlite_wal_warn_mb = dr_validate_range("state_bloat", "sqlite_wal_warn_mb", v, 0, 1_000_000)?
+        }
+        if dr_toml_i64(sb, "state_bloat", "sqlite_wal_critical_mb")? is .Some(v) {
+            cfg.sqlite_wal_critical_mb = dr_validate_range("state_bloat", "sqlite_wal_critical_mb", v, 0, 1_000_000)?
+        }
+        if dr_toml_i64(sb, "state_bloat", "state_dir_entries_warn")? is .Some(v) {
+            cfg.state_dir_entries_warn = dr_validate_range("state_bloat", "state_dir_entries_warn", v, 0, 10_000_000)?
+        }
+        if dr_toml_i64(sb, "state_bloat", "state_dir_entries_critical")? is .Some(v) {
+            cfg.state_dir_entries_critical = dr_validate_range("state_bloat", "state_dir_entries_critical", v, 0, 10_000_000)?
+        }
+        if dr_toml_i64(sb, "state_bloat", "state_dir_size_warn_mb")? is .Some(v) {
+            cfg.state_dir_size_warn_mb = dr_validate_range("state_bloat", "state_dir_size_warn_mb", v, 0, 100_000_000)?
+        }
+        if dr_toml_i64(sb, "state_bloat", "state_dir_size_critical_mb")? is .Some(v) {
+            cfg.state_dir_size_critical_mb = dr_validate_range("state_bloat", "state_dir_size_critical_mb", v, 0, 100_000_000)?
+        }
+        if sb.get("sqlite") is .Some(sq_val) {
+            let toml.Value.Array { items } = sq_val else {
+                fail fleet_core.ConfigError { message: "config field 'state_bloat.sqlite' must be an array of tables" }
+            }
+            for i in 0..items.len() {
+                let sec = "state_bloat.sqlite[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let path = match dr_toml_str(ent, sec, "path")? {
+                    .Some(s) => s.trim(),
+                    .None => "",
+                }
+                if path.is_empty() {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.path' is required" }
+                }
+                let name = match dr_toml_str(ent, sec, "name")? {
+                    .Some(s) => s.trim(),
+                    .None => dr_basename(path),
+                }
+                let db_w = match dr_toml_i64(ent, sec, "db_warn_mb")? {
+                    .Some(v) => dr_validate_range(sec, "db_warn_mb", v, 0, 1_000_000)?,
+                    .None => 0,
+                }
+                let db_c = match dr_toml_i64(ent, sec, "db_critical_mb")? {
+                    .Some(v) => dr_validate_range(sec, "db_critical_mb", v, 0, 1_000_000)?,
+                    .None => 0,
+                }
+                let wal_w = match dr_toml_i64(ent, sec, "wal_warn_mb")? {
+                    .Some(v) => dr_validate_range(sec, "wal_warn_mb", v, 0, 1_000_000)?,
+                    .None => 0,
+                }
+                let wal_c = match dr_toml_i64(ent, sec, "wal_critical_mb")? {
+                    .Some(v) => dr_validate_range(sec, "wal_critical_mb", v, 0, 1_000_000)?,
+                    .None => 0,
+                }
+                if db_w > 0 && db_c > 0 && db_w > db_c {
+                    fail fleet_core.ConfigError { message: "${sec}.db_warn_mb ($db_w) must not exceed db_critical_mb ($db_c)" }
+                }
+                if wal_w > 0 && wal_c > 0 && wal_w > wal_c {
+                    fail fleet_core.ConfigError { message: "${sec}.wal_warn_mb ($wal_w) must not exceed wal_critical_mb ($wal_c)" }
+                }
+                let opt = dr_toml_bool(ent, sec, "optional")? ?? false
+                cfg.sqlite_targets.push(SqliteTargetSpec {
+                    name,
+                    path,
+                    db_warn_mb: db_w,
+                    db_critical_mb: db_c,
+                    wal_warn_mb: wal_w,
+                    wal_critical_mb: wal_c,
+                    optional: opt,
+                })
+            }
+        }
+        if sb.get("dirs") is .Some(d_val) {
+            let toml.Value.Array { items } = d_val else {
+                fail fleet_core.ConfigError { message: "config field 'state_bloat.dirs' must be an array of tables" }
+            }
+            for i in 0..items.len() {
+                let sec = "state_bloat.dirs[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let path = match dr_toml_str(ent, sec, "path")? {
+                    .Some(s) => s.trim(),
+                    .None => "",
+                }
+                if path.is_empty() {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.path' is required" }
+                }
+                let name = match dr_toml_str(ent, sec, "name")? {
+                    .Some(s) => s.trim(),
+                    .None => dr_basename(path),
+                }
+                let max_depth = match dr_toml_i64(ent, sec, "max_depth")? {
+                    .Some(v) => dr_validate_range(sec, "max_depth", v, 1, MAX_STATE_DIR_MAX_DEPTH)?,
+                    .None => 0,
+                }
+                let ew = match dr_toml_i64(ent, sec, "entries_warn")? {
+                    .Some(v) => dr_validate_range(sec, "entries_warn", v, 0, 10_000_000)?,
+                    .None => 0,
+                }
+                let ec = match dr_toml_i64(ent, sec, "entries_critical")? {
+                    .Some(v) => dr_validate_range(sec, "entries_critical", v, 0, 10_000_000)?,
+                    .None => 0,
+                }
+                let sw = match dr_toml_i64(ent, sec, "size_warn_mb")? {
+                    .Some(v) => dr_validate_range(sec, "size_warn_mb", v, 0, 100_000_000)?,
+                    .None => 0,
+                }
+                let sc = match dr_toml_i64(ent, sec, "size_critical_mb")? {
+                    .Some(v) => dr_validate_range(sec, "size_critical_mb", v, 0, 100_000_000)?,
+                    .None => 0,
+                }
+                let sage = match dr_toml_i64(ent, sec, "stale_age_secs")? {
+                    .Some(v) => dr_validate_range(sec, "stale_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                let stw = match dr_toml_i64(ent, sec, "stale_entries_warn")? {
+                    .Some(v) => dr_validate_range(sec, "stale_entries_warn", v, 0, 10_000_000)?,
+                    .None => 0,
+                }
+                let stc = match dr_toml_i64(ent, sec, "stale_entries_critical")? {
+                    .Some(v) => dr_validate_range(sec, "stale_entries_critical", v, 0, 10_000_000)?,
+                    .None => 0,
+                }
+                if ew > 0 && ec > 0 && ew > ec {
+                    fail fleet_core.ConfigError { message: "${sec}.entries_warn ($ew) must not exceed entries_critical ($ec)" }
+                }
+                if sw > 0 && sc > 0 && sw > sc {
+                    fail fleet_core.ConfigError { message: "${sec}.size_warn_mb ($sw) must not exceed size_critical_mb ($sc)" }
+                }
+                if stw > 0 && stc > 0 && stw > stc {
+                    fail fleet_core.ConfigError { message: "${sec}.stale_entries_warn ($stw) must not exceed stale_entries_critical ($stc)" }
+                }
+                let opt = dr_toml_bool(ent, sec, "optional")? ?? false
+                cfg.state_dir_targets.push(StateDirTargetSpec {
+                    name,
+                    path,
+                    max_depth,
+                    entries_warn: ew,
+                    entries_critical: ec,
+                    size_warn_mb: sw,
+                    size_critical_mb: sc,
+                    stale_age_secs: sage,
+                    stale_entries_warn: stw,
+                    stale_entries_critical: stc,
+                    optional: opt,
+                })
+            }
+        }
+    }
+
+    if dr_toml_table(doc, "root", "parity")? is .Some(par) {
+        if dr_toml_str_list(par, "parity", "required_tools")? is .Some(list) {
+            cfg.required_tools = list
+        }
+        if dr_toml_str(par, "parity", "path_override")? is .Some(v) {
+            cfg.path_override = v.trim()
+        }
+        if dr_toml_str(par, "parity", "non_interactive_shell")? is .Some(v) {
+            cfg.non_interactive_shell = v.trim()
+        }
+        if dr_toml_str_list(par, "parity", "skill_dirs")? is .Some(list) {
+            cfg.skill_dirs = list
+        }
+        if dr_toml_str_list(par, "parity", "required_skills")? is .Some(list) {
+            cfg.required_skills = list
+        }
+        if dr_toml_bool(par, "parity", "check_broken_symlinks")? is .Some(b) {
+            cfg.check_broken_symlinks = b
+        }
+        if par.get("skill_sets") is .Some(ss_val) {
+            let toml.Value.Array { items } = ss_val else {
+                fail fleet_core.ConfigError { message: "config field 'parity.skill_sets' must be an array of tables" }
+            }
+            for i in 0..items.len() {
+                let sec = "parity.skill_sets[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let dir = match dr_toml_str(ent, sec, "dir")? {
+                    .Some(s) => s.trim(),
+                    .None => "",
+                }
+                if dir.is_empty() {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.dir' is required" }
+                }
+                let req = dr_toml_str_list(ent, sec, "required_skills")? ?? Vec.new<str>()
+                let chk = dr_toml_bool(ent, sec, "check_broken_symlinks")? ?? true
+                cfg.skill_sets.push(SkillSetSpec {
+                    dir,
+                    required_skills: req,
+                    check_broken_symlinks: chk,
+                })
+            }
+        }
+        if dr_toml_table(par, "parity", "roles")? is .Some(roles_tbl) {
+            if roles_tbl is toml.Value.Table { entries } {
+                for i in 0..entries.len() {
+                    let rname = entries[i].key.trim()
+                    let rval = entries[i].value
+                    let sec = "parity.roles.$rname"
+                    if !(rval is toml.Value.Table { .. }) {
+                        fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                    }
+                    cfg.role_exceptions.push(RoleParityException {
+                        role: rname,
+                        exempt_tools: dr_toml_str_list(rval, sec, "exempt_tools")? ?? Vec.new<str>(),
+                        extra_tools: dr_toml_str_list(rval, sec, "extra_tools")? ?? Vec.new<str>(),
+                        exempt_skills: dr_toml_str_list(rval, sec, "exempt_skills")? ?? Vec.new<str>(),
+                        extra_skills: dr_toml_str_list(rval, sec, "extra_skills")? ?? Vec.new<str>(),
+                        exempt_boards: dr_toml_str_list(rval, sec, "exempt_boards")? ?? Vec.new<str>(),
+                        extra_boards: dr_toml_str_list(rval, sec, "extra_boards")? ?? Vec.new<str>(),
+                        skip_config_sync: dr_toml_bool(rval, sec, "skip_config_sync")? ?? false,
+                        skip_projects: dr_toml_bool(rval, sec, "skip_projects")? ?? false,
+                    })
+                }
+            }
+        }
+        if dr_toml_table(par, "parity", "projects")? is .Some(prj) {
+            cfg.projects.enabled = dr_toml_bool(prj, "parity.projects", "enabled")? ?? true
+            if dr_toml_str(prj, "parity.projects", "runner_config_path")? is .Some(v) {
+                cfg.projects.runner_config_path = v.trim()
+            }
+            if dr_toml_str(prj, "parity.projects", "runner_name")? is .Some(v) {
+                cfg.projects.runner_name = v.trim()
+            }
+            if dr_toml_str(prj, "parity.projects", "active_boards_file")? is .Some(v) {
+                cfg.projects.active_boards_file = v.trim()
+            }
+            if dr_toml_str_list(prj, "parity.projects", "active_boards")? is .Some(v) {
+                cfg.projects.active_boards = v
+            }
+            if dr_toml_str_list(prj, "parity.projects", "retired_boards")? is .Some(v) {
+                cfg.projects.retired_boards = v
+            }
+            if dr_toml_str_list(prj, "parity.projects", "ignore_projects")? is .Some(v) {
+                cfg.projects.ignore_projects = v
+            }
+            if dr_toml_bool(prj, "parity.projects", "flag_unmapped_projects")? is .Some(b) {
+                cfg.projects.flag_unmapped_projects = b
+            }
+            if dr_toml_bool(prj, "parity.projects", "check_git_dir")? is .Some(b) {
+                cfg.projects.check_git_dir = b
+            }
+        }
+    }
+
+    if dr_toml_table(doc, "root", "config_sync")? is .Some(cs) {
+        if dr_toml_i64(cs, "config_sync", "max_age_secs")? is .Some(v) {
+            cfg.config_sync_max_age_secs = dr_validate_range("config_sync", "max_age_secs", v, 0, 31_536_000)?
+        }
+        if dr_toml_i64(cs, "config_sync", "critical_age_secs")? is .Some(v) {
+            cfg.config_sync_critical_age_secs = dr_validate_range("config_sync", "critical_age_secs", v, 0, 31_536_000)?
+        }
+        // Single-target shorthand directly under `[config_sync]`.
+        let top_checkout = dr_toml_str(cs, "config_sync", "checkout_path")? ?? ""
+        let top_status = dr_toml_str(cs, "config_sync", "status_file")? ?? ""
+        if !top_checkout.trim().is_empty() || !top_status.trim().is_empty() {
+            cfg.config_sync_targets.push(ConfigSyncTargetSpec {
+                name: (dr_toml_str(cs, "config_sync", "name")? ?? "dotfiles").trim(),
+                checkout_path: top_checkout.trim(),
+                status_file: top_status.trim(),
+                expected_sha: (dr_toml_str(cs, "config_sync", "expected_sha")? ?? "").trim(),
+                expected_branch: (dr_toml_str(cs, "config_sync", "expected_branch")? ?? "").trim(),
+                max_age_secs: cfg.config_sync_max_age_secs,
+                critical_age_secs: cfg.config_sync_critical_age_secs,
+                check_dirty: dr_toml_bool(cs, "config_sync", "check_dirty")? ?? true,
+                align_across_hosts: dr_toml_bool(cs, "config_sync", "align_across_hosts")? ?? true,
+            })
+        }
+        if cs.get("repos") is .Some(r_val) {
+            let toml.Value.Array { items } = r_val else {
+                fail fleet_core.ConfigError { message: "config field 'config_sync.repos' must be an array of tables" }
+            }
+            for i in 0..items.len() {
+                let sec = "config_sync.repos[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let checkout = (dr_toml_str(ent, sec, "checkout_path")? ?? "").trim()
+                let st_file = (dr_toml_str(ent, sec, "status_file")? ?? "").trim()
+                if checkout.is_empty() && st_file.is_empty() {
+                    fail fleet_core.ConfigError { message: "config section '$sec' requires 'checkout_path' or 'status_file'" }
+                }
+                let r_name = match dr_toml_str(ent, sec, "name")? {
+                    .Some(s) => s.trim(),
+                    .None => if !checkout.is_empty() { dr_basename(checkout) } else { "dotfiles" },
+                }
+                let r_max = match dr_toml_i64(ent, sec, "max_age_secs")? {
+                    .Some(v) => dr_validate_range(sec, "max_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                let r_crit = match dr_toml_i64(ent, sec, "critical_age_secs")? {
+                    .Some(v) => dr_validate_range(sec, "critical_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                if r_max > 0 && r_crit > 0 && r_crit < r_max {
+                    fail fleet_core.ConfigError { message: "${sec}.critical_age_secs ($r_crit) must not be less than max_age_secs ($r_max)" }
+                }
+                cfg.config_sync_targets.push(ConfigSyncTargetSpec {
+                    name: r_name,
+                    checkout_path: checkout,
+                    status_file: st_file,
+                    expected_sha: (dr_toml_str(ent, sec, "expected_sha")? ?? "").trim(),
+                    expected_branch: (dr_toml_str(ent, sec, "expected_branch")? ?? "").trim(),
+                    max_age_secs: r_max,
+                    critical_age_secs: r_crit,
+                    check_dirty: dr_toml_bool(ent, sec, "check_dirty")? ?? true,
+                    align_across_hosts: dr_toml_bool(ent, sec, "align_across_hosts")? ?? true,
+                })
+            }
+        }
+    }
+
+    if dr_toml_table(doc, "root", "deploy")? is .Some(dep) {
+        if dep.get("targets") is .Some(t_val) {
+            let toml.Value.Array { items } = t_val else {
+                fail fleet_core.ConfigError { message: "config field 'deploy.targets' must be an array of tables" }
+            }
+            for i in 0..items.len() {
+                let sec = "deploy.targets[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let name = (dr_toml_str(ent, sec, "name")? ?? "").trim()
+                if name.is_empty() {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.name' is required" }
+                }
+                let t_kind = std.text.ascii_lower_str((dr_toml_str(ent, sec, "kind")? ?? "service").trim())
+                if t_kind != "container" && t_kind != "service" && t_kind != "binary" {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.kind' must be container, service, or binary (got '$t_kind')" }
+                }
+                let cmp = std.text.ascii_lower_str((dr_toml_str(ent, sec, "compare_mode")? ?? "auto").trim())
+                if cmp != "auto" && cmp != "exact" && cmp != "prefix" && cmp != "version" {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.compare_mode' must be auto, exact, prefix, or version (got '$cmp')" }
+                }
+                let sev = std.text.ascii_lower_str((dr_toml_str(ent, sec, "severity")? ?? "warn").trim())
+                if sev != "info" && sev != "warn" && sev != "critical" {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.severity' must be info, warn, or critical (got '$sev')" }
+                }
+                cfg.deploy_targets.push(DeployDriftTargetSpec {
+                    name,
+                    target_kind: t_kind,
+                    repo: (dr_toml_str(ent, sec, "repo")? ?? "").trim(),
+                    container_name: (dr_toml_str(ent, sec, "container")? ?? "").trim(),
+                    binary: (dr_toml_str(ent, sec, "binary")? ?? "").trim(),
+                    version_args: dr_toml_str_list(ent, sec, "version_args")? ?? Vec.new<str>(),
+                    running_version: (dr_toml_str(ent, sec, "running_version")? ?? "").trim(),
+                    running_file: (dr_toml_str(ent, sec, "running_file")? ?? "").trim(),
+                    expected_version: (dr_toml_str(ent, sec, "expected_version")? ?? "").trim(),
+                    expected_file: (dr_toml_str(ent, sec, "expected_file")? ?? "").trim(),
+                    upstream_json_file: (dr_toml_str(ent, sec, "upstream_json_file")? ?? "").trim(),
+                    repo_path: (dr_toml_str(ent, sec, "repo_path")? ?? "").trim(),
+                    expected_ref: (dr_toml_str(ent, sec, "expected_ref")? ?? "origin/main").trim(),
+                    compare_mode: cmp,
+                    severity: sev,
+                })
+            }
+        }
+    }
+
+    if dr_toml_table(doc, "root", "terraform")? is .Some(tf) {
+        if dr_toml_i64(tf, "terraform", "max_age_secs")? is .Some(v) {
+            cfg.terraform_max_age_secs = dr_validate_range("terraform", "max_age_secs", v, 0, 31_536_000)?
+        }
+        if dr_toml_i64(tf, "terraform", "critical_age_secs")? is .Some(v) {
+            cfg.terraform_critical_age_secs = dr_validate_range("terraform", "critical_age_secs", v, 0, 31_536_000)?
+        }
+        if tf.get("roots") is .Some(r_val) {
+            let toml.Value.Array { items } = r_val else {
+                fail fleet_core.ConfigError { message: "config field 'terraform.roots' must be an array of tables" }
+            }
+            for i in 0..items.len() {
+                let sec = "terraform.roots[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail fleet_core.ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let status_file = (dr_toml_str(ent, sec, "status_file")? ?? (dr_toml_str(ent, sec, "path")? ?? "")).trim()
+                if status_file.is_empty() {
+                    fail fleet_core.ConfigError { message: "config field '${sec}.status_file' is required" }
+                }
+                let root = (dr_toml_str(ent, sec, "root")? ?? (dr_toml_str(ent, sec, "name")? ?? "")).trim()
+                let workspace = (dr_toml_str(ent, sec, "workspace")? ?? "").trim()
+                let max_age = match dr_toml_i64(ent, sec, "max_age_secs")? {
+                    .Some(v) => dr_validate_range(sec, "max_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                let crit_age = match dr_toml_i64(ent, sec, "critical_age_secs")? {
+                    .Some(v) => dr_validate_range(sec, "critical_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                if max_age > 0 && crit_age > 0 && crit_age < max_age {
+                    fail fleet_core.ConfigError { message: "${sec}.critical_age_secs ($crit_age) must not be less than max_age_secs ($max_age)" }
+                }
+                let sev = match dr_toml_str(ent, sec, "severity")? {
+                    .Some(s) => {
+                        let low = std.text.ascii_lower_str(s.trim())
+                        if low != "info" && low != "warn" && low != "critical" {
+                            fail fleet_core.ConfigError { message: "config field '${sec}.severity' must be info, warn, or critical (got '$s')" }
+                        }
+                        low
+                    },
+                    .None => "",
+                }
+                let opt = dr_toml_bool(ent, sec, "optional")? ?? false
+                cfg.terraform_roots.push(TerraformRootSpec {
+                    root,
+                    status_file,
+                    workspace,
+                    max_age_secs: max_age,
+                    critical_age_secs: crit_age,
+                    severity: sev,
+                    optional: opt,
+                })
+            }
+        }
+    }
+
+    if cfg.sqlite_db_warn_mb > 0 && cfg.sqlite_db_critical_mb > 0 && cfg.sqlite_db_warn_mb > cfg.sqlite_db_critical_mb {
+        fail fleet_core.ConfigError { message: "state_bloat.sqlite_db_warn_mb (${cfg.sqlite_db_warn_mb}) must not exceed sqlite_db_critical_mb (${cfg.sqlite_db_critical_mb})" }
+    }
+    if cfg.sqlite_wal_warn_mb > 0 && cfg.sqlite_wal_critical_mb > 0 && cfg.sqlite_wal_warn_mb > cfg.sqlite_wal_critical_mb {
+        fail fleet_core.ConfigError { message: "state_bloat.sqlite_wal_warn_mb (${cfg.sqlite_wal_warn_mb}) must not exceed sqlite_wal_critical_mb (${cfg.sqlite_wal_critical_mb})" }
+    }
+    if cfg.state_dir_entries_warn > 0 && cfg.state_dir_entries_critical > 0 && cfg.state_dir_entries_warn > cfg.state_dir_entries_critical {
+        fail fleet_core.ConfigError { message: "state_bloat.state_dir_entries_warn (${cfg.state_dir_entries_warn}) must not exceed state_dir_entries_critical (${cfg.state_dir_entries_critical})" }
+    }
+    if cfg.state_dir_size_warn_mb > 0 && cfg.state_dir_size_critical_mb > 0 && cfg.state_dir_size_warn_mb > cfg.state_dir_size_critical_mb {
+        fail fleet_core.ConfigError { message: "state_bloat.state_dir_size_warn_mb (${cfg.state_dir_size_warn_mb}) must not exceed state_dir_size_critical_mb (${cfg.state_dir_size_critical_mb})" }
+    }
+    if cfg.config_sync_max_age_secs > 0 && cfg.config_sync_critical_age_secs > 0 && cfg.config_sync_critical_age_secs < cfg.config_sync_max_age_secs {
+        fail fleet_core.ConfigError { message: "config_sync.critical_age_secs (${cfg.config_sync_critical_age_secs}) must not be less than max_age_secs (${cfg.config_sync_max_age_secs})" }
+    }
+    if cfg.terraform_max_age_secs > 0 && cfg.terraform_critical_age_secs > 0 && cfg.terraform_critical_age_secs < cfg.terraform_max_age_secs {
+        fail fleet_core.ConfigError { message: "terraform.critical_age_secs (${cfg.terraform_critical_age_secs}) must not be less than max_age_secs (${cfg.terraform_max_age_secs})" }
+    }
+    cfg
+}
+
+/// Load a `fleet-hub collect drift` TOML configuration file from disk.
+pub fn load_drift_collector_config(path: str) -> DriftCollectConfig needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail fleet_core.ConfigError { message: "unable to read drift collector config '$path'" },
+        std.Malformed { .. } => fail fleet_core.ConfigError { message: "drift collector config '$path' is not valid UTF-8" },
+    }
+    parse_drift_collector_toml(text)?
+}
+
+priv fn parse_cli_named_path(raw: str) -> (str, str) {
+    if (try raw.find("=")) is .Ok(idx) {
+        if idx > 0 && idx + 1 < raw.len() {
+            return (raw[0..idx].trim(), raw[(idx + 1)..raw.len()].trim())
+        }
+    }
+    let clean = raw.trim()
+    (dr_basename(clean), clean)
+}
+
+/// Parse `fleet-hub collect drift` CLI arguments (slice after `"drift"`), loading optional `--config` TOML.
+pub fn build_drift_collect_config(
+    drift_args: [str],
+) -> (DriftCollectConfig, bool) needs { std.sys.Fs } fails { fleet_core.ConfigError } {
+    let config_path = ""
+    let cli_host: Option<str> = .None
+    let cli_role: Option<str> = .None
+    let cli_source_id: Option<str> = .None
+    let cli_hub: Option<str> = .None
+    let cli_interval: Option<i64> = .None
+    let cli_path_override: Option<str> = .None
+    let cli_shell: Option<str> = .None
+    let cli_sqlite = Vec.new<SqliteTargetSpec>()
+    let cli_dirs = Vec.new<StateDirTargetSpec>()
+    let cli_req_tools = Vec.new<str>()
+    let cli_skill_dirs = Vec.new<str>()
+    let cli_req_skills = Vec.new<str>()
+    let cli_config_sync_path: Option<str> = .None
+    let cli_config_sync_status: Option<str> = .None
+    let cli_config_sync_expected_sha: Option<str> = .None
+    let cli_config_sync_max_age: Option<i64> = .None
+    let cli_runner_cfg: Option<str> = .None
+    let cli_active_boards_file: Option<str> = .None
+    let cli_active_boards = Vec.new<str>()
+    let cli_retired_boards = Vec.new<str>()
+    let cli_terraform_roots = Vec.new<TerraformRootSpec>()
+    let cli_terraform_max_age: Option<i64> = .None
+    let dry_run = false
+
+    let i: u64 = 0
+    while i < drift_args.len {
+        let a = drift_args[i]
+        if a == "--config" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--config requires a file path" } }
+            config_path = drift_args[i + 1].clone()
+            i += 2
+        } else if a == "--host" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--host requires a hostname" } }
+            cli_host = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--role" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--role requires a role name" } }
+            cli_role = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--source-id" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--source-id requires a source id" } }
+            cli_source_id = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--hub" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--hub requires a URL" } }
+            cli_hub = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--interval" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--interval requires an integer" } }
+            let n = std.num.parse_i64(drift_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --interval '${drift_args[i + 1]}'" },
+            }
+            if n < 10 || n > 86_400 {
+                fail fleet_core.ConfigError { message: "--interval must be between 10 and 86400 (got $n)" }
+            }
+            cli_interval = .Some(n)
+            i += 2
+        } else if a == "--sqlite" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--sqlite requires [NAME=]PATH" } }
+            let (name, path) = parse_cli_named_path(drift_args[i + 1])
+            if path.is_empty() { fail fleet_core.ConfigError { message: "--sqlite path must not be empty" } }
+            cli_sqlite.push(SqliteTargetSpec { name, path })
+            i += 2
+        } else if a == "--state-dir" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--state-dir requires [NAME=]PATH" } }
+            let (name, path) = parse_cli_named_path(drift_args[i + 1])
+            if path.is_empty() { fail fleet_core.ConfigError { message: "--state-dir path must not be empty" } }
+            cli_dirs.push(StateDirTargetSpec { name, path })
+            i += 2
+        } else if a == "--require-tool" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--require-tool requires a tool name" } }
+            cli_req_tools.push(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--path-override" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--path-override requires a PATH string" } }
+            cli_path_override = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--shell" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--shell requires a shell binary" } }
+            cli_shell = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--skill-dir" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--skill-dir requires a directory path" } }
+            cli_skill_dirs.push(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--require-skill" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--require-skill requires a skill name" } }
+            cli_req_skills.push(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--config-sync-path" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--config-sync-path requires a directory path" } }
+            cli_config_sync_path = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--config-sync-status" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--config-sync-status requires a file path" } }
+            cli_config_sync_status = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--config-sync-expected-sha" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--config-sync-expected-sha requires a SHA" } }
+            cli_config_sync_expected_sha = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--config-sync-max-age-secs" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--config-sync-max-age-secs requires an integer" } }
+            let n = std.num.parse_i64(drift_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --config-sync-max-age-secs '${drift_args[i + 1]}'" },
+            }
+            if n < 0 || n > 31_536_000 {
+                fail fleet_core.ConfigError { message: "--config-sync-max-age-secs must be between 0 and 31536000 (got $n)" }
+            }
+            cli_config_sync_max_age = .Some(n)
+            i += 2
+        } else if a == "--runner-config" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--runner-config requires a file path" } }
+            cli_runner_cfg = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--active-boards-file" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--active-boards-file requires a file path" } }
+            cli_active_boards_file = .Some(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--active-board" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--active-board requires a board slug" } }
+            cli_active_boards.push(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--retired-board" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--retired-board requires a board slug" } }
+            cli_retired_boards.push(drift_args[i + 1].trim())
+            i += 2
+        } else if a == "--terraform-json" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--terraform-json requires [ROOT=]PATH" } }
+            let raw_arg = drift_args[i + 1].trim()
+            let root = ""
+            let path = raw_arg.clone()
+            if (try raw_arg.find("=")) is .Ok(idx) {
+                if idx > 0 && idx + 1 < raw_arg.len() {
+                    root = raw_arg[0..idx].trim()
+                    path = raw_arg[(idx + 1)..raw_arg.len()].trim()
+                }
+            }
+            if path.is_empty() { fail fleet_core.ConfigError { message: "--terraform-json path must not be empty" } }
+            cli_terraform_roots.push(TerraformRootSpec { root, status_file: path })
+            i += 2
+        } else if a == "--terraform-max-age-secs" {
+            if i + 1 >= drift_args.len { fail fleet_core.ConfigError { message: "--terraform-max-age-secs requires an integer" } }
+            let n = std.num.parse_i64(drift_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --terraform-max-age-secs '${drift_args[i + 1]}'" },
+            }
+            if n < 0 || n > 31_536_000 {
+                fail fleet_core.ConfigError { message: "--terraform-max-age-secs must be between 0 and 31536000 (got $n)" }
+            }
+            cli_terraform_max_age = .Some(n)
+            i += 2
+        } else if a == "--dry-run" {
+            dry_run = true
+            i += 1
+        } else {
+            fail fleet_core.ConfigError { message: "unknown collect drift option: '$a'" }
+        }
+    }
+
+    let cfg = if !config_path.is_empty() {
+        load_drift_collector_config(config_path)?
+    } else {
+        default_drift_config()
+    }
+    if cli_host is .Some(h) {
+        if h.is_empty() { fail fleet_core.ConfigError { message: "--host must not be empty" } }
+        cfg.host = h
+    }
+    if cli_role is .Some(r) { cfg.role = r }
+    if cli_source_id is .Some(sid) { cfg.source_id = sid }
+    if cli_hub is .Some(u) { cfg.hub_url = u }
+    if cli_interval is .Some(iv) { cfg.interval_secs = iv }
+    if cli_path_override is .Some(p) { cfg.path_override = p }
+    if cli_shell is .Some(sh) { cfg.non_interactive_shell = sh }
+    if cli_config_sync_max_age is .Some(v) {
+        cfg.config_sync_max_age_secs = v
+        if v == 0 {
+            cfg.config_sync_critical_age_secs = 0
+        } else {
+            let min_crit = v * 2
+            if cfg.config_sync_critical_age_secs < min_crit {
+                cfg.config_sync_critical_age_secs = min_crit
+            }
+        }
+    }
+
+    for j in 0..cli_sqlite.len() {
+        cfg.sqlite_targets.push(SqliteTargetSpec {
+            name: cli_sqlite[j].name.clone(),
+            path: cli_sqlite[j].path.clone(),
+        })
+    }
+    for j in 0..cli_dirs.len() {
+        cfg.state_dir_targets.push(StateDirTargetSpec {
+            name: cli_dirs[j].name.clone(),
+            path: cli_dirs[j].path.clone(),
+        })
+    }
+    for j in 0..cli_req_tools.len() {
+        dr_push_unique(mut cfg.required_tools, cli_req_tools[j])
+    }
+    for j in 0..cli_skill_dirs.len() {
+        dr_push_unique(mut cfg.skill_dirs, cli_skill_dirs[j])
+    }
+    for j in 0..cli_req_skills.len() {
+        dr_push_unique(mut cfg.required_skills, cli_req_skills[j])
+    }
+    if cli_config_sync_path.is_some() || cli_config_sync_status.is_some() {
+        cfg.config_sync_targets.push(ConfigSyncTargetSpec {
+            name: "dotfiles",
+            checkout_path: cli_config_sync_path ?? "",
+            status_file: cli_config_sync_status ?? "",
+            expected_sha: cli_config_sync_expected_sha ?? "",
+            max_age_secs: cfg.config_sync_max_age_secs,
+            critical_age_secs: cfg.config_sync_critical_age_secs,
+        })
+    }
+    if cli_runner_cfg is .Some(rc) {
+        cfg.projects.enabled = true
+        cfg.projects.runner_config_path = rc
+    }
+    if cli_active_boards_file is .Some(bf) {
+        cfg.projects.active_boards_file = bf
+    }
+    for j in 0..cli_active_boards.len() {
+        dr_push_unique(mut cfg.projects.active_boards, cli_active_boards[j])
+    }
+    for j in 0..cli_retired_boards.len() {
+        dr_push_unique(mut cfg.projects.retired_boards, cli_retired_boards[j])
+    }
+    if cli_terraform_max_age is .Some(v) {
+        cfg.terraform_max_age_secs = v
+        if v == 0 {
+            cfg.terraform_critical_age_secs = 0
+        } else {
+            let min_crit = v * 2
+            if cfg.terraform_critical_age_secs < min_crit {
+                cfg.terraform_critical_age_secs = min_crit
+            }
+        }
+    }
+    for item in move cli_terraform_roots {
+        cfg.terraform_roots.push(move item)
+    }
+    (cfg, dry_run)
+}
+
+// ============================================================================
+// 8. Collector Orchestration & CLI Entrypoint
+// ============================================================================
+
+/// Collect all configured SQLite/WAL & state dir bloat, runner parity matrix, config-sync,
+/// runner `[projects]` coverage, and deploy/release drift facts.
+pub fn collect_drift_facts(
+    cfg: DriftCollectConfig,
+    now_secs: i64,
+) -> (Vec<fleet_core.FactInput>, bool) needs { std.sys.Host } {
+    let facts = Vec.new<fleet_core.FactInput>()
+    let any_probe_failed = false
+
+    // 1. SQLite/WAL bloat (stat/lstat metadata only)
+    for i in 0..cfg.sqlite_targets.len() {
+        facts.push(probe_sqlite_target(
+            cfg.sqlite_targets[i],
+            cfg.sqlite_db_warn_mb,
+            cfg.sqlite_db_critical_mb,
+            cfg.sqlite_wal_warn_mb,
+            cfg.sqlite_wal_critical_mb,
+        ))
+    }
+
+    // 2. Temp/state directory entry/inode and optional recursive size bloat
+    for i in 0..cfg.state_dir_targets.len() {
+        facts.push(probe_state_dir_target(
+            cfg.state_dir_targets[i],
+            cfg.state_dir_entries_warn,
+            cfg.state_dir_entries_critical,
+            now_secs,
+            cfg.state_dir_size_warn_mb,
+            cfg.state_dir_size_critical_mb,
+        ))
+    }
+
+    // 3. Declarative Runner Parity Matrix (with role exceptions)
+    let resolved = resolve_role_parity(
+        cfg.role,
+        cfg.required_tools.view_of(),
+        cfg.required_skills.view_of(),
+        cfg.role_exceptions.view_of(),
+    )
+
+    // 3a. Non-interactive PATH CLIs/toolchains
+    if !resolved.required_tools.is_empty() {
+        let (path_val, path_src) = resolve_non_interactive_path(cfg.path_override, cfg.non_interactive_shell)
+        facts.push(probe_parity_tools(
+            cfg.role,
+            resolved.required_tools.view_of(),
+            resolved.exempt_tools.view_of(),
+            path_val,
+            path_src,
+        ))
+    }
+
+    // 3b. Agent skill symlinks
+    if !cfg.skill_dirs.is_empty() || !cfg.skill_sets.is_empty() {
+        facts.push(probe_parity_skills(
+            cfg.role,
+            cfg.skill_dirs.view_of(),
+            resolved.required_skills.view_of(),
+            resolved.exempt_skills.view_of(),
+            cfg.skill_sets.view_of(),
+            cfg.check_broken_symlinks,
+        ))
+    }
+
+    // 3c. Managed dotfiles / config-sync freshness & SHA alignment
+    if !resolved.skip_config_sync {
+        for i in 0..cfg.config_sync_targets.len() {
+            let (cs_fact, failed) = probe_config_sync_target(
+                cfg.config_sync_targets[i],
+                cfg.role,
+                cfg.config_sync_max_age_secs,
+                cfg.config_sync_critical_age_secs,
+            )
+            if failed { any_probe_failed = true }
+            facts.push(cs_fact)
+        }
+    }
+
+    // 3d. Runner `[projects]` mappings & on-disk git checkouts vs active boards
+    if cfg.projects.enabled && !resolved.skip_projects {
+        let (prj_fact, failed) = probe_runner_projects(
+            cfg.projects,
+            cfg.host,
+            cfg.role,
+            resolved.exempt_boards.view_of(),
+            resolved.extra_boards.view_of(),
+        )
+        if failed { any_probe_failed = true }
+        facts.push(prj_fact)
+    }
+
+    // 4. Deploy & upstream release drift targets
+    for i in 0..cfg.deploy_targets.len() {
+        let (dep_fact, failed) = probe_deploy_drift_target(cfg.deploy_targets[i])
+        if failed { any_probe_failed = true }
+        facts.push(dep_fact)
+    }
+
+    // 5. Terraform plan drift ingestion targets
+    for i in 0..cfg.terraform_roots.len() {
+        let (tf_fact, failed) = probe_terraform_root(
+            cfg.terraform_roots[i],
+            cfg.terraform_max_age_secs,
+            cfg.terraform_critical_age_secs,
+        )
+        if failed { any_probe_failed = true }
+        facts.push(tf_fact)
+    }
+
+    (facts, any_probe_failed)
+}
+
+/// CLI entry point for `fleet-hub collect drift`.
+pub fn run_collect_drift(
+    cfg: DriftCollectConfig,
+    token: str,
+    dry_run: bool,
+) -> u8 needs { std.sys.Host } {
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let (facts, any_probe_failed) = collect_drift_facts(cfg, now_secs)
+    let source_id = if cfg.source_id.is_empty() {
+        "drift@${cfg.host}"
+    } else {
+        cfg.source_id.clone()
+    }
+    let envelope = fleet_core.build_ingest_json(
+        source_id,
+        cfg.host,
+        cfg.interval_secs,
+        now_secs,
+        !any_probe_failed,
+        facts.view_of(),
+    )
+    if dry_run || cfg.hub_url.is_empty() {
+        std.sys.Stdio.write_out("$envelope\n") catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let reply = fleet_core.post_ingest_json(cfg.hub_url, token, envelope) catch {
+        e => {
+            std.sys.Stdio.eprintln("collect drift error: ${e.message}")
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("$reply\n") catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}

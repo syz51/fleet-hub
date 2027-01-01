@@ -9,7 +9,7 @@
 
 ## 2. Public Software vs. Private Deployment Split
 
-- **`syz51/fleet-hub` (public):** Generic Blood server, SQLite store, pure anomaly engine, generic collector scripts/binaries, minimal HTML UI, `config.example.toml`, and hygiene checks. Zero private hostnames, tailnet domains, internal IPs, private repo names, or secrets.
+- **`syz51/fleet-hub` (public):** Blood `0.0.27` workspace (`workspace.blood`) separating `pkg/core` (shared models, TOML helpers, HTTP/query client), `pkg/collectors` (all collector implementations), `pkg/agent` (`fleet-agent` collector/query binary with zero SQLite/HTTP-server/UI dependencies), and `pkg/hub` (`fleet-hub` server, SQLite store, pure anomaly engine, embedded web UI, local+remote query/MCP), plus `config.example.toml` and hygiene checks. Zero private hostnames, tailnet domains, internal IPs, private repo names, or secrets.
 - **Private infrastructure repo (e.g. `vps/infra/fleet-hub/`):** Live host deployment unit/Compose stack, real collector target lists, reverse-proxy / Tailscale Serve configuration, firewall rules, secret delivery, and backups.
 
 ## 3. Security Boundary

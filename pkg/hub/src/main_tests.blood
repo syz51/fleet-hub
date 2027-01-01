@@ -1,0 +1,1454 @@
+namespace fleet_hub
+
+test "version and banner format cleanly" {
+    assert fleet_core.version() == "0.3.0"
+    assert format_banner() == "fleet-hub 0.3.0\n"
+}
+
+test "load_config_file parses config.example.toml cleanly" {
+    provide { std.sys.Host } {
+        let cfg = load_config_file("config.example.toml")?
+        assert cfg.bind == "127.0.0.1"
+        assert cfg.port == 9490
+        assert cfg.db_path == "./fleet-hub.db"
+        assert cfg.ingest_token_env == "FLEET_HUB_INGEST_TOKEN"
+        assert cfg.tick_interval_secs == 15
+        assert cfg.thresholds.disk_warn_pct == 85
+        assert cfg.thresholds.disk_critical_pct == 92
+        assert cfg.thresholds.disk_free_warn_gib == 10
+        assert cfg.thresholds.disk_free_critical_gib == 5
+        assert cfg.thresholds.inode_warn_pct == 85
+        assert cfg.thresholds.inode_critical_pct == 95
+        assert cfg.thresholds.btrfs_metadata_warn_pct == 85
+        assert cfg.thresholds.btrfs_unallocated_warn_gib == 5
+        assert cfg.thresholds.memory_warn_pct == 90
+        assert cfg.thresholds.memory_critical_pct == 96
+        assert cfg.thresholds.swap_warn_pct == 80
+        assert cfg.thresholds.load_warn_per_cpu_pct == 200
+        assert cfg.thresholds.psi_io_warn_pct == 20
+        assert cfg.thresholds.psi_mem_warn_pct == 15
+        assert cfg.thresholds.stale_grace_secs == 30
+        assert cfg.thresholds.pr_stalled_hours == 24
+        assert cfg.thresholds.transition_retention_days == 30
+        assert cfg.thresholds.resolved_anomaly_retention_days == 90
+        assert cfg.thresholds.retention_prune_batch_size == 5000
+        assert cfg.thresholds.wal_autocheckpoint_pages == 1000
+        assert cfg.thresholds.compaction_interval_secs == 3600
+        assert cfg.thresholds.vacuum_freelist_pages == 256
+        assert cfg.thresholds.vacuum_max_pages == 65536
+        assert cfg.thresholds.skew_enabled == true
+        assert cfg.thresholds.skew_severity == "warn"
+        assert cfg.thresholds.budget_token_spike_warn_pct == 200
+        assert cfg.thresholds.budget_token_spike_critical_pct == 400
+        assert cfg.thresholds.budget_daily_tokens_warn == 50_000_000
+        assert cfg.thresholds.budget_daily_cost_warn_cents == 5000
+        assert cfg.thresholds.budget_ai_429_warn_count == 5
+        assert cfg.thresholds.budget_ci_remaining_warn_pct == 20
+        assert cfg.thresholds.budget_cloud_warn_pct == 80
+        assert cfg.thresholds.budget_cloud_noncurrent_warn_pct == 30
+        assert cfg.thresholds.budget_telemetry_max_age_secs == 86_400
+        assert cfg.thresholds.ignore_mounts.len() == 1
+        assert cfg.thresholds.ignore_mounts[0] == "/boot/efi"
+        assert cfg.thresholds.security_audit_homebrew_warn_count == 1
+        assert cfg.thresholds.security_audit_homebrew_critical_count == 0
+        assert cfg.thresholds.security_audit_xprotect_max_age_days == 30
+        assert cfg.thresholds.security_audit_xprotect_critical_age_days == 60
+        assert cfg.thresholds.security_audit_config_integrity_severity == "critical"
+        assert cfg.thresholds.security_audit_github_dependabot_min_severity == "high"
+    }
+}
+
+test "parse_config_toml loads custom thresholds, skew, mounts, retention, and rejects invalid configs" {
+    let custom = """
+        [server]
+        bind = "0.0.0.0"
+        port = 9510
+        db_path = "/var/lib/fleet-hub/custom.db"
+        ingest_token_env = ""
+        tick_interval_secs = 45
+
+        [thresholds]
+        disk_warn_pct = 75
+        disk_critical_pct = 88
+        disk_free_warn_gib = 25
+        disk_free_critical_gib = 10
+        inode_warn_pct = 80
+        inode_critical_pct = 90
+        btrfs_metadata_warn_pct = 80
+        btrfs_metadata_critical_pct = 92
+        btrfs_unallocated_warn_gib = 8
+        btrfs_unallocated_critical_gib = 3
+        memory_warn_pct = 80
+        memory_critical_pct = 91
+        swap_warn_pct = 70
+        swap_critical_pct = 90
+        load_warn_per_cpu_pct = 150
+        load_critical_per_cpu_pct = 300
+        psi_io_warn_pct = 15
+        psi_io_critical_pct = 40
+        psi_mem_warn_pct = 10
+        psi_mem_critical_pct = 30
+        stale_grace_secs = 60
+        pr_stalled_hours = 48
+        transition_retention_days = 14
+
+        [retention]
+        transition_retention_days = 21
+        resolved_anomaly_retention_days = 60
+        prune_batch_size = 2500
+        wal_autocheckpoint_pages = 500
+        compaction_interval_secs = 1800
+        vacuum_freelist_pages = 128
+        vacuum_max_pages = 32768
+
+        [skew]
+        enabled = true
+        severity = "critical"
+        ignore_tools = ["python3"]
+        require_tools = ["blood", "docker"]
+
+        [mounts]
+        ignore = ["/boot", "/snap"]
+
+        [mounts.overrides."/var/lib/data"]
+        disk_warn_pct = 65
+        disk_critical_pct = 80
+        disk_free_warn_gib = 40
+        disk_free_critical_gib = 15
+        inode_warn_pct = 75
+        inode_critical_pct = 88
+    """
+    let cfg = parse_config_toml(custom)?
+    assert cfg.bind == "0.0.0.0"
+    assert cfg.port == 9510
+    assert cfg.db_path == "/var/lib/fleet-hub/custom.db"
+    assert cfg.ingest_token_env == ""
+    assert cfg.tick_interval_secs == 45
+    assert cfg.thresholds.disk_warn_pct == 75
+    assert cfg.thresholds.disk_critical_pct == 88
+    assert cfg.thresholds.disk_free_warn_gib == 25
+    assert cfg.thresholds.disk_free_critical_gib == 10
+    assert cfg.thresholds.inode_warn_pct == 80
+    assert cfg.thresholds.inode_critical_pct == 90
+    assert cfg.thresholds.btrfs_metadata_warn_pct == 80
+    assert cfg.thresholds.btrfs_unallocated_warn_gib == 8
+    assert cfg.thresholds.memory_warn_pct == 80
+    assert cfg.thresholds.memory_critical_pct == 91
+    assert cfg.thresholds.swap_warn_pct == 70
+    assert cfg.thresholds.load_warn_per_cpu_pct == 150
+    assert cfg.thresholds.psi_io_warn_pct == 15
+    assert cfg.thresholds.psi_mem_warn_pct == 10
+    assert cfg.thresholds.stale_grace_secs == 60
+    assert cfg.thresholds.pr_stalled_hours == 48
+    assert cfg.thresholds.transition_retention_days == 21
+    assert cfg.thresholds.resolved_anomaly_retention_days == 60
+    assert cfg.thresholds.retention_prune_batch_size == 2500
+    assert cfg.thresholds.wal_autocheckpoint_pages == 500
+    assert cfg.thresholds.compaction_interval_secs == 1800
+    assert cfg.thresholds.vacuum_freelist_pages == 128
+    assert cfg.thresholds.vacuum_max_pages == 32768
+    assert cfg.thresholds.skew_severity == "critical"
+    assert cfg.thresholds.skew_ignore_tools.len() == 1
+    assert cfg.thresholds.skew_require_tools.len() == 2
+    assert cfg.thresholds.ignore_mounts.len() == 2
+    assert cfg.thresholds.mount_overrides.len() == 1
+    assert cfg.thresholds.mount_overrides[0].mount == "/var/lib/data"
+    assert cfg.thresholds.mount_overrides[0].disk_warn_pct == 65
+    assert cfg.thresholds.mount_overrides[0].disk_critical_pct == 80
+    assert cfg.thresholds.mount_overrides[0].disk_free_warn_gib == 40
+    assert cfg.thresholds.mount_overrides[0].disk_free_critical_gib == 15
+    assert cfg.thresholds.mount_overrides[0].inode_warn_pct == 75
+    assert cfg.thresholds.mount_overrides[0].inode_critical_pct == 88
+
+    // Invalid configs fail fast with ConfigError.
+    assert (try parse_config_toml("[server]\nport = 0\n")).is_err()
+    assert (try parse_config_toml("[server]\nbind = \"not-an-ip\"\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ndisk_warn_pct = 95\ndisk_critical_pct = 85\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ndisk_free_warn_gib = 10\ndisk_free_critical_gib = 20\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ninode_warn_pct = 95\ninode_critical_pct = 80\n")).is_err()
+    assert (try parse_config_toml("[skew]\nseverity = \"urgent\"\n")).is_err()
+    assert (try parse_config_toml("[thresholds]\ndisk_warn_pct = \"bad\"\n")).is_err()
+    assert (try parse_config_toml("[retention]\ncompaction_interval_secs = -1\n")).is_err()
+    assert (try parse_config_toml("[retention]\nprune_batch_size = -5\n")).is_err()
+    assert (try parse_config_toml("this is = [not valid toml")).is_err()
+}
+
+test "build_serve_config loads --config TOML and applies explicit CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-cfg-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("hub.toml")?
+        let toml_text = """
+            [server]
+            bind = "127.0.0.1"
+            port = 9520
+            db_path = "/tmp/from-toml.db"
+            ingest_token_env = ""
+            tick_interval_secs = 20
+
+            [thresholds]
+            disk_warn_pct = 72
+            disk_critical_pct = 84
+            stale_grace_secs = 45
+        """
+        std.sys.write_text(cfg_path, toml_text)?
+
+        let base = build_serve_config(["--config", cfg_path.clone()])?
+        assert base.port == 9520
+        assert base.db_path == "/tmp/from-toml.db"
+        assert base.tick_interval_secs == 20
+        assert base.thresholds.disk_warn_pct == 72
+        assert base.thresholds.disk_critical_pct == 84
+        assert base.thresholds.stale_grace_secs == 45
+
+        let overridden = build_serve_config([
+            "--config", cfg_path,
+            "--bind", "0.0.0.0",
+            "--port", "9599",
+            "--db", "/tmp/from-cli.db",
+            "--tick-secs", "60",
+        ])?
+        assert overridden.bind_addr == 0
+        assert overridden.port == 9599
+        assert overridden.db_path == "/tmp/from-cli.db"
+        assert overridden.tick_interval_secs == 60
+        // Thresholds from TOML stay intact when only server flags are overridden.
+        assert overridden.thresholds.disk_warn_pct == 72
+        assert overridden.thresholds.disk_critical_pct == 84
+
+        // Missing config file fails cleanly.
+        assert (try build_serve_config(["--config", "/nonexistent/fleet-hub.toml"])).is_err()
+    }
+}
+
+test "parse_config_toml loads services, vm, and thermal sections and validates thermal bounds" {
+    let raw = """
+        [services]
+        expected_stopped = ["win-vm", "docker:lab-vm"]
+
+        [vm]
+        max_running_secs = 7200
+        eval_license_warn_days = 21
+
+        [thermal]
+        warn_c = 80
+        critical_c = 92
+        cpu_speed_limit_warn_pct = 90
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.expected_stopped_services.len() == 2
+    assert cfg.thresholds.vm_max_running_secs == 7200
+    assert cfg.thresholds.vm_eval_license_warn_days == 21
+    assert cfg.thresholds.thermal_warn_c == 80
+    assert cfg.thresholds.thermal_critical_c == 92
+    assert cfg.thresholds.cpu_speed_limit_warn_pct == 90
+
+    assert (try parse_config_toml("[thermal]\nwarn_c = 95\ncritical_c = 85\n")).is_err()
+    assert (try parse_config_toml("[vm]\nmax_running_secs = -1\n")).is_err()
+}
+
+test "build_workstation_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ws-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("workstation.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "ws-a"
+            interval_secs = 120
+            expected_stopped_containers = ["win-vm"]
+            check_ufw = false
+            check_thermal = true
+        """)?
+
+        let (ws, dry) = fleet_collectors.build_workstation_collect_config([
+            "--config", cfg_path,
+            "--host", "ws-override",
+            "--expected-stopped", "lab-vm",
+            "--watch-user-unit", "sync.timer",
+            "--check-ufw",
+            "--no-thermal",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert ws.host == "ws-override"
+        assert ws.interval_secs == 120
+        assert ws.expected_stopped_containers.len() == 2
+        assert ws.watch_user_units.len() == 1
+        assert ws.check_ufw == true
+        assert ws.check_thermal == false
+    }
+}
+
+test "build_source_retire_config, build_retire_source_url, and local run_source_retire work end-to-end" {
+    provide { std.sys.Host } {
+        // URL builder percent-encodes host and source_id cleanly.
+        let u = fleet_core.build_retire_source_url("http://127.0.0.1:9490/", "node-a", "repo:example/app@node-a")
+        assert u == "http://127.0.0.1:9490/v1/sources?host=node-a&source_id=repo%3Aexample%2Fapp%40node-a"
+
+        // Remote hub CLI parsing + custom token env.
+        let remote = build_source_retire_config([
+            "--host", "node-a",
+            "--source-id", "host@node-a",
+            "--hub", "http://127.0.0.1:9490",
+            "--token-env", "CUSTOM_TOKEN",
+        ])?
+        assert remote.host == "node-a"
+        assert remote.source_id == "host@node-a"
+        assert remote.hub_url == "http://127.0.0.1:9490"
+        assert remote.db_path == ""
+        assert remote.token_env == "CUSTOM_TOKEN"
+
+        // Invalid CLI invocations fail fast with ConfigError.
+        assert (try build_source_retire_config(["--host", "node-a"])).is_err()
+        assert (try build_source_retire_config(["--host", "node-a", "--source-id", "s1"])).is_err()
+        assert (try build_source_retire_config([
+            "--host", "node-a",
+            "--source-id", "s1",
+            "--hub", "http://127.0.0.1:9490",
+            "--db", "/tmp/a.db",
+        ])).is_err()
+
+        // Local DB CLI path retires a source atomically end-to-end.
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-cli-retire-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("cli-retire.db")?
+        {
+            let store = init_store(db_path)?
+            defer { close_store(move store) }
+            upsert_source(mut store, "host@node-old", "node-old", 60, 1000, "ok", "{}")?
+            let _ = upsert_entity(mut store, "node-old", "host@node-old", fleet_core.FactInput {
+                entity_key: "service/old-api",
+                kind: "service",
+                payload_json: "{\"name\":\"old-api\",\"status\":\"failed\",\"healthy\":false}",
+            }, 1000)?
+            let srcs = list_sources(mut store)?
+            let ents = list_all_entities(mut store)?
+            let findings = evaluate_anomalies(srcs.view_of(), ents.view_of(), 5000, fleet_core.default_thresholds())
+            reconcile_anomalies(mut store, findings.view_of(), 5000)?
+            assert list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?.len() == 2
+        }
+
+        let local_cfg = build_source_retire_config([
+            "--host", "node-old",
+            "--source-id", "host@node-old",
+            "--db", db_path.clone(),
+        ])?
+        assert run_source_retire(local_cfg) == 0
+
+        // Verify post-retirement DB state directly.
+        {
+            let check_store = open_readonly_store(db_path)?
+            defer { close_store(move check_store) }
+            assert list_sources(mut check_store)?.len() == 0
+            assert list_entities(mut check_store, fleet_core.EntityFilter { host: "node-old" })?.len() == 0
+            assert list_anomalies(mut check_store, fleet_core.AnomalyFilter { state: "active" })?.len() == 0
+            assert list_anomalies(mut check_store, fleet_core.AnomalyFilter { state: "resolved" })?.len() == 2
+        }
+
+        // Retiring the already-retired source via CLI exits non-zero (1).
+        let local_cfg2 = build_source_retire_config([
+            "--host", "node-old",
+            "--source-id", "host@node-old",
+            "--db", db_path,
+        ])?
+        assert run_source_retire(local_cfg2) == 1
+    }
+}
+
+test "parse_config_toml loads skew granularity, group_by_os, pins, and per-tool policies" {
+    let raw = """
+        [skew]
+        enabled = true
+        severity = "warn"
+        compare = "major.minor"
+        group_by_os = true
+        ignore_tools = ["curl"]
+
+        [skew.pins]
+        blood = "0.0.27"
+        tailscale = "1.80.2"
+
+        [skew.tools.docker]
+        compare = "major"
+        group_by_os = true
+
+        [skew.tools.blood]
+        compare = "exact"
+        severity = "critical"
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.skew_compare == "major.minor"
+    assert cfg.thresholds.skew_group_by_os == true
+    assert cfg.thresholds.skew_ignore_tools.len() == 1
+    // docker + blood (merged with [skew.pins].blood) + tailscale = 3 policies
+    assert cfg.thresholds.skew_tool_policies.len() == 3
+
+    let found_blood = false
+    let found_docker = false
+    let found_ts = false
+    for i in 0..cfg.thresholds.skew_tool_policies.len() {
+        let p = cfg.thresholds.skew_tool_policies[i]
+        if p.tool == "blood" {
+            found_blood = true
+            assert p.compare == "exact"
+            assert p.pin == "0.0.27"
+            assert p.severity == "critical"
+        } else if p.tool == "docker" {
+            found_docker = true
+            assert p.compare == "major"
+            assert p.has_group_by_os == true
+            assert p.group_by_os == true
+        } else if p.tool == "tailscale" {
+            found_ts = true
+            assert p.pin == "1.80.2"
+        }
+    }
+    assert found_blood && found_docker && found_ts
+
+    // Reject invalid skew compare mode, severity, and empty pins.
+    assert (try parse_config_toml("[skew]\ncompare = \"patch\"\n")).is_err()
+    assert (try parse_config_toml("[skew.tools.docker]\ncompare = \"bogus\"\n")).is_err()
+    assert (try parse_config_toml("[skew.tools.docker]\nseverity = \"urgent\"\n")).is_err()
+    assert (try parse_config_toml("[skew.pins]\nblood = \"   \"\n")).is_err()
+}
+
+test "parse_config_toml loads [auth] and dual server.ingest_token_envs" {
+    let raw = """
+        [server]
+        ingest_token_envs = ["FLEET_HUB_TOKEN_CUR", "FLEET_HUB_TOKEN_NEXT"]
+
+        [auth]
+        require_read_auth = true
+        protect_healthz = true
+        protect_metrics = false
+        tokens_file = "./tokens.toml"
+
+        [[auth.tokens]]
+        id = "node-a-ingest"
+        role = "ingest"
+        hosts = ["node-a", "edge-*"]
+        host_prefixes = ["rack-a-"]
+        source_prefixes = ["host@node-a"]
+        tokens = ["tok-v1", "tok-v2"]
+
+        [[auth.tokens]]
+        id = "reader"
+        role = "read"
+        token = "read-tok"
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.ingest_token_envs.len() == 2
+    assert cfg.ingest_token_envs[0] == "FLEET_HUB_TOKEN_CUR"
+    assert cfg.ingest_token_envs[1] == "FLEET_HUB_TOKEN_NEXT"
+    assert cfg.auth_require_read == true
+    assert cfg.auth_protect_healthz == true
+    assert cfg.auth_protect_metrics == false
+    assert cfg.auth_tokens_file == "./tokens.toml"
+    assert cfg.auth_token_specs.len() == 2
+    assert cfg.auth_token_specs[0].role == "ingest"
+    assert cfg.auth_token_specs[0].hosts.len() == 2
+    assert cfg.auth_token_specs[0].host_prefixes.len() == 1
+    assert cfg.auth_token_specs[0].source_prefixes.len() == 1
+    assert cfg.auth_token_specs[0].tokens.len() == 2
+    assert cfg.auth_token_specs[1].role == "read"
+
+    assert (try parse_config_toml("[server]\ningest_token_envs = [\"   \"]\n")).is_err()
+    assert (try parse_config_toml("[auth]\ntokens_file = \"   \"\n")).is_err()
+}
+
+test "parse_config_toml validates [security] thresholds and build_security_collect_config merges TOML + CLI" {
+    let sec_cfg_toml = """
+        [security]
+        sshd_warn = 3
+        sshd_critical = 12
+        vault_denials_warn = 2
+        vault_denials_critical = 8
+        ci_guard_refusals_warn = 1
+        ci_guard_refusals_critical = 5
+        hub_auth_errors_warn = 4
+        hub_auth_errors_critical = 15
+        firewall_drop_warn = 20
+        firewall_drop_critical = 150
+    """
+    let parsed = parse_config_toml(sec_cfg_toml)?
+    assert parsed.thresholds.security_sshd_warn == 3
+    assert parsed.thresholds.security_sshd_critical == 12
+    assert parsed.thresholds.security_vault_denials_warn == 2
+    assert parsed.thresholds.security_firewall_drop_warn == 20
+    assert parsed.thresholds.security_firewall_drop_critical == 150
+
+    // Reject inverted warn > critical thresholds.
+    assert (try parse_config_toml("[security]\nsshd_warn = 20\nsshd_critical = 5\n")).is_err()
+    assert (try parse_config_toml("[security]\nfirewall_drop_warn = 50\nfirewall_drop_critical = 10\n")).is_err()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sec-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let col_toml_path = tmp.join("security-collector.toml")?
+        let col_toml = """
+            [collector]
+            host = "node-toml"
+            hub_url = "http://127.0.0.1:9490"
+            interval_secs = 120
+            state_file = "/tmp/sec.state.json"
+
+            [security]
+            snapshot_file = "/run/fleet-hub-security/security.snapshot"
+            expected_drop_rules = ["wan-noise"]
+            protected_ports = [9490]
+            max_samples = 4
+        """
+        std.sys.write_text(col_toml_path, col_toml)?
+
+        let (cfg, dry_run) = fleet_collectors.build_security_collect_config([
+            "--config", col_toml_path,
+            "--host", "node-cli",
+            "--expected-drop-rule", "custom-scan",
+            "--protected-port", "8200",
+            "--protected-interface", "wg1",
+            "--dry-run",
+        ])?
+        assert dry_run
+        assert cfg.host == "node-cli"
+        assert cfg.interval_secs == 120
+        assert cfg.snapshot_file == "/run/fleet-hub-security/security.snapshot"
+        assert cfg.max_samples == 4
+        assert cfg.expected_drop_rules.len() == 2
+        assert cfg.protected_ports.len() == 2
+        assert cfg.protected_interfaces.len() == 1
+        assert cfg.protected_interfaces[0] == "wg1"
+
+        // Reject invalid port or unknown option.
+        assert (try fleet_collectors.build_security_collect_config(["--protected-port", "99999"])).is_err()
+        assert (try fleet_collectors.build_security_collect_config(["--unknown-flag"])).is_err()
+    }
+}
+
+test "build_schedule_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sched-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("schedule.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "mac-a"
+            interval_secs = 180
+
+            [launchd]
+            prefixes = ["com.example."]
+            keepalive_labels = ["com.example.watchdog"]
+
+            [macos_runner]
+            enabled = true
+            apfs_snapshots_warn = 12
+            apfs_snapshots_critical = 30
+        """)?
+
+        let (sc, dry) = fleet_collectors.build_schedule_collect_config([
+            "--config", cfg_path,
+            "--host", "mac-override",
+            "--launchd-label", "com.example.sync",
+            "--container-vm", "colima",
+            "--systemd-user",
+            "--systemd-timer", "backup.timer",
+            "--systemd-user-unit", "agent.service",
+            "--systemd-user-timer", "config-sync.timer",
+            "--systemd-user-oneshot", "config-sync.service",
+            "--timer-max-age-secs", "7200",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert sc.host == "mac-override"
+        assert sc.interval_secs == 180
+        assert sc.launchd_prefixes.len() == 1
+        assert sc.launchd_labels.len() == 1
+        assert sc.launchd_keepalive_labels.len() == 1
+        assert sc.macos_runner_enabled == true
+        assert sc.container_vms.len() == 1
+        assert sc.systemd_user == true
+        assert sc.systemd_watch_timers.len() == 1
+        assert sc.systemd_user_watch_units.len() == 1
+        assert sc.systemd_user_watch_timers.len() == 1
+        assert sc.systemd_user_oneshot_units.len() == 1
+        assert sc.timer_max_age_secs == 7200
+
+        // Passing --systemd-user-timer auto-enables systemd_user unless --no-systemd-user is given.
+        let (auto_u, _) = fleet_collectors.build_schedule_collect_config(["--systemd-user-timer", "sync.timer"])?
+        assert auto_u.systemd_user == true
+        let (no_u, _) = fleet_collectors.build_schedule_collect_config(["--systemd-user-timer", "sync.timer", "--no-systemd-user"])?
+        assert no_u.systemd_user == false
+
+        assert (try fleet_collectors.build_schedule_collect_config(["--unknown-flag"])).is_err()
+    }
+}
+
+test "build_agent_board_collect_config parses flags and rejects invalid inputs" {
+    let opts = fleet_collectors.build_agent_board_collect_config([
+        "--host", "node-a",
+        "--hub", "http://127.0.0.1:9490",
+        "--interval", "120",
+        "--board-url", "http://127.0.0.1:8787",
+        "--board-token-env", "CUSTOM_BOARD_TOKEN",
+        "--runs-limit", "150",
+        "--run-window-secs", "43200",
+        "--stuck-run-secs", "1800",
+        "--stale-lease-secs", "3600",
+        "--device-stale-secs", "300",
+        "--schedule-json", "/tmp/sched.json",
+        "--no-local-schedules",
+        "--watch-log", "runner-a=/var/log/watch.log",
+        "--log-window-secs", "600",
+        "--log-warn-threshold", "20",
+        "--log-error-threshold", "5",
+        "--deploy-train-json", "/tmp/train.json",
+        "--deploy-train-max-age-secs", "43200",
+        "--no-check-blockers",
+        "--dry-run",
+    ])?
+    assert opts.host == "node-a"
+    assert opts.hub_url == "http://127.0.0.1:9490"
+    assert opts.interval_secs == 120
+    assert opts.board_url == "http://127.0.0.1:8787"
+    assert opts.board_token_env == "CUSTOM_BOARD_TOKEN"
+    assert opts.runs_limit == 150
+    assert opts.run_window_secs == 43_200
+    assert opts.stuck_run_secs == 1800
+    assert opts.stale_lease_secs == 3600
+    assert opts.device_stale_secs == 300
+    assert opts.schedule_json_paths.len() == 1
+    assert opts.include_local_schedules == false
+    assert opts.watch_logs.len() == 1
+    assert opts.log_window_secs == 600
+    assert opts.log_warn_threshold == 20
+    assert opts.log_error_threshold == 5
+    assert opts.deploy_train_json == "/tmp/train.json"
+    assert opts.deploy_train_max_age_secs == 43_200
+    assert opts.check_blockers == false
+    assert opts.dry_run == true
+
+    assert (try fleet_collectors.build_agent_board_collect_config(["--interval", "5"])).is_err()
+    assert (try fleet_collectors.build_agent_board_collect_config(["--runs-limit", "0"])).is_err()
+    assert (try fleet_collectors.build_agent_board_collect_config(["--unknown-flag"])).is_err()
+    assert (try fleet_collectors.build_agent_board_collect_config(["--board-url"])).is_err()
+}
+
+test "parse_config_toml loads mesh and storage sections and rejects inverted bounds" {
+    let raw = """
+        [mesh]
+        key_expiry_warn_days = 21
+        key_expiry_critical_days = 5
+
+        [storage]
+        backup_max_age_secs = 43200
+        backup_critical_age_secs = 129600
+        pool_warn_pct = 75
+        pool_critical_pct = 90
+        pool_max_age_secs = 7200
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.mesh_key_expiry_warn_days == 21
+    assert cfg.thresholds.mesh_key_expiry_critical_days == 5
+    assert cfg.thresholds.backup_max_age_secs == 43_200
+    assert cfg.thresholds.backup_critical_age_secs == 129_600
+    assert cfg.thresholds.storage_pool_warn_pct == 75
+    assert cfg.thresholds.storage_pool_critical_pct == 90
+    assert cfg.thresholds.storage_pool_max_age_secs == 7200
+
+    assert (try parse_config_toml("[mesh]\nkey_expiry_warn_days = 5\nkey_expiry_critical_days = 10\n")).is_err()
+    assert (try parse_config_toml("[storage]\nbackup_max_age_secs = 86400\nbackup_critical_age_secs = 3600\n")).is_err()
+    assert (try parse_config_toml("[storage]\npool_warn_pct = 95\npool_critical_pct = 80\n")).is_err()
+}
+
+test "build_mesh_storage_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ms-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("mesh-storage.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            interval_secs = 180
+
+            [tailscale]
+            enabled = true
+            always_on_peers = ["node-b"]
+            always_on_tags = ["tag:server"]
+            allow_derp_peers = ["laptop-a"]
+            key_expiry_warn_days = 14
+            key_expiry_critical_days = 3
+
+            [backups]
+            max_age_secs = 86400
+            critical_age_secs = 172800
+
+            [[backups.targets]]
+            name = "db-nightly"
+            backend = "restic"
+            path = "/var/lib/backups/restic.json"
+
+            [storage]
+            probe_zpool = false
+            warn_pct = 80
+            critical_pct = 92
+
+            [[storage.pools]]
+            name = "archive"
+            backend = "json"
+            path = "/var/lib/storage/archive.json"
+            max_age_secs = 43200
+        """)?
+
+        let (cfg, dry) = fleet_collectors.build_mesh_storage_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--always-on-peer", "node-c",
+            "--allow-derp-peer", "laptop-b",
+            "--backup-path", "stamp=/var/lib/bkp/last.stamp:3600",
+            "--pool-path", "data=/var/lib/data:75:90",
+            "--probe-zpool",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.host == "node-override"
+        assert cfg.interval_secs == 180
+        assert cfg.always_on_peers.len() == 2
+        assert cfg.always_on_tags.len() == 1
+        assert cfg.allow_derp_peers.len() == 2
+        assert cfg.backup_targets.len() == 2
+        assert cfg.backup_targets[1].name == "stamp"
+        assert cfg.backup_targets[1].backend == "path"
+        assert cfg.backup_targets[1].max_age_secs == 3600
+        assert cfg.storage_pools.len() == 2
+        assert cfg.storage_pools[1].name == "data"
+        assert cfg.storage_pools[1].warn_pct == 75
+        assert cfg.storage_pools[1].critical_pct == 90
+        assert cfg.probe_zpool == true
+
+        assert (try fleet_collectors.build_mesh_storage_collect_config(["--unknown-flag"])).is_err()
+        assert (try fleet_collectors.build_mesh_storage_collect_config(["--pool-warn-pct", "95", "--pool-critical-pct", "80"])).is_err()
+        assert (try fleet_collectors.build_mesh_storage_collect_config(["--key-expiry-warn-days", "3", "--key-expiry-critical-days", "10"])).is_err()
+    }
+}
+
+test "parse_config_toml loads [budget] thresholds and rejects invalid bounds" {
+    let raw = """
+        [budget]
+        token_spike_warn_pct = 250
+        token_spike_critical_pct = 500
+        token_spike_min_tokens = 200000
+        cost_spike_min_cents = 250
+        daily_tokens_warn = 40000000
+        daily_tokens_critical = 100000000
+        daily_cost_warn_cents = 3000
+        daily_cost_critical_cents = 10000
+        ai_429_warn_count = 3
+        ai_429_critical_count = 15
+        ai_quota_warn_pct = 75
+        ai_quota_critical_pct = 90
+        ci_remaining_warn_pct = 25
+        ci_remaining_critical_pct = 10
+        cloud_warn_pct = 75
+        cloud_critical_pct = 92
+        cloud_noncurrent_warn_pct = 25
+        cloud_noncurrent_critical_pct = 55
+        telemetry_max_age_secs = 21600
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.budget_token_spike_warn_pct == 250
+    assert cfg.thresholds.budget_token_spike_critical_pct == 500
+    assert cfg.thresholds.budget_token_spike_min_tokens == 200_000
+    assert cfg.thresholds.budget_cost_spike_min_cents == 250
+    assert cfg.thresholds.budget_daily_tokens_warn == 40_000_000
+    assert cfg.thresholds.budget_daily_tokens_critical == 100_000_000
+    assert cfg.thresholds.budget_daily_cost_warn_cents == 3000
+    assert cfg.thresholds.budget_daily_cost_critical_cents == 10_000
+    assert cfg.thresholds.budget_ai_429_warn_count == 3
+    assert cfg.thresholds.budget_ai_429_critical_count == 15
+    assert cfg.thresholds.budget_ai_quota_warn_pct == 75
+    assert cfg.thresholds.budget_ai_quota_critical_pct == 90
+    assert cfg.thresholds.budget_ci_remaining_warn_pct == 25
+    assert cfg.thresholds.budget_ci_remaining_critical_pct == 10
+    assert cfg.thresholds.budget_cloud_warn_pct == 75
+    assert cfg.thresholds.budget_cloud_critical_pct == 92
+    assert cfg.thresholds.budget_cloud_noncurrent_warn_pct == 25
+    assert cfg.thresholds.budget_cloud_noncurrent_critical_pct == 55
+    assert cfg.thresholds.budget_telemetry_max_age_secs == 21_600
+
+    assert (try parse_config_toml("[budget]\ntoken_spike_warn_pct = 500\ntoken_spike_critical_pct = 200\n")).is_err()
+    assert (try parse_config_toml("[budget]\ndaily_tokens_warn = 200\ndaily_tokens_critical = 100\n")).is_err()
+    assert (try parse_config_toml("[budget]\ndaily_cost_warn_cents = 500\ndaily_cost_critical_cents = 200\n")).is_err()
+    assert (try parse_config_toml("[budget]\nai_429_warn_count = 20\nai_429_critical_count = 5\n")).is_err()
+    assert (try parse_config_toml("[budget]\nai_quota_warn_pct = 95\nai_quota_critical_pct = 80\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_remaining_warn_pct = 10\nci_remaining_critical_pct = 25\n")).is_err()
+    assert (try parse_config_toml("[budget]\ncloud_warn_pct = 95\ncloud_critical_pct = 80\n")).is_err()
+    assert (try parse_config_toml("[budget]\ncloud_noncurrent_warn_pct = 70\ncloud_noncurrent_critical_pct = 30\n")).is_err()
+    assert (try parse_config_toml("[budget]\ntelemetry_max_age_secs = -1\n")).is_err()
+}
+
+test "parse_config_toml loads [drift] thresholds and rejects inverted bounds" {
+    let raw = """
+        [drift]
+        sqlite_db_warn_mb = 256
+        sqlite_db_critical_mb = 1024
+        sqlite_wal_warn_mb = 32
+        sqlite_wal_critical_mb = 128
+        state_dir_entries_warn = 200
+        state_dir_entries_critical = 1000
+        config_sync_max_age_secs = 43200
+        config_sync_critical_age_secs = 86400
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.sqlite_db_warn_mb == 256
+    assert cfg.thresholds.sqlite_db_critical_mb == 1024
+    assert cfg.thresholds.sqlite_wal_warn_mb == 32
+    assert cfg.thresholds.sqlite_wal_critical_mb == 128
+    assert cfg.thresholds.state_dir_entries_warn == 200
+    assert cfg.thresholds.state_dir_entries_critical == 1000
+    assert cfg.thresholds.config_sync_max_age_secs == 43_200
+    assert cfg.thresholds.config_sync_critical_age_secs == 86_400
+
+    assert (try parse_config_toml("[drift]\nsqlite_db_warn_mb = 500\nsqlite_db_critical_mb = 100\n")).is_err()
+    assert (try parse_config_toml("[drift]\nsqlite_wal_warn_mb = 200\nsqlite_wal_critical_mb = 50\n")).is_err()
+    assert (try parse_config_toml("[drift]\nstate_dir_entries_warn = 500\nstate_dir_entries_critical = 100\n")).is_err()
+    assert (try parse_config_toml("[drift]\nconfig_sync_max_age_secs = 86400\nconfig_sync_critical_age_secs = 3600\n")).is_err()
+}
+
+test "build_drift_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-drift-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("drift.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            role = "runner"
+            interval_secs = 300
+
+            [state_bloat]
+            sqlite_wal_warn_mb = 64
+            sqlite_wal_critical_mb = 256
+
+            [[state_bloat.sqlite]]
+            name = "hub"
+            path = "/var/lib/fleet-hub/hub.db"
+
+            [[state_bloat.dirs]]
+            name = "tmp-shells"
+            path = "/var/tmp/shells"
+            entries_warn = 100
+            entries_critical = 500
+
+            [parity]
+            required_tools = ["git", "blood", "uv"]
+            skill_dirs = ["/opt/skills"]
+            required_skills = ["blood", "diff-review"]
+
+            [parity.roles.vps]
+            exempt_tools = ["blood"]
+            extra_tools = ["docker"]
+
+            [parity.projects]
+            enabled = true
+            runner_config_path = "/etc/runner/config.toml"
+            active_boards = ["app", "infra"]
+
+            [config_sync]
+            checkout_path = "/opt/dotfiles"
+            max_age_secs = 43200
+            critical_age_secs = 86400
+
+            [[deploy.targets]]
+            name = "fleet-hub"
+            kind = "binary"
+            binary = "fleet-hub"
+            expected_version = "0.2.0"
+        """)?
+
+        let (cfg, dry) = fleet_collectors.build_drift_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--role", "vps",
+            "--sqlite", "extra=/var/lib/extra.db",
+            "--state-dir", "backups=/var/tmp/backups",
+            "--require-tool", "restic",
+            "--active-board", "docs",
+            "--retired-board", "old-app",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.host == "node-override"
+        assert cfg.role == "vps"
+        assert cfg.sqlite_targets.len() == 2
+        assert cfg.state_dir_targets.len() == 2
+        assert cfg.required_tools.len() == 4
+        assert cfg.role_exceptions.len() == 1
+        assert cfg.config_sync_targets.len() == 1
+        assert cfg.projects.enabled == true
+        assert cfg.projects.active_boards.len() == 3
+        assert cfg.projects.retired_boards.len() == 1
+        assert cfg.deploy_targets.len() == 1
+
+        assert (try fleet_collectors.build_drift_collect_config(["--unknown-flag"])).is_err()
+        assert (try fleet_collectors.build_drift_collect_config(["--interval", "5"])).is_err()
+    }
+}
+
+test "parse_config_toml loads [security_audit] section and build_security_audit_collect_config merges TOML + CLI" {
+    let raw = """
+        [security_audit]
+        min_severity = "info"
+        kev_always_critical = true
+        malware_always_critical = true
+        ignore_advisories = ["CVE-2024-0001", "RUSTSEC-2024-0002"]
+    """
+    let hub_cfg = parse_config_toml(raw)?
+    assert hub_cfg.thresholds.security_audit_min_severity == "info"
+    assert hub_cfg.thresholds.security_audit_kev_always_critical == true
+    assert hub_cfg.thresholds.security_audit_malware_always_critical == true
+    assert hub_cfg.thresholds.security_audit_ignore_advisories.len() == 2
+    assert (try parse_config_toml("[security_audit]\nmin_severity = \"bogus\"\n")).is_err()
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sa-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("security-audit.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            interval_secs = 1800
+
+            [audit]
+            default_exposure = "internal"
+            min_severity = "low"
+            ignore_advisories = ["CVE-2024-0001"]
+
+            [[repos]]
+            name = "api"
+            path = "/srv/repos/api"
+            exposure = "public"
+
+            [host_packages]
+            probe_dpkg = false
+            os_distro = "ubuntu"
+            os_codename = "noble"
+
+            [feeds]
+            kev_file = "/var/cache/feeds/kev.json"
+            usn_file = "/var/cache/feeds/usn.json"
+        """)?
+
+        let (cfg, dry) = fleet_collectors.build_security_audit_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--repo", "web=/srv/repos/web:public",
+            "--ignore-advisory", "GHSA-aaaa-bbbb-cccc",
+            "--arch-file", "/var/cache/feeds/arch.json",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.host == "node-override"
+        assert cfg.interval_secs == 1800
+        assert cfg.repos.len() == 2
+        assert cfg.repos[0].name == "api"
+        assert cfg.repos[0].exposure == "public"
+        assert cfg.repos[1].name == "web"
+        assert cfg.repos[1].path == "/srv/repos/web"
+        assert cfg.repos[1].exposure == "public"
+        assert cfg.ignore_advisories.len() == 2
+        assert cfg.kev_file == "/var/cache/feeds/kev.json"
+        assert cfg.arch_file == "/var/cache/feeds/arch.json"
+
+        assert (try fleet_collectors.build_security_audit_collect_config(["--unknown-flag"])).is_err()
+        assert (try fleet_collectors.build_security_audit_collect_config(["--default-exposure", "bogus"])).is_err()
+        assert (try fleet_collectors.build_security_audit_collect_config(["--min-severity", "bogus"])).is_err()
+    }
+}
+
+test "build_cockpit_collect_config loads TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ck-cli-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("cockpit.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            interval_secs = 240
+            since = "12h"
+            loop_threshold = 4
+            worktree_roots = ["/var/worktrees"]
+            check_orca = true
+        """)?
+
+        let (ck, dry) = fleet_collectors.build_cockpit_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--since", "48h",
+            "--source", "board",
+            "--worktree-root", "/tmp/extra-wt",
+            "--no-orca",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert ck.host == "node-override"
+        assert ck.interval_secs == 240
+        assert ck.since == "48h"
+        assert ck.loop_threshold == 4
+        assert ck.sources.len() == 1
+        assert ck.worktree_roots.len() == 2
+        assert ck.check_orca == false
+
+        assert (try fleet_collectors.build_cockpit_collect_config(["--unknown-flag"])).is_err()
+        assert (try fleet_collectors.build_cockpit_collect_config(["--loop-threshold", "1"])).is_err()
+    }
+}
+
+test "build_probe_collect_config parses TOML and merges CLI overrides" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-probe-cli-")?
+        defer { let _ = try tmp.close() }
+        let cfg_path = std.path.join(tmp.path(), "probe.toml")
+        std.sys.write_text(cfg_path, """
+            host = "node-base"
+            interval_secs = 180
+
+            [probe]
+            cert_warn_days = 14
+            cert_critical_days = 3
+
+            [[probe.http]]
+            name = "api"
+            url = "https://api.example.com/healthz"
+
+            [[probe.certs]]
+            name = "mtls"
+            path = "/etc/certs/client.crt"
+        """)?
+
+        let (cfg, dry) = fleet_collectors.build_probe_collect_config([
+            "--config", cfg_path,
+            "--host", "node-override",
+            "--http", "web=https://web.example.com/healthz",
+            "--cert", "ca=/etc/certs/ca.crt",
+            "--gh-auth",
+            "--vault-addr", "https://127.0.0.1:8200",
+            "--secret-agent-unit", "vault-agent.service",
+            "--secret-template", "tokens=/run/secrets/tokens.toml:3600",
+            "--cert-warn-days", "21",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.host == "node-override"
+        assert cfg.cert_warn_days == 21
+        assert cfg.http_targets.len() == 2
+        assert cfg.cert_targets.len() == 2
+        assert cfg.auth_targets.len() == 1
+        assert cfg.auth_targets[0].name == "gh"
+        assert cfg.secret_delivery_targets.len() == 1
+        assert cfg.secret_delivery_targets[0].templates.len() == 1
+        assert cfg.secret_delivery_targets[0].templates[0].max_age_secs == 3600
+
+        // Overriding only --template-max-age-secs above default critical (172800) scales critical >= max_age.
+        let (scaled, _) = fleet_collectors.build_probe_collect_config(["--template-max-age-secs", "259200"])?
+        assert scaled.secret_template_max_age_secs == 259200
+        assert scaled.secret_template_critical_age_secs == 518400
+        let tpl_path = std.path.join(tmp.path(), "scaled-tpl.env")
+        std.sys.write_text(tpl_path, "KEY=VAL\n")?
+        let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+        let tpl_status = fleet_collectors.probe_rendered_template_stat_only(
+            fleet_collectors.RenderedTemplateSpec { name: "scaled", path: tpl_path, min_bytes: 1 },
+            now_secs + 200_000,
+            scaled.secret_template_max_age_secs,
+            scaled.secret_template_critical_age_secs,
+        )
+        assert tpl_status.status == "ok"
+
+        // Explicit --template-critical-age-secs works when >= max_age and rejects inverted bounds.
+        let (explicit_tpl, _) = fleet_collectors.build_probe_collect_config([
+            "--template-max-age-secs", "259200",
+            "--template-critical-age-secs", "300000",
+        ])?
+        assert explicit_tpl.secret_template_max_age_secs == 259200
+        assert explicit_tpl.secret_template_critical_age_secs == 300000
+
+        assert (try fleet_collectors.build_probe_collect_config(["--template-max-age-secs", "259200", "--template-critical-age-secs", "100000"])).is_err()
+        assert (try fleet_collectors.build_probe_collect_config(["--template-critical-age-secs", "3600"])).is_err()
+        assert (try fleet_collectors.build_probe_collect_config(["--unknown-flag"])).is_err()
+        assert (try fleet_collectors.build_probe_collect_config(["--http", "ftp://bad.example.com"])).is_err()
+        assert (try fleet_collectors.build_probe_collect_config(["--cert-warn-days", "2", "--cert-critical-days", "5"])).is_err()
+    }
+}
+
+test "parse_config_toml [power] section and CLI power flags for workstation and schedule collectors" {
+    let hub_cfg = parse_config_toml("""
+        [power]
+        battery_wear_warn_pct = 25
+        battery_wear_critical_pct = 45
+        battery_cycles_warn = 600
+        battery_cycles_critical = 1000
+    """)?
+    assert hub_cfg.thresholds.power_battery_wear_warn_pct == 25
+    assert hub_cfg.thresholds.power_battery_wear_critical_pct == 45
+    assert hub_cfg.thresholds.power_battery_cycles_warn == 600
+    assert hub_cfg.thresholds.power_battery_cycles_critical == 1000
+
+    assert (try parse_config_toml("[power]\nbattery_wear_warn_pct = 60\nbattery_wear_critical_pct = 40\n")).is_err()
+    assert (try parse_config_toml("[power]\nbattery_cycles_warn = 1000\nbattery_cycles_critical = 500\n")).is_err()
+
+    provide { std.sys.Host } {
+        let (ws_cfg, ws_dry) = fleet_collectors.build_workstation_collect_config([
+            "--host", "linux-ws-1",
+            "--require-ac",
+            "--power-supply-dir", "/tmp/ps",
+            "--battery-warn-pct", "45",
+            "--battery-critical-pct", "15",
+            "--battery-wear-warn-pct", "25",
+            "--battery-wear-critical-pct", "45",
+            "--battery-cycles-warn", "500",
+            "--battery-cycles-critical", "900",
+            "--dry-run",
+        ])?
+        assert ws_dry == true
+        assert ws_cfg.check_power == true
+        assert ws_cfg.require_ac_power == true
+        assert ws_cfg.power_supply_dir == "/tmp/ps"
+        assert ws_cfg.battery_warn_pct == 45
+        assert ws_cfg.battery_critical_pct == 15
+        assert ws_cfg.battery_wear_warn_pct == 25
+        assert ws_cfg.battery_wear_critical_pct == 45
+        assert ws_cfg.battery_cycles_warn == 500
+        assert ws_cfg.battery_cycles_critical == 900
+
+        let (ws_no_pwr, _) = fleet_collectors.build_workstation_collect_config(["--no-power"])?
+        assert ws_no_pwr.check_power == false
+
+        assert (try fleet_collectors.build_workstation_collect_config(["--battery-warn-pct", "15", "--battery-critical-pct", "30"])).is_err()
+        assert (try fleet_collectors.build_workstation_collect_config(["--battery-wear-warn-pct", "50", "--battery-wear-critical-pct", "20"])).is_err()
+        assert (try fleet_collectors.build_workstation_collect_config(["--battery-cycles-warn", "800", "--battery-cycles-critical", "400"])).is_err()
+
+        let (sc_cfg, sc_dry) = fleet_collectors.build_schedule_collect_config([
+            "--host", "linux-runner-1",
+            "--linux-power",
+            "--power-supply-dir", "/tmp/ps2",
+            "--no-require-ac",
+            "--battery-warn-pct", "40",
+            "--battery-critical-pct", "10",
+            "--battery-wear-warn-pct", "30",
+            "--battery-wear-critical-pct", "50",
+            "--battery-cycles-warn", "600",
+            "--battery-cycles-critical", "1000",
+            "--dry-run",
+        ])?
+        assert sc_dry == true
+        assert sc_cfg.linux_power_enabled == true
+        assert sc_cfg.linux_power_supply_dir == "/tmp/ps2"
+        assert sc_cfg.linux_require_ac_power == false
+        assert sc_cfg.linux_battery_warn_pct == 40
+        assert sc_cfg.linux_battery_critical_pct == 10
+        assert sc_cfg.linux_battery_wear_warn_pct == 30
+        assert sc_cfg.linux_battery_wear_critical_pct == 50
+        assert sc_cfg.linux_battery_cycles_warn == 600
+        assert sc_cfg.linux_battery_cycles_critical == 1000
+
+        assert (try fleet_collectors.build_schedule_collect_config(["--battery-wear-warn-pct", "60", "--battery-wear-critical-pct", "30"])).is_err()
+        assert (try fleet_collectors.build_schedule_collect_config(["--battery-cycles-warn", "900", "--battery-cycles-critical", "400"])).is_err()
+    }
+}
+
+test "parse_config_toml validates new [security_audit] posture thresholds" {
+    let custom = """
+        [security_audit]
+        homebrew_warn_count = 2
+        homebrew_critical_count = 5
+        xprotect_max_age_days = 14
+        xprotect_critical_age_days = 45
+        config_integrity_severity = "warn"
+        github_dependabot_min_severity = "medium"
+    """
+    let cfg = parse_config_toml(custom)?
+    assert cfg.thresholds.security_audit_homebrew_warn_count == 2
+    assert cfg.thresholds.security_audit_homebrew_critical_count == 5
+    assert cfg.thresholds.security_audit_xprotect_max_age_days == 14
+    assert cfg.thresholds.security_audit_xprotect_critical_age_days == 45
+    assert cfg.thresholds.security_audit_config_integrity_severity == "warn"
+    assert cfg.thresholds.security_audit_github_dependabot_min_severity == "medium"
+
+    assert (try parse_config_toml("[security_audit]\nhomebrew_warn_count = 10\nhomebrew_critical_count = 3\n")).is_err()
+    assert (try parse_config_toml("[security_audit]\nxprotect_max_age_days = 60\nxprotect_critical_age_days = 30\n")).is_err()
+    assert (try parse_config_toml("[security_audit]\nconfig_integrity_severity = \"urgent\"\n")).is_err()
+    assert (try parse_config_toml("[security_audit]\ngithub_dependabot_min_severity = \"urgent\"\n")).is_err()
+}
+
+test "parse_config_toml validates postgres, terraform, and static expiry thresholds" {
+    let raw = """
+        [drift]
+        terraform_max_age_secs = 43200
+        terraform_critical_age_secs = 86400
+        terraform_drift_severity = "critical"
+
+        [probe]
+        postgres_conn_warn_pct = 75
+        postgres_conn_critical_pct = 90
+        postgres_db_size_warn_mb = 4096
+        postgres_db_size_critical_mb = 16384
+        postgres_dead_tuple_warn_pct = 15
+        postgres_dead_tuple_critical_pct = 35
+        postgres_autovacuum_max_age_secs = 43200
+        postgres_autovacuum_critical_age_secs = 172800
+        postgres_restore_drill_max_age_secs = 1209600
+        postgres_restore_drill_critical_age_secs = 2592000
+        expiry_warn_days = 21
+        expiry_critical_days = 5
+        expiry_usage_warn_pct = 75
+        expiry_usage_critical_pct = 92
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.terraform_max_age_secs == 43_200
+    assert cfg.thresholds.terraform_critical_age_secs == 86_400
+    assert cfg.thresholds.terraform_drift_severity == "critical"
+    assert cfg.thresholds.probe_postgres_conn_warn_pct == 75
+    assert cfg.thresholds.probe_postgres_conn_critical_pct == 90
+    assert cfg.thresholds.probe_postgres_db_size_warn_mb == 4096
+    assert cfg.thresholds.probe_postgres_db_size_critical_mb == 16384
+    assert cfg.thresholds.probe_postgres_dead_tuple_warn_pct == 15
+    assert cfg.thresholds.probe_postgres_dead_tuple_critical_pct == 35
+    assert cfg.thresholds.probe_postgres_autovacuum_max_age_secs == 43_200
+    assert cfg.thresholds.probe_postgres_autovacuum_critical_age_secs == 172_800
+    assert cfg.thresholds.probe_postgres_restore_drill_max_age_secs == 1_209_600
+    assert cfg.thresholds.probe_postgres_restore_drill_critical_age_secs == 2_592_000
+    assert cfg.thresholds.probe_expiry_warn_days == 21
+    assert cfg.thresholds.probe_expiry_critical_days == 5
+    assert cfg.thresholds.probe_expiry_usage_warn_pct == 75
+    assert cfg.thresholds.probe_expiry_usage_critical_pct == 92
+
+    assert (try parse_config_toml("[drift]\nterraform_max_age_secs = 86400\nterraform_critical_age_secs = 3600\n")).is_err()
+    assert (try parse_config_toml("[drift]\nterraform_drift_severity = \"bogus\"\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_conn_warn_pct = 95\npostgres_conn_critical_pct = 80\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_db_size_warn_mb = 200\npostgres_db_size_critical_mb = 100\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_dead_tuple_warn_pct = 50\npostgres_dead_tuple_critical_pct = 20\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_autovacuum_max_age_secs = 86400\npostgres_autovacuum_critical_age_secs = 3600\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_restore_drill_max_age_secs = 86400\npostgres_restore_drill_critical_age_secs = 3600\n")).is_err()
+    assert (try parse_config_toml("[probe]\nexpiry_warn_days = 5\nexpiry_critical_days = 14\n")).is_err()
+    assert (try parse_config_toml("[probe]\nexpiry_usage_warn_pct = 95\nexpiry_usage_critical_pct = 80\n")).is_err()
+}
+
+test "parse_config_toml validates [stability] and [storage] backup integrity thresholds plus collector flags" {
+    let raw = """
+        [stability]
+        unexpected_reboot_enabled = true
+        unexpected_reboot_severity = "critical"
+        panic_burst_warn = 1
+        panic_burst_critical = 3
+        crash_burst_warn = 5
+        crash_burst_critical = 15
+
+        [storage]
+        backup_max_age_secs = 86400
+        backup_critical_age_secs = 172800
+        backup_integrity_max_age_secs = 604800
+        backup_integrity_critical_age_secs = 1209600
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.stability_unexpected_reboot_enabled == true
+    assert cfg.thresholds.stability_unexpected_reboot_severity == "critical"
+    assert cfg.thresholds.stability_panic_burst_warn == 1
+    assert cfg.thresholds.stability_panic_burst_critical == 3
+    assert cfg.thresholds.stability_crash_burst_warn == 5
+    assert cfg.thresholds.stability_crash_burst_critical == 15
+    assert cfg.thresholds.backup_integrity_max_age_secs == 604_800
+    assert cfg.thresholds.backup_integrity_critical_age_secs == 1_209_600
+
+    assert (try parse_config_toml("[stability]\nunexpected_reboot_severity = \"urgent\"\n")).is_err()
+    assert (try parse_config_toml("[stability]\npanic_burst_warn = 5\npanic_burst_critical = 2\n")).is_err()
+    assert (try parse_config_toml("[stability]\ncrash_burst_warn = 20\ncrash_burst_critical = 10\n")).is_err()
+    assert (try parse_config_toml("[storage]\nbackup_integrity_max_age_secs = 604800\nbackup_integrity_critical_age_secs = 86400\n")).is_err()
+
+    provide { std.sys.Host } {
+        let (ws_cfg, ws_dry) = fleet_collectors.build_workstation_collect_config([
+            "--host", "node-a",
+            "--detect-reboots",
+            "--track-crashes",
+            "--panic-warn", "1",
+            "--panic-critical", "2",
+            "--crash-warn", "4",
+            "--crash-critical", "12",
+            "--diagnostic-reports-dir", "/tmp/diag",
+            "--pstore-dir", "/tmp/pstore",
+            "--dry-run",
+        ])?
+        assert ws_dry == true
+        assert ws_cfg.detect_reboots == true
+        assert ws_cfg.track_crashes == true
+        assert ws_cfg.panic_burst_warn == 1
+        assert ws_cfg.panic_burst_critical == 2
+        assert ws_cfg.crash_burst_warn == 4
+        assert ws_cfg.crash_burst_critical == 12
+        assert ws_cfg.diagnostic_reports_dir == "/tmp/diag"
+        assert ws_cfg.pstore_dir == "/tmp/pstore"
+
+        assert (try fleet_collectors.build_workstation_collect_config(["--panic-warn", "5", "--panic-critical", "2"])).is_err()
+        assert (try fleet_collectors.build_workstation_collect_config(["--crash-warn", "10", "--crash-critical", "3"])).is_err()
+
+        let (ms_cfg, ms_dry) = fleet_collectors.build_mesh_storage_collect_config([
+            "--host", "node-a",
+            "--no-tailscale",
+            "--backup-integrity-max-age-secs", "604800",
+            "--backup-integrity-critical-age-secs", "1209600",
+            "--dry-run",
+        ])?
+        assert ms_dry == true
+        assert ms_cfg.backup_integrity_max_age_secs == 604_800
+        assert ms_cfg.backup_integrity_critical_age_secs == 1_209_600
+        assert (try fleet_collectors.build_mesh_storage_collect_config([
+            "--backup-integrity-max-age-secs", "604800",
+            "--backup-integrity-critical-age-secs", "86400",
+        ])).is_err()
+    }
+}
+
+test "collect --help and -h resolve collector list and per-subcommand usage" {
+    let collectors = [
+        "host",
+        "workstation",
+        "schedule",
+        "profiler",
+        "repo",
+        "security",
+        "security-audit",
+        "prometheus",
+        "agent-board",
+        "budget",
+        "mesh-storage",
+        "drift",
+        "cockpit",
+        "probe",
+        "meta-process",
+    ]
+
+    let overview = fleet_collectors.collect_usage_text()
+    assert overview.contains("fleet-agent collect <collector> [options]")
+    assert overview.contains("--help | -h")
+    assert overview.contains("FLEET_HUB_INGEST_TOKEN")
+    assert overview.ends_with("\n")
+
+    assert fleet_collectors.resolve_collect_help(["collect", "--help"]) == .Some(overview.clone())
+    assert fleet_collectors.resolve_collect_help(["collect", "-h"]) == .Some(overview.clone())
+    assert fleet_collectors.resolve_collect_help(["collect"]).is_none()
+    assert fleet_collectors.resolve_collect_help(["collect", "nonexistent", "--help"]).is_none()
+    assert fleet_collectors.resolve_collect_help(["collect", "nonexistent", "-h"]).is_none()
+    assert fleet_collectors.resolve_collect_help(["collect", "security", "--dry-run"]).is_none()
+
+    for i in 0..collectors.len() {
+        let sub = collectors[i].clone()
+        assert overview.contains(sub)
+
+        let .Some(sub_help) = fleet_collectors.collect_subcommand_usage_text(sub) else {
+            assert false
+            continue
+        }
+        assert sub_help.contains("Usage:")
+        assert sub_help.contains("fleet-agent collect $sub ")
+        assert sub_help.contains("--dry-run")
+        assert sub_help.contains("--help, -h")
+        assert sub_help.ends_with("\n")
+        assert fleet_collectors.resolve_collect_help(["collect", sub.clone(), "--help"]) == .Some(sub_help.clone())
+        assert fleet_collectors.resolve_collect_help(["collect", sub.clone(), "-h"]) == .Some(sub_help.clone())
+        assert fleet_collectors.resolve_collect_help(["collect", sub.clone(), "--host", "node-a", "--help"]) == .Some(sub_help)
+    }
+
+    // Spot-check key subcommand flags (including security from the bug report).
+    let .Some(sec_help) = fleet_collectors.collect_subcommand_usage_text("security") else {
+        assert false
+        return
+    }
+    assert sec_help.contains("--snapshot-file PATH")
+    assert sec_help.contains("--sshd-log PATH")
+    assert sec_help.contains("--nft-file PATH")
+    assert sec_help.contains("--protected-port PORT")
+
+    let .Some(prof_help) = fleet_collectors.collect_subcommand_usage_text("profiler") else {
+        assert false
+        return
+    }
+    assert prof_help.contains("--input PATH")
+
+    let .Some(host_help) = fleet_collectors.collect_subcommand_usage_text("host") else {
+        assert false
+        return
+    }
+    assert host_help.contains("--cgroup-slice NAME")
+    assert host_help.contains("--detect-reboots")
+
+    assert fleet_collectors.collect_subcommand_usage_text("unknown").is_none()
+}
+
+test "dispatch_collect exits 0 on --help/-h for collect and all subcommands and 2 on invalid collector" {
+    provide { std.sys.Host } {
+        assert fleet_collectors.dispatch_collect(["collect"]) == 2
+        assert fleet_collectors.dispatch_collect(["collect", "--help"]) == 0
+        assert fleet_collectors.dispatch_collect(["collect", "-h"]) == 0
+        assert fleet_collectors.dispatch_collect(["collect", "unknown", "--help"]) == 2
+        assert fleet_collectors.dispatch_collect(["collect", "unknown", "-h"]) == 2
+        assert fleet_collectors.dispatch_collect(["collect", "unknown"]) == 2
+
+        let collectors = [
+            "host",
+            "workstation",
+            "schedule",
+            "profiler",
+            "repo",
+            "security",
+            "security-audit",
+            "prometheus",
+            "agent-board",
+            "budget",
+            "mesh-storage",
+            "drift",
+            "cockpit",
+            "probe",
+            "meta-process",
+        ]
+        for i in 0..collectors.len() {
+            let sub = collectors[i].clone()
+            assert fleet_collectors.dispatch_collect(["collect", sub.clone(), "--help"]) == 0
+            assert fleet_collectors.dispatch_collect(["collect", sub.clone(), "-h"]) == 0
+            assert fleet_collectors.dispatch_collect(["collect", sub, "--host", "node-a", "--help"]) == 0
+        }
+    }
+}

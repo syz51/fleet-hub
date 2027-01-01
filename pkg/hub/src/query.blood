@@ -1,0 +1,316 @@
+namespace fleet_hub
+
+/// Read-only store query for anomalies.
+pub fn query_anomalies_store(
+    mut store: HubStore,
+    opts: fleet_core.AnomaliesQueryOptions,
+    now_secs: i64,
+) -> fleet_core.AnomaliesQueryResult needs { std.sys.Fs } fails { fleet_core.QueryError } {
+    let state = fleet_core.normalize_anomaly_state(opts.state)
+    let limit = fleet_core.clamp_agent_limit(opts.limit, fleet_core.QUERY_DEFAULT_LIMIT, fleet_core.QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let rows = list_anomalies(mut store, fleet_core.AnomalyFilter {
+        state: state.clone(),
+        severity: opts.severity.clone(),
+        category: opts.category.clone(),
+        host: opts.host.clone(),
+        limit: limit + 1,
+        offset,
+    }) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    let has_more = rows.len() > limit.to_u64()
+    fleet_core.pack_anomalies_result(rows.view_of(), state, limit, offset, has_more, now_secs, opts.max_bytes)
+}
+
+/// Read-only store query for entity detail (`host` + `key`) or entity list/search.
+pub fn query_entity_store(
+    mut store: HubStore,
+    opts: fleet_core.EntityQueryOptions,
+) -> fleet_core.EntityQueryResult needs { std.sys.Fs } fails { fleet_core.QueryError } {
+    if !opts.key.is_empty() {
+        if opts.host.is_empty() {
+            fail fleet_core.QueryError { message: "entity detail query with --key also requires --host" }
+        }
+        let tr_limit = fleet_core.clamp_agent_limit(
+            opts.transitions_limit,
+            fleet_core.QUERY_DEFAULT_TRANSITIONS_LIMIT,
+            fleet_core.QUERY_MAX_TRANSITIONS_LIMIT,
+        )
+        let ent = if !opts.source_id.is_empty() {
+            get_source_entity(mut store, opts.host, opts.source_id, opts.key) catch {
+                e => fail fleet_core.QueryError { message: e.message },
+            }
+        } else {
+            get_entity(mut store, opts.host, opts.key) catch {
+                e => fail fleet_core.QueryError { message: e.message },
+            }
+        }
+        let transitions = if ent is .Some(_) {
+            if !opts.source_id.is_empty() {
+                list_source_transitions(mut store, opts.host, opts.source_id, opts.key, tr_limit + 1) catch {
+                    e => fail fleet_core.QueryError { message: e.message },
+                }
+            } else {
+                list_transitions(mut store, opts.host, opts.key, tr_limit + 1) catch {
+                    e => fail fleet_core.QueryError { message: e.message },
+                }
+            }
+        } else {
+            Vec.new<fleet_core.TransitionRecord>()
+        }
+        return fleet_core.pack_entity_detail_result(ent, transitions.view_of(), tr_limit, opts.max_bytes)
+    }
+
+    let limit = fleet_core.clamp_agent_limit(opts.limit, fleet_core.QUERY_DEFAULT_LIMIT, fleet_core.QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let rows = list_entities(mut store, fleet_core.EntityFilter {
+        host: opts.host.clone(),
+        kind: opts.kind.clone(),
+        source_id: opts.source_id.clone(),
+        query: opts.query.clone(),
+        limit: limit + 1,
+        offset,
+    }) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    let has_more = rows.len() > limit.to_u64()
+    fleet_core.pack_entity_list_result(rows.view_of(), limit, offset, has_more, opts.max_bytes)
+}
+
+/// Read-only store query for recent diffs (entity payload transitions).
+pub fn query_diff_store(
+    mut store: HubStore,
+    opts: fleet_core.DiffQueryOptions,
+    now_secs: i64,
+) -> fleet_core.DiffQueryResult needs { std.sys.Fs } fails { fleet_core.QueryError } {
+    let limit = fleet_core.clamp_agent_limit(opts.limit, fleet_core.QUERY_DEFAULT_LIMIT, fleet_core.QUERY_MAX_LIMIT)
+    let offset = if opts.offset < 0 { 0 } else { opts.offset }
+    let since_ts = fleet_core.resolve_since_ts(opts, now_secs)
+    let rows = list_recent_transitions(mut store, TransitionFilter {
+        host: opts.host.clone(),
+        source_id: opts.source_id.clone(),
+        entity_key: opts.key.clone(),
+        kind: opts.kind.clone(),
+        since_ts,
+        limit: limit + 1,
+        offset,
+    }) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    let has_more = rows.len() > limit.to_u64()
+    fleet_core.pack_diff_result(rows.view_of(), limit, offset, since_ts, has_more, opts.max_bytes)
+}
+
+/// Read-only store query for collector sources & staleness.
+pub fn query_sources_store(
+    mut store: HubStore,
+    opts: fleet_core.SourcesQueryOptions,
+    now_secs: i64,
+    stale_grace_secs: i64,
+) -> fleet_core.SourcesQueryResult needs { std.sys.Fs } fails { fleet_core.QueryError } {
+    let rows = list_sources(mut store) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    fleet_core.pack_sources_result(rows.view_of(), opts, now_secs, stale_grace_secs)
+}
+
+/// Execute `anomalies` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_anomalies_query(
+    target: fleet_core.QueryTarget,
+    opts: fleet_core.AnomaliesQueryOptions,
+    now_secs: i64,
+) -> fleet_core.AnomaliesQueryResult needs { std.sys.Host } fails { fleet_core.QueryError } {
+    if !target.hub_url.is_empty() {
+        return fleet_core.execute_remote_anomalies_query(target, opts, now_secs)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_anomalies_store(mut store, opts, now_secs)?
+}
+
+/// Execute `entity` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_entity_query(
+    target: fleet_core.QueryTarget,
+    opts: fleet_core.EntityQueryOptions,
+) -> fleet_core.EntityQueryResult needs { std.sys.Host } fails { fleet_core.QueryError } {
+    if !target.hub_url.is_empty() {
+        return fleet_core.execute_remote_entity_query(target, opts)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_entity_store(mut store, opts)?
+}
+
+/// Execute `diff` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_diff_query(
+    target: fleet_core.QueryTarget,
+    opts: fleet_core.DiffQueryOptions,
+    now_secs: i64,
+) -> fleet_core.DiffQueryResult needs { std.sys.Host } fails { fleet_core.QueryError } {
+    if !target.hub_url.is_empty() {
+        return fleet_core.execute_remote_diff_query(target, opts, now_secs)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_diff_store(mut store, opts, now_secs)?
+}
+
+/// Execute `sources` query against either a local read-only SQLite DB or remote HTTP hub.
+pub fn execute_sources_query(
+    target: fleet_core.QueryTarget,
+    opts: fleet_core.SourcesQueryOptions,
+    now_secs: i64,
+) -> fleet_core.SourcesQueryResult needs { std.sys.Host } fails { fleet_core.QueryError } {
+    if !target.hub_url.is_empty() {
+        return fleet_core.execute_remote_sources_query(target, opts, now_secs)?
+    }
+    let store = open_readonly_store(target.db_path) catch {
+        e => fail fleet_core.QueryError { message: e.message },
+    }
+    defer { close_store(move store) }
+    query_sources_store(mut store, opts, now_secs, target.stale_grace_secs)?
+}
+
+/// Resolve a `QueryTarget` from CLI flags (`--db`, `--config`, `--hub`, `--token-env`)
+/// with environment fallback (`FLEET_HUB_URL`, `FLEET_HUB_DB`).
+pub fn resolve_query_target(
+    db_path: str,
+    config_path: str,
+    hub_url: str,
+    cli_token_env: Option<str>,
+) -> fleet_core.QueryTarget needs { std.sys.Fs, std.sys.Env } fails { fleet_core.ConfigError } {
+    if !hub_url.is_empty() && !db_path.is_empty() {
+        fail fleet_core.ConfigError { message: "specify either --hub <URL> or --db <PATH>, not both" }
+    }
+    if !hub_url.is_empty() && !config_path.is_empty() {
+        fail fleet_core.ConfigError { message: "specify either --hub <URL> or --config <PATH>, not both" }
+    }
+
+    let file_cfg = if !config_path.is_empty() {
+        load_config_file(config_path)?
+    } else {
+        default_file_config()
+    }
+
+    let resolved_hub = hub_url.clone()
+    let resolved_db = if !db_path.is_empty() {
+        db_path.clone()
+    } else if !config_path.is_empty() {
+        file_cfg.db_path.clone()
+    } else {
+        ""
+    }
+
+    if resolved_hub.is_empty() && resolved_db.is_empty() {
+        let env_url = std.sys.Env.var("FLEET_HUB_URL") ?? ""
+        let env_db = std.sys.Env.var("FLEET_HUB_DB") ?? ""
+        if !env_url.is_empty() {
+            resolved_hub = env_url
+        } else if !env_db.is_empty() {
+            resolved_db = env_db
+        } else {
+            fail fleet_core.ConfigError {
+                message: "query target required: pass --db <PATH>, --config <PATH>, or --hub <URL> (or set FLEET_HUB_DB / FLEET_HUB_URL)",
+            }
+        }
+    }
+
+    let token_env = if cli_token_env is .Some(env_name) {
+        env_name.clone()
+    } else {
+        ""
+    }
+
+    fleet_core.QueryTarget {
+        db_path: resolved_db,
+        hub_url: resolved_hub,
+        token_env,
+        stale_grace_secs: file_cfg.thresholds.stale_grace_secs,
+    }
+}
+
+/// Parse `fleet-hub query <anomalies|entity|diff|sources> [options]` (slice starting after `"query"`).
+pub fn parse_query_cli(
+    query_args: [str],
+) -> fleet_core.ParsedQueryCli needs { std.sys.Fs, std.sys.Env } fails { fleet_core.ConfigError } {
+    let raw = fleet_core.parse_query_cli_flags(query_args)?
+    let target = resolve_query_target(raw.db_path, raw.config_path, raw.hub_url, raw.token_env)?
+    fleet_core.ParsedQueryCli {
+        target,
+        command: raw.command,
+        pretty: raw.pretty,
+    }
+}
+
+/// Entrypoint for `fleet-hub query ...` (receives full `args` starting with `"query"`).
+pub fn run_query_cli(args: [str]) -> u8 needs { std.sys.Host } {
+    if args.len < 2 || args[1] == "--help" || args[1] == "-h" {
+        std.sys.Stdio.write_out(fleet_core.format_query_usage("fleet-hub", true)) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return if args.len >= 2 { 0 } else { 2 }
+    }
+    let query_args = Vec.new<str>()
+    for i in 1..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            std.sys.Stdio.write_out(fleet_core.format_query_usage("fleet-hub", true)) catch {
+                std.sys.IoError { .. } => return 1,
+            }
+            return 0
+        }
+        query_args.push(args[i].clone())
+    }
+    let parsed = parse_query_cli(query_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let encoded = match parsed.command {
+        fleet_core.QueryCommand.Anomalies(opts) => {
+            let res = execute_anomalies_query(parsed.target, opts, now_secs) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+        fleet_core.QueryCommand.Entity(opts) => {
+            let res = execute_entity_query(parsed.target, opts) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+        fleet_core.QueryCommand.Diff(opts) => {
+            let res = execute_diff_query(parsed.target, opts, now_secs) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+        fleet_core.QueryCommand.Sources(opts) => {
+            let res = execute_sources_query(parsed.target, opts, now_secs) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 1
+                },
+            }
+            std.json.encode(res)
+        },
+    }
+    fleet_core.emit_query_json(encoded, parsed.pretty)
+}

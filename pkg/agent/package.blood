@@ -1,0 +1,12 @@
+Package {
+    name: "fleet_agent"
+    version: "0.3.0"
+    src: "src"
+    entry: "fleet_agent.main"
+    deps: [
+        Dep { name: "fleet_core" }
+        Dep { name: "fleet_collectors" }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

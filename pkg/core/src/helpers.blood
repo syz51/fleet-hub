@@ -1,0 +1,586 @@
+namespace fleet_core
+
+priv fn split_ws(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' && s.byte(i) != '\r' && s.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn is_ascii_digits_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_hex_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_generated_systemd_run_base(base: str) -> bool {
+    if !base.starts_with("run-") || base.len() <= 5 {
+        return false
+    }
+    let rest = base[4..base.len()]
+    if rest.starts_with("u") {
+        return is_ascii_digits_str(rest[1..rest.len()])
+    }
+    if rest.starts_with("p") {
+        let dash_i = rest.find("-i") catch {
+            NotFound => return false,
+        }
+        if dash_i <= 1 || dash_i + 2 >= rest.len() {
+            return false
+        }
+        return is_ascii_digits_str(rest[1..dash_i]) && is_ascii_digits_str(rest[(dash_i + 2)..rest.len()])
+    }
+    if rest.starts_with("r") {
+        let hex_part = rest[1..rest.len()]
+        return hex_part.len() >= 8 && is_ascii_hex_str(hex_part)
+    }
+    false
+}
+
+priv fn extract_systemd_detail_description(unit: str, detail: str) -> str {
+    let trimmed = detail.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let toks = split_ws(trimmed)
+    let unit_idx: Option<u64> = .None
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t == "*" || t == "-" || t == "●" {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(t, unit.trim()) {
+            unit_idx = .Some(i)
+        }
+        break
+    }
+    if unit_idx is .Some(idx) {
+        if idx + 4 < toks.len() {
+            let parts = Vec.new<str>()
+            for j in (idx + 4)..toks.len() {
+                parts.push(toks[j].clone())
+            }
+            return std.text.join(parts, " ")
+        }
+        return ""
+    }
+    trimmed
+}
+
+/// Detect transient one-shot `systemd-run` units (`run-u<N>.service`, `run-p<pid>-i<inv>.service`,
+/// `run-r<hex>.service`, and `run-*.service`/`.scope`/`.timer` with transient or raw-command descriptions)
+/// so ad-hoc probes never emit persistent service-outage anomalies.
+pub fn is_transient_systemd_unit(unit: str, detail: str) -> bool {
+    let clean = std.text.ascii_lower_str(unit.trim())
+    let base = if clean.ends_with(".service") {
+        clean[0..(clean.len() - 8)]
+    } else if clean.ends_with(".scope") {
+        clean[0..(clean.len() - 6)]
+    } else if clean.ends_with(".timer") {
+        clean[0..(clean.len() - 6)]
+    } else {
+        return false
+    }
+    if !base.starts_with("run-") {
+        return false
+    }
+    if is_generated_systemd_run_base(base) {
+        return true
+    }
+    let desc = extract_systemd_detail_description(unit, detail)
+    if desc.is_empty() {
+        return false
+    }
+    if desc.starts_with("/") {
+        return true
+    }
+    let desc_low = std.text.ascii_lower_str(desc)
+    desc_low.contains("transient") ||
+        desc_low.contains("systemd-run") ||
+        desc_low.contains("ad-hoc") ||
+        desc_low.contains("adhoc")
+}
+
+priv fn label_key_has_leaf(key: str, leaf: str) -> bool {
+    key == leaf || key.ends_with(".$leaf") || key.ends_with("/$leaf")
+}
+
+priv fn is_truthy_label_val(val: str) -> bool {
+    val == "true" || val == "1" || val == "yes"
+}
+
+priv fn has_ephemeral_probe_label(labels: str) -> bool {
+    if labels.trim().is_empty() {
+        return false
+    }
+    let entries = labels.split(",")
+    for i in 0..entries.len() {
+        let entry = entries[i].trim()
+        let eq = entry.find("=") catch {
+            NotFound => continue,
+        }
+        let key = std.text.ascii_lower_str(entry[0..eq].trim())
+        let val = std.text.ascii_lower_str(entry[(eq + 1)..entry.len()].trim())
+        if key.is_empty() || val.is_empty() {
+            continue
+        }
+        if is_truthy_label_val(val) {
+            if label_key_has_leaf(key, "ephemeral") ||
+                label_key_has_leaf(key, "probe") ||
+                label_key_has_leaf(key, "transient") ||
+                label_key_has_leaf(key, "acceptance") ||
+                label_key_has_leaf(key, "oneoff") ||
+                label_key_has_leaf(key, "one-off") ||
+                label_key_has_leaf(key, "oneshot") ||
+                label_key_has_leaf(key, "one-shot") ||
+                key == "fleet-hub.ignore" ||
+                key == "fleet_hub.ignore" ||
+                key == "fleet.ignore" {
+                return true
+            }
+        }
+        if label_key_has_leaf(key, "role") ||
+            label_key_has_leaf(key, "kind") ||
+            label_key_has_leaf(key, "lifecycle") ||
+            label_key_has_leaf(key, "purpose") ||
+            label_key_has_leaf(key, "workload") ||
+            label_key_has_leaf(key, "type") {
+            match val {
+                "probe" | "ephemeral" | "transient" | "acceptance" | "oneoff" | "one-off" |
+                "oneshot" | "one-shot" | "smoke" | "smoke-test" | "acceptance-test" | "probe-test" => return true,
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn split_container_name_tokens(name: str) -> Vec<str> {
+    let low = std.text.ascii_lower_str(name.trim())
+    let out = Vec.new<str>()
+    let n = low.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (low.byte(i) == '-' || low.byte(i) == '_' || low.byte(i) == '.' || low.byte(i) == '/') {
+            i += 1
+        }
+        let start = i
+        while i < n && low.byte(i) != '-' && low.byte(i) != '_' && low.byte(i) != '.' && low.byte(i) != '/' {
+            i += 1
+        }
+        if i > start {
+            out.push(low[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Detect ephemeral probe, acceptance-test, and one-off containers by Docker labels
+/// or container naming conventions.
+pub fn is_ephemeral_probe_container(name: str, labels: str) -> bool {
+    if has_ephemeral_probe_label(labels) {
+        return true
+    }
+    let toks = split_container_name_tokens(name)
+    let n = toks.len()
+    for i in 0..n {
+        let tok = toks[i]
+        match tok {
+            "acceptance" | "ephemeral" | "transient" | "oneoff" | "oneshot" | "smoketest" => return true,
+            _ => (),
+        }
+        if i + 1 < n {
+            let next = toks[i + 1]
+            if (tok == "smoke" && next == "test") ||
+                (tok == "one" && (next == "off" || next == "shot")) ||
+                (tok == "probe" && (next == "test" || next == "run" || next == "check")) ||
+                ((tok == "test" || tok == "run") && next == "probe") {
+                return true
+            }
+        }
+    }
+    if n >= 3 && toks[n - 2] == "run" {
+        let suffix = toks[n - 1]
+        if suffix.len() >= 8 && is_ascii_hex_str(suffix) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `s` is a hex SHA/digest string of at least 7 hex characters.
+pub fn is_hex_sha_str(s: str) -> bool {
+    if s.len() < 7 {
+        return false
+    }
+    is_ascii_hex_str(s)
+}
+
+/// Strip optional `repo@sha256:` or `sha256:` prefixes from an image digest or SHA string.
+pub fn strip_digest_prefix(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if (try low.find("@sha256:")) is .Ok(idx) {
+        return low[(idx + 8)..low.len()].clone()
+    }
+    if low.starts_with("sha256:") && low.len() > 7 {
+        return low[7..low.len()].clone()
+    }
+    low
+}
+
+priv fn dr_extract_embedded_sha(raw: str) -> str {
+    let stripped = strip_digest_prefix(raw)
+    if is_hex_sha_str(stripped) {
+        return stripped
+    }
+    if (try raw.find("(")) is .Ok(open_idx) {
+        let rest = raw[(open_idx + 1)..raw.len()].clone()
+        if (try rest.find(")")) is .Ok(close_idx) {
+            let inside = rest[0..close_idx].trim()
+            let clean = if inside.starts_with("#") && inside.len() > 1 {
+                inside[1..inside.len()].trim()
+            } else {
+                inside
+            }
+            if is_hex_sha_str(clean) {
+                return std.text.ascii_lower_str(clean)
+            }
+        }
+    }
+    ""
+}
+
+priv fn dr_strip_version_tag(raw: str) -> str {
+    let t = raw.trim()
+    if (t.starts_with("v") || t.starts_with("V")) && t.len() > 1 {
+        let b1 = t.byte(1)
+        if b1 >= '0' && b1 <= '9' { t[1..t.len()].clone() } else { t.clone() }
+    } else {
+        t.clone()
+    }
+}
+
+priv fn dr_version_without_sha_paren(raw: str) -> str {
+    let s = dr_strip_version_tag(raw)
+    if (try s.find(" (")) is .Ok(idx) {
+        return s[0..idx].trim()
+    }
+    s
+}
+
+/// Compare live running version/SHA/digest against configured expected commit/digest/release.
+pub fn deploy_versions_match(running: str, expected: str, compare_mode: str) -> bool {
+    let run_s = running.trim()
+    let exp_s = expected.trim()
+    if run_s.is_empty() || exp_s.is_empty() {
+        return false
+    }
+    let mode = std.text.ascii_lower_str(compare_mode.trim())
+    if mode == "exact" {
+        return run_s == exp_s
+    }
+
+    if mode != "version" {
+        let exp_hex = strip_digest_prefix(exp_s)
+        if is_hex_sha_str(exp_hex) {
+            let run_hex = dr_extract_embedded_sha(run_s)
+            if run_hex.is_empty() {
+                return false
+            }
+            return run_hex == exp_hex || run_hex.starts_with(exp_hex) || exp_hex.starts_with(run_hex)
+        }
+    }
+
+    if mode == "prefix" {
+        let a = std.text.ascii_lower_str(run_s)
+        let b = std.text.ascii_lower_str(exp_s)
+        return a == b || a.starts_with(b) || b.starts_with(a)
+    }
+
+    let norm_exp = dr_strip_version_tag(exp_s)
+    let norm_run = if exp_s.contains("(") {
+        dr_strip_version_tag(run_s)
+    } else {
+        dr_version_without_sha_paren(run_s)
+    }
+    std.text.ascii_lower_str(norm_run) == std.text.ascii_lower_str(norm_exp)
+}
+
+/// Parse an RFC3339 timestamp string or Unix epoch seconds/milliseconds into Unix epoch seconds.
+/// Returns `0` for empty strings, Go's zero time (`0001-01-01...`), or unparseable values.
+pub fn parse_timestamp_secs(raw: str) -> i64 {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("0001-01-01") || t.starts_with("0000-") {
+        return 0
+    }
+    if (try std.time.parse_rfc3339(t)) is .Ok(ts) {
+        let secs = ts.ns / 1_000_000_000
+        return if secs > 0 { secs } else { 0 }
+    }
+    let epoch = std.num.parse_i64(t) catch {
+        std.Malformed { .. } | std.Overflow => return 0,
+    }
+    if epoch <= 0 {
+        0
+    } else if epoch > 1_000_000_000_000 {
+        epoch / 1000
+    } else {
+        epoch
+    }
+}
+
+/// Returns `true` when `repo` represents a local-only personal repository (such as `local://...`,
+/// `file://...`, empty, or lacking a remote host/owner slash).
+pub fn is_local_only_repo_slug(repo: str) -> bool {
+    let clean = repo.trim()
+    if clean.is_empty() {
+        return true
+    }
+    let low = std.text.ascii_lower_str(clean)
+    if low.starts_with("local://") || low.starts_with("file://") || low.starts_with("/") || low.starts_with("~/") {
+        return true
+    }
+    !clean.contains("/")
+}
+
+/// Returns `true` when `[lab.loop] home` is unset (empty) or does not embed a non-portable
+/// user-specific or stale cockpit checkout path.
+pub fn is_portable_lab_loop_home(raw_home: str) -> bool {
+    let clean = raw_home.trim()
+    if clean.is_empty() {
+        return true
+    }
+    let low = std.text.ascii_lower_str(clean)
+    if clean.starts_with("/Users/") || clean.starts_with("/home/") {
+        return false
+    }
+    if low.starts_with("~/.t3/projects/") || low.contains("/.t3/projects/") {
+        return false
+    }
+    if low.contains(":\\users\\") || low.starts_with("\\users\\") {
+        return false
+    }
+    true
+}
+
+/// Short 12-character hex prefix for human-readable drift summaries.
+pub fn short_sha256_prefix(hex_digest: str) -> str {
+    if hex_digest.len() <= 12 {
+        hex_digest.clone()
+    } else {
+        hex_digest[0..12].clone()
+    }
+}
+
+/// Compute `floor((num * 100) / den)` safely without `i64` overflow.
+pub fn safe_ratio_x100(num: i64, den: i64) -> i64 {
+    if den <= 0 || num <= 0 {
+        return 0
+    }
+    if num > 90_000_000_000_000_000 {
+        (num / den) * 100
+    } else {
+        (num * 100) / den
+    }
+}
+
+/// Returns `true` when an agent-board status denotes a closed/retired/archived/inactive board.
+pub fn is_closed_or_retired_board_status(status: str) -> bool {
+    match std.text.ascii_lower_str(status.trim()) {
+        "closed" | "retired" | "archived" | "inactive" | "deleted" => true,
+        _ => false,
+    }
+}
+
+/// Lifecycle boolean flags parsed from an agent-board JSON record.
+@derive(Copy)
+pub struct BoardLifecycleFlags {
+    pub is_closed: bool = false,
+    pub is_retired: bool = false,
+    pub is_archived: bool = false,
+}
+
+/// Normalize an agent-board status from explicit status string, lifecycle flags, and `paused_at`.
+pub fn normalize_board_status(
+    raw_status: str,
+    flags: BoardLifecycleFlags,
+    paused_at: str,
+) -> str {
+    let st = std.text.ascii_lower_str(raw_status.trim())
+    if is_closed_or_retired_board_status(st) {
+        st
+    } else if flags.is_closed {
+        "closed"
+    } else if flags.is_retired {
+        "retired"
+    } else if flags.is_archived {
+        "archived"
+    } else if !st.is_empty() && st != "active" {
+        st
+    } else if !paused_at.trim().is_empty() {
+        "paused"
+    } else {
+        "active"
+    }
+}
+
+/// Normalize an advisory identifier (CVE/GHSA/RUSTSEC/USN/DSA/AVG/MAL) for canonical matching.
+pub fn normalize_advisory_id(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let up = out.to_str() catch {
+        std.Malformed { .. } => trimmed.clone(),
+    }
+    if up.starts_with("GHSA-") && up.len() > 5 {
+        let tail = std.text.ascii_lower_str(up[5..up.len()].clone())
+        return "GHSA-$tail"
+    }
+    up
+}
+
+/// Check whether `list` contains `needle` under canonical advisory ID normalization.
+pub fn advisory_list_contains_id(list: [str], needle: str) -> bool {
+    let norm = normalize_advisory_id(needle)
+    if norm.is_empty() {
+        return false
+    }
+    for i in 0..list.len {
+        if normalize_advisory_id(list[i]) == norm {
+            return true
+        }
+    }
+    false
+}
+
+/// Normalize raw advisory severity strings or CVSS numeric scores into `critical|high|medium|low|info`.
+pub fn normalize_raw_severity(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "critical" | "crit" | "emergency" | "fatal" => "critical",
+        "high" | "important" => "high",
+        "medium" | "moderate" | "med" | "warn" | "warning" => "medium",
+        "low" | "minor" | "unimportant" | "negligible" => "low",
+        "info" | "informational" | "none" | "unknown" => "info",
+        _ => {
+            if (try std.num.parse_f64(low)) is .Ok(score) {
+                if score >= 9.0 {
+                    "critical"
+                } else if score >= 7.0 {
+                    "high"
+                } else if score >= 4.0 {
+                    "medium"
+                } else if score > 0.0 {
+                    "low"
+                } else {
+                    "info"
+                }
+            } else {
+                "medium"
+            }
+        },
+    }
+}
+
+/// Rank a raw advisory severity (`critical`=4, `high`=3, `medium`=2, `low`=1, `info`=0).
+pub fn raw_severity_rank(sev: str) -> i64 {
+    match normalize_raw_severity(sev) {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+/// Read an optional string field from a `std.json.Cursor` with a fallback default.
+pub fn json_cur_str(obj: std.json.Cursor, key: str, fallback: str) -> str {
+    let v = obj.opt_str(key) catch {
+        std.json.Bad { .. } => return fallback.clone(),
+    }
+    if v is .Some(s) { s } else { fallback.clone() }
+}
+
+/// Read an optional bool field from a `std.json.Cursor` with a fallback default.
+pub fn json_cur_bool(obj: std.json.Cursor, key: str, fallback: bool) -> bool {
+    let v = obj.opt_bool(key) catch {
+        std.json.Bad { .. } => return fallback,
+    }
+    if v is .Some(b) { b } else { fallback }
+}
+
+/// Read a JSON array of non-empty trimmed strings from a `std.json.Cursor`.
+pub fn json_read_str_array(arr_cur_init: std.json.Cursor, max_items: u64, sort_items: bool) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = arr_cur_init
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => return out,
+    }
+    if kind != std.json.Kind.Array {
+        return out
+    }
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let s = elem.as_str() catch {
+            std.json.Bad { .. } => continue,
+        }
+        let clean = s.trim()
+        if !clean.is_empty() {
+            if max_items == 0 || out.len() < max_items {
+                out.push(clean)
+            }
+        }
+    }
+    if sort_items {
+        out.sort()
+    }
+    out
+}

@@ -1,0 +1,78 @@
+namespace fleet_core
+
+test "core version, severity_rank, and hash_payload are deterministic" {
+    assert version() == "0.3.0"
+    assert severity_rank("critical") == 3
+    assert severity_rank("warn") == 2
+    assert severity_rank("info") == 1
+    assert severity_rank("other") == 0
+    let h1 = hash_payload("{\"ok\":true}")
+    let h2 = hash_payload("{\"ok\":true}")
+    let h3 = hash_payload("{\"ok\":false}")
+    assert h1 == h2
+    assert h1 != h3
+    assert h1.len() == 16
+}
+
+test "curl config formatting, response parsing, and retry predicates" {
+    let cfg = format_curl_config("tok-123")?
+    assert cfg.contains("Authorization: Bearer tok-123")
+    assert (try format_curl_config("bad\ntoken")).is_err()
+
+    let (code, body) = parse_curl_http_response("{\"ok\":true}\n200")
+    assert code == 200
+    assert body == "{\"ok\":true}"
+    assert is_retryable_http_status(429)
+    assert is_retryable_http_status(503)
+    assert !is_retryable_http_status(400)
+    assert is_retryable_curl_exit(7)
+    assert !is_retryable_curl_exit(22)
+    assert retry_backoff_ms(0) == 500
+    assert retry_backoff_ms(1) == 1500
+    assert retry_backoff_ms(2) == 3000
+}
+
+test "build_ingest_json and build_retire_source_url encode cleanly" {
+    let facts = [
+        FactInput {
+            entity_key: "host/resources",
+            kind: "host_resources",
+            payload_json: "{\"disk_used_pct\":42}",
+        },
+    ]
+    let payload = build_ingest_json("host@node-a", "node-a", 300, 1_767_000_000, true, facts)
+    assert payload.contains("\"source_id\":\"host@node-a\"")
+    assert payload.contains("\"replace_source\":true")
+    assert payload.contains("\"disk_used_pct\":42")
+
+    let url = build_retire_source_url("http://127.0.0.1:9490/", "node-a", "host@node-a")
+    assert url == "http://127.0.0.1:9490/v1/sources?host=node-a&source_id=host%40node-a"
+}
+
+test "parse_remote_query_cli accepts --hub and rejects --db/--config" {
+    provide { std.sys.Host } {
+        let ok_cli = parse_remote_query_cli([
+            "anomalies", "--hub", "http://127.0.0.1:9490", "--state", "open", "--limit", "10",
+        ])?
+        assert ok_cli.target.hub_url == "http://127.0.0.1:9490"
+        assert ok_cli.target.db_path.is_empty()
+
+        assert (try parse_remote_query_cli(["anomalies", "--db", "/tmp/hub.db"])).is_err()
+        assert (try parse_remote_query_cli(["anomalies", "--config", "config.example.toml"])).is_err()
+    }
+}
+
+test "shared pure helpers preserve expected matching semantics" {
+    assert is_transient_systemd_unit("run-u1234.service", "")
+    assert !is_transient_systemd_unit("sshd.service", "")
+    assert is_ephemeral_probe_container("app-smoke-test-1", "")
+    assert !is_ephemeral_probe_container("fleet-hub", "")
+    assert deploy_versions_match("0.0.27 (#abcdef12)", "abcdef12", "auto")
+    assert deploy_versions_match("v1.2.3", "1.2.3", "auto")
+    assert parse_timestamp_secs("2026-01-01T00:00:00Z") == 1_767_225_600
+    assert is_local_only_repo_slug("local://sandbox")
+    assert !is_local_only_repo_slug("example/app")
+    assert is_portable_lab_loop_home("")
+    assert !is_portable_lab_loop_home("/home/user/repo")
+    assert short_sha256_prefix("0123456789abcdef") == "0123456789ab"
+}
