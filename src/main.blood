@@ -10,9 +10,9 @@ pub fn format_banner() -> str {
 
 priv fn collect_subcommand_usage_line(sub: str) -> Option<str> {
     match sub {
-        "host" => .Some("fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--dry-run]"),
-        "workstation" => .Some("fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--check-homebrew] [--homebrew-file PATH] [--brew-watch PKG]... [--check-macos-posture] [--macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--check-wifi] [--wifi-interface IFACE] [--wifi-file PATH] [--wifi-disconnect-log PATH] [--allow-wifi-disconnected] [--check-gateway] [--gateway-ip IP] [--gateway-route-file PATH] [--gateway-ping-file PATH] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]"),
-        "schedule" => .Some("fleet-hub collect schedule [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--launchd-ignore LABEL]... [--macos-runner] [--linux-power] [--power-supply-dir DIR] [--no-require-ac] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--expect-disksleep-zero] [--pmset-expect KEY=VAL]... [--container-vm NAME]... [--apfs-mount PATH] [--apfs-warn N] [--apfs-critical N] [--systemd-user] [--no-systemd-user] [--no-systemd-system] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-oneshot UNIT]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--systemd-user-oneshot UNIT]... [--timer-max-age-secs N] [--timer-grace-secs N] [--dry-run]"),
+        "host" => .Some("fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--check-macos-battery] [--charger-min-watts N] [--check-smart] [--smart-device DEV]... [--check-btrfs-stats] [--btrfs-mount PATH]... [--check-snapper] [--snapper-config NAME]... [--check-ntp] [--ntp-server HOST] [--ntp-warn-ms N] [--ntp-critical-ms N] [--check-kernel-health] [--reboot-required-path PATH] [--check-kernel-errors] [--kernel-error-warn N] [--kernel-error-critical N] [--dry-run]"),
+        "workstation" => .Some("fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--check-homebrew] [--homebrew-file PATH] [--brew-watch PKG]... [--check-macos-posture] [--macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--check-macos-battery] [--charger-min-watts N] [--check-smart] [--smart-device DEV]... [--check-btrfs-stats] [--btrfs-mount PATH]... [--check-snapper] [--snapper-config NAME]... [--check-ntp] [--ntp-server HOST] [--ntp-warn-ms N] [--ntp-critical-ms N] [--check-kernel-health] [--reboot-required-path PATH] [--check-kernel-errors] [--kernel-error-warn N] [--kernel-error-critical N] [--check-wifi] [--wifi-interface IFACE] [--wifi-file PATH] [--wifi-disconnect-log PATH] [--allow-wifi-disconnected] [--check-gateway] [--gateway-ip IP] [--gateway-route-file PATH] [--gateway-ping-file PATH] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]"),
+        "schedule" => .Some("fleet-hub collect schedule [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--launchd-ignore LABEL]... [--macos-runner] [--linux-power] [--power-supply-dir DIR] [--no-require-ac] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--expect-disksleep-zero] [--pmset-expect KEY=VAL]... [--container-vm NAME]... [--apfs-mount PATH] [--apfs-warn N] [--apfs-critical N] [--systemd-user] [--no-systemd-user] [--no-systemd-system] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-oneshot UNIT]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--systemd-user-oneshot UNIT]... [--timer-max-age-secs N] [--timer-grace-secs N] [--state-file PATH] [--check-macos-battery] [--charger-min-watts N] [--check-smart] [--smart-device DEV]... [--check-btrfs-stats] [--btrfs-mount PATH]... [--check-snapper] [--snapper-config NAME]... [--check-ntp] [--ntp-server HOST] [--ntp-warn-ms N] [--ntp-critical-ms N] [--check-kernel-health] [--reboot-required-path PATH] [--check-kernel-errors] [--kernel-error-warn N] [--kernel-error-critical N] [--dry-run]"),
         "profiler" => .Some("fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]"),
         "repo" => .Some("fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--check-security-alerts] [--dependabot-json PATH] [--secret-scanning-json PATH] [--hub URL] [--interval SECS] [--dry-run]"),
         "security" => .Some("fleet-hub collect security [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--snapshot-file PATH] [--snapshot-dir DIR] [--sshd-log PATH] [--vault-log PATH] [--ci-guard-log PATH] [--hub-auth-log PATH] [--nft-file PATH] [--ufw-status-file PATH] [--ufw-raw-file PATH] [--ufw-log PATH] [--state-file PATH] [--expected-drop-rule PAT]... [--expected-drop-port PORT]... [--protected-port PORT]... [--protected-interface IFACE]... [--max-samples N] [--dry-run]"),
@@ -288,6 +288,7 @@ pub fn build_workstation_collect_config(
     let cli_gateway_ip: Option<str> = .None
     let cli_gateway_route_file: Option<str> = .None
     let cli_gateway_ping_file: Option<str> = .None
+    let cli_hw = default_hardware_health_config()
     let dry_run = false
 
     let i: u64 = 0
@@ -579,6 +580,8 @@ pub fn build_workstation_collect_config(
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
+        } else if try_parse_hardware_cli_arg(ws_args, i, mut cli_hw)? is .Some(next_i) {
+            i = next_i
         } else {
             fail ConfigError { message: "unknown collect workstation option: '$a'" }
         }
@@ -646,6 +649,7 @@ pub fn build_workstation_collect_config(
     for j in 0..cli_watch_units.len() {
         cfg.watch_user_units.push(cli_watch_units[j].clone())
     }
+    merge_hardware_cli_overrides(mut cfg.hardware, cli_hw)?
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "--battery-critical-pct (${cfg.battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.battery_warn_pct})" }
     }
@@ -1225,6 +1229,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
     let crash_burst_critical: i64 = -1
     let diagnostic_reports_dir = ""
     let pstore_dir = ""
+    let host_hw = default_hardware_health_config()
 
     let i: u64 = 2
     while i < args.len {
@@ -1320,8 +1325,25 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run = true
             i += 1
         } else {
-            i += 1
+            let parsed_hw = try_parse_hardware_cli_arg(args, i, mut host_hw) catch {
+                e => {
+                    std.sys.Stdio.eprintln("error: ${e.message}")
+                    return 2
+                },
+            }
+            if parsed_hw is .Some(next_i) {
+                i = next_i
+            } else {
+                i += 1
+            }
         }
+    }
+
+    validate_hardware_health_config(host_hw) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
     }
 
     match sub {
@@ -1346,6 +1368,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             crash_burst_critical,
             diagnostic_reports_dir,
             pstore_dir,
+            hardware: host_hw,
             dry_run,
         }),
         "profiler" => {

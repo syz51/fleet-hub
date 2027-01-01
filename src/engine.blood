@@ -239,8 +239,11 @@ priv fn max_severity(a: str, b: str) -> str {
 priv fn battery_health_fault_severity(health_low: str) -> str {
     match health_low {
         "dead" | "overheat" | "over voltage" | "over_voltage" | "over current" | "over_current" |
-        "safety timer expire" | "safety_timer_expire" | "watchdog timer expire" | "watchdog_timer_expire" | "hot" => "critical",
-        "unspecified failure" | "unspecified_failure" | "calibration required" | "calibration_required" | "cold" => "warn",
+        "safety timer expire" | "safety_timer_expire" | "watchdog timer expire" | "watchdog_timer_expire" | "hot" |
+        "replace now" | "replace_now" | "poor" | "failed" | "permanent failure" | "permanent_failure" => "critical",
+        "unspecified failure" | "unspecified_failure" | "calibration required" | "calibration_required" | "cold" |
+        "service recommended" | "service_recommended" | "service battery" | "service_battery" |
+        "replace soon" | "replace_soon" | "check battery" | "check_battery" | "fair" => "warn",
         _ => "",
     }
 }
@@ -637,6 +640,25 @@ priv fn eval_host_resources(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec
                 evidence_json: e.payload_json.clone(),
             })
         }
+    }
+
+    // Opt-in AC charger under-wattage detection (e.g. macOS SPPowerDataType / ioreg AdapterDetails)
+    let charger_connected = json_bool(e.payload_json, "charger_connected", ac_power)
+    let charger_watts = json_i64(e.payload_json, "charger_watts", -1)
+    let payload_min_watts = json_i64(e.payload_json, "charger_min_watts", -1)
+    let eff_min_watts = if payload_min_watts >= 0 { payload_min_watts } else { cfg.power_min_charger_watts }
+    if charger_connected && charger_watts > 0 && eff_min_watts > 0 && charger_watts < eff_min_watts {
+        let sev = if charger_watts * 2 <= eff_min_watts { "critical" } else { "warn" }
+        out.push(AnomalyFinding {
+            dedup_key: "charger_wattage:${e.host}",
+            severity: sev,
+            category: "hardware",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Low AC charger wattage on ${e.host} (${charger_watts}W < ${eff_min_watts}W)",
+            summary: "AC charger on ${e.host} is supplying ${charger_watts}W (minimum expected ${eff_min_watts}W)",
+            evidence_json: e.payload_json.clone(),
+        })
     }
 
     // macOS always-on runner sleep / power-management policy drift
@@ -1133,6 +1155,314 @@ priv fn eval_vm_state(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anoma
                 evidence_json: e.payload_json.clone(),
             })
         }
+    }
+}
+
+priv fn eval_disk_smart(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let device = json_str(e.payload_json, "device", e.entity_key)
+    let model = json_str(e.payload_json, "model", "")
+    let health_passed = json_bool(e.payload_json, "health_passed", true)
+    let critical_warning = json_i64(e.payload_json, "critical_warning", 0)
+    let pct_used = json_i64(e.payload_json, "percentage_used", -1)
+    let avail_spare = json_i64(e.payload_json, "available_spare", -1)
+    let spare_thresh = json_i64(e.payload_json, "available_spare_threshold", -1)
+    let media_errors = json_i64(e.payload_json, "media_errors", 0)
+    let unsafe_delta = json_i64(e.payload_json, "unsafe_shutdowns_delta", 0)
+    let temp_c = json_i64(e.payload_json, "temp_c", -1)
+
+    let p_wear_warn = json_i64(e.payload_json, "smart_wear_warn_pct", -1)
+    let p_wear_crit = json_i64(e.payload_json, "smart_wear_critical_pct", -1)
+    let wear_warn = if p_wear_warn >= 0 { p_wear_warn } else { cfg.smart_wear_warn_pct }
+    let wear_crit = if p_wear_crit >= 0 { p_wear_crit } else { cfg.smart_wear_critical_pct }
+
+    let p_spare_warn = json_i64(e.payload_json, "smart_spare_warn_pct", -1)
+    let p_spare_crit = json_i64(e.payload_json, "smart_spare_critical_pct", -1)
+    let spare_warn = if p_spare_warn >= 0 { p_spare_warn } else { cfg.smart_spare_warn_pct }
+    let spare_crit = if p_spare_crit >= 0 { p_spare_crit } else { cfg.smart_spare_critical_pct }
+
+    let p_temp_warn = json_i64(e.payload_json, "smart_temp_warn_c", -1)
+    let p_temp_crit = json_i64(e.payload_json, "smart_temp_critical_c", -1)
+    let temp_warn = if p_temp_warn >= 0 { p_temp_warn } else { cfg.smart_temp_warn_c }
+    let temp_crit = if p_temp_crit >= 0 { p_temp_crit } else { cfg.smart_temp_critical_c }
+
+    let p_us_warn = json_i64(e.payload_json, "smart_unsafe_shutdowns_warn", -1)
+    let p_us_crit = json_i64(e.payload_json, "smart_unsafe_shutdowns_critical", -1)
+    let us_warn = if p_us_warn >= 0 { p_us_warn } else { cfg.smart_unsafe_shutdowns_warn }
+    let us_crit = if p_us_crit >= 0 { p_us_crit } else { cfg.smart_unsafe_shutdowns_critical }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if !health_passed {
+        sev = max_severity(sev, "critical")
+        reasons.push("SMART overall health FAILED")
+    }
+    if critical_warning != 0 {
+        sev = max_severity(sev, "critical")
+        reasons.push("critical_warning=$critical_warning")
+    }
+    if media_errors > 0 {
+        sev = max_severity(sev, "critical")
+        reasons.push("media_errors=$media_errors")
+    }
+    if pct_used >= 0 {
+        if wear_crit > 0 && pct_used >= wear_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("wear=${pct_used}% (critical >= ${wear_crit}%)")
+        } else if wear_warn > 0 && pct_used >= wear_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("wear=${pct_used}% (warn >= ${wear_warn}%)")
+        }
+    }
+    if avail_spare >= 0 {
+        let drive_crit = spare_thresh > 0 && avail_spare <= spare_thresh
+        let cfg_crit = spare_crit > 0 && avail_spare <= spare_crit
+        let cfg_warn = spare_warn > 0 && avail_spare <= spare_warn
+        if drive_crit || cfg_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("available_spare=${avail_spare}% (critical <= ${if drive_crit { spare_thresh } else { spare_crit }}%)")
+        } else if cfg_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("available_spare=${avail_spare}% (warn <= ${spare_warn}%)")
+        }
+    }
+    if temp_c > 0 {
+        if temp_crit > 0 && temp_c >= temp_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("temp=${temp_c}C (critical >= ${temp_crit}C)")
+        } else if temp_warn > 0 && temp_c >= temp_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("temp=${temp_c}C (warn >= ${temp_warn}C)")
+        }
+    }
+    if unsafe_delta > 0 {
+        if us_crit > 0 && unsafe_delta >= us_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("unsafe_shutdowns=+$unsafe_delta (critical >= $us_crit)")
+        } else if us_warn > 0 && unsafe_delta >= us_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("unsafe_shutdowns=+$unsafe_delta (warn >= $us_warn)")
+        }
+    }
+
+    if !sev.is_empty() && !reasons.is_empty() {
+        let model_tag = if model.is_empty() { "" } else { " ($model)" }
+        out.push(AnomalyFinding {
+            dedup_key: "disk_smart:${e.host}:$device",
+            severity: sev,
+            category: "hardware",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "SSD/NVMe SMART degradation on ${e.host} ($device)",
+            summary: "Drive $device$model_tag on ${e.host}: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_btrfs_health(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let mount = json_str(e.payload_json, "mount", "")
+    let write_errs = json_i64(e.payload_json, "write_io_errs", 0)
+    let read_errs = json_i64(e.payload_json, "read_io_errs", 0)
+    let flush_errs = json_i64(e.payload_json, "flush_io_errs", 0)
+    let corr_errs = json_i64(e.payload_json, "corruption_errs", 0)
+    let gen_errs = json_i64(e.payload_json, "generation_errs", 0)
+    let total_errs = json_i64(e.payload_json, "total_errs", write_errs + read_errs + flush_errs + corr_errs + gen_errs)
+    if total_errs > 0 || write_errs > 0 || read_errs > 0 || flush_errs > 0 || corr_errs > 0 || gen_errs > 0 {
+        let eff_total = if total_errs > 0 { total_errs } else { write_errs + read_errs + flush_errs + corr_errs + gen_errs }
+        let sev = if corr_errs > 0 || gen_errs > 0 || eff_total >= 5 { "critical" } else { "warn" }
+        let eff_mount = if mount.is_empty() { "/" } else { mount.clone() }
+        let err_sum = json_str(e.payload_json, "error_summary", "")
+        let detail = if !err_sum.is_empty() {
+            err_sum
+        } else {
+            "write_io=$write_errs, read_io=$read_errs, flush_io=$flush_errs, corruption=$corr_errs, generation=$gen_errs"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "btrfs_device_errors:${e.host}:$eff_mount",
+            severity: sev,
+            category: "hardware",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Btrfs device integrity errors on ${e.host} ($eff_mount: $eff_total)",
+            summary: "Non-zero Btrfs device stats on ${e.host} ($eff_mount): $detail",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let snap_cfg = json_str(e.payload_json, "snapper_config", "")
+    let snap_count = json_i64(e.payload_json, "snapper_snapshots", -1)
+    let snap_used_mib = json_i64(e.payload_json, "snapper_used_mib", -1)
+    if snap_count >= 0 || snap_used_mib >= 0 {
+        let p_cnt_warn = json_i64(e.payload_json, "snapper_warn_count", -1)
+        let p_cnt_crit = json_i64(e.payload_json, "snapper_critical_count", -1)
+        let cnt_warn = if p_cnt_warn >= 0 { p_cnt_warn } else { cfg.snapper_snapshots_warn }
+        let cnt_crit = if p_cnt_crit >= 0 { p_cnt_crit } else { cfg.snapper_snapshots_critical }
+
+        let p_gib_warn = json_i64(e.payload_json, "snapper_warn_gib", -1)
+        let p_gib_crit = json_i64(e.payload_json, "snapper_critical_gib", -1)
+        let gib_warn = if p_gib_warn >= 0 { p_gib_warn } else { cfg.snapper_used_warn_gib }
+        let gib_crit = if p_gib_crit >= 0 { p_gib_crit } else { cfg.snapper_used_critical_gib }
+
+        let reasons = Vec.new<str>()
+        let sev = ""
+        if snap_count >= 0 {
+            if cnt_crit > 0 && snap_count >= cnt_crit {
+                sev = max_severity(sev, "critical")
+                reasons.push("$snap_count snapshots (critical >= $cnt_crit)")
+            } else if cnt_warn > 0 && snap_count >= cnt_warn {
+                sev = max_severity(sev, "warn")
+                reasons.push("$snap_count snapshots (warn >= $cnt_warn)")
+            }
+        }
+        if snap_used_mib >= 0 {
+            let used_gib = snap_used_mib / 1024
+            if gib_crit > 0 && snap_used_mib >= gib_crit * 1024 {
+                sev = max_severity(sev, "critical")
+                reasons.push("${used_gib} GiB used (critical >= ${gib_crit} GiB)")
+            } else if gib_warn > 0 && snap_used_mib >= gib_warn * 1024 {
+                sev = max_severity(sev, "warn")
+                reasons.push("${used_gib} GiB used (warn >= ${gib_warn} GiB)")
+            }
+        }
+        if !sev.is_empty() && !reasons.is_empty() {
+            let label = if !snap_cfg.is_empty() { snap_cfg } else if !mount.is_empty() { mount } else { "root" }
+            out.push(AnomalyFinding {
+                dedup_key: "snapper_bloat:${e.host}:$label",
+                severity: sev,
+                category: "resource",
+                host: e.host.clone(),
+                entity_key: e.entity_key.clone(),
+                title: "Snapper snapshot bloat on ${e.host} ($label)",
+                summary: "Snapper config '$label' on ${e.host}: ${std.text.join(reasons, "; ")}",
+                evidence_json: e.payload_json.clone(),
+            })
+        }
+    }
+}
+
+priv fn eval_clock_sync(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let source = json_str(e.payload_json, "source", "ntp")
+    let synchronized = json_bool(e.payload_json, "synchronized", true)
+    let ntp_active = json_bool(e.payload_json, "ntp_active", true)
+    let offset_ms = json_i64(e.payload_json, "offset_ms", 0)
+    let has_offset = json_bool(e.payload_json, "has_offset", false)
+    let reference = json_str(e.payload_json, "reference", "")
+    let detail = json_str(e.payload_json, "detail", "")
+
+    let p_warn = json_i64(e.payload_json, "warn_offset_ms", -1)
+    let p_crit = json_i64(e.payload_json, "critical_offset_ms", -1)
+    let warn_ms = if p_warn >= 0 { p_warn } else { cfg.ntp_offset_warn_ms }
+    let crit_ms = if p_crit >= 0 { p_crit } else { cfg.ntp_offset_critical_ms }
+
+    let abs_ms = if offset_ms < 0 { -offset_ms } else { offset_ms }
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if !ntp_active {
+        sev = max_severity(sev, "warn")
+        reasons.push("NTP service inactive")
+    }
+    if !synchronized {
+        sev = max_severity(sev, "warn")
+        reasons.push("system clock not synchronized")
+    }
+    if has_offset {
+        if crit_ms > 0 && abs_ms >= crit_ms {
+            sev = max_severity(sev, "critical")
+            reasons.push("offset=${offset_ms}ms (critical >= ${crit_ms}ms)")
+        } else if warn_ms > 0 && abs_ms >= warn_ms {
+            sev = max_severity(sev, "warn")
+            reasons.push("offset=${offset_ms}ms (warn >= ${warn_ms}ms)")
+        }
+    }
+
+    if !sev.is_empty() && !reasons.is_empty() {
+        let ref_tag = if reference.is_empty() { "" } else { ", ref=$reference" }
+        let det_tag = if detail.is_empty() { "" } else { " ($detail)" }
+        let offset_exceeded = has_offset && ((crit_ms > 0 && abs_ms >= crit_ms) || (warn_ms > 0 && abs_ms >= warn_ms))
+        let title = if offset_exceeded {
+            "Clock/NTP drift on ${e.host} (${offset_ms}ms via $source)"
+        } else {
+            "Clock/NTP unsynchronized on ${e.host} ($source)"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "clock_sync:${e.host}",
+            severity: sev,
+            category: "hardware",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary: "Clock/NTP health via $source on ${e.host}: ${std.text.join(reasons, "; ")}$ref_tag$det_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_kernel_health(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let running_k = json_str(e.payload_json, "running_kernel", "")
+    let installed_k = json_str(e.payload_json, "installed_kernel", "")
+    let k_pkg = json_str(e.payload_json, "kernel_package", "")
+    let k_mismatch = json_bool(e.payload_json, "kernel_mismatch", false)
+    let reboot_req = json_bool(e.payload_json, "reboot_required", false)
+    let reboot_reason = json_str(e.payload_json, "reboot_reason", "")
+    let reboot_pkgs = json_str_list(e.payload_json, "reboot_packages")
+
+    if reboot_req || k_mismatch {
+        let sev = if cfg.kernel_reboot_required_severity.is_empty() {
+            "warn"
+        } else {
+            cfg.kernel_reboot_required_severity.clone()
+        }
+        let parts = Vec.new<str>()
+        if !reboot_reason.is_empty() {
+            parts.push(reboot_reason)
+        } else if k_mismatch {
+            let pkg_tag = if k_pkg.is_empty() { "installed" } else { k_pkg.clone() }
+            parts.push("running kernel $running_k != $pkg_tag $installed_k")
+        } else {
+            parts.push("reboot required")
+        }
+        if !reboot_pkgs.is_empty() {
+            parts.push("packages: ${std.text.join(reboot_pkgs, ", ")}")
+        }
+        let title = if k_mismatch {
+            "Kernel reboot required on ${e.host} (running $running_k vs installed $installed_k)"
+        } else {
+            "Reboot required on ${e.host}"
+        }
+        out.push(AnomalyFinding {
+            dedup_key: "kernel_reboot_required:${e.host}",
+            severity: sev,
+            category: "stability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title,
+            summary: "Host ${e.host} requires reboot: ${std.text.join(parts, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
+    let err_delta = json_i64(e.payload_json, "error_burst_delta", 0)
+    let p_warn = json_i64(e.payload_json, "error_burst_warn", -1)
+    let p_crit = json_i64(e.payload_json, "error_burst_critical", -1)
+    let warn_th = if p_warn >= 0 { p_warn } else { cfg.kernel_error_burst_warn }
+    let crit_th = if p_crit >= 0 { p_crit } else { cfg.kernel_error_burst_critical }
+    if err_delta > 0 && ((warn_th > 0 && err_delta >= warn_th) || (crit_th > 0 && err_delta >= crit_th)) {
+        let sev = if crit_th > 0 && err_delta >= crit_th { "critical" } else { "warn" }
+        let log_src = json_str(e.payload_json, "error_log_source", "kernel")
+        let err_sum = json_str(e.payload_json, "error_burst_summary", "")
+        let sample_tag = if err_sum.is_empty() { "" } else { ": $err_sum" }
+        out.push(AnomalyFinding {
+            dedup_key: "kernel_error_burst:${e.host}",
+            severity: sev,
+            category: "stability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Kernel error burst on ${e.host} (+$err_delta via $log_src)",
+            summary: "Detected $err_delta new kernel error(s) via $log_src on ${e.host} (warn >= $warn_th, critical >= $crit_th)$sample_tag",
+            evidence_json: e.payload_json.clone(),
+        })
     }
 }
 
@@ -6004,6 +6334,10 @@ pub fn evaluate_anomalies(
             "schedule_run" => eval_schedule_run(e, mut out),
             "vm_state" => eval_vm_state(e, cfg, mut out),
             "thermal_health" => eval_thermal_health(e, cfg, mut out),
+            "disk_smart" => eval_disk_smart(e, cfg, mut out),
+            "btrfs_health" => eval_btrfs_health(e, cfg, mut out),
+            "clock_sync" => eval_clock_sync(e, cfg, mut out),
+            "kernel_health" => eval_kernel_health(e, cfg, mut out),
             "health_hook" => eval_health_hook(e, mut out),
             "security_logs" => eval_security_logs(e, cfg, mut out),
             "firewall_drops" => eval_firewall_drops(e, cfg, mut out),

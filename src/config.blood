@@ -236,6 +236,24 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let power_battery_wear_critical_pct: i64 = 50
     let power_battery_cycles_warn: i64 = 0
     let power_battery_cycles_critical: i64 = 0
+    let power_min_charger_watts: i64 = 0
+    let smart_wear_warn_pct: i64 = 80
+    let smart_wear_critical_pct: i64 = 95
+    let smart_spare_warn_pct: i64 = 20
+    let smart_spare_critical_pct: i64 = 10
+    let smart_temp_warn_c: i64 = 70
+    let smart_temp_critical_c: i64 = 80
+    let smart_unsafe_shutdowns_warn: i64 = 1
+    let smart_unsafe_shutdowns_critical: i64 = 5
+    let snapper_snapshots_warn: i64 = 50
+    let snapper_snapshots_critical: i64 = 100
+    let snapper_used_warn_gib: i64 = 50
+    let snapper_used_critical_gib: i64 = 100
+    let ntp_offset_warn_ms: i64 = 100
+    let ntp_offset_critical_ms: i64 = 1000
+    let kernel_reboot_required_severity = "warn"
+    let kernel_error_burst_warn: i64 = 5
+    let kernel_error_burst_critical: i64 = 20
     let stability_unexpected_reboot_enabled = false
     let stability_unexpected_reboot_severity = "warn"
     let stability_panic_burst_warn: i64 = 0
@@ -801,12 +819,93 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         if opt_i64_field(pwr, "power", "battery_cycles_critical")? is .Some(v) {
             power_battery_cycles_critical = validate_range("power", "battery_cycles_critical", v, 0, 100_000)?
         }
+        if opt_i64_field(pwr, "power", "min_charger_watts")? is .Some(v) {
+            power_min_charger_watts = validate_range("power", "min_charger_watts", v, 0, 1000)?
+        }
     }
     if power_battery_wear_warn_pct > 0 && power_battery_wear_critical_pct > 0 && power_battery_wear_warn_pct > power_battery_wear_critical_pct {
         fail ConfigError { message: "power.battery_wear_warn_pct ($power_battery_wear_warn_pct) must not exceed power.battery_wear_critical_pct ($power_battery_wear_critical_pct)" }
     }
     if power_battery_cycles_warn > 0 && power_battery_cycles_critical > 0 && power_battery_cycles_warn > power_battery_cycles_critical {
         fail ConfigError { message: "power.battery_cycles_warn ($power_battery_cycles_warn) must not exceed power.battery_cycles_critical ($power_battery_cycles_critical)" }
+    }
+
+    if opt_table_field(doc, "root", "hardware")? is .Some(hw) {
+        if opt_i64_field(hw, "hardware", "smart_wear_warn_pct")? is .Some(v) {
+            smart_wear_warn_pct = validate_range("hardware", "smart_wear_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(hw, "hardware", "smart_wear_critical_pct")? is .Some(v) {
+            smart_wear_critical_pct = validate_range("hardware", "smart_wear_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(hw, "hardware", "smart_spare_warn_pct")? is .Some(v) {
+            smart_spare_warn_pct = validate_range("hardware", "smart_spare_warn_pct", v, 0, 100)?
+        }
+        if opt_i64_field(hw, "hardware", "smart_spare_critical_pct")? is .Some(v) {
+            smart_spare_critical_pct = validate_range("hardware", "smart_spare_critical_pct", v, 0, 100)?
+        }
+        if opt_i64_field(hw, "hardware", "smart_temp_warn_c")? is .Some(v) {
+            smart_temp_warn_c = validate_range("hardware", "smart_temp_warn_c", v, 0, 150)?
+        }
+        if opt_i64_field(hw, "hardware", "smart_temp_critical_c")? is .Some(v) {
+            smart_temp_critical_c = validate_range("hardware", "smart_temp_critical_c", v, 0, 150)?
+        }
+        if opt_i64_field(hw, "hardware", "smart_unsafe_shutdowns_warn")? is .Some(v) {
+            smart_unsafe_shutdowns_warn = validate_range("hardware", "smart_unsafe_shutdowns_warn", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(hw, "hardware", "smart_unsafe_shutdowns_critical")? is .Some(v) {
+            smart_unsafe_shutdowns_critical = validate_range("hardware", "smart_unsafe_shutdowns_critical", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(hw, "hardware", "snapper_snapshots_warn")? is .Some(v) {
+            snapper_snapshots_warn = validate_range("hardware", "snapper_snapshots_warn", v, 0, 100_000)?
+        }
+        if opt_i64_field(hw, "hardware", "snapper_snapshots_critical")? is .Some(v) {
+            snapper_snapshots_critical = validate_range("hardware", "snapper_snapshots_critical", v, 0, 100_000)?
+        }
+        if opt_i64_field(hw, "hardware", "snapper_used_warn_gib")? is .Some(v) {
+            snapper_used_warn_gib = validate_range("hardware", "snapper_used_warn_gib", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(hw, "hardware", "snapper_used_critical_gib")? is .Some(v) {
+            snapper_used_critical_gib = validate_range("hardware", "snapper_used_critical_gib", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(hw, "hardware", "ntp_offset_warn_ms")? is .Some(v) {
+            ntp_offset_warn_ms = validate_range("hardware", "ntp_offset_warn_ms", v, 0, 3_600_000)?
+        }
+        if opt_i64_field(hw, "hardware", "ntp_offset_critical_ms")? is .Some(v) {
+            ntp_offset_critical_ms = validate_range("hardware", "ntp_offset_critical_ms", v, 0, 3_600_000)?
+        }
+        if opt_str_field(hw, "hardware", "kernel_reboot_required_severity")? is .Some(s) {
+            kernel_reboot_required_severity = validate_severity("hardware", "kernel_reboot_required_severity", s)?
+        }
+        if opt_i64_field(hw, "hardware", "kernel_error_burst_warn")? is .Some(v) {
+            kernel_error_burst_warn = validate_range("hardware", "kernel_error_burst_warn", v, 0, 1_000_000)?
+        }
+        if opt_i64_field(hw, "hardware", "kernel_error_burst_critical")? is .Some(v) {
+            kernel_error_burst_critical = validate_range("hardware", "kernel_error_burst_critical", v, 0, 1_000_000)?
+        }
+    }
+    if smart_wear_warn_pct > 0 && smart_wear_critical_pct > 0 && smart_wear_warn_pct > smart_wear_critical_pct {
+        fail ConfigError { message: "hardware.smart_wear_warn_pct ($smart_wear_warn_pct) must not exceed hardware.smart_wear_critical_pct ($smart_wear_critical_pct)" }
+    }
+    if smart_spare_warn_pct > 0 && smart_spare_critical_pct > 0 && smart_spare_critical_pct > smart_spare_warn_pct {
+        fail ConfigError { message: "hardware.smart_spare_critical_pct ($smart_spare_critical_pct) must not exceed hardware.smart_spare_warn_pct ($smart_spare_warn_pct)" }
+    }
+    if smart_temp_warn_c > 0 && smart_temp_critical_c > 0 && smart_temp_warn_c > smart_temp_critical_c {
+        fail ConfigError { message: "hardware.smart_temp_warn_c ($smart_temp_warn_c) must not exceed hardware.smart_temp_critical_c ($smart_temp_critical_c)" }
+    }
+    if smart_unsafe_shutdowns_warn > 0 && smart_unsafe_shutdowns_critical > 0 && smart_unsafe_shutdowns_warn > smart_unsafe_shutdowns_critical {
+        fail ConfigError { message: "hardware.smart_unsafe_shutdowns_warn ($smart_unsafe_shutdowns_warn) must not exceed hardware.smart_unsafe_shutdowns_critical ($smart_unsafe_shutdowns_critical)" }
+    }
+    if snapper_snapshots_warn > 0 && snapper_snapshots_critical > 0 && snapper_snapshots_warn > snapper_snapshots_critical {
+        fail ConfigError { message: "hardware.snapper_snapshots_warn ($snapper_snapshots_warn) must not exceed hardware.snapper_snapshots_critical ($snapper_snapshots_critical)" }
+    }
+    if snapper_used_warn_gib > 0 && snapper_used_critical_gib > 0 && snapper_used_warn_gib > snapper_used_critical_gib {
+        fail ConfigError { message: "hardware.snapper_used_warn_gib ($snapper_used_warn_gib) must not exceed hardware.snapper_used_critical_gib ($snapper_used_critical_gib)" }
+    }
+    if ntp_offset_warn_ms > 0 && ntp_offset_critical_ms > 0 && ntp_offset_warn_ms > ntp_offset_critical_ms {
+        fail ConfigError { message: "hardware.ntp_offset_warn_ms ($ntp_offset_warn_ms) must not exceed hardware.ntp_offset_critical_ms ($ntp_offset_critical_ms)" }
+    }
+    if kernel_error_burst_warn > 0 && kernel_error_burst_critical > 0 && kernel_error_burst_warn > kernel_error_burst_critical {
+        fail ConfigError { message: "hardware.kernel_error_burst_warn ($kernel_error_burst_warn) must not exceed hardware.kernel_error_burst_critical ($kernel_error_burst_critical)" }
     }
 
     if opt_table_field(doc, "root", "stability")? is .Some(stb) {
@@ -1641,6 +1740,24 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
             power_battery_wear_critical_pct,
             power_battery_cycles_warn,
             power_battery_cycles_critical,
+            power_min_charger_watts,
+            smart_wear_warn_pct,
+            smart_wear_critical_pct,
+            smart_spare_warn_pct,
+            smart_spare_critical_pct,
+            smart_temp_warn_c,
+            smart_temp_critical_c,
+            smart_unsafe_shutdowns_warn,
+            smart_unsafe_shutdowns_critical,
+            snapper_snapshots_warn,
+            snapper_snapshots_critical,
+            snapper_used_warn_gib,
+            snapper_used_critical_gib,
+            ntp_offset_warn_ms,
+            ntp_offset_critical_ms,
+            kernel_reboot_required_severity,
+            kernel_error_burst_warn,
+            kernel_error_burst_critical,
             stability_unexpected_reboot_enabled,
             stability_unexpected_reboot_severity,
             stability_panic_burst_warn,

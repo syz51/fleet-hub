@@ -1,0 +1,1054 @@
+namespace fleet_hub
+
+priv fn hw_test_entity(host: str, fact: FactInput) -> EntityRecord {
+    EntityRecord {
+        host: host.clone(),
+        entity_key: fact.entity_key.clone(),
+        source_id: "hw-test",
+        kind: fact.kind.clone(),
+        payload_json: fact.payload_json.clone(),
+        payload_hash: hash_payload(fact.payload_json),
+        first_seen_at: 1000,
+        last_seen_at: 1000,
+        updated_at: 1000,
+    }
+}
+
+// ============================================================================
+// 1. macOS Battery Wear & AC Charger Info
+// ============================================================================
+
+test "parse_macos_sppower_battery parses Apple Silicon and Intel fixtures" {
+    let modern_fixture = """
+Power:
+
+    Battery Information:
+
+      Model Information:
+        Manufacturer: ExampleCell
+      Charge Information:
+        Fully Charged: Yes
+        Charging: No
+        State of Charge (%): 100
+      Health Information:
+        Cycle Count: 142
+        Condition: Normal
+        Maximum Capacity: 91%
+
+    AC Charger Information:
+
+      Connected: Yes
+      ID: 0x0000
+      Wattage (W): 96
+      Charging: No
+"""
+    let d1 = parse_macos_sppower_battery(modern_fixture)
+    assert d1.has_battery
+    assert d1.cycle_count == 142
+    assert d1.max_capacity_pct == 91
+    assert d1.wear_pct == 9
+    assert d1.condition == "Normal"
+    assert d1.state_of_charge_pct == 100
+    assert d1.charger_checked
+    assert d1.charger_connected
+    assert d1.charger_watts == 96
+
+    // Intel-style fixture without explicit Maximum Capacity %, using mAh ratio + degraded condition.
+    let intel_fixture = """
+Power:
+
+    Battery Information:
+
+      Charge Information:
+        Full Charge Capacity (mAh): 3200
+        Design Capacity (mAh): 5100
+      Health Information:
+        Cycle Count: 820
+        Condition: Service Recommended
+
+    AC Charger Information:
+
+      Connected: Yes
+      Wattage (W): 30
+"""
+    let d2 = parse_macos_sppower_battery(intel_fixture)
+    assert d2.has_battery
+    assert d2.cycle_count == 820
+    assert d2.max_capacity_pct == 63
+    assert d2.wear_pct == 37
+    assert d2.condition == "Service Recommended"
+    assert d2.charger_connected
+    assert d2.charger_watts == 30
+}
+
+test "parse_macos_ioreg_battery parses AppleSmartBattery and merges with sppower" {
+    let ioreg_fixture = """
++-o AppleSmartBattery  <class AppleSmartBattery, id 0x100000400>
+    "ExternalConnected" = Yes
+    "CycleCount" = 415
+    "DesignCapacity" = 5103
+    "AppleRawMaxCapacity" = 4235
+    "MaxCapacity" = 83
+    "CurrentCapacity" = 98
+    "PermanentFailureStatus" = 0
+    "AdapterDetails" = {"Watts"=67,"Current"=3250,"Voltage"=20000}
+"""
+    let fb = parse_macos_ioreg_battery(ioreg_fixture)
+    assert fb.has_battery
+    assert fb.cycle_count == 415
+    assert fb.max_capacity_pct == 83
+    assert fb.wear_pct == 17
+    assert fb.state_of_charge_pct == 98
+    assert fb.charger_connected
+    assert fb.charger_watts == 67
+
+    let partial = MacBatteryDetail {
+        has_battery: true,
+        condition: "Normal",
+    }
+    let merged = merge_macos_battery_detail(partial, fb)
+    assert merged.condition == "Normal"
+    assert merged.cycle_count == 415
+    assert merged.max_capacity_pct == 83
+    assert merged.charger_watts == 67
+}
+
+test "engine evaluates macOS runner battery wear, condition, and AC charger wattage" {
+    let pmset_fixture = """
+Now drawing from 'AC Power'
+ -InternalBattery-0 (id=12345)	100%; charged; 0:00 remaining present: true
+"""
+    let sc_cfg = default_schedule_collect_config()
+    sc_cfg.macos_runner_enabled = true
+    sc_cfg.macos_battery_detail = true
+    sc_cfg.macos_charger_min_watts = 67
+
+    let healthy_detail = MacBatteryDetail {
+        has_battery: true,
+        cycle_count: 142,
+        max_capacity_pct: 91,
+        wear_pct: 9,
+        condition: "Normal",
+        charger_checked: true,
+        charger_connected: true,
+        charger_watts: 96,
+    }
+    let healthy_fact = build_macos_runner_fact_with_battery_detail(.Some(parse_pmset_batt(pmset_fixture)), .Some(healthy_detail), .None, .None, sc_cfg)
+    let sources: Vec<SourceRecord> = []
+    let healthy_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", healthy_fact)], 2000, default_thresholds())
+    assert healthy_res.len() == 0
+
+    // Worn battery (37% wear, Service Recommended) + under-wattage charger (30W vs 67W expected -> <=50% critical).
+    let degraded_detail = MacBatteryDetail {
+        has_battery: true,
+        cycle_count: 910,
+        max_capacity_pct: 63,
+        wear_pct: 37,
+        condition: "Service Recommended",
+        charger_checked: true,
+        charger_connected: true,
+        charger_watts: 30,
+    }
+    let degraded_fact = build_macos_runner_fact_with_battery_detail(.Some(parse_pmset_batt(pmset_fixture)), .Some(degraded_detail), .None, .None, sc_cfg)
+    let degraded_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", degraded_fact)], 2000, default_thresholds())
+    assert degraded_res.len() == 2
+    assert degraded_res[0].dedup_key == "battery_wear:mac-a"
+    assert degraded_res[0].severity == "warn"
+    assert degraded_res[1].dedup_key == "charger_wattage:mac-a"
+    assert degraded_res[1].severity == "critical"
+
+    // Replace Now condition escalates battery_wear to critical; 45W vs 67W triggers warn charger_wattage.
+    let hw_cfg = default_hardware_health_config()
+    hw_cfg.charger_min_watts = 67
+    let crit_detail = MacBatteryDetail {
+        has_battery: true,
+        cycle_count: 1100,
+        max_capacity_pct: 78,
+        wear_pct: 22,
+        condition: "Replace Now",
+        charger_checked: true,
+        charger_connected: true,
+        charger_watts: 45,
+    }
+    let stand_fact = build_macos_battery_fact(.Some(parse_pmset_batt(pmset_fixture)), crit_detail, hw_cfg)
+    let crit_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-b", stand_fact)], 2000, default_thresholds())
+    assert crit_res.len() == 2
+    assert crit_res[0].dedup_key == "battery_wear:mac-b"
+    assert crit_res[0].severity == "critical"
+    assert crit_res[1].dedup_key == "charger_wattage:mac-b"
+    assert crit_res[1].severity == "warn"
+}
+
+// ============================================================================
+// 2. SSD / NVMe SMART Health
+// ============================================================================
+
+test "parse_smartctl_json parses NVMe and ATA/SATA SSD fixtures" {
+    let nvme_json = """
+{
+  "device": {"name": "/dev/nvme0", "type": "nvme"},
+  "model_name": "Example NVMe SSD 1TB",
+  "smart_status": {"passed": true},
+  "nvme_smart_health_information_log": {
+    "critical_warning": 0,
+    "temperature": 42,
+    "available_spare": 100,
+    "available_spare_threshold": 10,
+    "percentage_used": 12,
+    "unsafe_shutdowns": 7,
+    "media_errors": 0
+  }
+}
+"""
+    let .Some(nvme) = parse_smartctl_json("", nvme_json) else {
+        assert false
+        return
+    }
+    assert nvme.device == "/dev/nvme0"
+    assert nvme.model == "Example NVMe SSD 1TB"
+    assert nvme.health_passed
+    assert nvme.percentage_used == 12
+    assert nvme.available_spare == 100
+    assert nvme.available_spare_threshold == 10
+    assert nvme.unsafe_shutdowns == 7
+    assert nvme.media_errors == 0
+    assert nvme.temp_c == 42
+
+    let sata_json = """
+{
+  "device": {"name": "/dev/sda", "type": "sat"},
+  "model_name": "Example SATA SSD",
+  "smart_status": {"passed": true},
+  "temperature": {"current": 39},
+  "ata_smart_attributes": {
+    "table": [
+      {"id": 5, "name": "Reallocated_Sector_Ct", "value": 100, "raw": {"value": 2}},
+      {"id": 192, "name": "Power-Off_Retract_Count", "value": 100, "raw": {"value": 11}},
+      {"id": 231, "name": "SSD_Life_Left", "value": 15, "raw": {"value": 0}}
+    ]
+  }
+}
+"""
+    let .Some(sata) = parse_smartctl_json("/dev/sda", sata_json) else {
+        assert false
+        return
+    }
+    assert sata.percentage_used == 85
+    assert sata.media_errors == 2
+    assert sata.unsafe_shutdowns == 11
+    assert sata.temp_c == 39
+
+    let scan_json = "{\"devices\":[{\"name\":\"/dev/nvme0\"},{\"name\":\"/dev/sda\"},{\"name\":\"/dev/nvme0\"}]}"
+    let devs = parse_smartctl_scan_devices(scan_json)
+    assert devs.len() == 2
+    assert devs[0] == "/dev/nvme0"
+    assert devs[1] == "/dev/sda"
+}
+
+test "parse_nvme_smart_log and parse_ioreg_nvme_smart parse text, JSON, and ioreg fixtures" {
+    let nvme_text = """
+Smart Log for NVME device:nvme0 namespace-id:ffffffff
+critical_warning                        : 0x02
+temperature                             : 76 C (349 Kelvin)
+available_spare                         : 18%
+available_spare_threshold               : 10%
+percentage_used                         : 84%
+unsafe_shutdowns                        : 1,234
+media_errors                            : 4
+"""
+    let .Some(p1) = parse_nvme_smart_log("/dev/nvme0", nvme_text) else {
+        assert false
+        return
+    }
+    assert !p1.health_passed
+    assert p1.critical_warning == 1
+    assert p1.temp_c == 76
+    assert p1.available_spare == 18
+    assert p1.available_spare_threshold == 10
+    assert p1.percentage_used == 84
+    assert p1.unsafe_shutdowns == 1234
+    assert p1.media_errors == 4
+
+    let nvme_json = "{\"critical_warning\":0,\"temperature\":314,\"avail_spare\":99,\"spare_thresh\":10,\"percent_used\":5,\"unsafe_shutdowns\":12,\"media_errors\":0}"
+    let .Some(p2) = parse_nvme_smart_log("/dev/nvme1", nvme_json) else {
+        assert false
+        return
+    }
+    assert p2.health_passed
+    assert p2.temp_c == 41
+    assert p2.available_spare == 99
+    assert p2.percentage_used == 5
+    assert p2.unsafe_shutdowns == 12
+
+    let ioreg_text = """
++-o AppleANS3NVMeController  <class AppleANS3NVMeController>
+    "Model Number" = "APPLE SSD AP1024Z"
+    "SMART Status" = "Verified"
+    "Percentage Used" = 7
+    "Available Spare" = 100
+    "Available Spare Threshold" = 10
+    "Media Errors" = 0
+    "Unsafe Shutdowns" = 9
+    "Temperature" = 311
+"""
+    let .Some(p3) = parse_ioreg_nvme_smart("/dev/disk0", ioreg_text) else {
+        assert false
+        return
+    }
+    assert p3.source == "ioreg"
+    assert p3.model == "APPLE SSD AP1024Z"
+    assert p3.health_passed
+    assert p3.percentage_used == 7
+    assert p3.temp_c == 38
+    assert p3.unsafe_shutdowns == 9
+}
+
+test "engine evaluates disk_smart healthy, warn, and critical conditions" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    let hw_cfg = default_hardware_health_config()
+
+    // Baseline first run with historical unsafe_shutdowns=7 -> delta=0 -> healthy.
+    let ok_fact = build_disk_smart_fact(DiskSmartPayload {
+        device: "/dev/nvme0",
+        model: "Example NVMe",
+        health_passed: true,
+        percentage_used: 40,
+        available_spare: 100,
+        available_spare_threshold: 10,
+        media_errors: 0,
+        unsafe_shutdowns: 7,
+        temp_c: 45,
+    }, .None, hw_cfg)
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", ok_fact)], 2000, cfg).len() == 0
+
+    // Warn: wear 85%, temp 73C, +2 unsafe shutdowns.
+    let warn_fact = build_disk_smart_fact(DiskSmartPayload {
+        device: "/dev/nvme0",
+        model: "Example NVMe",
+        health_passed: true,
+        percentage_used: 85,
+        available_spare: 18,
+        available_spare_threshold: 10,
+        media_errors: 0,
+        unsafe_shutdowns: 9,
+        temp_c: 73,
+    }, .Some(7), hw_cfg)
+    let warn_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", warn_fact)], 2000, cfg)
+    assert warn_res.len() == 1
+    assert warn_res[0].dedup_key == "disk_smart:node-a:/dev/nvme0"
+    assert warn_res[0].category == "hardware"
+    assert warn_res[0].severity == "warn"
+    assert warn_res[0].summary.contains("wear=85%")
+    assert warn_res[0].summary.contains("unsafe_shutdowns=+2")
+
+    // Critical: media errors + spare at drive threshold.
+    let crit_fact = build_disk_smart_fact(DiskSmartPayload {
+        device: "/dev/nvme0",
+        model: "Example NVMe",
+        health_passed: true,
+        percentage_used: 50,
+        available_spare: 10,
+        available_spare_threshold: 10,
+        media_errors: 1,
+        unsafe_shutdowns: 9,
+        temp_c: 55,
+    }, .Some(9), hw_cfg)
+    let crit_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", crit_fact)], 2000, cfg)
+    assert crit_res.len() == 1
+    assert crit_res[0].severity == "critical"
+    assert crit_res[0].summary.contains("media_errors=1")
+}
+
+// ============================================================================
+// 3. Btrfs Integrity & Snapper Snapshot Bloat
+// ============================================================================
+
+test "parse_btrfs_device_stats and parse_snapper_list handle clean and degraded fixtures" {
+    let clean_btrfs = """
+[/dev/nvme0n1p2].write_io_errs    0
+[/dev/nvme0n1p2].read_io_errs     0
+[/dev/nvme0n1p2].flush_io_errs    0
+[/dev/nvme0n1p2].corruption_errs  0
+[/dev/nvme0n1p2].generation_errs  0
+"""
+    let .Some(b1) = parse_btrfs_device_stats(clean_btrfs) else {
+        assert false
+        return
+    }
+    assert b1.device_count == 1
+    assert b1.total_errs == 0
+
+    let err_btrfs = """
+[/dev/nvme0n1p2].write_io_errs    0
+[/dev/nvme0n1p2].read_io_errs     2
+[/dev/nvme0n1p2].flush_io_errs    0
+[/dev/nvme0n1p2].corruption_errs  3
+[/dev/nvme0n1p2].generation_errs  1
+[/dev/nvme1n1p2].write_io_errs    1
+[/dev/nvme1n1p2].read_io_errs     0
+[/dev/nvme1n1p2].flush_io_errs    0
+[/dev/nvme1n1p2].corruption_errs  0
+[/dev/nvme1n1p2].generation_errs  0
+"""
+    let .Some(b2) = parse_btrfs_device_stats(err_btrfs) else {
+        assert false
+        return
+    }
+    assert b2.device_count == 2
+    assert b2.read_io_errs == 2
+    assert b2.write_io_errs == 1
+    assert b2.corruption_errs == 3
+    assert b2.generation_errs == 1
+    assert b2.total_errs == 7
+    assert b2.error_summary.contains("corruption_errs=3")
+
+    let snapper_csv = """
+config,subvolume,number,default,active,type,pre-number,date,user,used-space,cleanup,description,userdata
+root,/,0,no,no,single,,,root,,,current,
+root,/,12,no,no,pre,,2026-12-20 01:00:00,root,1073741824,number,upgrade,
+root,/,13,no,no,post,12,2026-12-20 01:05:00,root,536870912,number,upgrade,
+home,/home,1,no,no,single,,2026-12-20 01:05:00,root,2147483648,timeline,hourly,
+"""
+    let .Some(s1) = parse_snapper_list("root", snapper_csv) else {
+        assert false
+        return
+    }
+    assert s1.config_name == "root"
+    assert s1.snapshot_count == 2
+    assert s1.used_mib == 1536
+
+    let snapper_table = """
+ # | Type   | Pre # | Date                     | User | Used Space | Cleanup | Description | Userdata
+---+--------+-------+--------------------------+------+------------+---------+-------------+---------
+0  | single |       |                          | root |            |         | current     |
+10 | pre    |       | Sun 20 Dec 2026 01:00:00 | root |  12.50 GiB | number  | pacman      |
+11 | post   |    10 | Sun 20 Dec 2026 01:05:00 | root | 512.00 MiB | number  | pacman      |
+"""
+    let .Some(s2) = parse_snapper_list("root", snapper_table) else {
+        assert false
+        return
+    }
+    assert s2.snapshot_count == 2
+    assert s2.used_mib == 13312
+
+    let cfgs_csv = "config,subvolume\nroot,/\nhome,/home\n"
+    let cfgs = parse_snapper_configs_csv(cfgs_csv)
+    assert cfgs.len() == 2
+    assert cfgs[0] == "root"
+    assert cfgs[1] == "home"
+}
+
+test "engine evaluates btrfs device errors and snapper bloat" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    let hw_cfg = default_hardware_health_config()
+
+    let clean_fact = build_btrfs_health_fact(
+        "/",
+        .Some(BtrfsDeviceStats { device_count: 1 }),
+        .Some(SnapperStats { config_name: "root", snapshot_count: 12, used_mib: 4096 }),
+        hw_cfg,
+    )
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", clean_fact)], 2000, cfg).len() == 0
+
+    // Non-corruption small I/O error -> warn; 60 snapshots -> warn.
+    let warn_fact = build_btrfs_health_fact(
+        "/",
+        .Some(BtrfsDeviceStats { device_count: 1, read_io_errs: 2, total_errs: 2, error_summary: "/dev/nvme0n1p2: read_io_errs=2" }),
+        .Some(SnapperStats { config_name: "root", snapshot_count: 60, used_mib: 10240 }),
+        hw_cfg,
+    )
+    let warn_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", warn_fact)], 2000, cfg)
+    assert warn_res.len() == 2
+    assert warn_res[0].dedup_key == "btrfs_device_errors:node-a:/"
+    assert warn_res[0].severity == "warn"
+    assert warn_res[1].dedup_key == "snapper_bloat:node-a:root"
+    assert warn_res[1].severity == "warn"
+
+    // Corruption error -> critical; 120 GiB snapper bloat -> critical.
+    let crit_fact = build_btrfs_health_fact(
+        "/data",
+        .Some(BtrfsDeviceStats { device_count: 2, corruption_errs: 1, total_errs: 1 }),
+        .Some(SnapperStats { config_name: "data", snapshot_count: 15, used_mib: 122880 }),
+        hw_cfg,
+    )
+    let crit_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", crit_fact)], 2000, cfg)
+    assert crit_res.len() == 2
+    assert crit_res[0].dedup_key == "btrfs_device_errors:node-a:/data"
+    assert crit_res[0].severity == "critical"
+    assert crit_res[1].dedup_key == "snapper_bloat:node-a:data"
+    assert crit_res[1].severity == "critical"
+}
+
+// ============================================================================
+// 4. Clock / NTP Sync Drift
+// ============================================================================
+
+test "parse_chronyc_tracking, parse_timedatectl_status, and parse_macos_sntp parse fixtures" {
+    let chrony_ok = """
+Reference ID    : A29FC801 (time.cloudflare.com)
+Stratum         : 4
+Ref time (UTC)  : Fri Jan 01 07:30:00 2027
+System time     : 0.015400000 seconds slow of NTP time
+Last offset     : -0.000045678 seconds
+Leap status     : Normal
+"""
+    let .Some(c1) = parse_chronyc_tracking(chrony_ok) else {
+        assert false
+        return
+    }
+    assert c1.source == "chronyc"
+    assert c1.synchronized
+    assert c1.stratum == 4
+    assert c1.has_offset
+    assert c1.offset_ms == -15
+
+    let chrony_unsync = """
+Reference ID    : 00000000 ()
+Stratum         : 0
+System time     : 0.000000000 seconds fast of NTP time
+Leap status     : Not synchronised
+"""
+    let .Some(c2) = parse_chronyc_tracking(chrony_unsync) else {
+        assert false
+        return
+    }
+    assert !c2.synchronized
+
+    let td_status = """
+               Local time: Fri 2027-01-01 16:45:00 JST
+           Universal time: Fri 2027-01-01 07:45:00 UTC
+System clock synchronized: yes
+              NTP service: active
+          RTC in local TZ: no
+"""
+    let td_timesync = """
+       Server: 162.159.200.1 (time.cloudflare.com)
+         Leap: normal
+      Stratum: 3
+       Offset: +245.600ms
+"""
+    let .Some(t1) = parse_timedatectl_status(td_status, td_timesync) else {
+        assert false
+        return
+    }
+    assert t1.source == "timedatectl"
+    assert t1.synchronized
+    assert t1.ntp_active
+    assert t1.has_offset
+    assert t1.offset_ms == 246
+    assert t1.stratum == 3
+
+    let sntp_ok = "2027-01-01 16:45:00.123456 (+0900) -1.250410 +/- 0.003210 time.apple.com 17.253.84.125 s1 no-leap"
+    let .Some(m1) = parse_macos_sntp(sntp_ok, 0) else {
+        assert false
+        return
+    }
+    assert m1.source == "sntp"
+    assert m1.synchronized
+    assert m1.has_offset
+    assert m1.offset_ms == -1250
+    assert m1.stratum == 1
+    assert m1.reference == "time.apple.com"
+
+    let .Some(m_err) = parse_macos_sntp("sntp_exchange: timeout", 1) else {
+        assert false
+        return
+    }
+    assert !m_err.synchronized
+}
+
+test "engine evaluates clock_sync drift warn, critical, and unsynchronized states" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    let hw_cfg = default_hardware_health_config()
+
+    let ok_fact = build_clock_sync_fact(ClockSyncPayload {
+        source: "chronyc",
+        synchronized: true,
+        ntp_active: true,
+        offset_ms: -15,
+        has_offset: true,
+        stratum: 4,
+    }, hw_cfg)
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", ok_fact)], 2000, cfg).len() == 0
+
+    let warn_fact = build_clock_sync_fact(ClockSyncPayload {
+        source: "timedatectl",
+        synchronized: true,
+        ntp_active: true,
+        offset_ms: 250,
+        has_offset: true,
+    }, hw_cfg)
+    let warn_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", warn_fact)], 2000, cfg)
+    assert warn_res.len() == 1
+    assert warn_res[0].dedup_key == "clock_sync:node-a"
+    assert warn_res[0].severity == "warn"
+
+    let crit_fact = build_clock_sync_fact(ClockSyncPayload {
+        source: "sntp",
+        synchronized: true,
+        ntp_active: true,
+        offset_ms: -1250,
+        has_offset: true,
+    }, hw_cfg)
+    let crit_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("mac-a", crit_fact)], 2000, cfg)
+    assert crit_res.len() == 1
+    assert crit_res[0].severity == "critical"
+
+    let unsync_fact = build_clock_sync_fact(ClockSyncPayload {
+        source: "timedatectl",
+        synchronized: false,
+        ntp_active: false,
+        has_offset: false,
+    }, hw_cfg)
+    let unsync_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-b", unsync_fact)], 2000, cfg)
+    assert unsync_res.len() == 1
+    assert unsync_res[0].severity == "warn"
+    assert unsync_res[0].title.starts_with("Clock/NTP unsynchronized on node-b")
+    assert unsync_res[0].summary.contains("NTP service inactive")
+
+    // Critical-only drift when warn threshold is disabled (0) must still use the drift title.
+    let crit_only_hw = HardwareHealthCollectConfig {
+        ntp_warn_ms: 0,
+        ntp_critical_ms: 500,
+    }
+    let crit_only_fact = build_clock_sync_fact(ClockSyncPayload {
+        source: "chronyc",
+        synchronized: true,
+        ntp_active: true,
+        offset_ms: 750,
+        has_offset: true,
+    }, crit_only_hw)
+    let crit_only_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-c", crit_only_fact)], 2000, cfg)
+    assert crit_only_res.len() == 1
+    assert crit_only_res[0].severity == "critical"
+    assert crit_only_res[0].title.starts_with("Clock/NTP drift on node-c")
+    assert !crit_only_res[0].title.contains("unsynchronized")
+}
+
+// ============================================================================
+// 5. Kernel Reboot-Required, Arch Kernel Mismatch & Error Log Bursts
+// ============================================================================
+
+test "compare_arch_running_vs_installed_kernel matches flavors and detects upgrades" {
+    let pacman_match = """
+linux 6.12.6.arch1-1
+linux-headers 6.12.6.arch1-1
+linux-firmware 20261210.1-1
+"""
+    let c1 = compare_arch_running_vs_installed_kernel("6.12.6-arch1-1", pacman_match)
+    assert c1.matched_package_found
+    assert c1.kernel_package == "linux"
+    assert !c1.mismatch
+
+    let pacman_upgraded = "linux 6.12.7.arch1-1\nlinux-headers 6.12.7.arch1-1\n"
+    let c2 = compare_arch_running_vs_installed_kernel("6.12.6-arch1-1", pacman_upgraded)
+    assert c2.matched_package_found
+    assert c2.mismatch
+    assert c2.installed_kernel == "6.12.7.arch1-1"
+
+    let lts_out = "linux 6.12.7.arch1-1\nlinux-lts 6.6.67-1\n"
+    let c3 = compare_arch_running_vs_installed_kernel("6.6.67-1-lts", lts_out)
+    assert c3.matched_package_found
+    assert c3.kernel_package == "linux-lts"
+    assert !c3.mismatch
+
+    let c4 = compare_arch_running_vs_installed_kernel("6.6.65-1-lts", lts_out)
+    assert c4.matched_package_found
+    assert c4.mismatch
+
+    let zen_out = "linux-zen 6.12.6.zen1-1\n"
+    let c5 = compare_arch_running_vs_installed_kernel("6.12.6-zen1-1-zen", zen_out)
+    assert c5.matched_package_found
+    assert !c5.mismatch
+}
+
+test "parse_kernel_error_entries and compute_kernel_error_burst_delta baseline and count deltas" {
+    let run1_log = """
+-- Boot 11223344 --
+1735717500.123456 node-a kernel: nvme nvme0: I/O tag 1 timed out
+1735717501.200000 node-a kernel: EXT4-fs error (device nvme0n1p2): ext4_find_entry
+"""
+    let e1 = parse_kernel_error_entries(run1_log)
+    assert e1.len() == 2
+    let (d1, s1, ids1) = compute_kernel_error_burst_delta(false, [], e1.view_of(), 5)
+    assert d1 == 0
+    assert s1.is_empty()
+    assert ids1.len() == 2
+
+    // Second run: 2 existing lines + 6 new lines -> delta 6, capped at 5 samples.
+    let run2_log = """
+1735717500.123456 node-a kernel: nvme nvme0: I/O tag 1 timed out
+1735717501.200000 node-a kernel: EXT4-fs error (device nvme0n1p2): ext4_find_entry
+1735717510.100000 node-a kernel: nvme nvme0: controller reset 1
+1735717511.100000 node-a kernel: nvme nvme0: controller reset 2
+1735717512.100000 node-a kernel: nvme nvme0: controller reset 3
+1735717513.100000 node-a kernel: nvme nvme0: controller reset 4
+1735717514.100000 node-a kernel: nvme nvme0: controller reset 5
+1735717515.100000 node-a kernel: nvme nvme0: controller reset 6
+"""
+    let e2 = parse_kernel_error_entries(run2_log)
+    let (d2, s2, ids2) = compute_kernel_error_burst_delta(true, ids1.view_of(), e2.view_of(), 5)
+    assert d2 == 6
+    assert s2.len() == 5
+    assert ids2.len() == 8
+
+    // Steady state repeat -> delta 0.
+    let (d3, s3, _) = compute_kernel_error_burst_delta(true, ids2.view_of(), e2.view_of(), 5)
+    assert d3 == 0
+    assert s3.is_empty()
+
+    // >256 entries (e.g., uncapped dmesg buffer): steady-state repeat must stay delta 0,
+    // and appending 3 new entries must report delta 3 with the newest samples.
+    let big_entries = Vec.with_capacity<(str, str)>(285)
+    for idx in 0..280 {
+        let line = "2027-01-01T07:00:${idx} kernel: historical boot error #$idx"
+        big_entries.push((hash_payload(line), line))
+    }
+    let (bd1, bs1, bids1) = compute_kernel_error_burst_delta(false, [], big_entries.view_of(), 5)
+    assert bd1 == 0
+    assert bs1.is_empty()
+    assert bids1.len() == 256
+
+    let (bd2, bs2, bids2) = compute_kernel_error_burst_delta(true, bids1.view_of(), big_entries.view_of(), 5)
+    assert bd2 == 0
+    assert bs2.is_empty()
+    assert bids2.len() == 256
+
+    for idx in 280..283 {
+        let line = "2027-01-01T08:00:${idx} kernel: fresh error #$idx"
+        big_entries.push((hash_payload(line), line))
+    }
+    let (bd3, bs3, bids3) = compute_kernel_error_burst_delta(true, bids2.view_of(), big_entries.view_of(), 5)
+    assert bd3 == 3
+    assert bs3.len() == 3
+    assert bs3[0].contains("fresh error #280")
+    assert bs3[2].contains("fresh error #282")
+    assert bids3.len() == 256
+
+    let (bd4, bs4, _) = compute_kernel_error_burst_delta(true, bids3.view_of(), big_entries.view_of(), 5)
+    assert bd4 == 0
+    assert bs4.is_empty()
+
+    let pkgs = parse_reboot_required_pkgs("linux-image-6.8.0-45-generic\nlibc6\nlinux-image-6.8.0-45-generic\n")
+    assert pkgs.len() == 2
+    assert pkgs[0] == "linux-image-6.8.0-45-generic"
+    assert pkgs[1] == "libc6"
+}
+
+test "engine evaluates kernel_health reboot-required, Arch mismatch, and error bursts" {
+    let sources: Vec<SourceRecord> = []
+    let cfg = default_thresholds()
+    let hw_cfg = default_hardware_health_config()
+
+    let ok_fact = build_kernel_health_fact(KernelHealthPayload {
+        running_kernel: "6.12.6-arch1-1",
+        installed_kernel: "6.12.6.arch1-1",
+        kernel_package: "linux",
+        kernel_mismatch: false,
+        reboot_required: false,
+        error_log_source: "journalctl",
+        error_burst_delta: 2,
+    }, hw_cfg)
+    assert evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", ok_fact)], 2000, cfg).len() == 0
+
+    // Debian reboot-required + kernel error burst warn (delta=6 >= 5).
+    let warn_fact = build_kernel_health_fact(KernelHealthPayload {
+        running_kernel: "6.8.0-44-generic",
+        reboot_required: true,
+        reboot_reason: "reboot-required marker present (/var/run/reboot-required)",
+        reboot_packages: ["linux-image-6.8.0-45-generic"],
+        error_log_source: "journalctl",
+        error_burst_delta: 6,
+        error_burst_summary: "nvme0: controller reset",
+    }, hw_cfg)
+    let warn_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-a", warn_fact)], 2000, cfg)
+    assert warn_res.len() == 2
+    assert warn_res[0].dedup_key == "kernel_reboot_required:node-a"
+    assert warn_res[0].category == "stability"
+    assert warn_res[0].severity == "warn"
+    assert warn_res[1].dedup_key == "kernel_error_burst:node-a"
+    assert warn_res[1].severity == "warn"
+
+    // Arch kernel mismatch + critical kernel error burst (delta=22 >= 20).
+    let crit_fact = build_kernel_health_fact(KernelHealthPayload {
+        running_kernel: "6.12.6-arch1-1",
+        installed_kernel: "6.12.7.arch1-1",
+        kernel_package: "linux",
+        kernel_mismatch: true,
+        reboot_required: true,
+        error_log_source: "dmesg",
+        error_burst_delta: 22,
+    }, hw_cfg)
+    let crit_res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-b", crit_fact)], 2000, cfg)
+    assert crit_res.len() == 2
+    assert crit_res[0].dedup_key == "kernel_reboot_required:node-b"
+    assert crit_res[0].title.contains("6.12.6-arch1-1")
+    assert crit_res[1].dedup_key == "kernel_error_burst:node-b"
+    assert crit_res[1].severity == "critical"
+}
+
+// ============================================================================
+// 6. Config Thresholds, Collector TOML & CLI Flags
+// ============================================================================
+
+test "config.example.toml parses all power and hardware thresholds cleanly" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("config.example.toml") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let parsed = parse_config_toml(raw) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let th = parsed.thresholds
+        assert th.power_min_charger_watts == 0
+        assert th.smart_wear_warn_pct == 80
+        assert th.smart_wear_critical_pct == 95
+        assert th.smart_spare_warn_pct == 20
+        assert th.smart_spare_critical_pct == 10
+        assert th.smart_temp_warn_c == 70
+        assert th.smart_temp_critical_c == 80
+        assert th.smart_unsafe_shutdowns_warn == 1
+        assert th.smart_unsafe_shutdowns_critical == 5
+        assert th.snapper_snapshots_warn == 50
+        assert th.snapper_snapshots_critical == 100
+        assert th.snapper_used_warn_gib == 50
+        assert th.snapper_used_critical_gib == 100
+        assert th.ntp_offset_warn_ms == 100
+        assert th.ntp_offset_critical_ms == 1000
+        assert th.kernel_reboot_required_severity == "warn"
+        assert th.kernel_error_burst_warn == 5
+        assert th.kernel_error_burst_critical == 20
+    }
+}
+
+test "parse_config_toml rejects inverted hardware threshold bounds" {
+    let bad_toml = """
+[hardware]
+smart_wear_warn_pct = 96
+smart_wear_critical_pct = 80
+"""
+    assert (try parse_config_toml(bad_toml)).is_err()
+
+    let bad_spare = """
+[hardware]
+smart_spare_warn_pct = 10
+smart_spare_critical_pct = 25
+"""
+    assert (try parse_config_toml(bad_spare)).is_err()
+
+    let bad_ntp = """
+[hardware]
+ntp_offset_warn_ms = 2000
+ntp_offset_critical_ms = 500
+"""
+    assert (try parse_config_toml(bad_ntp)).is_err()
+}
+
+test "workstation and schedule collectors parse opt-in hardware TOML and CLI flags" {
+    let ws_toml = """
+[collector]
+host = "ws-a"
+
+[hardware]
+check_macos_battery = true
+charger_min_watts = 65
+check_smart = true
+smart_devices = ["/dev/nvme0"]
+check_btrfs_stats = true
+btrfs_mounts = ["/"]
+check_snapper = true
+snapper_configs = ["root"]
+check_ntp = true
+ntp_server = "time.cloudflare.com"
+check_kernel_health = true
+check_kernel_errors = true
+"""
+    let ws_cfg = parse_workstation_collector_toml(ws_toml) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert ws_cfg.hardware.check_macos_battery
+    assert ws_cfg.hardware.charger_min_watts == 65
+    assert ws_cfg.hardware.check_smart
+    assert ws_cfg.hardware.smart_devices.len() == 1
+    assert ws_cfg.hardware.check_btrfs_stats
+    assert ws_cfg.hardware.check_snapper
+    assert ws_cfg.hardware.check_ntp
+    assert ws_cfg.hardware.ntp_server == "time.cloudflare.com"
+    assert ws_cfg.hardware.check_kernel_health
+    assert ws_cfg.hardware.check_kernel_errors
+
+    provide { std.sys.Host } {
+        let sc_res = build_schedule_collect_config([
+            "--host", "mac-runner-a",
+            "--macos-runner",
+            "--check-macos-battery",
+            "--charger-min-watts", "67",
+            "--check-smart",
+            "--smart-device", "/dev/disk0",
+            "--check-ntp",
+            "--ntp-warn-ms", "50",
+            "--ntp-critical-ms", "500",
+            "--check-kernel-health",
+            "--check-kernel-errors",
+            "--kernel-error-warn", "3",
+            "--kernel-error-critical", "12",
+            "--dry-run",
+        ]) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let (sc_cfg, dry) = sc_res
+        assert dry
+        assert sc_cfg.macos_battery_detail
+        assert sc_cfg.macos_charger_min_watts == 67
+        assert sc_cfg.hardware.check_smart
+        assert sc_cfg.hardware.smart_devices.len() == 1
+        assert sc_cfg.hardware.check_ntp
+        assert sc_cfg.hardware.ntp_warn_ms == 50
+        assert sc_cfg.hardware.ntp_critical_ms == 500
+        assert sc_cfg.hardware.check_kernel_health
+        assert sc_cfg.hardware.check_kernel_errors
+        assert sc_cfg.hardware.kernel_error_burst_warn == 3
+        assert sc_cfg.hardware.kernel_error_burst_critical == 12
+
+        let ws_cli = build_workstation_collect_config([
+            "--host", "ws-cli",
+            "--check-smart",
+            "--smart-device", "/dev/nvme0",
+            "--check-btrfs-stats",
+            "--btrfs-mount", "/",
+            "--check-snapper",
+            "--snapper-config", "root",
+            "--check-ntp",
+            "--ntp-server", "time.cloudflare.com",
+            "--check-kernel-health",
+            "--reboot-required-path", "/tmp/test-reboot-required",
+            "--check-kernel-errors",
+            "--dry-run",
+        ]) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let (ws_c, ws_dry) = ws_cli
+        assert ws_dry
+        assert ws_c.hardware.check_smart
+        assert ws_c.hardware.check_btrfs_stats
+        assert ws_c.hardware.btrfs_mounts.len() == 1
+        assert ws_c.hardware.check_snapper
+        assert ws_c.hardware.snapper_configs.len() == 1
+        assert ws_c.hardware.check_ntp
+        assert ws_c.hardware.check_kernel_health
+        assert ws_c.hardware.reboot_required_path == "/tmp/test-reboot-required"
+        assert ws_c.hardware.check_kernel_errors
+
+        // Inverted CLI bounds must fail cleanly.
+        assert (try build_workstation_collect_config([
+            "--host", "ws-bad",
+            "--ntp-warn-ms", "500",
+            "--ntp-critical-ms", "100",
+        ])).is_err()
+    }
+
+    let sc_toml = """
+[collector]
+host = "mac-runner-b"
+
+[macos_runner]
+enabled = true
+check_battery_detail = true
+charger_min_watts = 96
+
+[hardware]
+check_smart = true
+check_ntp = true
+"""
+    let parsed_sc = parse_schedule_collector_toml(sc_toml) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert parsed_sc.macos_battery_detail
+    assert parsed_sc.macos_charger_min_watts == 96
+    assert parsed_sc.hardware.check_smart
+    assert parsed_sc.hardware.check_ntp
+
+    // Inverted macos_runner battery wear/cycles thresholds must fail validation in TOML and CLI+TOML.
+    assert (try parse_schedule_collector_toml("[macos_runner]\nbattery_wear_warn_pct = 60\nbattery_wear_critical_pct = 30\n")).is_err()
+    assert (try parse_schedule_collector_toml("[macos_runner]\nbattery_cycles_warn = 1200\nbattery_cycles_critical = 800\n")).is_err()
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("fh-macos-batt-") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        defer {
+            let _ = try td.close()
+        }
+        let cfg_path = std.path.join(td.path(), "schedule.toml")
+        let wrote = try std.sys.write_text(cfg_path, "[macos_runner]\nbattery_wear_critical_pct = 30\nbattery_cycles_critical = 800\n")
+        assert wrote.is_ok()
+        assert (try build_schedule_collect_config([
+            "--config", cfg_path.clone(),
+            "--battery-wear-warn-pct", "50",
+        ])).is_err()
+        assert (try build_schedule_collect_config([
+            "--config", cfg_path,
+            "--battery-cycles-warn", "1000",
+        ])).is_err()
+    }
+}
+
+test "dmesg fixtures, empty journalctl, short sntp, and smartctl failed overall health" {
+    let empty_j = "-- No entries --\n"
+    assert parse_kernel_error_entries(empty_j).is_empty()
+
+    let dmesg_iso = """
+2027-01-01T07:45:00,123456+00:00 kernel: BTRFS error (device nvme0n1p2): csum failed root 256
+2027-01-01T07:45:01,654321+00:00 kernel: nvme nvme0: I/O tag 12 timed out
+"""
+    let d_entries = parse_kernel_error_entries(dmesg_iso)
+    assert d_entries.len() == 2
+
+    let short_sntp = "+0.012400 +/- 0.004567 time.apple.com 17.253.84.125"
+    let .Some(s) = parse_macos_sntp(short_sntp, 0) else {
+        assert false
+        return
+    }
+    assert s.synchronized
+    assert s.has_offset
+    assert s.offset_ms == 12
+    assert s.reference == "time.apple.com"
+
+    let failed_smart = "{\"device\":{\"name\":\"/dev/nvme0\"},\"smart_status\":{\"passed\":false},\"nvme_smart_health_information_log\":{\"critical_warning\":4,\"percentage_used\":10,\"available_spare\":100,\"media_errors\":0,\"temperature\":40}}"
+    let .Some(sp) = parse_smartctl_json("/dev/nvme0", failed_smart) else {
+        assert false
+        return
+    }
+    assert !sp.health_passed
+    assert sp.critical_warning == 4
+    let f = build_disk_smart_fact(move sp, .None, default_hardware_health_config())
+    let sources: Vec<SourceRecord> = []
+    let res = evaluate_anomalies(sources.view_of(), [hw_test_entity("node-c", f)], 2000, default_thresholds())
+    assert res.len() == 1
+    assert res[0].severity == "critical"
+    assert res[0].summary.contains("FAILED")
+}

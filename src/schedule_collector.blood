@@ -33,6 +33,14 @@ pub struct ScheduleCollectConfig {
     pub apfs_mount: str = "/",
     pub apfs_snapshots_warn: i64 = 10,
     pub apfs_snapshots_critical: i64 = 25,
+    pub macos_battery_detail: bool = false,
+    pub macos_charger_min_watts: i64 = -1,
+    pub macos_battery_wear_warn_pct: i64 = -1,
+    pub macos_battery_wear_critical_pct: i64 = -1,
+    pub macos_battery_cycles_warn: i64 = -1,
+    pub macos_battery_cycles_critical: i64 = -1,
+    pub state_file: str = "",
+    pub hardware: HardwareHealthCollectConfig = HardwareHealthCollectConfig {},
 
     // Linux always-on runner AC power & battery health probing (`/sys/class/power_supply/*`)
     pub linux_power_enabled: bool = false,
@@ -112,8 +120,19 @@ pub struct MacOsRunnerResourcesPayload {
     pub has_battery: bool = false,
     pub battery_pct: i64 = -1,
     pub battery_state: str = "none",
+    pub battery_health: str = "",
+    pub battery_cycle_count: i64 = -1,
+    pub battery_health_pct: i64 = -1,
+    pub battery_wear_pct: i64 = -1,
     pub battery_warn_pct: i64 = 50,
     pub battery_critical_pct: i64 = 20,
+    pub battery_wear_warn_pct: i64 = -1,
+    pub battery_wear_critical_pct: i64 = -1,
+    pub battery_cycles_warn: i64 = -1,
+    pub battery_cycles_critical: i64 = -1,
+    pub charger_connected: bool = false,
+    pub charger_watts: i64 = -1,
+    pub charger_min_watts: i64 = -1,
     pub sleep_checked: bool = false,
     pub sleep_disabled: i64 = -1,
     pub sleep_mins: i64 = -1,
@@ -712,19 +731,50 @@ pub fn parse_tmutil_local_snapshots(tmutil_out: str) -> ApfsSnapshotStats {
     }
 }
 
-/// Build the `host_resources` fact for a macOS always-on runner host.
-pub fn build_macos_runner_fact(
+/// Build the `host_resources` fact for a macOS always-on runner host with optional battery wear & charger info.
+pub fn build_macos_runner_fact_with_battery_detail(
     power_opt: Option<MacPowerStatus>,
+    batt_detail_opt: Option<MacBatteryDetail>,
     sleep_opt: Option<MacSleepPolicy>,
     apfs_opt: Option<ApfsSnapshotStats>,
     cfg: ScheduleCollectConfig,
 ) -> FactInput {
+    let eff_min_watts = if cfg.macos_charger_min_watts >= 0 {
+        cfg.macos_charger_min_watts
+    } else {
+        cfg.hardware.charger_min_watts
+    }
+    let eff_wear_warn = if cfg.macos_battery_wear_warn_pct >= 0 {
+        cfg.macos_battery_wear_warn_pct
+    } else {
+        cfg.hardware.battery_wear_warn_pct
+    }
+    let eff_wear_crit = if cfg.macos_battery_wear_critical_pct >= 0 {
+        cfg.macos_battery_wear_critical_pct
+    } else {
+        cfg.hardware.battery_wear_critical_pct
+    }
+    let eff_cycles_warn = if cfg.macos_battery_cycles_warn >= 0 {
+        cfg.macos_battery_cycles_warn
+    } else {
+        cfg.hardware.battery_cycles_warn
+    }
+    let eff_cycles_crit = if cfg.macos_battery_cycles_critical >= 0 {
+        cfg.macos_battery_cycles_critical
+    } else {
+        cfg.hardware.battery_cycles_critical
+    }
     let payload = MacOsRunnerResourcesPayload {
         os_family: "macos",
         mount: cfg.apfs_mount.clone(),
         require_ac_power: cfg.require_ac_power,
         battery_warn_pct: cfg.battery_warn_pct,
         battery_critical_pct: cfg.battery_critical_pct,
+        battery_wear_warn_pct: eff_wear_warn,
+        battery_wear_critical_pct: eff_wear_crit,
+        battery_cycles_warn: eff_cycles_warn,
+        battery_cycles_critical: eff_cycles_crit,
+        charger_min_watts: eff_min_watts,
         apfs_mount: cfg.apfs_mount.clone(),
         apfs_snapshots_warn: cfg.apfs_snapshots_warn,
         apfs_snapshots_critical: cfg.apfs_snapshots_critical,
@@ -737,6 +787,33 @@ pub fn build_macos_runner_fact(
         payload.has_battery = p.has_battery
         payload.battery_pct = p.battery_pct
         payload.battery_state = p.battery_state.clone()
+        payload.charger_connected = p.ac_power
+    }
+    if batt_detail_opt is .Some(bd) {
+        if bd.has_battery {
+            payload.has_battery = true
+        }
+        if payload.battery_pct < 0 && bd.state_of_charge_pct >= 0 {
+            payload.battery_pct = bd.state_of_charge_pct
+        }
+        if !bd.condition.is_empty() {
+            payload.battery_health = bd.condition.clone()
+        }
+        if bd.cycle_count >= 0 {
+            payload.battery_cycle_count = bd.cycle_count
+        }
+        if bd.max_capacity_pct >= 0 {
+            payload.battery_health_pct = bd.max_capacity_pct
+        }
+        if bd.wear_pct >= 0 {
+            payload.battery_wear_pct = bd.wear_pct
+        }
+        if bd.charger_checked {
+            payload.charger_connected = bd.charger_connected
+        }
+        if bd.charger_watts >= 0 {
+            payload.charger_watts = bd.charger_watts
+        }
     }
     if sleep_opt is .Some(sp) {
         payload.sleep_checked = true
@@ -759,6 +836,16 @@ pub fn build_macos_runner_fact(
         kind: "host_resources",
         payload_json: std.json.encode(payload),
     }
+}
+
+/// Build the `host_resources` fact for a macOS always-on runner host.
+pub fn build_macos_runner_fact(
+    power_opt: Option<MacPowerStatus>,
+    sleep_opt: Option<MacSleepPolicy>,
+    apfs_opt: Option<ApfsSnapshotStats>,
+    cfg: ScheduleCollectConfig,
+) -> FactInput {
+    build_macos_runner_fact_with_battery_detail(power_opt, .None, sleep_opt, apfs_opt, cfg)
 }
 
 /// Parse `colima status` output and exit code into a `service_state` fact.
@@ -1850,6 +1937,39 @@ pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fai
             }
             cfg.apfs_snapshots_critical = v
         }
+        if sc_opt_bool(mr_val, "macos_runner", "check_battery_detail")? is .Some(v) {
+            cfg.macos_battery_detail = v
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "charger_min_watts")? is .Some(v) {
+            if v < 0 || v > 1000 {
+                fail ConfigError { message: "schedule config 'macos_runner.charger_min_watts' must be 0..1000 (got $v)" }
+            }
+            cfg.macos_charger_min_watts = v
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "battery_wear_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'macos_runner.battery_wear_warn_pct' must be 0..100 (got $v)" }
+            }
+            cfg.macos_battery_wear_warn_pct = v
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "battery_wear_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail ConfigError { message: "schedule config 'macos_runner.battery_wear_critical_pct' must be 0..100 (got $v)" }
+            }
+            cfg.macos_battery_wear_critical_pct = v
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "battery_cycles_warn")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "schedule config 'macos_runner.battery_cycles_warn' must be 0..100000 (got $v)" }
+            }
+            cfg.macos_battery_cycles_warn = v
+        }
+        if sc_opt_i64(mr_val, "macos_runner", "battery_cycles_critical")? is .Some(v) {
+            if v < 0 || v > 100_000 {
+                fail ConfigError { message: "schedule config 'macos_runner.battery_cycles_critical' must be 0..100000 (got $v)" }
+            }
+            cfg.macos_battery_cycles_critical = v
+        }
     }
 
     if doc.get("linux_power") is .Some(lp_val) {
@@ -1954,6 +2074,12 @@ pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fai
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "macos_runner.battery_critical_pct (${cfg.battery_critical_pct}) must not exceed battery_warn_pct (${cfg.battery_warn_pct})" }
     }
+    if cfg.macos_battery_wear_warn_pct > 0 && cfg.macos_battery_wear_critical_pct > 0 && cfg.macos_battery_wear_warn_pct > cfg.macos_battery_wear_critical_pct {
+        fail ConfigError { message: "macos_runner.battery_wear_warn_pct (${cfg.macos_battery_wear_warn_pct}) must not exceed battery_wear_critical_pct (${cfg.macos_battery_wear_critical_pct})" }
+    }
+    if cfg.macos_battery_cycles_warn > 0 && cfg.macos_battery_cycles_critical > 0 && cfg.macos_battery_cycles_warn > cfg.macos_battery_cycles_critical {
+        fail ConfigError { message: "macos_runner.battery_cycles_warn (${cfg.macos_battery_cycles_warn}) must not exceed battery_cycles_critical (${cfg.macos_battery_cycles_critical})" }
+    }
     if cfg.linux_battery_critical_pct > cfg.linux_battery_warn_pct && cfg.linux_battery_warn_pct > 0 {
         fail ConfigError { message: "linux_power.battery_critical_pct (${cfg.linux_battery_critical_pct}) must not exceed battery_warn_pct (${cfg.linux_battery_warn_pct})" }
     }
@@ -1966,6 +2092,17 @@ pub fn parse_schedule_collector_toml(raw_toml: str) -> ScheduleCollectConfig fai
     if cfg.apfs_snapshots_warn > 0 && cfg.apfs_snapshots_critical > 0 && cfg.apfs_snapshots_warn > cfg.apfs_snapshots_critical {
         fail ConfigError { message: "macos_runner.apfs_snapshots_warn (${cfg.apfs_snapshots_warn}) must not exceed apfs_snapshots_critical (${cfg.apfs_snapshots_critical})" }
     }
+    if sc_opt_str(doc, "root", "state_file")? is .Some(v) {
+        cfg.state_file = v.trim()
+    }
+    if doc.get("collector") is .Some(col_val) {
+        if col_val is toml.Value.Table { .. } {
+            if sc_opt_str(col_val, "collector", "state_file")? is .Some(v) {
+                cfg.state_file = v.trim()
+            }
+        }
+    }
+    cfg.hardware = parse_hardware_health_toml(doc)?
 
     cfg
 }
@@ -2019,6 +2156,8 @@ pub fn build_schedule_collect_config(
     let cli_user_oneshot_units = Vec.new<str>()
     let cli_timer_max_age: Option<i64> = .None
     let cli_timer_grace: Option<i64> = .None
+    let cli_state_file: Option<str> = .None
+    let cli_hw = default_hardware_health_config()
     let dry_run = false
 
     let i: u64 = 0
@@ -2209,9 +2348,15 @@ pub fn build_schedule_collect_config(
             if n < 0 || n > 86_400 { fail ConfigError { message: "--timer-grace-secs must be 0..86400 (got $n)" } }
             cli_timer_grace = .Some(n)
             i += 2
+        } else if a == "--state-file" {
+            if i + 1 >= sc_args.len { fail ConfigError { message: "--state-file requires a file path" } }
+            cli_state_file = .Some(sc_args[i + 1].trim())
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
+        } else if try_parse_hardware_cli_arg(sc_args, i, mut cli_hw)? is .Some(next_i) {
+            i = next_i
         } else {
             fail ConfigError { message: "unknown collect schedule option: '$a'" }
         }
@@ -2243,10 +2388,26 @@ pub fn build_schedule_collect_config(
         cfg.battery_critical_pct = v
         cfg.linux_battery_critical_pct = v
     }
-    if cli_batt_wear_warn is .Some(v) { cfg.linux_battery_wear_warn_pct = v }
-    if cli_batt_wear_crit is .Some(v) { cfg.linux_battery_wear_critical_pct = v }
-    if cli_batt_cycles_warn is .Some(v) { cfg.linux_battery_cycles_warn = v }
-    if cli_batt_cycles_crit is .Some(v) { cfg.linux_battery_cycles_critical = v }
+    if cli_batt_wear_warn is .Some(v) {
+        cfg.linux_battery_wear_warn_pct = v
+        cfg.macos_battery_wear_warn_pct = v
+    }
+    if cli_batt_wear_crit is .Some(v) {
+        cfg.linux_battery_wear_critical_pct = v
+        cfg.macos_battery_wear_critical_pct = v
+    }
+    if cli_batt_cycles_warn is .Some(v) {
+        cfg.linux_battery_cycles_warn = v
+        cfg.macos_battery_cycles_warn = v
+    }
+    if cli_batt_cycles_crit is .Some(v) {
+        cfg.linux_battery_cycles_critical = v
+        cfg.macos_battery_cycles_critical = v
+    }
+    if cli_state_file is .Some(sf) { cfg.state_file = sf }
+    merge_hardware_cli_overrides(mut cfg.hardware, cli_hw)?
+    if cfg.hardware.check_macos_battery { cfg.macos_battery_detail = true }
+    if cfg.hardware.charger_min_watts >= 0 { cfg.macos_charger_min_watts = cfg.hardware.charger_min_watts }
     if cli_disksleep_zero is .Some(b) { cfg.expect_disksleep_zero = b }
     if cli_apfs_mount is .Some(m) { cfg.apfs_mount = m }
     if cli_apfs_warn is .Some(v) { cfg.apfs_snapshots_warn = v }
@@ -2280,6 +2441,12 @@ pub fn build_schedule_collect_config(
 
     if cfg.battery_critical_pct > cfg.battery_warn_pct && cfg.battery_warn_pct > 0 {
         fail ConfigError { message: "--battery-critical-pct (${cfg.battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.battery_warn_pct})" }
+    }
+    if cfg.macos_battery_wear_warn_pct > 0 && cfg.macos_battery_wear_critical_pct > 0 && cfg.macos_battery_wear_warn_pct > cfg.macos_battery_wear_critical_pct {
+        fail ConfigError { message: "macos_runner.battery_wear_warn_pct (${cfg.macos_battery_wear_warn_pct}) must not exceed battery_wear_critical_pct (${cfg.macos_battery_wear_critical_pct})" }
+    }
+    if cfg.macos_battery_cycles_warn > 0 && cfg.macos_battery_cycles_critical > 0 && cfg.macos_battery_cycles_warn > cfg.macos_battery_cycles_critical {
+        fail ConfigError { message: "macos_runner.battery_cycles_warn (${cfg.macos_battery_cycles_warn}) must not exceed battery_cycles_critical (${cfg.macos_battery_cycles_critical})" }
     }
     if cfg.linux_battery_critical_pct > cfg.linux_battery_warn_pct && cfg.linux_battery_warn_pct > 0 {
         fail ConfigError { message: "--battery-critical-pct (${cfg.linux_battery_critical_pct}) must not exceed --battery-warn-pct (${cfg.linux_battery_warn_pct})" }
@@ -2346,6 +2513,7 @@ pub fn probe_macos_runner_facts(
 
     if cfg.macos_runner_enabled {
         let power_opt: Option<MacPowerStatus> = .None
+        let batt_detail_opt: Option<MacBatteryDetail> = .None
         let sleep_opt: Option<MacSleepPolicy> = .None
         let apfs_opt: Option<ApfsSnapshotStats> = .None
 
@@ -2359,6 +2527,10 @@ pub fn probe_macos_runner_facts(
                 facts.push(build_probe_alert_fact("pmset-batt", cfg.host, err))
             },
             CmdExecResult.Missing => (),
+        }
+
+        if cfg.macos_battery_detail || cfg.hardware.check_macos_battery {
+            batt_detail_opt = probe_macos_battery_detail()
         }
 
         match run_cmd_exec("pmset", ["-g"]) {
@@ -2393,8 +2565,12 @@ pub fn probe_macos_runner_facts(
             CmdExecResult.Missing => (),
         }
 
-        if power_opt.is_some() || sleep_opt.is_some() || apfs_opt.is_some() {
-            facts.push(build_macos_runner_fact(power_opt, sleep_opt, apfs_opt, cfg))
+        if power_opt.is_some() || batt_detail_opt.is_some() || sleep_opt.is_some() || apfs_opt.is_some() {
+            if batt_detail_opt.is_some() {
+                facts.push(build_macos_runner_fact_with_battery_detail(power_opt, batt_detail_opt, sleep_opt, apfs_opt, cfg))
+            } else {
+                facts.push(build_macos_runner_fact(power_opt, sleep_opt, apfs_opt, cfg))
+            }
         }
     }
 
@@ -2700,11 +2876,21 @@ pub fn probe_linux_power_supply_facts(
     true
 }
 
-/// Run the full macOS LaunchAgent / Mac-runner / Linux systemd & power-supply schedule collector and return `(facts, any_probe_failed)`.
-pub fn collect_schedule_facts(
+priv fn resolve_schedule_state_path(cfg: ScheduleCollectConfig) -> str needs { std.sys.Env } {
+    if cfg.state_file.is_empty() {
+        default_collector_state_path("schedule-state", cfg.host)
+    } else {
+        cfg.state_file.clone()
+    }
+}
+
+/// Run the full macOS LaunchAgent / Mac-runner / Linux systemd, power-supply & opt-in hardware
+/// schedule collector and return `(facts, next_hw_state, any_probe_failed)`.
+pub fn collect_schedule_facts_with_state(
     cfg: ScheduleCollectConfig,
     now_secs: i64,
-) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+    prev_hw_state: HardwareHealthState,
+) -> (Vec<FactInput>, HardwareHealthState, bool) needs { std.sys.Host } {
     let facts = Vec.new<FactInput>()
     let any_probe_failed = false
 
@@ -2738,6 +2924,32 @@ pub fn collect_schedule_facts(
         }
     }
 
+    let next_hw_state = if hardware_health_any_enabled(cfg.hardware) {
+        let (hw_st, hw_failed) = probe_hardware_health_facts(
+            cfg.host,
+            os_family,
+            cfg.hardware,
+            prev_hw_state,
+            !cfg.macos_runner_enabled,
+            mut facts,
+        )
+        if hw_failed {
+            any_probe_failed = true
+        }
+        hw_st
+    } else {
+        prev_hw_state
+    }
+
+    (facts, next_hw_state, any_probe_failed)
+}
+
+/// Run the full macOS LaunchAgent / Mac-runner / Linux systemd & power-supply schedule collector and return `(facts, any_probe_failed)`.
+pub fn collect_schedule_facts(
+    cfg: ScheduleCollectConfig,
+    now_secs: i64,
+) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+    let (facts, _, any_probe_failed) = collect_schedule_facts_with_state(cfg, now_secs, HardwareHealthState {})
     (facts, any_probe_failed)
 }
 
@@ -2748,7 +2960,20 @@ pub fn run_collect_schedule(
     dry_run: bool,
 ) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-    let (facts, any_probe_failed) = collect_schedule_facts(cfg, now_secs)
+    let need_hw_state = hardware_health_any_enabled(cfg.hardware)
+    let state_path = if need_hw_state { resolve_schedule_state_path(cfg) } else { "" }
+    let prev_full_state = if need_hw_state { load_host_state(state_path) } else { HostCollectorState {} }
+    let prev_hw = HardwareHealthState {
+        has_kernel_errors: prev_full_state.has_kernel_errors,
+        kernel_error_ids: prev_full_state.kernel_error_ids,
+        smart_unsafe_shutdowns: prev_full_state.smart_unsafe_shutdowns,
+    }
+    let (facts, next_hw, any_probe_failed) = if need_hw_state {
+        collect_schedule_facts_with_state(cfg, now_secs, prev_hw)
+    } else {
+        let (f, failed) = collect_schedule_facts(cfg, now_secs)
+        (f, HardwareHealthState {}, failed)
+    }
     let source_id = if cfg.source_id.is_empty() {
         "schedule-health@${cfg.host}"
     } else {
@@ -2773,6 +2998,13 @@ pub fn run_collect_schedule(
             std.sys.Stdio.eprintln("collect schedule error: ${e.message}")
             return 1
         },
+    }
+    if need_hw_state {
+        save_host_state(state_path, HostCollectorState {
+            has_kernel_errors: next_hw.has_kernel_errors,
+            kernel_error_ids: next_hw.kernel_error_ids,
+            smart_unsafe_shutdowns: next_hw.smart_unsafe_shutdowns,
+        })
     }
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,
