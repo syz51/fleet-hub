@@ -1197,15 +1197,13 @@ priv fn parse_one_backup_obj(
     }
 }
 
-/// Parse generic backup status JSON with explicit default integrity freshness thresholds.
-pub fn parse_backup_status_json_with_integrity(
+/// Parse generic backup status JSON (single object, array, `{"backups":[...]}`, or auto-detected restic snapshots).
+pub fn parse_backup_status_json(
     default_name: str,
     default_target: str,
     raw_json: str,
     default_max_age: i64,
     default_crit_age: i64,
-    default_int_max_age: i64,
-    default_int_crit_age: i64,
 ) -> Vec<FactInput> fails { CollectorError } {
     let trimmed = raw_json.trim()
     let kind = ms_validate_json_doc(trimmed, "backup JSON for '$default_name'")?
@@ -1233,8 +1231,8 @@ pub fn parse_backup_status_json_with_integrity(
                                 default_target,
                                 default_max_age,
                                 default_crit_age,
-                                default_int_max_age,
-                                default_int_crit_age,
+                                0,
+                                0,
                             ))
                             idx += 1
                         }
@@ -1249,8 +1247,8 @@ pub fn parse_backup_status_json_with_integrity(
                 default_target,
                 default_max_age,
                 default_crit_age,
-                default_int_max_age,
-                default_int_crit_age,
+                0,
+                0,
             ))
         },
         std.json.Kind.Array => {
@@ -1296,8 +1294,8 @@ pub fn parse_backup_status_json_with_integrity(
                         default_target,
                         default_max_age,
                         default_crit_age,
-                        default_int_max_age,
-                        default_int_crit_age,
+                        0,
+                        0,
                     ))
                     idx += 1
                 }
@@ -1307,25 +1305,6 @@ pub fn parse_backup_status_json_with_integrity(
         _ => fail CollectorError { message: "backup JSON for '$default_name' must be an object or array" },
     }
     out
-}
-
-/// Parse generic backup status JSON (single object, array, `{"backups":[...]}`, or auto-detected restic snapshots).
-pub fn parse_backup_status_json(
-    default_name: str,
-    default_target: str,
-    raw_json: str,
-    default_max_age: i64,
-    default_crit_age: i64,
-) -> Vec<FactInput> fails { CollectorError } {
-    parse_backup_status_json_with_integrity(
-        default_name,
-        default_target,
-        raw_json,
-        default_max_age,
-        default_crit_age,
-        0,
-        0,
-    )?
 }
 
 /// Probe a local backup marker file or backup directory mtime for freshness.
@@ -2689,7 +2668,7 @@ pub fn collect_mesh_storage_facts(
                             },
                         }
                     } else {
-                        match (try parse_backup_status_json_with_integrity(tgt.name, tgt.path, raw_text, eff_max, eff_crit, eff_int_max, eff_int_crit)) {
+                        match (try parse_backup_status_json(tgt.name, tgt.path, raw_text, eff_max, eff_crit)) {
                             .Ok(bfacts) => {
                                 for k in 0..bfacts.len() {
                                     let bf = FactInput {

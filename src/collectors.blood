@@ -1080,11 +1080,12 @@ pub fn parse_coredumpctl_entries(raw: str) -> Vec<str> {
             } else {
                 elem.str_or("sig", "unknown") catch { std.json.Bad { .. } => "unknown" }
             }
-            let exe = (elem.str_or("exe", "") catch { std.json.Bad { .. } => "" }).trim()
-            if pid_val <= 0 && exe.is_empty() {
+            let exe_raw = (elem.str_or("exe", "unknown") catch { std.json.Bad { .. } => "unknown" }).trim()
+            let exe = if exe_raw.is_empty() { "unknown" } else { exe_raw }
+            if pid_val <= 0 && exe == "unknown" {
                 continue
             }
-            let id = "$ts_val|$pid_val|$sig_s|${if exe.is_empty() { "unknown" } else { exe }}"
+            let id = "$ts_val|$pid_val|$sig_s|$exe"
             if !seen.contains(id) {
                 let _ = seen.insert(id.clone())
                 out.push(id)
