@@ -2422,6 +2422,9 @@ pub fn collect_workstation_facts_with_integrity(
                     payload_json: dfacts[i].payload_json.clone(),
                 })
             }
+            if probe_docker_disk_usage_fact(cfg.host, mut facts) {
+                any_probe_failed = true
+            }
         },
         CmdExecResult.Nonzero { stderr, .. } => {
             any_probe_failed = true

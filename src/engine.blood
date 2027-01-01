@@ -3518,6 +3518,120 @@ priv fn eval_sqlite_state(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<A
     }
 }
 
+priv fn eval_docker_disk_usage(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let img_rec = json_i64(e.payload_json, "images_reclaimable_bytes", 0)
+    let cnt_rec = json_i64(e.payload_json, "containers_reclaimable_bytes", 0)
+    let vol_rec = json_i64(e.payload_json, "volumes_reclaimable_bytes", 0)
+    let bc_rec = json_i64(e.payload_json, "build_cache_reclaimable_bytes", 0)
+    let total_rec_raw = json_i64(e.payload_json, "total_reclaimable_bytes", -1)
+    let total_mb_raw = json_i64(e.payload_json, "total_reclaimable_mb", 0)
+    let total_rec = if total_rec_raw >= 0 {
+        total_rec_raw
+    } else if total_mb_raw > 0 {
+        total_mb_raw * 1_048_576
+    } else {
+        img_rec + cnt_rec + vol_rec + bc_rec
+    }
+    let total_mb = if total_rec > 0 { total_rec / 1_048_576 } else { 0 }
+
+    let p_warn = json_i64(e.payload_json, "warn_mb", 0)
+    let p_crit = json_i64(e.payload_json, "critical_mb", 0)
+    let warn_mb = if p_warn > 0 { p_warn } else { cfg.docker_reclaimable_warn_mb }
+    let crit_mb = if p_crit > 0 { p_crit } else { cfg.docker_reclaimable_critical_mb }
+
+    let reasons = Vec.new<str>()
+    let sev = ""
+
+    if crit_mb > 0 && total_rec >= crit_mb * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("total=${total_mb} MiB >= critical ${crit_mb} MiB")
+    } else if warn_mb > 0 && total_rec >= warn_mb * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("total=${total_mb} MiB >= warn ${warn_mb} MiB")
+    }
+
+    if cfg.docker_images_reclaimable_critical_mb > 0 && img_rec >= cfg.docker_images_reclaimable_critical_mb * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("images=${img_rec / 1_048_576} MiB >= critical ${cfg.docker_images_reclaimable_critical_mb} MiB")
+    } else if cfg.docker_images_reclaimable_warn_mb > 0 && img_rec >= cfg.docker_images_reclaimable_warn_mb * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("images=${img_rec / 1_048_576} MiB >= warn ${cfg.docker_images_reclaimable_warn_mb} MiB")
+    }
+
+    if cfg.docker_containers_reclaimable_critical_mb > 0 && cnt_rec >= cfg.docker_containers_reclaimable_critical_mb * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("containers=${cnt_rec / 1_048_576} MiB >= critical ${cfg.docker_containers_reclaimable_critical_mb} MiB")
+    } else if cfg.docker_containers_reclaimable_warn_mb > 0 && cnt_rec >= cfg.docker_containers_reclaimable_warn_mb * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("containers=${cnt_rec / 1_048_576} MiB >= warn ${cfg.docker_containers_reclaimable_warn_mb} MiB")
+    }
+
+    if cfg.docker_volumes_reclaimable_critical_mb > 0 && vol_rec >= cfg.docker_volumes_reclaimable_critical_mb * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("volumes=${vol_rec / 1_048_576} MiB >= critical ${cfg.docker_volumes_reclaimable_critical_mb} MiB")
+    } else if cfg.docker_volumes_reclaimable_warn_mb > 0 && vol_rec >= cfg.docker_volumes_reclaimable_warn_mb * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("volumes=${vol_rec / 1_048_576} MiB >= warn ${cfg.docker_volumes_reclaimable_warn_mb} MiB")
+    }
+
+    if cfg.docker_build_cache_reclaimable_critical_mb > 0 && bc_rec >= cfg.docker_build_cache_reclaimable_critical_mb * 1_048_576 {
+        sev = max_severity(sev, "critical")
+        reasons.push("build_cache=${bc_rec / 1_048_576} MiB >= critical ${cfg.docker_build_cache_reclaimable_critical_mb} MiB")
+    } else if cfg.docker_build_cache_reclaimable_warn_mb > 0 && bc_rec >= cfg.docker_build_cache_reclaimable_warn_mb * 1_048_576 {
+        sev = max_severity(sev, "warn")
+        reasons.push("build_cache=${bc_rec / 1_048_576} MiB >= warn ${cfg.docker_build_cache_reclaimable_warn_mb} MiB")
+    }
+
+    if !reasons.is_empty() {
+        let img_mb = if img_rec > 0 { img_rec / 1_048_576 } else { 0 }
+        let cnt_mb = if cnt_rec > 0 { cnt_rec / 1_048_576 } else { 0 }
+        let vol_mb = if vol_rec > 0 { vol_rec / 1_048_576 } else { 0 }
+        let bc_mb = if bc_rec > 0 { bc_rec / 1_048_576 } else { 0 }
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:docker_reclaimable",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Docker reclaimable disk bloat on ${e.host} (${total_mb} MiB)",
+            summary: "Docker reclaimable storage exceeded thresholds (${std.text.join(reasons, "; ")}; images=${img_mb} MiB, containers=${cnt_mb} MiB, volumes=${vol_mb} MiB, build_cache=${bc_mb} MiB)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_journald_usage(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
+    let used_bytes_raw = json_i64(e.payload_json, "used_bytes", -1)
+    let used_mb_raw = json_i64(e.payload_json, "used_mb", 0)
+    let used_bytes = if used_bytes_raw >= 0 { used_bytes_raw } else { used_mb_raw * 1_048_576 }
+    let used_mb = if used_bytes > 0 { used_bytes / 1_048_576 } else { 0 }
+
+    let p_warn = json_i64(e.payload_json, "warn_mb", 0)
+    let p_crit = json_i64(e.payload_json, "critical_mb", 0)
+    let warn_mb = if p_warn > 0 { p_warn } else { cfg.journald_warn_mb }
+    let crit_mb = if p_crit > 0 { p_crit } else { cfg.journald_critical_mb }
+
+    let sev = if crit_mb > 0 && used_bytes >= crit_mb * 1_048_576 {
+        "critical"
+    } else if warn_mb > 0 && used_bytes >= warn_mb * 1_048_576 {
+        "warn"
+    } else {
+        ""
+    }
+    if !sev.is_empty() {
+        out.push(AnomalyFinding {
+            dedup_key: "resource_pressure:${e.host}:journald_usage",
+            severity: sev,
+            category: "resource",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Journald disk usage on ${e.host} (${used_mb} MiB)",
+            summary: "systemd journal disk usage is ${used_mb} MiB (warn >= ${warn_mb} MiB, critical >= ${crit_mb} MiB)",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
 priv fn eval_state_dir(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<AnomalyFinding>) {
     let name = json_str(e.payload_json, "name", e.entity_key)
     let exists = json_bool(e.payload_json, "exists", true)
@@ -3527,6 +3641,7 @@ priv fn eval_state_dir(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anom
     let stale_count = json_i64(e.payload_json, "stale_entry_count", 0)
     let total_bytes_raw = json_i64(e.payload_json, "total_bytes", 0)
     let total_mb_raw = json_i64(e.payload_json, "total_mb", 0)
+    let truncated = json_bool(e.payload_json, "truncated", false)
     let total_bytes = if total_bytes_raw > 0 { total_bytes_raw } else { total_mb_raw * 1_048_576 }
     let total_mb = if total_mb_raw > 0 { total_mb_raw } else { total_bytes / 1_048_576 }
 
@@ -3534,8 +3649,10 @@ priv fn eval_state_dir(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anom
     let p_ec = json_i64(e.payload_json, "entries_critical", 0)
     let entries_warn = if p_ew > 0 { p_ew } else { cfg.state_dir_entries_warn }
     let entries_crit = if p_ec > 0 { p_ec } else { cfg.state_dir_entries_critical }
-    let size_warn_mb = json_i64(e.payload_json, "size_warn_mb", 0)
-    let size_crit_mb = json_i64(e.payload_json, "size_critical_mb", 0)
+    let p_sw = json_i64(e.payload_json, "size_warn_mb", 0)
+    let p_sc = json_i64(e.payload_json, "size_critical_mb", 0)
+    let size_warn_mb = if p_sw > 0 { p_sw } else { cfg.state_dir_size_warn_mb }
+    let size_crit_mb = if p_sc > 0 { p_sc } else { cfg.state_dir_size_critical_mb }
     let stale_warn = json_i64(e.payload_json, "stale_entries_warn", 0)
     let stale_crit = json_i64(e.payload_json, "stale_entries_critical", 0)
 
@@ -3582,6 +3699,7 @@ priv fn eval_state_dir(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anom
     }
 
     if !reasons.is_empty() {
+        let trunc_note = if truncated { " (walk truncated)" } else { "" }
         out.push(AnomalyFinding {
             dedup_key: "state_bloat:${e.host}:dir:$name",
             severity: sev,
@@ -3589,7 +3707,7 @@ priv fn eval_state_dir(e: EntityRecord, cfg: ThresholdsConfig, mut out: Vec<Anom
             host: e.host.clone(),
             entity_key: e.entity_key.clone(),
             title: "State directory bloat: $name on ${e.host}",
-            summary: "Directory '$name' exceeded thresholds: ${std.text.join(reasons, "; ")}",
+            summary: "Directory '$name' exceeded thresholds: ${std.text.join(reasons, "; ")}$trunc_note",
             evidence_json: e.payload_json.clone(),
         })
     }
@@ -5916,6 +6034,8 @@ pub fn evaluate_anomalies(
         match e.kind {
             "service" | "service_state" => eval_service(e, cfg, mut out),
             "host_resources" => eval_host_resources(e, cfg, mut out),
+            "docker_disk_usage" => eval_docker_disk_usage(e, cfg, mut out),
+            "journald_usage" => eval_journald_usage(e, cfg, mut out),
             "cgroup_pressure" => eval_cgroup_pressure(e, cfg, mut out),
             "block_scheduler" => eval_block_scheduler(e, mut out),
             "os_updates" => eval_os_updates(e, mut out),

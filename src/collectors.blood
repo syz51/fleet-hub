@@ -84,6 +84,29 @@ priv struct BlockSchedulerPayload {
     expected_scheduler: str,
 }
 
+/// Parsed `docker system df` total and reclaimable storage breakdown (`kind: "docker_disk_usage"`).
+@derive(std.Json)
+pub struct DockerDiskUsage {
+    pub images_size_bytes: i64 = 0,
+    pub images_reclaimable_bytes: i64 = 0,
+    pub containers_size_bytes: i64 = 0,
+    pub containers_reclaimable_bytes: i64 = 0,
+    pub volumes_size_bytes: i64 = 0,
+    pub volumes_reclaimable_bytes: i64 = 0,
+    pub build_cache_size_bytes: i64 = 0,
+    pub build_cache_reclaimable_bytes: i64 = 0,
+    pub total_size_bytes: i64 = 0,
+    pub total_reclaimable_bytes: i64 = 0,
+    pub total_reclaimable_mb: i64 = 0,
+}
+
+/// Parsed Linux `journalctl --disk-usage` disk footprint (`kind: "journald_usage"`).
+@derive(Copy, std.Json)
+pub struct JournaldUsagePayload {
+    pub used_bytes: i64 = 0,
+    pub used_mb: i64 = 0,
+}
+
 @derive(std.Json)
 pub struct ServicePayload {
     pub name: str,
@@ -1485,6 +1508,382 @@ pub fn normalize_docker_detail(state: str, status_text: str) -> str {
 pub fn parse_docker_ps_facts(docker_out: str) -> Vec<FactInput> {
     let empty = Vec.new<str>()
     parse_docker_ps_facts_with_allowlist(docker_out, empty.view_of())
+}
+
+/// Parse a human-readable byte size token such as `3.035GB`, `4.096kB`, `38.79MB`, `0B`,
+/// `94.8M`, `1.5G`, `512.0K`, or `2.5GiB` into exact non-negative bytes.
+///
+/// Unit conventions:
+/// - `B`: 1 byte
+/// - Decimal SI (`kB`/`KB`, `MB`, `GB`, `TB`, `PB`): powers of 1000 (Docker `go-units`)
+/// - Binary IEC (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`, `T`/`TiB`, `P`/`PiB`): powers of 1024 (systemd `journalctl`)
+pub fn parse_human_size_bytes(raw: str) -> Option<i64> {
+    let clean = raw.trim()
+    while !clean.is_empty() {
+        let last = clean.byte(clean.len() - 1)
+        if last == '.' || last == ',' || last == ';' {
+            clean = clean[0..(clean.len() - 1)].trim()
+        } else {
+            break
+        }
+    }
+    if clean.is_empty() {
+        return .None
+    }
+    let n = clean.len()
+    let i: u64 = 0
+    let whole_start: u64 = 0
+    while i < n && clean.byte(i) >= '0' && clean.byte(i) <= '9' {
+        i += 1
+    }
+    let whole_end = i
+    let has_whole = whole_end > whole_start
+
+    let frac_1000: i64 = 0
+    let frac_digits: u64 = 0
+    let has_frac = false
+    if i < n && clean.byte(i) == '.' {
+        i += 1
+        while i < n && clean.byte(i) >= '0' && clean.byte(i) <= '9' {
+            has_frac = true
+            if frac_digits < 3 {
+                frac_1000 = frac_1000 * 10 + (clean.byte(i) - '0').to_i64()
+                frac_digits += 1
+            }
+            i += 1
+        }
+    }
+    if !has_whole && !has_frac {
+        return .None
+    }
+    while frac_digits < 3 {
+        frac_1000 *= 10
+        frac_digits += 1
+    }
+
+    let whole: i64 = if has_whole {
+        std.num.parse_i64(clean[whole_start..whole_end].clone()) catch {
+            std.Malformed { .. } | std.Overflow => return .None,
+        }
+    } else {
+        0
+    }
+    if whole < 0 {
+        return .None
+    }
+
+    let unit = std.text.ascii_lower_str(clean[i..n].trim())
+    let mult: i64 = match unit {
+        "" | "b" => 1,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        "pb" => 1_000_000_000_000_000,
+        "k" | "kib" => 1_024,
+        "m" | "mib" => 1_048_576,
+        "g" | "gib" => 1_073_741_824,
+        "t" | "tib" => 1_099_511_627_776,
+        "p" | "pib" => 1_125_899_906_842_624,
+        _ => return .None,
+    }
+
+    let i64_max: i64 = 9_223_372_036_854_775_807
+    if whole > i64_max / mult {
+        return .None
+    }
+    let base = whole * mult
+    let frac_bytes = if frac_1000 > 0 { (frac_1000 * mult + 500) / 1000 } else { 0 }
+    if base > i64_max - frac_bytes {
+        return .None
+    }
+    .Some(base + frac_bytes)
+}
+
+priv fn extract_docker_df_size_token(raw: str) -> str {
+    let trimmed = raw.trim()
+    let cut = trimmed.find("(") catch {
+        NotFound => trimmed.len(),
+    }
+    let prefix = trimmed[0..cut].trim()
+    let toks = split_ws(prefix)
+    if toks.is_empty() { "" } else { toks[0].clone() }
+}
+
+priv fn classify_docker_df_type(raw_type: str) -> str {
+    let low = std.text.ascii_lower_str(raw_type.trim())
+    match low {
+        "images" => "images",
+        "containers" => "containers",
+        "local volumes" | "volumes" => "volumes",
+        "build cache" | "buildcache" => "build_cache",
+        _ => "",
+    }
+}
+
+priv fn apply_docker_df_row(
+    mut usage: DockerDiskUsage,
+    kind: str,
+    size_raw: str,
+    reclaimable_raw: str,
+) -> bool {
+    let rec_tok = extract_docker_df_size_token(reclaimable_raw)
+    let .Some(rec_bytes) = parse_human_size_bytes(rec_tok) else {
+        return false
+    }
+    let sz_bytes: i64 = if !size_raw.trim().is_empty() {
+        parse_human_size_bytes(extract_docker_df_size_token(size_raw)) ?? rec_bytes
+    } else {
+        rec_bytes
+    }
+    match kind {
+        "images" => {
+            usage.images_size_bytes = sz_bytes
+            usage.images_reclaimable_bytes = rec_bytes
+            true
+        },
+        "containers" => {
+            usage.containers_size_bytes = sz_bytes
+            usage.containers_reclaimable_bytes = rec_bytes
+            true
+        },
+        "volumes" => {
+            usage.volumes_size_bytes = sz_bytes
+            usage.volumes_reclaimable_bytes = rec_bytes
+            true
+        },
+        "build_cache" => {
+            usage.build_cache_size_bytes = sz_bytes
+            usage.build_cache_reclaimable_bytes = rec_bytes
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Parse `docker system df` output into image, container, volume, and build-cache size &
+/// reclaimable byte counts.
+///
+/// Supports:
+/// - Tab-delimited `--format '{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}'`
+///   (and 3-column `Type\tSize\tReclaimable`)
+/// - Standard human-readable `docker system df` table output
+/// - NDJSON `--format '{{json .}}'` lines
+pub fn parse_docker_system_df(raw: str) -> Option<DockerDiskUsage> {
+    let usage = DockerDiskUsage {}
+    let matched_any = false
+    let lines = raw.lines()
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        // Format 1: NDJSON (`docker system df --format '{{json .}}'`)
+        if trimmed.starts_with("{") {
+            let cur = std.json.Cursor.new(std.bytes.of_str(trimmed).view_of())
+            let t_opt = cur.opt_str("Type") catch {
+                std.json.Bad { .. } => .None,
+            }
+            let sz_opt = cur.opt_str("Size") catch {
+                std.json.Bad { .. } => .None,
+            }
+            let rec_opt = cur.opt_str("Reclaimable") catch {
+                std.json.Bad { .. } => .None,
+            }
+            if t_opt is .Some(t_str) {
+                let kind = classify_docker_df_type(t_str)
+                if !kind.is_empty() {
+                    if apply_docker_df_row(mut usage, kind, sz_opt ?? "", rec_opt ?? "") {
+                        matched_any = true
+                    }
+                }
+            }
+            continue
+        }
+        // Format 2: Tab-delimited (`docker system df --format '{{.Type}}\t...'`)
+        if line.contains("\t") {
+            let cols = line.split("\t")
+            if cols.len() >= 5 {
+                let kind = classify_docker_df_type(cols[0])
+                if !kind.is_empty() && apply_docker_df_row(mut usage, kind, cols[3], cols[4]) {
+                    matched_any = true
+                }
+            } else if cols.len() >= 3 {
+                let kind = classify_docker_df_type(cols[0])
+                if !kind.is_empty() && apply_docker_df_row(mut usage, kind, cols[1], cols[2]) {
+                    matched_any = true
+                }
+            } else if cols.len() == 2 {
+                let kind = classify_docker_df_type(cols[0])
+                if !kind.is_empty() && apply_docker_df_row(mut usage, kind, "", cols[1]) {
+                    matched_any = true
+                }
+            }
+            continue
+        }
+        // Format 3: Standard tabular `docker system df` output
+        let low = std.text.ascii_lower_str(trimmed)
+        if low.starts_with("type ") || low.starts_with("type\t") {
+            continue
+        }
+        let kind = ""
+        let rest = ""
+        if low.starts_with("local volumes ") || low.starts_with("local volumes\t") {
+            kind = "volumes"
+            rest = trimmed[13..trimmed.len()].trim()
+        } else if low.starts_with("build cache ") || low.starts_with("build cache\t") {
+            kind = "build_cache"
+            rest = trimmed[11..trimmed.len()].trim()
+        } else if low.starts_with("images ") || low.starts_with("images\t") {
+            kind = "images"
+            rest = trimmed[6..trimmed.len()].trim()
+        } else if low.starts_with("containers ") || low.starts_with("containers\t") {
+            kind = "containers"
+            rest = trimmed[10..trimmed.len()].trim()
+        } else if low.starts_with("volumes ") || low.starts_with("volumes\t") {
+            kind = "volumes"
+            rest = trimmed[7..trimmed.len()].trim()
+        }
+        if !kind.is_empty() {
+            let toks = split_ws(rest)
+            // After TYPE, standard columns are: TOTAL ACTIVE SIZE RECLAIMABLE [(PCT%)]
+            if toks.len() >= 4 {
+                if apply_docker_df_row(mut usage, kind, toks[2], toks[3]) {
+                    matched_any = true
+                }
+            } else if toks.len() >= 2 {
+                if apply_docker_df_row(mut usage, kind, toks[0], toks[1]) {
+                    matched_any = true
+                }
+            }
+        }
+    }
+
+    if !matched_any {
+        return .None
+    }
+    usage.total_size_bytes = usage.images_size_bytes +
+        usage.containers_size_bytes +
+        usage.volumes_size_bytes +
+        usage.build_cache_size_bytes
+    usage.total_reclaimable_bytes = usage.images_reclaimable_bytes +
+        usage.containers_reclaimable_bytes +
+        usage.volumes_reclaimable_bytes +
+        usage.build_cache_reclaimable_bytes
+    usage.total_reclaimable_mb = if usage.total_reclaimable_bytes > 0 {
+        usage.total_reclaimable_bytes / 1_048_576
+    } else {
+        0
+    }
+    .Some(usage)
+}
+
+/// Build a typed `docker_disk_usage` fact (`host/docker_df`).
+pub fn build_docker_disk_usage_fact(usage: DockerDiskUsage) -> FactInput {
+    FactInput {
+        entity_key: "host/docker_df",
+        kind: "docker_disk_usage",
+        payload_json: std.json.encode(usage),
+    }
+}
+
+priv fn has_alpha_unit(tok: str) -> bool {
+    let clean = tok.trim()
+    while !clean.is_empty() {
+        let last = clean.byte(clean.len() - 1)
+        if last == '.' || last == ',' || last == ';' {
+            clean = clean[0..(clean.len() - 1)].trim()
+        } else {
+            break
+        }
+    }
+    if clean.is_empty() {
+        return false
+    }
+    let last = clean.byte(clean.len() - 1)
+    (last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z')
+}
+
+/// Parse Linux `journalctl --disk-usage` stdout into bytes.
+///
+/// Handles standard systemd output (`Archived and active journals take up 94.8M in the file system.`),
+/// older systemd (`Journals take up 48.0M on disk.`), zero usage (`0B`), and bare/localized size tokens.
+pub fn parse_journald_disk_usage_bytes(raw: str) -> Option<i64> {
+    let lines = raw.lines()
+    // Pass 1: Prefer explicit `"take up <SIZE>"` phrase emitted by systemd `journalctl --disk-usage`.
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if (try low.find("take up ")) is .Ok(idx) {
+            let rest = line[(idx + 8)..line.len()].trim()
+            let toks = split_ws(rest)
+            if !toks.is_empty() {
+                if parse_human_size_bytes(toks[0]) is .Some(b) {
+                    return .Some(b)
+                }
+            }
+        }
+    }
+    // Pass 2: Fallback to first token with an explicit byte unit (e.g., localized output or bare `1.5G`).
+    for i in 0..lines.len() {
+        let toks = split_ws(lines[i])
+        for j in 0..toks.len() {
+            if has_alpha_unit(toks[j]) {
+                if parse_human_size_bytes(toks[j]) is .Some(b) {
+                    return .Some(b)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Build a typed `journald_usage` fact (`host/journald`).
+pub fn build_journald_usage_fact(used_bytes: i64) -> FactInput {
+    let safe_bytes = if used_bytes < 0 { 0 } else { used_bytes }
+    FactInput {
+        entity_key: "host/journald",
+        kind: "journald_usage",
+        payload_json: std.json.encode(JournaldUsagePayload {
+            used_bytes: safe_bytes,
+            used_mb: safe_bytes / 1_048_576,
+        }),
+    }
+}
+
+/// Probe `docker system df` reclaimable storage breakdown and push `host/docker_df` into `facts`.
+/// Returns `true` when Docker returned a command error (probe alert emitted).
+pub fn probe_docker_disk_usage_fact(
+    host: str,
+    mut facts: Vec<FactInput>,
+) -> bool needs { std.sys.Process } {
+    match run_cmd_probe("docker", ["system", "df", "--format", "{{.Type}}\t{{.TotalCount}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}"]) {
+        CmdProbe.Ok(df_out) => {
+            if parse_docker_system_df(df_out) is .Some(usage) {
+                facts.push(build_docker_disk_usage_fact(usage))
+            }
+            false
+        },
+        CmdProbe.Failed(err) => {
+            facts.push(build_probe_alert_fact("docker-df", host, err))
+            true
+        },
+        CmdProbe.Missing => false,
+    }
+}
+
+/// Probe Linux `journalctl --disk-usage` and push `host/journald` into `facts` when available.
+pub fn probe_journald_usage_fact(mut facts: Vec<FactInput>) needs { std.sys.Process } {
+    if run_cmd_probe("journalctl", ["--disk-usage"]) is CmdProbe.Ok(j_out) {
+        if parse_journald_disk_usage_bytes(j_out) is .Some(used_bytes) {
+            facts.push(build_journald_usage_fact(used_bytes))
+        }
+    }
 }
 
 priv fn is_ascii_digits_str(s: str) -> bool {
@@ -4144,6 +4543,7 @@ pub fn probe_host_resources_fact(
                 psi_mem_full = p.full_avg60_pct
             }
         }
+        probe_journald_usage_fact(mut facts)
     }
 
     // Opt-in unexpected reboot detection (boot-id / uptime delta persisted in local state file).
@@ -4665,6 +5065,9 @@ pub fn run_collect_host(opts: HostCollectOptions) -> u8 needs { std.sys.Host } {
                     kind: dfacts[i].kind.clone(),
                     payload_json: dfacts[i].payload_json.clone(),
                 })
+            }
+            if probe_docker_disk_usage_fact(opts.host, mut facts) {
+                any_probe_failed = true
             }
         },
         CmdProbe.Failed(err) => {
