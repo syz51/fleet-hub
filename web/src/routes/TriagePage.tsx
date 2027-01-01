@@ -2,8 +2,10 @@ import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
 import { useNavigate, useSearch } from "@tanstack/solid-router";
 import {
   anomaliesCollection,
+  ensureAnomalyStateLoaded,
   fleetStore,
   mutateAnomaly,
+  registerViewConsumer,
   sourcesCollection,
 } from "../db/fleetStore";
 import { useCollectionRows } from "../db/useLiveQuery";
@@ -64,10 +66,28 @@ export function TriagePage() {
   const [focusedId, setFocusedId] = createSignal<number | null>(null);
   const [busyId, setBusyId] = createSignal<number | null>(null);
 
-  const activeState = (): AnomalyState => {
+  const activeState = createMemo<AnomalyState>(() => {
     const raw = search().state;
     return raw && VALID_STATES.includes(raw) ? raw : "active";
-  };
+  });
+
+  // Lazy-load suppressed/resolved anomalies only when those tabs are selected,
+  // and keep them live-refreshed only while viewed.
+  createEffect(
+    () => activeState(),
+    (st) => {
+      if (st === "suppressed" || st === "resolved") {
+        const release = registerViewConsumer(st);
+        void ensureAnomalyStateLoaded(st);
+        return release;
+      }
+      return undefined;
+    },
+  );
+
+  const isTabLoading = () =>
+    (activeState() === "suppressed" && fleetStore.suppressedLoading()) ||
+    (activeState() === "resolved" && fleetStore.resolvedLoading());
   const sevFilter = () => search().severity || "";
   const catFilter = () => search().category || "";
   const hostFilter = () => search().host || "";
@@ -588,6 +608,9 @@ export function TriagePage() {
             {(st) => {
               const selected = () => activeState() === st;
               const count = () => (st === "active" ? effectiveActiveCount() : stateCounts()[st]);
+              const isLazyUnloaded = () =>
+                (st === "suppressed" && !fleetStore.suppressedLoaded()) ||
+                (st === "resolved" && !fleetStore.resolvedLoaded());
               return (
                 <button
                   type="button"
@@ -597,7 +620,7 @@ export function TriagePage() {
                     background: selected() ? "var(--accent-soft)" : "var(--surface)",
                     "border-color": selected() ? "var(--accent-border)" : "var(--border)",
                     color: selected() ? "var(--accent)" : "var(--text-secondary)",
-                    opacity: count() === 0 && !selected() ? 0.65 : 1,
+                    opacity: count() === 0 && !selected() && !isLazyUnloaded() ? 0.65 : 1,
                   }}
                 >
                   <span>{STATE_LABELS[st]}</span>
@@ -608,7 +631,7 @@ export function TriagePage() {
                       color: selected() ? "var(--text)" : "var(--text-muted)",
                     }}
                   >
-                    {count()}
+                    {isLazyUnloaded() ? "–" : count()}
                   </span>
                 </button>
               );
@@ -765,10 +788,12 @@ export function TriagePage() {
 
       {/* Calm All Clear state */}
       <Show
-        when={!fleetStore.bootLoading()}
+        when={!fleetStore.bootLoading() && !isTabLoading()}
         fallback={
           <div class="py-16 text-center font-mono text-xs" style={{ color: "var(--text-muted)" }}>
-            Connecting to fleet-hub...
+            {fleetStore.bootLoading()
+              ? "Connecting to fleet-hub..."
+              : `Loading ${STATE_LABELS[activeState()].toLowerCase()} anomalies...`}
           </div>
         }
       >

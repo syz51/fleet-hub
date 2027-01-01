@@ -86,14 +86,50 @@ priv fn content_type_for_path(path: str) -> str {
     }
 }
 
+priv fn is_zero_qvalue(raw_q: str) -> bool {
+    let q = raw_q.trim()
+    if q.is_empty() {
+        return false
+    }
+    let has_digit = false
+    for i in 0..q.len() {
+        let ch = q[i..i + 1]
+        if ch == "." {
+            continue
+        }
+        if ch >= "0" && ch <= "9" {
+            has_digit = true
+            if ch != "0" {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    has_digit
+}
+
 priv fn accepts_gzip(accept_encoding: Option<str>) -> bool {
     if accept_encoding is .Some(hdr) {
         let low = std.text.ascii_lower_str(hdr)
         let parts = low.split(",")
         for i in 0..parts.len() {
             let item = parts[i].trim()
-            if item == "gzip" || item.starts_with("gzip;") {
-                if !item.contains("q=0") || item.contains("q=0.") {
+            if item == "gzip" {
+                return true
+            }
+            if item.starts_with("gzip;") {
+                let params = item.split(";")
+                let rejected = false
+                for p in 1..params.len() {
+                    let param = params[p].trim()
+                    if param.starts_with("q=") {
+                        if is_zero_qvalue(param[2..param.len()]) {
+                            rejected = true
+                        }
+                    }
+                }
+                if !rejected {
                     return true
                 }
             }
