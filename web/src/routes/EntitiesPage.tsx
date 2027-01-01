@@ -39,6 +39,7 @@ export function EntitiesPage() {
 
   const hosts = createMemo(() => Array.from(new Set(entities().map((e) => e.host))).sort());
   const kinds = createMemo(() => Array.from(new Set(entities().map((e) => e.kind))).sort());
+  const totalEntitiesCount = () => fleetStore.health()?.entities_count;
 
   const filtered = createMemo(() => {
     const h = hostFilter();
@@ -123,9 +124,33 @@ export function EntitiesPage() {
         <span class="min-h-[16px] min-w-[140px] font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
           <Show when={fleetStore.entitiesLoaded()}>
             {filtered().length} / {entities().length} entities
+            <Show when={fleetStore.entitiesTruncated()}>
+              {" "}
+              <span style={{ color: "var(--warn-text)" }}>
+                {totalEntitiesCount() !== undefined ? `(of ${totalEntitiesCount()} total)` : "(capped)"}
+              </span>
+            </Show>
           </Show>
         </span>
       </div>
+
+      <Show when={fleetStore.entitiesLoaded() && fleetStore.entitiesTruncated()}>
+        <div
+          role="status"
+          class="rounded-xl border px-4 py-2.5 text-xs"
+          style={{
+            background: "var(--warn-soft)",
+            "border-color": "oklch(0.81 0.155 78 / 0.4)",
+            color: "var(--warn-text)",
+          }}
+        >
+          Showing the first <span class="font-mono tabular-nums">{entities().length}</span>
+          <Show when={totalEntitiesCount() !== undefined}>
+            {" "}of <span class="font-mono tabular-nums">{totalEntitiesCount()}</span>
+          </Show>{" "}
+          fleet entities (client cap). Query via CLI or <code class="font-mono">/v1/entities</code> to inspect entities beyond the cap.
+        </div>
+      </Show>
 
       <div class="flex flex-wrap items-center gap-2">
         <input
