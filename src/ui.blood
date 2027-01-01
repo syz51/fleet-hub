@@ -1,2313 +1,263 @@
 namespace fleet_hub
 
-/// Minimal, zero-dependency, anomaly-only web UI served at `GET /`.
-/// Default view shows only active anomalies (or a calm "All clear" summary).
-/// Triage filter chips (state, severity, category, host) sync with URL query params,
-/// multi-item non-critical source/category clusters collapse with count badges while
-/// critical anomalies stay pinned expanded at the top, and relative ages reveal exact
-/// timestamps on hover.
-/// Full granular entity facts, collector freshness, and change-diff history stay
-/// tucked behind the Inspector toggle / click-to-drill-down.
+priv const UI_CSP_HEADER: str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'self'; frame-ancestors 'none'"
+priv const MAX_UI_ASSET_DECOMPRESS_BYTES: u64 = 16_777_216u64
+
+/// Returns `true` when `path` belongs to the web UI shell or static assets
+/// (never `/v1/*` API endpoints or `/metrics`).
+pub fn is_ui_route(path: str) -> bool {
+    if path == "/metrics" || path.starts_with("/metrics/") {
+        return false
+    }
+    if path == "/v1" || path.starts_with("/v1/") {
+        return false
+    }
+    true
+}
+
+priv fn has_safe_ui_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") {
+        return false
+    }
+    if path.contains("..") || path.contains("\\") || path.contains("\0") {
+        return false
+    }
+    true
+}
+
+priv fn looks_like_static_asset_path(path: str) -> bool {
+    if path.starts_with("/assets/") {
+        return true
+    }
+    // Check last path segment for a file extension (e.g. `.js`, `.css`, `.svg`, `.woff2`).
+    let parts = path.split("/")
+    if parts.is_empty() {
+        return false
+    }
+    let last = parts[parts.len() - 1]
+    if last.is_empty() {
+        return false
+    }
+    if (try last.find(".")) is .Ok(dot_idx) {
+        dot_idx > 0 && dot_idx + 1 < last.len()
+    } else {
+        false
+    }
+}
+
+priv fn content_type_for_path(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if low.ends_with(".js") || low.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if low.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if low.ends_with(".svg") {
+        "image/svg+xml"
+    } else if low.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if low.ends_with(".woff2") {
+        "font/woff2"
+    } else if low.ends_with(".png") {
+        "image/png"
+    } else if low.ends_with(".ico") {
+        "image/x-icon"
+    } else if low.ends_with(".webp") {
+        "image/webp"
+    } else if low.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+priv fn accepts_gzip(accept_encoding: Option<str>) -> bool {
+    if accept_encoding is .Some(hdr) {
+        let low = std.text.ascii_lower_str(hdr)
+        let parts = low.split(",")
+        for i in 0..parts.len() {
+            let item = parts[i].trim()
+            if item == "gzip" || item.starts_with("gzip;") {
+                if !item.contains("q=0") || item.contains("q=0.") {
+                    return true
+                }
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn normalize_etag_token(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("W/") || trimmed.starts_with("w/") {
+        trimmed[2..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+}
+
+priv fn etag_matches(if_none_match: Option<str>, etag: str) -> bool {
+    if if_none_match is .Some(hdr) {
+        let expected = normalize_etag_token(etag)
+        if expected.is_empty() {
+            return false
+        }
+        let parts = hdr.split(",")
+        for i in 0..parts.len() {
+            let token = parts[i].trim()
+            if token == "*" {
+                return true
+            }
+            if normalize_etag_token(token) == expected {
+                return true
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+priv fn with_ui_security_headers(move resp: http.Response, is_html: bool) -> http.Response {
+    let r = resp
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+    if is_html {
+        r.with_header("Content-Security-Policy", UI_CSP_HEADER)
+    } else {
+        r
+    }
+}
+
+priv fn decode_asset_bytes(asset: EmbeddedUiAsset, keep_gzip: bool) -> Vec<u8> fails { std.Malformed } {
+    let raw_b64 = std.bytes.of_str(asset.body_b64)
+    let decoded = std.enc.base64_decode_vec(raw_b64.view_of(), std.enc.Base64.Standard)?
+    if !asset.is_gzipped || keep_gzip {
+        return decoded
+    }
+    std.compress.gzip.decompress(decoded.view_of(), MAX_UI_ASSET_DECOMPRESS_BYTES) catch {
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+priv fn serve_ui_from_disk(ui_dir: str, path: str) -> Option<http.Response> needs { std.sys.Fs } {
+    let clean_rel = if path == "/" { "index.html" } else { path[1..path.len()].clone() }
+    let candidate = std.path.join(ui_dir, clean_rel)
+    let cand_exists = std.sys.Fs.exists(candidate) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if cand_exists {
+        let bytes = std.sys.Fs.read(candidate) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        let ct = content_type_for_path(candidate)
+        let is_html = ct.starts_with("text/html")
+        let cache = if path.starts_with("/assets/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
+        }
+        let resp = http.Response.bytes(200, move bytes)
+            .with_content_type(ct)
+            .with_header("Cache-Control", cache)
+        return .Some(with_ui_security_headers(move resp, is_html))
+    }
+    if looks_like_static_asset_path(path) {
+        return .Some(http.Response.error_json(404, "not_found", "ui asset not found"))
+    }
+    let fallback = std.path.join(ui_dir, "index.html")
+    let fb_exists = std.sys.Fs.exists(fallback) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if fb_exists {
+        let bytes = std.sys.Fs.read(fallback) catch {
+            std.sys.IoError { .. } => return .None,
+        }
+        let resp = http.Response.bytes(200, move bytes)
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("Cache-Control", "no-cache")
+        return .Some(with_ui_security_headers(move resp, true))
+    }
+    .None
+}
+
+/// Serve the single-binary embedded web UI (or an explicit `--ui-dir` override) without touching SQLite.
+/// Supports `If-None-Match` (`304 Not Modified`), pre-compressed `gzip` negotiation, immutable asset
+/// caching for `/assets/*`, CSP headers on HTML, and SPA history fallback for extensionless routes.
+pub fn serve_ui_request(
+    ui_dir: str,
+    method: http.Method,
+    path: str,
+    accept_encoding: Option<str>,
+    if_none_match: Option<str>,
+) -> http.Response needs { std.sys.Fs } {
+    if method != http.Method.Get && method != http.Method.Head {
+        return http.Response.wrong_method_json("GET, HEAD")
+    }
+    if !has_safe_ui_path(path) {
+        return http.Response.error_json(400, "bad_path", "invalid ui path")
+    }
+    if !ui_dir.is_empty() {
+        if serve_ui_from_disk(ui_dir, path) is .Some(disk_resp) {
+            return disk_resp
+        }
+    }
+
+    let resolved_opt: Option<EmbeddedUiAsset> = match lookup_embedded_ui_asset(path) {
+        .Some(a) => .Some(a),
+        .None => {
+            if looks_like_static_asset_path(path) {
+                .None
+            } else {
+                lookup_embedded_ui_asset("/")
+            }
+        },
+    }
+    let asset = match resolved_opt {
+        .Some(a) => a,
+        .None => return http.Response.error_json(404, "not_found", "ui asset not found"),
+    }
+
+    let is_html = asset.content_type.starts_with("text/html")
+    if etag_matches(if_none_match, asset.etag) {
+        let not_mod = http.Response.empty(304)
+            .with_header("ETag", asset.etag)
+            .with_header("Cache-Control", asset.cache_control)
+            .with_header("Vary", "Accept-Encoding")
+        return with_ui_security_headers(move not_mod, is_html)
+    }
+
+    let send_gzip = asset.is_gzipped && accepts_gzip(accept_encoding)
+    let body = decode_asset_bytes(asset, send_gzip) catch {
+        std.Malformed { .. } => return http.Response.error_json(500, "ui_asset_error", "failed to decode embedded ui asset"),
+    }
+
+    let resp = http.Response.bytes(200, move body)
+        .with_content_type(asset.content_type)
+        .with_header("ETag", asset.etag)
+        .with_header("Cache-Control", asset.cache_control)
+        .with_header("Vary", "Accept-Encoding")
+    let resp_enc = if send_gzip {
+        resp.with_header("Content-Encoding", "gzip")
+    } else {
+        resp
+    }
+    with_ui_security_headers(move resp_enc, is_html)
+}
+
+/// Return the uncompressed HTML shell for `GET /` from the embedded UI asset table.
 pub fn render_ui_html() -> str {
-    r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>fleet-hub</title>
-<style>
-  :root {
-    --bg: #0c0f14;
-    --panel: #131821;
-    --panel-2: #1a212e;
-    --border: #252f40;
-    --border-hi: #3a4963;
-    --text: #e6edf7;
-    --muted: #8b99b0;
-    --ok: #22c55e;
-    --ok-soft: rgba(34, 197, 94, 0.12);
-    --warn: #f59e0b;
-    --warn-soft: rgba(245, 158, 11, 0.14);
-    --crit: #ef4444;
-    --crit-soft: rgba(239, 68, 68, 0.15);
-    --info: #38bdf8;
-    --info-soft: rgba(56, 189, 248, 0.14);
-    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    line-height: 1.45;
-  }
-  header {
-    position: sticky;
-    top: 0;
-    z-index: 10;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 14px 20px;
-    background: rgba(12, 15, 20, 0.92);
-    backdrop-filter: blur(8px);
-    border-bottom: 1px solid var(--border);
-  }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-weight: 650;
-    letter-spacing: -0.01em;
-    font-size: 16px;
-  }
-  .dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 999px;
-    background: var(--ok);
-    box-shadow: 0 0 0 4px var(--ok-soft);
-    flex-shrink: 0;
-  }
-  .dot.warn { background: var(--warn); box-shadow: 0 0 0 4px var(--warn-soft); }
-  .dot.crit { background: var(--crit); box-shadow: 0 0 0 4px var(--crit-soft); }
-  .header-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    font-size: 13px;
-    color: var(--muted);
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    color: var(--text);
-    font-size: 12px;
-    font-family: var(--mono);
-  }
-  button {
-    appearance: none;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    color: var(--text);
-    border-radius: 7px;
-    padding: 6px 11px;
-    font-size: 12.5px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background 0.12s, border-color 0.12s, color 0.12s;
-  }
-  button:hover { background: var(--panel-2); border-color: var(--border-hi); }
-  button.active { background: #223047; border-color: #4c668f; }
-  button.ghost {
-    background: transparent;
-    border-color: transparent;
-    color: var(--muted);
-    padding: 4px 8px;
-  }
-  button.ghost:hover {
-    background: var(--panel-2);
-    border-color: var(--border);
-    color: var(--text);
-  }
-  main {
-    max-width: 1080px;
-    margin: 0 auto;
-    padding: 20px 20px 64px;
-  }
-  .toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 12px;
-  }
-  .tabs, .view-controls {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    font-size: 12px;
-    font-weight: 500;
-    line-height: 1.25;
-  }
-  .chip .count {
-    font-family: var(--mono);
-    font-size: 11px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--muted);
-  }
-  .chip.active .count {
-    background: rgba(255, 255, 255, 0.14);
-    color: var(--text);
-  }
-  .chip.zero { opacity: 0.48; }
-  .chip.zero:hover { opacity: 0.85; }
-  .chip.sev-critical.active {
-    background: var(--crit-soft);
-    border-color: rgba(239, 68, 68, 0.55);
-    color: #fecaca;
-  }
-  .chip.sev-warn.active {
-    background: var(--warn-soft);
-    border-color: rgba(245, 158, 11, 0.55);
-    color: #fde68a;
-  }
-  .chip.sev-info.active {
-    background: var(--info-soft);
-    border-color: rgba(56, 189, 248, 0.55);
-    color: #bae6fd;
-  }
-  .sev-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 999px;
-    flex-shrink: 0;
-  }
-  .sev-dot.critical { background: var(--crit); }
-  .sev-dot.warn { background: var(--warn); }
-  .sev-dot.info { background: var(--info); }
-  .chip-bar {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    margin-bottom: 12px;
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--panel);
-  }
-  .chip-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .chip-label {
-    min-width: 44px;
-    padding-top: 5px;
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  .chip-group {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    flex: 1;
-  }
-  .triage-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    margin-bottom: 10px;
-    font-size: 12.5px;
-    color: var(--muted);
-    font-family: var(--mono);
-  }
-  .section-label {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin: 6px 0 2px;
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  .section-label.crit { color: #fca5a5; }
-  .section-label::after {
-    content: "";
-    flex: 1;
-    height: 1px;
-    background: var(--border);
-  }
-  .section-label.crit::after { background: rgba(239, 68, 68, 0.32); }
-  .filters { display: flex; gap: 8px; flex-wrap: wrap; }
-  input, select {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    color: var(--text);
-    border-radius: 7px;
-    padding: 6px 10px;
-    font-size: 12.5px;
-  }
-  .all-clear {
-    margin-top: 32px;
-    padding: 40px 28px;
-    text-align: center;
-    border-radius: 14px;
-    border: 1px solid rgba(34, 197, 94, 0.28);
-    background: linear-gradient(180deg, rgba(34, 197, 94, 0.08), rgba(19, 24, 33, 0.9));
-  }
-  .all-clear h1 {
-    margin: 0 0 8px;
-    font-size: 24px;
-    color: #86efac;
-  }
-  .all-clear p {
-    margin: 0;
-    color: var(--muted);
-    font-size: 14px;
-  }
-  .list { display: flex; flex-direction: column; gap: 10px; }
-  .card {
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--warn);
-    border-radius: 10px;
-    background: var(--panel);
-    padding: 13px 15px;
-  }
-  .card.critical {
-    border-left-color: var(--crit);
-    border-color: rgba(239, 68, 68, 0.32);
-    border-left-width: 3px;
-    background: linear-gradient(90deg, rgba(239, 68, 68, 0.08), var(--panel) 34%);
-  }
-  .card.info { border-left-color: var(--info); }
-  .card-top {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .card-main { min-width: 0; flex: 1 1 260px; max-width: 100%; }
-  .card-title-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    flex-wrap: wrap;
-  }
-  .badge {
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    padding: 2px 7px;
-    border-radius: 5px;
-  }
-  .badge.critical { background: var(--crit-soft); color: #fca5a5; }
-  .badge.warn { background: var(--warn-soft); color: #fcd34d; }
-  .badge.info { background: var(--info-soft); color: #7dd3fc; }
-  .tag {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-    background: var(--panel-2);
-    padding: 2px 7px;
-    border-radius: 5px;
-  }
-  .tag.flapping {
-    background: var(--warn-soft);
-    color: #fcd34d;
-    border: 1px solid rgba(245, 158, 11, 0.32);
-  }
-  .tag.suppressed {
-    background: rgba(167, 139, 250, 0.14);
-    color: #c4b5fd;
-    border: 1px solid rgba(167, 139, 250, 0.32);
-  }
-  .title { font-weight: 600; font-size: 14px; }
-  .summary { margin: 5px 0 0; color: #c7d2e3; font-size: 13px; }
-  .meta-line {
-    margin-top: 7px;
-    display: flex;
-    gap: 4px 11px;
-    flex-wrap: wrap;
-    font-size: 11.5px;
-    color: var(--muted);
-    font-family: var(--mono);
-  }
-  time.rel-time {
-    border-bottom: 1px dotted rgba(139, 153, 176, 0.5);
-    cursor: help;
-    color: #b7c4d8;
-  }
-  .actions { display: flex; gap: 6px; flex-wrap: wrap; max-width: 100%; }
-  .evidence {
-    margin-top: 11px;
-    padding-top: 11px;
-    border-top: 1px solid var(--border);
-  }
-  .cluster {
-    border: 1px solid var(--border);
-    border-left: 3px solid var(--warn);
-    border-radius: 10px;
-    background: var(--panel);
-    overflow: hidden;
-  }
-  .cluster.info { border-left-color: var(--info); }
-  .cluster-toggle {
-    width: 100%;
-    text-align: left;
-    border: none;
-    border-radius: 0;
-    background: transparent;
-    padding: 12px 15px;
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-  .cluster-toggle:hover {
-    background: rgba(255, 255, 255, 0.03);
-    border-color: transparent;
-  }
-  .cluster-left {
-    display: flex;
-    align-items: flex-start;
-    gap: 10px;
-    min-width: 0;
-    flex: 1 1 240px;
-    max-width: 100%;
-  }
-  .cluster-chevron {
-    font-family: var(--mono);
-    font-size: 13px;
-    color: var(--muted);
-    line-height: 1.5;
-    width: 14px;
-    text-align: center;
-    flex-shrink: 0;
-  }
-  .cluster-count {
-    font-family: var(--mono);
-    font-size: 11.5px;
-    font-weight: 700;
-    padding: 2px 8px;
-    border-radius: 999px;
-    background: var(--warn-soft);
-    color: #fcd34d;
-  }
-  .cluster.info .cluster-count {
-    background: var(--info-soft);
-    color: #7dd3fc;
-  }
-  .cluster-preview {
-    margin-top: 4px;
-    font-size: 12.5px;
-    color: var(--muted);
-    font-weight: 400;
-  }
-  .cluster-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    font-family: var(--mono);
-    font-size: 11.5px;
-    color: var(--muted);
-  }
-  .cluster-body {
-    padding: 10px 12px 12px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    border-top: 1px solid var(--border);
-    background: rgba(9, 12, 16, 0.36);
-  }
-  .cluster-body .card {
-    padding: 11px 13px;
-    background: var(--panel);
-  }
-  pre {
-    margin: 6px 0 0;
-    padding: 10px 12px;
-    border-radius: 8px;
-    background: #090c10;
-    border: 1px solid var(--border);
-    color: #cbd5e1;
-    font-family: var(--mono);
-    font-size: 12px;
-    overflow-x: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .inspector {
-    margin-top: 12px;
-    display: none;
-  }
-  .inspector.open { display: block; }
-  .grid-2 {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 14px;
-  }
-  @media (max-width: 780px) { .grid-2 { grid-template-columns: 1fr; } }
-  .box {
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    background: var(--panel);
-    padding: 14px;
-  }
-  .box h2 {
-    margin: 0 0 10px;
-    font-size: 13px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
-  }
-  .row-item {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 8px;
-    border-radius: 6px;
-    cursor: pointer;
-    font-family: var(--mono);
-    font-size: 12px;
-  }
-  .row-item:hover { background: var(--panel-2); }
-  .row-item.selected {
-    background: var(--info-soft);
-    border: 1px solid rgba(56, 189, 248, 0.45);
-  }
-  .detail-note {
-    margin: 4px 0 10px;
-    padding: 8px 10px;
-    border-radius: 7px;
-    background: var(--panel-2);
-    border: 1px solid var(--border);
-    color: var(--muted);
-    font-size: 12.5px;
-  }
-  .detail-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-top: 8px;
-  }
-  .detail-row {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 8px 10px;
-    border: 1px solid var(--border);
-    border-radius: 7px;
-    background: #0e131b;
-    cursor: pointer;
-    font-family: var(--mono);
-    font-size: 12px;
-  }
-  .detail-row:hover {
-    background: var(--panel-2);
-    border-color: var(--border-hi);
-  }
-  .detail-row-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .detail-row-preview {
-    color: var(--muted);
-    font-size: 11.5px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .err-banner {
-    display: none;
-    margin-bottom: 14px;
-    padding: 10px 14px;
-    border-radius: 8px;
-    background: var(--crit-soft);
-    border: 1px solid rgba(239, 68, 68, 0.4);
-    color: #fecaca;
-    font-size: 13px;
-  }
-  .warn-banner {
-    display: none;
-    margin-bottom: 14px;
-    padding: 10px 14px;
-    border-radius: 8px;
-    background: var(--warn-soft);
-    border: 1px solid rgba(245, 158, 11, 0.45);
-    color: #fde68a;
-    font-size: 13px;
-  }
-  .empty-filter {
-    padding: 28px 18px;
-    text-align: center;
-    color: var(--muted);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 10px;
-  }
-  .diff-feed {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    max-height: 380px;
-    overflow-y: auto;
-  }
-  .diff-feed-row {
-    width: 100%;
-    text-align: left;
-    border: 1px solid transparent;
-    background: transparent;
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 4px;
-    padding: 8px 10px;
-    border-radius: 7px;
-    cursor: pointer;
-    font-family: var(--mono);
-    font-size: 12px;
-  }
-  .diff-feed-row:hover {
-    background: var(--panel-2);
-    border-color: var(--border);
-  }
-  .diff-feed-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .diff-feed-target {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-  .diff-feed-meta {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    color: var(--muted);
-    font-size: 11.5px;
-  }
-  .diff-feed-preview {
-    color: var(--muted);
-    font-size: 11.5px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .diff-badges {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-  .diff-badge {
-    font-family: var(--mono);
-    font-size: 10.5px;
-    font-weight: 700;
-    padding: 1px 6px;
-    border-radius: 5px;
-  }
-  .diff-badge.added { background: var(--ok-soft); color: #86efac; }
-  .diff-badge.changed { background: var(--warn-soft); color: #fcd34d; }
-  .diff-badge.removed { background: var(--crit-soft); color: #fca5a5; }
-  .diff-badge.initial { background: var(--info-soft); color: #7dd3fc; }
-  .diff-badge.muted { background: var(--panel-2); color: var(--muted); }
-  .diff-card {
-    margin-top: 10px;
-    padding: 10px 12px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: #0e131b;
-  }
-  .diff-card-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-bottom: 8px;
-  }
-  .diff-card-meta {
-    font-size: 12px;
-    color: var(--muted);
-    font-family: var(--mono);
-  }
-  .diff-entries {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    font-family: var(--mono);
-    font-size: 12px;
-  }
-  .diff-entry {
-    display: grid;
-    grid-template-columns: 16px minmax(96px, auto) 1fr;
-    gap: 8px;
-    align-items: baseline;
-    padding: 4px 8px;
-    border-radius: 5px;
-    border-left: 2px solid transparent;
-    word-break: break-word;
-  }
-  .diff-entry.added {
-    background: rgba(34, 197, 94, 0.08);
-    border-left-color: var(--ok);
-  }
-  .diff-entry.removed {
-    background: rgba(239, 68, 68, 0.09);
-    border-left-color: var(--crit);
-  }
-  .diff-entry.changed {
-    background: rgba(245, 158, 11, 0.08);
-    border-left-color: var(--warn);
-  }
-  .diff-op { font-weight: 700; text-align: center; }
-  .diff-entry.added .diff-op { color: #86efac; }
-  .diff-entry.removed .diff-op { color: #fca5a5; }
-  .diff-entry.changed .diff-op { color: #fcd34d; }
-  .diff-path { color: var(--text); font-weight: 600; }
-  .diff-val { color: #cbd5e1; }
-  .diff-before { color: #fca5a5; text-decoration: line-through; opacity: 0.9; }
-  .diff-arrow { color: var(--muted); margin: 0 3px; }
-  .diff-after { color: #86efac; }
-  .diff-empty, .diff-more {
-    color: var(--muted);
-    font-size: 12px;
-    font-family: var(--mono);
-    padding: 4px 2px;
-  }
-  .diff-raw {
-    margin-top: 8px;
-  }
-  .diff-raw summary {
-    cursor: pointer;
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: 11.5px;
-    user-select: none;
-  }
-  .diff-raw summary:hover { color: var(--text); }
-  .diff-raw-grid {
-    margin-top: 6px;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-  @media (max-width: 780px) { .diff-raw-grid { grid-template-columns: 1fr; } }
-  .diff-raw-label {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-    margin-bottom: 4px;
-  }
-</style>
-</head>
-<body>
-<header>
-  <div class="brand">
-    <span id="status-dot" class="dot"></span>
-    <span>fleet-hub</span>
-    <span id="status-label" class="pill">checking...</span>
-  </div>
-  <div class="header-meta">
-    <span id="sources-pill" class="pill">0 sources</span>
-    <span id="entities-pill" class="pill">0 entities</span>
-    <button id="token-btn" type="button">Token</button>
-    <button id="toggle-inspector" type="button">Inspector</button>
-    <button id="refresh-btn" type="button">Refresh</button>
-  </div>
-</header>
-
-<main>
-  <div id="err-banner" class="err-banner"></div>
-
-  <section id="anomalies-view">
-    <div id="truncation-banner" class="warn-banner" role="alert"></div>
-    <div class="toolbar">
-      <div id="state-chips" class="tabs" role="group" aria-label="Anomaly state"></div>
-      <div id="view-controls" class="view-controls"></div>
-    </div>
-
-    <div id="facet-bar" class="chip-bar" style="display:none;" aria-label="Triage filters"></div>
-    <div id="triage-meta" class="triage-meta" style="display:none;"></div>
-    <div id="anomaly-list" class="list"></div>
-  </section>
-
-  <section id="inspector-view" class="inspector">
-    <div class="toolbar">
-      <div class="brand" style="font-size:14px;">Granular Fleet Inspector</div>
-      <div class="filters">
-        <input id="entity-search" type="search" placeholder="Search host, entity key, or payload...">
-        <button id="close-inspector" type="button">Back to Anomalies</button>
-      </div>
-    </div>
-    <div class="grid-2">
-      <div class="box">
-        <h2>Collector Sources</h2>
-        <div id="sources-list"></div>
-      </div>
-      <div class="box">
-        <h2>Tracked Entities</h2>
-        <div id="entities-truncation" class="warn-banner" role="status" style="margin-bottom:10px;padding:7px 10px;font-size:12px;"></div>
-        <div id="entities-list"></div>
-      </div>
-    </div>
-    <div class="box" style="margin-top:14px;">
-      <h2>Recent Diffs <span id="recent-diffs-count" style="font-weight:400;color:var(--muted);"></span></h2>
-      <div id="recent-diffs-list" class="diff-feed"></div>
-    </div>
-    <div id="entity-detail" class="box" style="margin-top:14px;display:none;"></div>
-  </section>
-</main>
-
-<script>
-const VALID_STATES = ["active", "acked", "snoozed", "suppressed", "resolved"];
-const STATE_LABELS = {
-  active: "Active",
-  acked: "Acked",
-  snoozed: "Snoozed",
-  suppressed: "Suppressed",
-  resolved: "Resolved",
-};
-const VALID_SEVERITIES = ["critical", "warn", "info"];
-const SEV_LABELS = {
-  critical: "Critical",
-  warn: "Warn",
-  info: "Info",
-};
-const SEV_RANK = { critical: 3, warn: 2, info: 1 };
-
-const state = {
-  tab: "active",
-  severity: "",
-  category: "",
-  host: "",
-  grouped: true,
-  inspector: false,
-  expanded: new Set(),
-  openClusters: new Set(),
-  allAnomalies: [],
-  entitySources: new Map(),
-  entitiesByKey: new Map(),
-  entitiesCacheTruncated: false,
-  sources: [],
-  selectedSourceId: "",
-  selectedSourceHost: "",
-  sourcesCount: 0,
-  entitiesCount: 0,
-  healthActiveAnomalies: 0,
-  healthCriticalAnomalies: 0,
-  loaded: false,
-  refreshSeq: 0,
-  inspectorSeq: 0,
-  inspectSeq: 0,
-};
-
-function readStateFromUrl() {
-  const params = new URLSearchParams(window.location.search);
-  const st = (params.get("state") || "active").trim().toLowerCase();
-  state.tab = VALID_STATES.includes(st) ? st : "active";
-
-  const sev = (params.get("severity") || "").trim().toLowerCase();
-  state.severity = VALID_SEVERITIES.includes(sev) ? sev : "";
-
-  state.category = (params.get("category") || "").trim();
-  state.host = (params.get("host") || "").trim();
-
-  const grp = (params.get("group") || "").trim().toLowerCase();
-  state.grouped = !(grp === "flat" || grp === "0" || grp === "false");
-}
-
-function buildFilterUrl() {
-  const params = new URLSearchParams();
-  if (state.tab !== "active") params.set("state", state.tab);
-  if (state.severity) params.set("severity", state.severity);
-  if (state.category) params.set("category", state.category);
-  if (state.host) params.set("host", state.host);
-  if (!state.grouped) params.set("group", "flat");
-  const qs = params.toString();
-  return window.location.pathname + (qs ? "?" + qs : "");
-}
-
-function syncUrl(push) {
-  const next = buildFilterUrl();
-  const current = window.location.pathname + window.location.search;
-  if (next === current) return;
-  try {
-    if (push) window.history.pushState(null, "", next);
-    else window.history.replaceState(null, "", next);
-  } catch (_) {}
-}
-
-function fmtDuration(totalSecs) {
-  const s = Math.max(0, Math.floor(totalSecs));
-  if (s < 60) return s + "s";
-  if (s < 3600) return Math.floor(s / 60) + "m";
-  if (s < 86400) {
-    const h = Math.floor(s / 3600);
-    const m = Math.floor((s % 3600) / 60);
-    return m > 0 ? (h + "h " + m + "m") : (h + "h");
-  }
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  return (d < 14 && h > 0) ? (d + "d " + h + "h") : (d + "d");
-}
-
-function fmtAgo(unixSecs) {
-  if (!unixSecs) return "-";
-  const delta = Math.floor(Date.now() / 1000) - unixSecs;
-  if (delta < 5) return "just now";
-  return fmtDuration(delta) + " ago";
-}
-
-function fmtUntil(unixSecs) {
-  if (!unixSecs) return "-";
-  const delta = unixSecs - Math.floor(Date.now() / 1000);
-  if (delta <= 0) return "expiring";
-  return "in " + fmtDuration(delta);
-}
-
-function fmtExact(unixSecs) {
-  if (!unixSecs) return "";
-  const d = new Date(unixSecs * 1000);
-  if (Number.isNaN(d.getTime())) return String(unixSecs);
-  const iso = d.toISOString().replace(".000Z", "Z");
-  const local = d.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  });
-  return iso + " (local: " + local + ")";
-}
-
-function renderTime(unixSecs, mode) {
-  if (!unixSecs) return "<span>-</span>";
-  const d = new Date(unixSecs * 1000);
-  const iso = Number.isNaN(d.getTime()) ? "" : d.toISOString();
-  const rel = mode === "until" ? fmtUntil(unixSecs) : fmtAgo(unixSecs);
-  const exact = fmtExact(unixSecs);
-  return `<time class="rel-time" datetime="${esc(iso)}" title="${esc(exact)}">${esc(rel)}</time>`;
-}
-
-function prettyJson(raw) {
-  try { return JSON.stringify(JSON.parse(raw), null, 2); } catch (_) { return raw || "{}"; }
-}
-
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, c => ({
-    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
-  }[c]));
-}
-
-function tryParseJson(raw) {
-  if (typeof raw !== "string" || !raw.trim()) return { ok: false, empty: true, value: undefined };
-  try {
-    return { ok: true, empty: false, value: JSON.parse(raw) };
-  } catch (_) {
-    return { ok: false, empty: false, value: raw };
-  }
-}
-
-function isPlainObject(v) {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
-function canonicalJson(v) {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
-  const keys = Object.keys(v).sort();
-  return "{" + keys.map(k => JSON.stringify(k) + ":" + canonicalJson(v[k])).join(",") + "}";
-}
-
-function shortHash(h) {
-  const s = String(h || "").trim();
-  return s.length > 12 ? s.slice(0, 12) : s;
-}
-
-function formatDiffValue(v, maxLen) {
-  const limit = maxLen || 120;
-  let text;
-  if (v === undefined) text = "";
-  else if (typeof v === "string") text = JSON.stringify(v);
-  else if (v === null || typeof v !== "object") text = String(v);
-  else text = canonicalJson(v);
-  return text.length > limit ? (text.slice(0, limit - 1) + "…") : text;
-}
-
-function collectObjectDiffs(prevObj, nextObj, prefix, depth, out) {
-  const keys = Array.from(new Set(Object.keys(prevObj).concat(Object.keys(nextObj)))).sort();
-  for (const k of keys) {
-    const path = prefix ? (prefix + "." + k) : k;
-    const hasPrev = Object.prototype.hasOwnProperty.call(prevObj, k);
-    const hasNext = Object.prototype.hasOwnProperty.call(nextObj, k);
-    if (!hasPrev && hasNext) {
-      out.push({ op: "added", path, next: nextObj[k] });
-    } else if (hasPrev && !hasNext) {
-      out.push({ op: "removed", path, prev: prevObj[k] });
-    } else {
-      const pv = prevObj[k];
-      const nv = nextObj[k];
-      if (canonicalJson(pv) === canonicalJson(nv)) continue;
-      if (depth < 4 && isPlainObject(pv) && isPlainObject(nv)) {
-        collectObjectDiffs(pv, nv, path, depth + 1, out);
-      } else {
-        out.push({ op: "changed", path, prev: pv, next: nv });
-      }
+    let asset = match lookup_embedded_ui_asset("/") {
+        .Some(a) => a,
+        .None => return "<!doctype html><html><head><title>fleet-hub</title></head><body>fleet-hub</body></html>",
     }
-  }
-}
-
-function diffPayloads(prevRaw, nextRaw, prevHash) {
-  const prevEmpty = !(typeof prevRaw === "string" && prevRaw.trim().length > 0);
-  const nextParsed = tryParseJson(nextRaw);
-  const entries = [];
-
-  if (prevEmpty) {
-    if (nextParsed.ok && isPlainObject(nextParsed.value)) {
-      const keys = Object.keys(nextParsed.value).sort();
-      for (const k of keys) {
-        entries.push({ op: "added", path: k, next: nextParsed.value[k] });
-      }
-    } else if (!nextParsed.empty) {
-      entries.push({
-        op: "added",
-        path: nextParsed.ok ? "(value)" : "(raw)",
-        next: nextParsed.ok ? nextParsed.value : String(nextRaw),
-      });
+    let bytes = decode_asset_bytes(asset, false) catch {
+        std.Malformed { .. } => return "<!doctype html><html><head><title>fleet-hub</title></head><body>fleet-hub</body></html>",
     }
-    const isInitial = !(typeof prevHash === "string" && prevHash.trim().length > 0);
-    return { isInitial, entries, added: entries.length, changed: 0, removed: 0 };
-  }
-
-  const prevParsed = tryParseJson(prevRaw);
-  if (prevParsed.ok && nextParsed.ok) {
-    if (isPlainObject(prevParsed.value) && isPlainObject(nextParsed.value)) {
-      collectObjectDiffs(prevParsed.value, nextParsed.value, "", 0, entries);
-    } else if (canonicalJson(prevParsed.value) !== canonicalJson(nextParsed.value)) {
-      entries.push({ op: "changed", path: "(value)", prev: prevParsed.value, next: nextParsed.value });
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => "<!doctype html><html><head><title>fleet-hub</title></head><body>fleet-hub</body></html>",
     }
-  } else if (String(prevRaw) !== String(nextRaw)) {
-    entries.push({ op: "changed", path: "(raw)", prev: String(prevRaw), next: String(nextRaw) });
-  }
-
-  let added = 0;
-  let changed = 0;
-  let removed = 0;
-  for (const e of entries) {
-    if (e.op === "added") added += 1;
-    else if (e.op === "removed") removed += 1;
-    else changed += 1;
-  }
-  return { isInitial: false, entries, added, changed, removed };
-}
-
-function renderDiffBadges(diff) {
-  if (diff.isInitial) {
-    const label = diff.entries.length > 0
-      ? ("initial · " + diff.entries.length + " field" + (diff.entries.length === 1 ? "" : "s"))
-      : "initial";
-    return `<span class="diff-badge initial">${esc(label)}</span>`;
-  }
-  const parts = [];
-  if (diff.added > 0) parts.push(`<span class="diff-badge added">+${diff.added}</span>`);
-  if (diff.changed > 0) parts.push(`<span class="diff-badge changed">~${diff.changed}</span>`);
-  if (diff.removed > 0) parts.push(`<span class="diff-badge removed">-${diff.removed}</span>`);
-  if (parts.length === 0) parts.push(`<span class="diff-badge muted">unchanged</span>`);
-  return parts.join("");
-}
-
-function summarizeDiffPreview(diff) {
-  if (diff.entries.length === 0) {
-    return diff.isInitial ? "initial empty snapshot" : "no semantic field changes";
-  }
-  const maxItems = 2;
-  const shown = diff.entries.slice(0, maxItems).map(e => {
-    if (e.op === "added") return "+ " + e.path + ": " + formatDiffValue(e.next, 48);
-    if (e.op === "removed") return "- " + e.path + ": " + formatDiffValue(e.prev, 48);
-    return "~ " + e.path + ": " + formatDiffValue(e.prev, 32) + " → " + formatDiffValue(e.next, 32);
-  });
-  const extra = diff.entries.length > maxItems ? (" · +" + (diff.entries.length - maxItems) + " more") : "";
-  return shown.join(" · ") + extra;
-}
-
-function renderTransitionDiff(t) {
-  const diff = diffPayloads(t.prev_payload_json, t.next_payload_json, t.prev_hash);
-  const maxRows = diff.isInitial ? 20 : 40;
-  const visible = diff.entries.slice(0, maxRows);
-  const hiddenCount = diff.entries.length - visible.length;
-
-  let bodyHtml;
-  if (diff.entries.length === 0) {
-    bodyHtml = `<div class="diff-empty">${diff.isInitial ? "Initial empty payload." : "No semantic field changes (formatting or key order changed)."}</div>`;
-  } else {
-    const rowsHtml = visible.map(e => {
-      if (e.op === "added") {
-        return `<div class="diff-entry added"><span class="diff-op">+</span><span class="diff-path">${esc(e.path)}</span><span class="diff-val">${esc(formatDiffValue(e.next, 140))}</span></div>`;
-      }
-      if (e.op === "removed") {
-        return `<div class="diff-entry removed"><span class="diff-op">-</span><span class="diff-path">${esc(e.path)}</span><span class="diff-val">${esc(formatDiffValue(e.prev, 140))}</span></div>`;
-      }
-      return `<div class="diff-entry changed"><span class="diff-op">~</span><span class="diff-path">${esc(e.path)}</span><span class="diff-val"><span class="diff-before">${esc(formatDiffValue(e.prev, 90))}</span> <span class="diff-arrow">→</span> <span class="diff-after">${esc(formatDiffValue(e.next, 90))}</span></span></div>`;
-    }).join("");
-    const moreHtml = hiddenCount > 0
-      ? `<div class="diff-more">+${hiddenCount} more field${hiddenCount === 1 ? "" : "s"} — expand Raw JSON below</div>`
-      : "";
-    bodyHtml = `<div class="diff-entries">${rowsHtml}${moreHtml}</div>`;
-  }
-
-  const hasPrev = Boolean(typeof t.prev_payload_json === "string" && t.prev_payload_json.trim());
-  const rawHtml = hasPrev
-    ? `<div class="diff-raw-grid">
-        <div><div class="diff-raw-label">Before (${esc(shortHash(t.prev_hash) || "prev")})</div><pre>${esc(prettyJson(t.prev_payload_json))}</pre></div>
-        <div><div class="diff-raw-label">After (${esc(shortHash(t.next_hash) || "next")})</div><pre>${esc(prettyJson(t.next_payload_json))}</pre></div>
-      </div>`
-    : `<pre>${esc(prettyJson(t.next_payload_json))}</pre>`;
-
-  const prevHashLabel = t.prev_hash ? shortHash(t.prev_hash) : "(initial)";
-  const nextHashLabel = shortHash(t.next_hash);
-  const hashTitle = (t.prev_hash || "(initial)") + " → " + (t.next_hash || "");
-
-  return `<div class="diff-card" data-transition-id="${esc(t.id || "")}">
-    <div class="diff-card-head">
-      <span class="diff-card-meta" title="${esc(hashTitle)}">${renderTime(t.changed_at, "ago")} · ${esc(prevHashLabel)} → ${esc(nextHashLabel)}</span>
-      <span class="diff-badges">${renderDiffBadges(diff)}</span>
-    </div>
-    ${bodyHtml}
-    <details class="diff-raw">
-      <summary>Raw JSON</summary>
-      ${rawHtml}
-    </details>
-  </div>`;
-}
-
-function matchesInspectorSearch(d, qLower) {
-  if (!qLower) return true;
-  const fields = [d.host, d.entity_key, d.source_id, d.kind, d.prev_payload_json, d.next_payload_json];
-  for (const f of fields) {
-    if (f && String(f).toLowerCase().includes(qLower)) return true;
-  }
-  return false;
-}
-
-function renderRecentDiffRow(d) {
-  const diff = diffPayloads(d.prev_payload_json, d.next_payload_json, d.prev_hash);
-  const preview = summarizeDiffPreview(diff);
-  return `<button type="button" class="diff-feed-row" data-diff-id="${esc(d.id || "")}" data-inspect-host="${esc(d.host)}" data-inspect-key="${esc(d.entity_key)}" data-inspect-source="${esc(d.source_id || "")}">
-    <div class="diff-feed-top">
-      <span class="diff-feed-target">
-        <span>${esc(d.host)} / ${esc(d.entity_key)}</span>${d.source_id ? ` <span style="color:var(--muted);">(${esc(d.source_id)})</span>` : ""}
-        <span class="tag">${esc(d.kind)}</span>
-      </span>
-      <span class="diff-feed-meta">
-        <span class="diff-badges">${renderDiffBadges(diff)}</span>
-        <span>${renderTime(d.changed_at, "ago")}</span>
-      </span>
-    </div>
-    <div class="diff-feed-preview">${esc(preview)}</div>
-  </button>`;
-}
-
-function getToken() {
-  try { return sessionStorage.getItem("fleet_hub_token") || ""; } catch (_) { return ""; }
-}
-
-function setToken(val) {
-  try {
-    if (val) sessionStorage.setItem("fleet_hub_token", val);
-    else sessionStorage.removeItem("fleet_hub_token");
-  } catch (_) {}
-  const btn = document.getElementById("token-btn");
-  if (btn) btn.classList.toggle("active", Boolean(getToken()));
-}
-
-function isSameOriginUrl(path) {
-  if (typeof path !== "string" || !path) return false;
-  try {
-    const resolved = new URL(path, window.location.href);
-    return resolved.origin !== "null" && resolved.origin === window.location.origin;
-  } catch (_) {
-    return path.startsWith("/") && !path.startsWith("//") && !path.startsWith("/\\");
-  }
-}
-
-async function api(path, opts) {
-  const reqOpts = Object.assign({}, opts || {});
-  const tok = getToken();
-  if (tok && isSameOriginUrl(path)) {
-    reqOpts.headers = Object.assign({}, reqOpts.headers || {}, { "Authorization": "Bearer " + tok });
-  }
-  const res = await fetch(path, reqOpts);
-  if (!res.ok) {
-    const txt = await res.text();
-    const err = new Error(res.status + " " + txt);
-    err.status = res.status;
-    throw err;
-  }
-  return res.json();
-}
-
-function formatApiError(prefix, e) {
-  if (e && e.status === 401) {
-    return getToken()
-      ? "Authentication failed (401): stored bearer token was rejected. Click Token to enter a valid read or admin token."
-      : "Authentication required (401): click Token to enter a read or admin bearer token.";
-  }
-  if (e && e.status === 403) {
-    return "Access denied (403): a read or admin bearer token is required. Click Token to update it.";
-  }
-  return prefix + ": " + (e ? e.message : "unknown error");
-}
-
-function clearAuthLockedView(status) {
-  state.allAnomalies = [];
-  state.entitySources = new Map();
-  state.entitiesByKey = new Map();
-  state.entitiesCacheTruncated = false;
-  state.sources = [];
-  state.selectedSourceId = "";
-  state.selectedSourceHost = "";
-  state.sourcesCount = 0;
-  state.entitiesCount = 0;
-  state.healthActiveAnomalies = 0;
-  state.healthCriticalAnomalies = 0;
-  state.loaded = false;
-  document.getElementById("status-dot").className = "dot warn";
-  document.getElementById("status-label").textContent = status === 403 ? "access denied" : "auth required";
-  document.getElementById("sources-pill").textContent = "0 sources";
-  document.getElementById("entities-pill").textContent = "0 entities";
-  const truncEl = document.getElementById("truncation-banner");
-  truncEl.style.display = "none";
-  truncEl.textContent = "";
-  document.getElementById("state-chips").innerHTML = "";
-  document.getElementById("view-controls").innerHTML = "";
-  const facetBar = document.getElementById("facet-bar");
-  facetBar.style.display = "none";
-  facetBar.innerHTML = "";
-  const metaEl = document.getElementById("triage-meta");
-  metaEl.style.display = "none";
-  metaEl.innerHTML = "";
-  document.getElementById("anomaly-list").innerHTML = "";
-  document.getElementById("sources-list").innerHTML = "";
-  const entTruncEl = document.getElementById("entities-truncation");
-  if (entTruncEl) {
-    entTruncEl.style.display = "none";
-    entTruncEl.textContent = "";
-  }
-  document.getElementById("entities-list").innerHTML = "";
-  const diffsCountEl = document.getElementById("recent-diffs-count");
-  if (diffsCountEl) diffsCountEl.textContent = "";
-  const diffsEl = document.getElementById("recent-diffs-list");
-  if (diffsEl) diffsEl.innerHTML = "";
-  const detail = document.getElementById("entity-detail");
-  detail.style.display = "none";
-  detail.innerHTML = "";
-}
-
-function showErr(msg) {
-  const el = document.getElementById("err-banner");
-  if (!msg) { el.style.display = "none"; el.textContent = ""; return; }
-  el.textContent = msg;
-  el.style.display = "block";
-}
-
-function indexLoadedEntities(entities, entitySources, entitiesByKey) {
-  for (const e of (Array.isArray(entities) ? entities : [])) {
-    if (!e || !e.host || !e.entity_key) continue;
-    if (e.source_id) {
-      entitySources.set(e.host + "\0" + e.entity_key, e.source_id);
-    }
-    let list = entitiesByKey.get(e.entity_key);
-    if (!list) {
-      list = [];
-      entitiesByKey.set(e.entity_key, list);
-    }
-    list.push({
-      host: e.host,
-      source_id: e.source_id || "",
-      kind: e.kind || "",
-    });
-  }
-}
-
-function uniqueEntityByKey(key) {
-  if (!key || state.entitiesCacheTruncated) return null;
-  const matches = state.entitiesByKey.get(key);
-  if (!matches || matches.length !== 1) return null;
-  return matches[0];
-}
-
-function resolveEntityTarget(host, key, sourceId, opts) {
-  const reqHost = String(host || "");
-  const reqKey = String(key || "");
-  const reqSource = String(sourceId || "");
-  const allowCrossHost = !(opts && opts.allowCrossHost === false);
-  if (!reqKey) {
-    return { mode: "entity", host: reqHost, key: reqKey, sourceId: reqSource, resolvedFromHost: "" };
-  }
-  if (reqKey.startsWith("source/")) {
-    return {
-      mode: "source",
-      host: reqHost,
-      key: reqKey,
-      sourceId: reqKey.slice(7) || reqSource,
-      resolvedFromHost: "",
-    };
-  }
-  if (reqHost === "fleet") {
-    return { mode: "fleet", host: reqHost, key: reqKey, sourceId: "", resolvedFromHost: "" };
-  }
-  const exactSource = state.entitySources.get(reqHost + "\0" + reqKey);
-  const byKey = state.entitiesByKey.get(reqKey) || [];
-  const hasExactHost = Boolean(exactSource) || byKey.some(e => e.host === reqHost);
-  if (hasExactHost) {
-    return {
-      mode: "entity",
-      host: reqHost,
-      key: reqKey,
-      sourceId: reqSource || exactSource || "",
-      resolvedFromHost: "",
-    };
-  }
-  if (allowCrossHost && !state.entitiesCacheTruncated && byKey.length === 1) {
-    const unique = byKey[0];
-    return {
-      mode: "entity",
-      host: unique.host,
-      key: reqKey,
-      sourceId: unique.source_id || reqSource,
-      resolvedFromHost: unique.host !== reqHost ? reqHost : "",
-    };
-  }
-  return { mode: "entity", host: reqHost, key: reqKey, sourceId: reqSource, resolvedFromHost: "" };
-}
-
-function matchesSourceSearch(s, qLower) {
-  if (!qLower) return true;
-  const fields = [s.source_id, s.host, s.last_status, s.meta_json];
-  for (const f of fields) {
-    if (f && String(f).toLowerCase().includes(qLower)) return true;
-  }
-  return false;
-}
-
-function isSelectedSource(s) {
-  if (!state.selectedSourceId || !s) return false;
-  if (s.source_id !== state.selectedSourceId) return false;
-  if (state.selectedSourceHost && s.host && s.host !== state.selectedSourceHost) {
-    const hasExact = state.sources.some(x => x && x.source_id === state.selectedSourceId && x.host === state.selectedSourceHost);
-    if (hasExact) return false;
-  }
-  return true;
-}
-
-function anomalySourceId(a) {
-  const mapped = state.entitySources.get(a.host + "\0" + a.entity_key);
-  if (mapped) return mapped;
-  if (a.entity_key && a.entity_key.startsWith("source/")) {
-    return a.entity_key.slice(7);
-  }
-  if (a.host !== "fleet" && !state.entitiesCacheTruncated) {
-    const unique = uniqueEntityByKey(a.entity_key);
-    if (unique && unique.source_id) return unique.source_id;
-  }
-  if (a.category === "stale" && a.evidence_json) {
-    try {
-      const ev = JSON.parse(a.evidence_json);
-      if (ev && typeof ev.source_id === "string" && ev.source_id) return ev.source_id;
-    } catch (_) {}
-  }
-  return "";
-}
-
-function anomalySourceFamily(a) {
-  const sid = anomalySourceId(a);
-  if (sid) {
-    const at = sid.indexOf("@");
-    const base = at > 0 ? sid.slice(0, at) : sid;
-    const colon = base.indexOf(":");
-    const clean = (colon > 0 ? base.slice(0, colon) : base).trim();
-    if (clean) return clean;
-  }
-  if (a.entity_key) {
-    if (a.entity_key.startsWith("source/")) return "collector";
-    const slash = a.entity_key.indexOf("/");
-    if (slash > 0) return a.entity_key.slice(0, slash);
-  }
-  if (a.dedup_key) {
-    const colon = a.dedup_key.indexOf(":");
-    if (colon > 0) return a.dedup_key.slice(0, colon);
-  }
-  return a.category || "other";
-}
-
-function clusterKeyFor(a) {
-  return anomalySourceFamily(a) + "::" + (a.category || "other");
-}
-
-function sortAnomalies(items, tab) {
-  return items.slice().sort((a, b) => {
-    if (tab === "resolved") {
-      const resd = (b.resolved_at || 0) - (a.resolved_at || 0);
-      if (resd !== 0) return resd;
-      const rd = (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0);
-      if (rd !== 0) return rd;
-      return (b.id || 0) - (a.id || 0);
-    }
-    const rd = (SEV_RANK[b.severity] || 0) - (SEV_RANK[a.severity] || 0);
-    if (rd !== 0) return rd;
-    const td = (a.first_seen_at || 0) - (b.first_seen_at || 0);
-    if (td !== 0) return td;
-    return (a.id || 0) - (b.id || 0);
-  });
-}
-
-function hasDimensionFilters() {
-  return Boolean(state.severity || state.category || state.host);
-}
-
-function hasAnyNonDefaultFilter() {
-  return state.tab !== "active" || hasDimensionFilters();
-}
-
-function computeViewModel() {
-  const all = state.allAnomalies;
-  const stateCounts = { active: 0, acked: 0, snoozed: 0, suppressed: 0, resolved: 0 };
-  for (const a of all) {
-    if (Object.prototype.hasOwnProperty.call(stateCounts, a.state)) {
-      stateCounts[a.state] += 1;
-    }
-  }
-
-  const inState = all.filter(a => a.state === state.tab);
-
-  const sevCounts = { critical: 0, warn: 0, info: 0 };
-  for (const a of inState) {
-    if (state.category && a.category !== state.category) continue;
-    if (state.host && a.host !== state.host) continue;
-    if (Object.prototype.hasOwnProperty.call(sevCounts, a.severity)) {
-      sevCounts[a.severity] += 1;
-    }
-  }
-
-  const catUniverse = new Set(inState.map(a => a.category).filter(Boolean));
-  if (state.category) catUniverse.add(state.category);
-  const catCounts = new Map();
-  for (const c of catUniverse) catCounts.set(c, 0);
-  for (const a of inState) {
-    if (state.severity && a.severity !== state.severity) continue;
-    if (state.host && a.host !== state.host) continue;
-    if (catCounts.has(a.category)) catCounts.set(a.category, catCounts.get(a.category) + 1);
-  }
-  const categories = Array.from(catCounts.entries())
-    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
-
-  const hostUniverse = new Set(inState.map(a => a.host).filter(Boolean));
-  if (state.host) hostUniverse.add(state.host);
-  const hostCounts = new Map();
-  for (const h of hostUniverse) hostCounts.set(h, 0);
-  for (const a of inState) {
-    if (state.severity && a.severity !== state.severity) continue;
-    if (state.category && a.category !== state.category) continue;
-    if (hostCounts.has(a.host)) hostCounts.set(a.host, hostCounts.get(a.host) + 1);
-  }
-  const hosts = Array.from(hostCounts.entries())
-    .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
-
-  const filtered = sortAnomalies(inState.filter(a => {
-    if (state.severity && a.severity !== state.severity) return false;
-    if (state.category && a.category !== state.category) return false;
-    if (state.host && a.host !== state.host) return false;
-    return true;
-  }), state.tab);
-
-  const criticalItems = [];
-  const otherItems = [];
-  for (const a of filtered) {
-    if (a.severity === "critical") criticalItems.push(a);
-    else otherItems.push(a);
-  }
-
-  const groupMap = new Map();
-  for (const a of otherItems) {
-    const key = clusterKeyFor(a);
-    let grp = groupMap.get(key);
-    if (!grp) {
-      grp = {
-        key,
-        source: anomalySourceFamily(a),
-        category: a.category || "other",
-        items: [],
-      };
-      groupMap.set(key, grp);
-    }
-    grp.items.push(a);
-  }
-
-  const otherGroups = Array.from(groupMap.values()).map(g => {
-    let maxRank = 0;
-    let maxSev = "info";
-    let warnCount = 0;
-    let infoCount = 0;
-    let flappingCount = 0;
-    let oldest = Infinity;
-    let newest = 0;
-    const hostSet = new Set();
-    for (const item of g.items) {
-      const r = SEV_RANK[item.severity] || 0;
-      if (r > maxRank) { maxRank = r; maxSev = item.severity; }
-      if (item.severity === "warn") warnCount += 1;
-      else infoCount += 1;
-      if (item.flapping) flappingCount += 1;
-      if (item.first_seen_at && item.first_seen_at < oldest) oldest = item.first_seen_at;
-      if (item.last_seen_at && item.last_seen_at > newest) newest = item.last_seen_at;
-      if (item.host) hostSet.add(item.host);
-    }
-    return {
-      key: g.key,
-      source: g.source,
-      category: g.category,
-      items: g.items,
-      maxRank,
-      maxSev,
-      warnCount,
-      infoCount,
-      flappingCount,
-      oldest: oldest === Infinity ? 0 : oldest,
-      newest,
-      hosts: Array.from(hostSet).sort(),
-    };
-  }).sort((a, b) => {
-    if (b.maxRank !== a.maxRank) return b.maxRank - a.maxRank;
-    if (b.items.length !== a.items.length) return b.items.length - a.items.length;
-    return (a.oldest || 0) - (b.oldest || 0);
-  });
-
-  const multiClusters = otherGroups.filter(g => g.items.length >= 2);
-  return {
-    stateCounts,
-    inState,
-    sevCounts,
-    categories,
-    hosts,
-    filtered,
-    criticalItems,
-    otherItems,
-    otherGroups,
-    multiClusters,
-  };
-}
-
-function renderCard(a) {
-  const isOpen = state.expanded.has(a.id);
-  const srcId = anomalySourceId(a);
-  const flapCount = Number(a.flap_count) || 0;
-  const isFlapping = Boolean(a.flapping);
-  const flapLabel = flapCount > 0 ? ("flapping (" + flapCount + ")") : "flapping";
-  const flapBadge = isFlapping
-    ? `<span class="tag flapping" title="Flapping dampened (${esc(flapCount)} transition${flapCount === 1 ? "" : "s"})">${esc(flapLabel)}</span>`
-    : "";
-  const suppressedBy = (a.suppressed_by || "").trim();
-  const suppressedBadge = suppressedBy
-    ? `<span class="tag suppressed" title="Suppressed by maintenance window ${esc(suppressedBy)}">suppressed: ${esc(suppressedBy)}</span>`
-    : (a.state === "suppressed" ? `<span class="tag suppressed">suppressed</span>` : "");
-  const extraTime = a.state === "acked" && a.acked_at
-    ? `<span>acked: ${renderTime(a.acked_at, "ago")}</span>`
-    : a.state === "snoozed" && a.snoozed_until
-      ? `<span>snoozed until: ${renderTime(a.snoozed_until, "until")}</span>`
-      : a.state === "resolved" && a.resolved_at
-        ? `<span>resolved: ${renderTime(a.resolved_at, "ago")}</span>`
-        : "";
-
-  return `<article class="card ${esc(a.severity)}" data-anomaly-id="${a.id}" data-severity="${esc(a.severity)}" data-state="${esc(a.state)}">
-    <div class="card-top">
-      <div class="card-main">
-        <div class="card-title-row">
-          <span class="badge ${esc(a.severity)}">${esc(a.severity)}</span>
-          <span class="tag">${esc(a.category)}</span>
-          <span class="tag">${esc(a.host)}</span>
-          ${flapBadge}
-          ${suppressedBadge}
-          <span class="title">${esc(a.title)}</span>
-        </div>
-        <p class="summary">${esc(a.summary)}</p>
-        <div class="meta-line">
-          <span>key: ${esc(a.entity_key)}</span>
-          ${srcId ? `<span>source: ${esc(srcId)}</span>` : ""}
-          <span>first: ${renderTime(a.first_seen_at, "ago")}</span>
-          <span>last: ${renderTime(a.last_seen_at, "ago")}</span>
-          ${extraTime}
-          ${flapCount > 0 ? `<span>flaps: ${esc(flapCount)}</span>` : ""}
-          ${suppressedBy ? `<span>suppressed by: ${esc(suppressedBy)}</span>` : ""}
-          <span>state: ${esc(a.state)}</span>
-        </div>
-      </div>
-      <div class="actions">
-        ${a.state === "active" ? `<button data-act="ack" data-id="${a.id}" type="button">Ack</button>` : ""}
-        ${a.state !== "resolved" && a.state !== "suppressed" ? `<button data-act="snooze" data-id="${a.id}" type="button">Snooze 1h</button>` : ""}
-        ${a.state !== "resolved" ? `<button data-act="resolve" data-id="${a.id}" type="button">Resolve</button>` : ""}
-        <button data-act="evidence" data-id="${a.id}" type="button">${isOpen ? "Hide evidence" : "Evidence"}</button>
-        <button data-act="inspect" data-host="${esc(a.host)}" data-key="${esc(a.entity_key)}" data-source-id="${esc(srcId)}" type="button">Inspect</button>
-      </div>
-    </div>
-    ${isOpen ? `<div class="evidence"><pre>${esc(prettyJson(a.evidence_json))}</pre></div>` : ""}
-  </article>`;
-}
-
-function renderCluster(group) {
-  const isOpen = state.openClusters.has(group.key);
-  const count = group.items.length;
-  const hostSummary = group.hosts.length <= 2
-    ? group.hosts.join(", ")
-    : (group.hosts.slice(0, 2).join(", ") + " +" + (group.hosts.length - 2));
-  const mixParts = [];
-  if (group.warnCount > 0) mixParts.push(group.warnCount + " warn");
-  if (group.infoCount > 0) mixParts.push(group.infoCount + " info");
-  const countLabel = count + " items" + (mixParts.length > 1 ? " (" + mixParts.join(" · ") + ")" : "");
-  const previewTitles = group.items.slice(0, 2).map(x => x.title).join(" · ");
-  const previewMore = count > 2 ? (" · +" + (count - 2) + " more") : "";
-
-  return `<section class="cluster ${esc(group.maxSev)}" data-cluster-key="${esc(group.key)}" data-expanded="${isOpen ? "true" : "false"}">
-    <button class="cluster-toggle" type="button" data-toggle-cluster="${esc(group.key)}" aria-expanded="${isOpen ? "true" : "false"}">
-      <div class="cluster-left">
-        <span class="cluster-chevron" aria-hidden="true">${isOpen ? "▾" : "▸"}</span>
-        <div class="card-main">
-          <div class="card-title-row">
-            <span class="badge ${esc(group.maxSev)}">${esc(group.maxSev)}</span>
-            <span class="cluster-count">${esc(countLabel)}</span>
-            <span class="tag">${esc(group.source)}</span>
-            <span class="tag">${esc(group.category)}</span>
-            ${hostSummary ? `<span class="tag">${esc(hostSummary)}</span>` : ""}
-            ${group.flappingCount > 0 ? `<span class="tag flapping">${esc(group.flappingCount)} flapping</span>` : ""}
-          </div>
-          ${!isOpen ? `<div class="cluster-preview">${esc(previewTitles + previewMore)}</div>` : ""}
-        </div>
-      </div>
-      <div class="cluster-right">
-        <span>latest: ${renderTime(group.newest, "ago")}</span>
-        <span>${isOpen ? "Collapse" : "Expand"}</span>
-      </div>
-    </button>
-    ${isOpen ? `<div class="cluster-body">${group.items.map(renderCard).join("")}</div>` : ""}
-  </section>`;
-}
-
-function renderAll() {
-  const vm = computeViewModel();
-
-  const loadedActiveCount = vm.stateCounts.active;
-  const effectiveActiveCount = Math.max(loadedActiveCount, state.healthActiveAnomalies);
-  const isActiveTruncated = state.healthActiveAnomalies > loadedActiveCount;
-  const hasCrit = state.healthCriticalAnomalies > 0 || state.allAnomalies.some(a => a.state === "active" && a.severity === "critical");
-  const dot = document.getElementById("status-dot");
-  const label = document.getElementById("status-label");
-  dot.className = "dot" + (hasCrit ? " crit" : effectiveActiveCount > 0 ? " warn" : "");
-  label.textContent = effectiveActiveCount > 0
-    ? (effectiveActiveCount + " active anomal" + (effectiveActiveCount === 1 ? "y" : "ies"))
-    : "all clear";
-
-  const truncEl = document.getElementById("truncation-banner");
-  if (isActiveTruncated) {
-    const hiddenCount = state.healthActiveAnomalies - loadedActiveCount;
-    const critNote = state.healthCriticalAnomalies > 0
-      ? (" (" + state.healthCriticalAnomalies + " critical reported)")
-      : "";
-    truncEl.textContent = "Showing " + loadedActiveCount + " of " + state.healthActiveAnomalies +
-      " active anomalies" + critNote + "; " + hiddenCount +
-      " additional active anomal" + (hiddenCount === 1 ? "y is" : "ies are") +
-      " truncated by the UI query limit. Use the API or CLI query with filters/offset to inspect all.";
-    truncEl.style.display = "block";
-  } else {
-    truncEl.style.display = "none";
-    truncEl.textContent = "";
-  }
-
-  // 1. State filter chips
-  const stateChipsEl = document.getElementById("state-chips");
-  stateChipsEl.innerHTML = VALID_STATES.map(st => {
-    const cnt = st === "active" ? effectiveActiveCount : (vm.stateCounts[st] || 0);
-    const active = state.tab === st;
-    const zeroClass = (!active && cnt === 0) ? " zero" : "";
-    return `<button class="chip${active ? " active" : ""}${zeroClass}" data-filter-kind="state" data-filter-value="${st}" aria-pressed="${active ? "true" : "false"}" type="button">
-      <span>${STATE_LABELS[st]}</span>
-      <span class="count">${cnt}</span>
-    </button>`;
-  }).join("");
-
-  // 2. View controls (Grouped/Flat + Expand/Collapse clusters + Clear filters)
-  const controlsEl = document.getElementById("view-controls");
-  const controls = [];
-  if (vm.filtered.length > 0 && vm.otherItems.length >= 2) {
-    controls.push(`<button id="group-toggle-btn" class="${state.grouped ? "active" : ""}" data-act-ui="toggle-group" type="button" aria-pressed="${state.grouped ? "true" : "false"}">${state.grouped ? "Grouped" : "Flat"}</button>`);
-  }
-  if (state.grouped && vm.multiClusters.length > 0) {
-    const allOpen = vm.multiClusters.every(g => state.openClusters.has(g.key));
-    controls.push(`<button data-act-ui="${allOpen ? "collapse-all" : "expand-all"}" type="button">${allOpen ? "Collapse clusters" : "Expand all (" + vm.multiClusters.length + ")"}</button>`);
-  }
-  if (hasAnyNonDefaultFilter()) {
-    controls.push(`<button class="ghost" data-act-ui="clear-filters" type="button">Clear filters</button>`);
-  }
-  controlsEl.innerHTML = controls.join("");
-
-  // 3. Compact facet chip bar (Severity, Category, Host)
-  // Keep default All-clear page strictly calm when 0 anomalies in active state & no active filters.
-  const facetBar = document.getElementById("facet-bar");
-  const showFacets = vm.inState.length > 0 || hasDimensionFilters();
-  if (!showFacets) {
-    facetBar.style.display = "none";
-    facetBar.innerHTML = "";
-  } else {
-    const rows = [];
-    const sevHtml = VALID_SEVERITIES.map(sev => {
-      const cnt = vm.sevCounts[sev] || 0;
-      const active = state.severity === sev;
-      const zeroClass = (!active && cnt === 0) ? " zero" : "";
-      return `<button class="chip sev-${sev}${active ? " active" : ""}${zeroClass}" data-filter-kind="severity" data-filter-value="${sev}" aria-pressed="${active ? "true" : "false"}" type="button">
-        <span class="sev-dot ${sev}"></span>
-        <span>${SEV_LABELS[sev]}</span>
-        <span class="count">${cnt}</span>
-      </button>`;
-    }).join("");
-    rows.push(`<div class="chip-row"><span class="chip-label">Sev</span><div class="chip-group" role="group" aria-label="Severity filter">${sevHtml}</div></div>`);
-
-    if (vm.categories.length > 0) {
-      const catHtml = vm.categories.map(([cat, cnt]) => {
-        const active = state.category === cat;
-        const zeroClass = (!active && cnt === 0) ? " zero" : "";
-        return `<button class="chip${active ? " active" : ""}${zeroClass}" data-filter-kind="category" data-filter-value="${esc(cat)}" aria-pressed="${active ? "true" : "false"}" type="button">
-          <span>${esc(cat)}</span>
-          <span class="count">${cnt}</span>
-        </button>`;
-      }).join("");
-      rows.push(`<div class="chip-row"><span class="chip-label">Cat</span><div class="chip-group" role="group" aria-label="Category filter">${catHtml}</div></div>`);
-    }
-
-    if (vm.hosts.length > 0) {
-      const hostHtml = vm.hosts.map(([host, cnt]) => {
-        const active = state.host === host;
-        const zeroClass = (!active && cnt === 0) ? " zero" : "";
-        return `<button class="chip${active ? " active" : ""}${zeroClass}" data-filter-kind="host" data-filter-value="${esc(host)}" aria-pressed="${active ? "true" : "false"}" type="button">
-          <span>${esc(host)}</span>
-          <span class="count">${cnt}</span>
-        </button>`;
-      }).join("");
-      rows.push(`<div class="chip-row"><span class="chip-label">Host</span><div class="chip-group" role="group" aria-label="Host filter">${hostHtml}</div></div>`);
-    }
-
-    facetBar.innerHTML = rows.join("");
-    facetBar.style.display = "flex";
-  }
-
-  // 4. Triage summary strip
-  const metaEl = document.getElementById("triage-meta");
-  if (vm.inState.length > 0 || hasDimensionFilters()) {
-    const parts = [];
-    if (hasDimensionFilters()) {
-      parts.push("Showing " + vm.filtered.length + " of " + vm.inState.length + " " + state.tab + " anomalies");
-    } else if (state.tab === "active" && isActiveTruncated) {
-      parts.push("Showing " + vm.filtered.length + " of " + state.healthActiveAnomalies + " active anomalies");
-    } else {
-      parts.push(vm.filtered.length + " " + state.tab + " anomal" + (vm.filtered.length === 1 ? "y" : "ies"));
-    }
-    if (state.grouped && vm.criticalItems.length > 0) {
-      parts.push(vm.criticalItems.length + " critical pinned");
-    }
-    if (state.grouped && vm.multiClusters.length > 0) {
-      parts.push(vm.multiClusters.length + " source cluster" + (vm.multiClusters.length === 1 ? "" : "s"));
-    }
-    metaEl.innerHTML = `<span>${esc(parts.join(" · "))}</span>`;
-    metaEl.style.display = "flex";
-  } else {
-    metaEl.style.display = "none";
-    metaEl.innerHTML = "";
-  }
-
-  // 5. Anomaly list
-  const root = document.getElementById("anomaly-list");
-  if (vm.filtered.length === 0) {
-    if (state.tab === "active" && !hasDimensionFilters()) {
-      if (effectiveActiveCount > 0) {
-        root.innerHTML = `<div class="box empty-filter">
-          <div>${effectiveActiveCount} active anomal${effectiveActiveCount === 1 ? "y" : "ies"} reported by /v1/healthz, but none are present in the loaded slice.</div>
-          <button data-act-ui="refresh" type="button">Refresh</button>
-        </div>`;
-      } else {
-        root.innerHTML = `<div class="all-clear">
-          <h1>All clear</h1>
-          <p>0 active anomalies across ${state.sourcesCount} collector source(s) and ${state.entitiesCount} tracked entit${state.entitiesCount === 1 ? "y" : "ies"}.</p>
-        </div>`;
-      }
-    } else {
-      root.innerHTML = `<div class="box empty-filter">
-        <div>No ${esc(state.tab)} anomalies match the current filter.</div>
-        <button data-act-ui="clear-filters" type="button">Reset filters</button>
-      </div>`;
-    }
-    return;
-  }
-
-  if (!state.grouped) {
-    root.innerHTML = vm.filtered.map(renderCard).join("");
-    return;
-  }
-
-  const chunks = [];
-  if (vm.criticalItems.length > 0) {
-    if (vm.otherItems.length > 0) {
-      chunks.push(`<div class="section-label crit">Critical · ${vm.criticalItems.length} pinned expanded</div>`);
-    }
-    for (const item of vm.criticalItems) {
-      chunks.push(renderCard(item));
-    }
-  }
-
-  if (vm.otherGroups.length > 0) {
-    if (vm.criticalItems.length > 0) {
-      chunks.push(`<div class="section-label">Grouped &amp; Non-Critical · ${vm.otherItems.length}</div>`);
-    }
-    for (const group of vm.otherGroups) {
-      if (group.items.length >= 2) {
-        chunks.push(renderCluster(group));
-      } else {
-        chunks.push(renderCard(group.items[0]));
-      }
-    }
-  }
-
-  root.innerHTML = chunks.join("");
-}
-
-async function refresh() {
-  const seq = ++state.refreshSeq;
-  try {
-    const [health, openAnomalies, suppressedAnomalies, resolvedAnomalies] = await Promise.all([
-      api("/v1/healthz"),
-      api("/v1/anomalies?state=open&limit=1000"),
-      api("/v1/anomalies?state=suppressed&limit=200"),
-      api("/v1/anomalies?state=resolved&limit=200"),
-    ]);
-    if (seq !== state.refreshSeq) return;
-    showErr("");
-
-    const seenIds = new Set();
-    const combinedAnomalies = [];
-    for (const batch of [openAnomalies, suppressedAnomalies, resolvedAnomalies]) {
-      for (const a of (Array.isArray(batch) ? batch : [])) {
-        if (a && !seenIds.has(a.id)) {
-          seenIds.add(a.id);
-          combinedAnomalies.push(a);
-        }
-      }
-    }
-
-    const entitySources = new Map();
-    const entitiesByKey = new Map();
-    const entitiesCount = Number(health.entities_count) || 0;
-    let entitiesCacheTruncated = entitiesCount > 0;
-    if (combinedAnomalies.length > 0) {
-      try {
-        const entities = await api("/v1/entities?limit=1000");
-        if (seq !== state.refreshSeq) return;
-        indexLoadedEntities(entities, entitySources, entitiesByKey);
-        const loadedCount = Array.isArray(entities) ? entities.length : 0;
-        entitiesCacheTruncated = loadedCount < entitiesCount || loadedCount >= 1000;
-      } catch (_) {
-        entitiesCacheTruncated = entitiesCount > 0;
-      }
-    }
-
-    state.sourcesCount = Number(health.sources_count) || 0;
-    state.entitiesCount = entitiesCount;
-    state.healthActiveAnomalies = Number(health.active_anomalies) || 0;
-    state.healthCriticalAnomalies = Number(health.critical_anomalies) || 0;
-    state.allAnomalies = combinedAnomalies;
-    state.entitySources = entitySources;
-    state.entitiesByKey = entitiesByKey;
-    state.entitiesCacheTruncated = entitiesCacheTruncated;
-    state.loaded = true;
-
-    document.getElementById("sources-pill").textContent = state.sourcesCount + " sources";
-    document.getElementById("entities-pill").textContent = state.entitiesCount + " entities";
-
-    renderAll();
-    if (state.inspector) await loadInspector();
-  } catch (e) {
-    if (seq !== state.refreshSeq) return;
-    if (e && (e.status === 401 || e.status === 403)) {
-      clearAuthLockedView(e.status);
-    }
-    showErr(formatApiError("Failed to refresh fleet-hub", e));
-  }
-}
-
-async function loadInspector() {
-  const seq = ++state.inspectorSeq;
-  try {
-    const q = document.getElementById("entity-search").value.trim();
-    const [sources, entities, diffs] = await Promise.all([
-      api("/v1/sources"),
-      api("/v1/entities?limit=1000" + (q ? "&q=" + encodeURIComponent(q) : "")),
-      api("/v1/diffs?limit=50"),
-    ]);
-    if (seq !== state.inspectorSeq) return null;
-    showErr("");
-    const sourceRows = Array.isArray(sources) ? sources : [];
-    const entityRows = Array.isArray(entities) ? entities : [];
-    const diffRows = Array.isArray(diffs) ? diffs : [];
-    state.sources = sourceRows;
-    const qLower = q.toLowerCase();
-    const filteredSources = qLower ? sourceRows.filter(s => matchesSourceSearch(s, qLower)) : sourceRows;
-    const sEl = document.getElementById("sources-list");
-    sEl.innerHTML = filteredSources.length === 0
-      ? `<div style="color:var(--muted);font-size:13px;">${sourceRows.length === 0 ? "No sources registered yet." : "No sources match."}</div>`
-      : filteredSources.map(s => {
-          const sel = isSelectedSource(s);
-          return `<div class="row-item${sel ? " selected" : ""}" data-source-id="${esc(s.source_id)}" data-source-host="${esc(s.host)}"${sel ? ' data-selected="true"' : ""}><span>${esc(s.source_id)} (${esc(s.host)})${sel ? ' <span class="tag">selected</span>' : ""}</span><span style="color:var(--muted);">every ${s.expected_interval_secs}s · ${renderTime(s.last_seen_at, "ago")}</span></div>`;
-        }).join("");
-
-    const entTruncEl = document.getElementById("entities-truncation");
-    if (entTruncEl) {
-      if (!q && state.entitiesCount > entities.length) {
-        entTruncEl.textContent = "Showing " + entities.length + " of " + state.entitiesCount +
-          " tracked entities (truncated by UI query limit). Use search to filter or query /v1/entities with offset.";
-        entTruncEl.style.display = "block";
-      } else if (q && entities.length >= 1000) {
-        entTruncEl.textContent = "Showing first " + entities.length +
-          " matching entities (UI query limit reached). Refine search or query /v1/entities with offset.";
-        entTruncEl.style.display = "block";
-      } else {
-        entTruncEl.style.display = "none";
-        entTruncEl.textContent = "";
-      }
-    }
-
-    const eEl = document.getElementById("entities-list");
-    eEl.innerHTML = entityRows.length === 0
-      ? `<div style="color:var(--muted);font-size:13px;">No entities match.</div>`
-      : entityRows.map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}"><span>${esc(e.host)} / ${esc(e.entity_key)}${e.source_id ? ` <span style="color:var(--muted);">(${esc(e.source_id)})</span>` : ""}</span><span class="tag">${esc(e.kind)}</span></div>`).join("");
-
-    const filteredDiffs = qLower ? diffRows.filter(d => matchesInspectorSearch(d, qLower)) : diffRows;
-    const diffsCountEl = document.getElementById("recent-diffs-count");
-    if (diffsCountEl) {
-      diffsCountEl.textContent = diffRows.length === 0
-        ? ""
-        : (qLower ? ("(" + filteredDiffs.length + " / " + diffRows.length + ")") : ("(" + diffRows.length + ")"));
-    }
-    const dEl = document.getElementById("recent-diffs-list");
-    if (dEl) {
-      dEl.innerHTML = filteredDiffs.length === 0
-        ? `<div style="color:var(--muted);font-size:13px;">${diffRows.length === 0 ? "No recent diffs recorded yet." : "No recent diffs match."}</div>`
-        : filteredDiffs.map(renderRecentDiffRow).join("");
-    }
-    return { sources: sourceRows, entities: entityRows, diffs: diffRows };
-  } catch (e) {
-    if (seq !== state.inspectorSeq) return null;
-    if (e && (e.status === 401 || e.status === 403)) {
-      clearAuthLockedView(e.status);
-    }
-    showErr(formatApiError("Failed to load inspector", e));
-    return null;
-  }
-}
-
-async function inspectEntity(host, key, sourceId, opts) {
-  const seq = ++state.inspectSeq;
-  const wasOpen = state.inspector;
-  const allowCrossHost = !(opts && opts.allowCrossHost === false);
-  const target = resolveEntityTarget(host, key, sourceId, opts);
-
-  state.inspector = true;
-  if (target.mode === "source") {
-    state.selectedSourceId = target.sourceId;
-    state.selectedSourceHost = target.host;
-  } else {
-    state.selectedSourceId = "";
-    state.selectedSourceHost = "";
-  }
-
-  document.getElementById("inspector-view").classList.add("open");
-  document.getElementById("anomalies-view").style.display = "none";
-  document.getElementById("toggle-inspector").classList.add("active");
-
-  const searchInput = document.getElementById("entity-search");
-  if (searchInput) {
-    if (target.mode === "fleet") {
-      searchInput.value = target.key;
-    } else if (!wasOpen) {
-      searchInput.value = "";
-    }
-  }
-
-  const loaded = await loadInspector();
-  if (seq !== state.inspectSeq || !loaded) return;
-
-  const box = document.getElementById("entity-detail");
-  box.style.display = "block";
-
-  if (target.mode === "source") {
-    const sources = loaded.sources || [];
-    const matched = sources.find(s => s && s.source_id === target.sourceId && (!target.host || s.host === target.host))
-      || sources.find(s => s && s.source_id === target.sourceId)
-      || null;
-    let sourceEntities = [];
-    if (matched) {
-      try {
-        const rows = await api("/v1/entities?source_id=" + encodeURIComponent(matched.source_id) + "&limit=200");
-        if (seq !== state.inspectSeq) return;
-        sourceEntities = Array.isArray(rows) ? rows : [];
-      } catch (e) {
-        if (seq !== state.inspectSeq) return;
-        if (e && (e.status === 401 || e.status === 403)) {
-          clearAuthLockedView(e.status);
-          showErr(formatApiError("Failed to load entity", e));
-          return;
-        }
-      }
-    }
-    box.innerHTML = renderSourceDetailHtml(target.sourceId, target.host, matched, sourceEntities);
-    const selRow = document.querySelector('#sources-list .row-item.selected');
-    if (selRow && typeof selRow.scrollIntoView === "function") selRow.scrollIntoView({ block: "nearest" });
-    if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
-    return;
-  }
-
-  if (target.mode === "fleet") {
-    const exactMatches = (loaded.entities || []).filter(e => e && e.entity_key === target.key);
-    box.innerHTML = renderMultiHostEntityDetailHtml(target.host, target.key, exactMatches);
-    if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
-    return;
-  }
-
-  if (!target.key) {
-    box.innerHTML = `<h2>Entity Detail</h2><div class="detail-note">No entity key specified.</div>`;
-    return;
-  }
-
-  try {
-    const data = await fetchEntityDetail(target.host, target.key, target.sourceId);
-    if (seq !== state.inspectSeq) return;
-    box.innerHTML = renderEntityDetailHtml(data, target.resolvedFromHost);
-    if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
-  } catch (e) {
-    if (seq !== state.inspectSeq) return;
-    if (e && (e.status === 401 || e.status === 403)) {
-      clearAuthLockedView(e.status);
-      showErr(formatApiError("Failed to load entity", e));
-      return;
-    }
-    if (e && e.status === 404 && target.key) {
-      try {
-        const candidates = await api("/v1/entities?limit=1000&q=" + encodeURIComponent(target.key));
-        if (seq !== state.inspectSeq) return;
-        const exactMatches = (Array.isArray(candidates) ? candidates : []).filter(ent => ent && ent.entity_key === target.key);
-        const sameHost = exactMatches.filter(ent => ent.host === target.host);
-        let fallbackTarget = null;
-        if (sameHost.length === 1 && (sameHost[0].source_id || "") !== (target.sourceId || "")) {
-          fallbackTarget = sameHost[0];
-        } else if (allowCrossHost && exactMatches.length === 1) {
-          fallbackTarget = exactMatches[0];
-        }
-        if (fallbackTarget) {
-          const data = await fetchEntityDetail(fallbackTarget.host, fallbackTarget.entity_key, fallbackTarget.source_id || "");
-          if (seq !== state.inspectSeq) return;
-          const resolvedFrom = fallbackTarget.host !== host ? host : "";
-          box.innerHTML = renderEntityDetailHtml(data, resolvedFrom);
-          if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
-          return;
-        }
-        if (allowCrossHost && exactMatches.length > 1) {
-          if (searchInput) searchInput.value = target.key;
-          await loadInspector();
-          if (seq !== state.inspectSeq) return;
-          box.innerHTML = renderMultiHostEntityDetailHtml(host, target.key, exactMatches);
-          if (typeof box.scrollIntoView === "function") box.scrollIntoView({ block: "nearest" });
-          return;
-        }
-      } catch (e2) {
-        if (seq !== state.inspectSeq) return;
-        if (e2 && (e2.status === 401 || e2.status === 403)) {
-          clearAuthLockedView(e2.status);
-          showErr(formatApiError("Failed to load entity", e2));
-          return;
-        }
-      }
-    }
-    box.innerHTML = `<h2>Entity Detail: ${esc(target.host)} / ${esc(target.key)}${target.sourceId ? " (" + esc(target.sourceId) + ")" : ""}</h2><div style="color:#fca5a5;">${esc(formatApiError("Failed to load entity", e))}</div>`;
-  }
-}
-
-async function fetchEntityDetail(host, key, sourceId) {
-  let url = "/v1/entity?host=" + encodeURIComponent(host) + "&key=" + encodeURIComponent(key);
-  if (sourceId) url += "&source_id=" + encodeURIComponent(sourceId);
-  return api(url);
-}
-
-function summarizeEntityPayload(raw) {
-  const parsed = tryParseJson(raw);
-  if (!parsed.ok || !isPlainObject(parsed.value)) {
-    return formatDiffValue(parsed.ok ? parsed.value : raw, 100);
-  }
-  const obj = parsed.value;
-  const preferred = ["version", "commit_sha", "status", "state", "level", "healthy", "os_family", "branch", "path"];
-  const parts = [];
-  for (const k of preferred) {
-    if (Object.prototype.hasOwnProperty.call(obj, k) && obj[k] !== "" && obj[k] !== null && obj[k] !== undefined) {
-      parts.push(k + "=" + formatDiffValue(obj[k], 40));
-    }
-    if (parts.length >= 4) break;
-  }
-  if (parts.length > 0) return parts.join(" · ");
-  return formatDiffValue(obj, 100);
-}
-
-function renderEntityDetailHtml(data, resolvedFromHost) {
-  const ent = data.entity || {};
-  const trs = (data.transitions || []).map(renderTransitionDiff).join("");
-  const resolvedNote = resolvedFromHost
-    ? `<div class="detail-note">Backing entity lives on host <strong>${esc(ent.host)}</strong> (resolved from anomaly host <strong>${esc(resolvedFromHost)}</strong>).</div>`
-    : "";
-  return `<h2>Entity Detail: ${esc(ent.host)} / ${esc(ent.entity_key)} (${esc(ent.kind)})</h2>
-    ${resolvedNote}
-    <div class="meta-line"><span>source: ${esc(ent.source_id)}</span><span>hash: ${esc(ent.payload_hash)}</span><span>updated: ${renderTime(ent.updated_at, "ago")}</span></div>
-    <pre>${esc(prettyJson(ent.payload_json))}</pre>
-    <h2 style="margin-top:14px;">Change History (${(data.transitions || []).length})</h2>
-    ${trs || '<div style="color:var(--muted);font-size:13px;">No transitions recorded.</div>'}`;
-}
-
-function renderMultiHostEntityDetailHtml(host, key, matches) {
-  const isFleet = host === "fleet";
-  const heading = isFleet
-    ? `Fleet-Wide Entities: ${esc(key)} (${matches.length} host${matches.length === 1 ? "" : "s"})`
-    : `Matching Entities Across Hosts: ${esc(key)} (${matches.length} host${matches.length === 1 ? "" : "s"})`;
-  const note = isFleet
-    ? `This fleet-wide anomaly compares <strong>${esc(key)}</strong> across multiple hosts. The Inspector above is pre-filtered to <strong>${esc(key)}</strong>; select a host below to inspect its full payload and change history.`
-    : `No backing entity exists directly on host <strong>${esc(host)}</strong>, but <strong>${matches.length}</strong> host${matches.length === 1 ? "" : "s"} report <strong>${esc(key)}</strong>. Select a host below to inspect its full payload and change history.`;
-  const rowsHtml = matches.length === 0
-    ? `<div style="color:var(--muted);font-size:13px;">No tracked entities currently match <code>${esc(key)}</code> across hosts.</div>`
-    : `<div class="detail-list">${matches.map(e => `<div class="detail-row" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}">
-        <div class="detail-row-top">
-          <span><strong>${esc(e.host)}</strong> / ${esc(e.entity_key)}${e.source_id ? ` <span style="color:var(--muted);">(${esc(e.source_id)})</span>` : ""}</span>
-          <span><span class="tag">${esc(e.kind)}</span> <span style="color:var(--muted);margin-left:6px;">${renderTime(e.updated_at, "ago")}</span></span>
-        </div>
-        <div class="detail-row-preview">${esc(summarizeEntityPayload(e.payload_json))}</div>
-      </div>`).join("")}</div>`;
-  return `<h2>${heading}</h2>
-    <div class="detail-note">${note}</div>
-    ${rowsHtml}`;
-}
-
-function renderSourceDetailHtml(targetSourceId, host, matchedSource, sourceEntities) {
-  if (!matchedSource) {
-    return `<h2>Collector Source: ${esc(targetSourceId)}${host ? " (" + esc(host) + ")" : ""}</h2>
-      <div class="detail-note">Collector source <strong>${esc(targetSourceId)}</strong> is backed by the collector sources registry rather than a single tracked entity, and is not currently present in <code>/v1/sources</code> (it may have been retired or pruned).</div>`;
-  }
-  const entList = Array.isArray(sourceEntities) ? sourceEntities : [];
-  const entRows = entList.length === 0
-    ? `<div style="color:var(--muted);font-size:13px;">No tracked entities currently attributed to this collector source.</div>`
-    : `<div class="detail-list">${entList.slice(0, 50).map(e => `<div class="row-item" data-inspect-host="${esc(e.host)}" data-inspect-key="${esc(e.entity_key)}" data-inspect-source="${esc(e.source_id || "")}"><span>${esc(e.host)} / ${esc(e.entity_key)}</span><span class="tag">${esc(e.kind)}</span></div>`).join("")}${entList.length > 50 ? `<div style="color:var(--muted);font-size:12px;margin-top:4px;">Showing first 50 of ${entList.length} entities from this source.</div>` : ""}</div>`;
-  return `<h2>Collector Source: ${esc(matchedSource.source_id)} (${esc(matchedSource.host)})</h2>
-    <div class="detail-note">Highlighted in Collector Sources above. Collector heartbeats are tracked in <code>/v1/sources</code> rather than <code>/v1/entity</code>.</div>
-    <div class="meta-line"><span>host: ${esc(matchedSource.host)}</span><span>status: ${esc(matchedSource.last_status || "unknown")}</span><span>interval: every ${esc(matchedSource.expected_interval_secs)}s</span><span>last seen: ${renderTime(matchedSource.last_seen_at, "ago")}</span></div>
-    <pre>${esc(prettyJson(matchedSource.meta_json || "{}"))}</pre>
-    <h2 style="margin-top:14px;">Entities From This Source (${entList.length})</h2>
-    ${entRows}`;
-}
-
-document.addEventListener("click", async (ev) => {
-  const clusterBtn = ev.target.closest("[data-toggle-cluster]");
-  if (clusterBtn) {
-    const key = clusterBtn.dataset.toggleCluster;
-    if (state.openClusters.has(key)) state.openClusters.delete(key);
-    else state.openClusters.add(key);
-    renderAll();
-    return;
-  }
-
-  const filterBtn = ev.target.closest("[data-filter-kind]");
-  if (filterBtn) {
-    const kind = filterBtn.dataset.filterKind;
-    const val = filterBtn.dataset.filterValue;
-    if (kind === "state") {
-      state.tab = VALID_STATES.includes(val) ? val : "active";
-    } else if (kind === "severity") {
-      state.severity = (state.severity === val) ? "" : val;
-    } else if (kind === "category") {
-      state.category = (state.category === val) ? "" : val;
-    } else if (kind === "host") {
-      state.host = (state.host === val) ? "" : val;
-    }
-    syncUrl(true);
-    renderAll();
-    return;
-  }
-
-  const uiActBtn = ev.target.closest("[data-act-ui]");
-  if (uiActBtn) {
-    const act = uiActBtn.dataset.actUi;
-    if (act === "toggle-group") {
-      state.grouped = !state.grouped;
-      syncUrl(true);
-      renderAll();
-      return;
-    }
-    if (act === "expand-all") {
-      const vm = computeViewModel();
-      for (const g of vm.multiClusters) state.openClusters.add(g.key);
-      renderAll();
-      return;
-    }
-    if (act === "collapse-all") {
-      state.openClusters.clear();
-      renderAll();
-      return;
-    }
-    if (act === "clear-filters") {
-      state.tab = "active";
-      state.severity = "";
-      state.category = "";
-      state.host = "";
-      syncUrl(true);
-      renderAll();
-      return;
-    }
-    if (act === "refresh") {
-      await refresh();
-      return;
-    }
-  }
-
-  const btn = ev.target.closest("button[data-act]");
-  if (btn) {
-    const act = btn.dataset.act;
-    const id = Number(btn.dataset.id);
-    if (act === "evidence") {
-      if (state.expanded.has(id)) state.expanded.delete(id);
-      else state.expanded.add(id);
-      renderAll();
-      return;
-    }
-    if (act === "inspect") {
-      await inspectEntity(btn.dataset.host, btn.dataset.key, btn.dataset.sourceId || "");
-      return;
-    }
-    try {
-      const body = act === "snooze" ? JSON.stringify({ duration_secs: 3600 }) : "{}";
-      await api("/v1/anomalies/" + id + "/" + act, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body,
-      });
-      await refresh();
-    } catch (e) {
-      if (e.status === 401) {
-        const entered = window.prompt("Server requires bearer token for mutations (stored in sessionStorage only):");
-        if (entered) {
-          setToken(entered.trim());
-          try {
-            const body = act === "snooze" ? JSON.stringify({ duration_secs: 3600 }) : "{}";
-            await api("/v1/anomalies/" + id + "/" + act, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body,
-            });
-            await refresh();
-            return;
-          } catch (e2) {
-            showErr("Action failed: " + e2.message);
-            return;
-          }
-        }
-      }
-      showErr("Action failed: " + e.message);
-    }
-    return;
-  }
-
-  const row = ev.target.closest("[data-inspect-host]");
-  if (row) {
-    await inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || "", { allowCrossHost: false });
-    return;
-  }
-
-  const srcRow = ev.target.closest('#sources-list [data-source-id]');
-  if (srcRow) {
-    await inspectEntity(srcRow.dataset.sourceHost || "", "source/" + srcRow.dataset.sourceId, srcRow.dataset.sourceId || "");
-  }
-});
-
-window.addEventListener("popstate", () => {
-  readStateFromUrl();
-  renderAll();
-});
-
-document.getElementById("entity-search").addEventListener("input", () => { loadInspector(); });
-document.getElementById("refresh-btn").addEventListener("click", () => refresh());
-document.getElementById("token-btn").addEventListener("click", () => {
-  const cur = getToken();
-  const next = window.prompt("Bearer token for read and mutation access (leave blank to clear; sessionStorage only):", cur);
-  if (next !== null) {
-    setToken(next.trim());
-    refresh();
-  }
-});
-setToken(getToken());
-document.getElementById("toggle-inspector").addEventListener("click", async () => {
-  state.inspector = !state.inspector;
-  if (!state.inspector) {
-    state.selectedSourceId = "";
-    state.selectedSourceHost = "";
-  }
-  document.getElementById("inspector-view").classList.toggle("open", state.inspector);
-  document.getElementById("anomalies-view").style.display = state.inspector ? "none" : "block";
-  document.getElementById("toggle-inspector").classList.toggle("active", state.inspector);
-  if (state.inspector) await loadInspector();
-});
-document.getElementById("close-inspector").addEventListener("click", () => {
-  state.inspector = false;
-  state.selectedSourceId = "";
-  state.selectedSourceHost = "";
-  document.getElementById("inspector-view").classList.remove("open");
-  document.getElementById("anomalies-view").style.display = "block";
-  document.getElementById("toggle-inspector").classList.remove("active");
-});
-
-readStateFromUrl();
-syncUrl(false);
-refresh();
-setInterval(() => { if (!state.inspector) refresh(); }, 15000);
-</script>
-</body>
-</html>
-"#
 }

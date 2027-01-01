@@ -11,6 +11,7 @@ pub struct HubFileConfig {
     pub bind: str = "127.0.0.1",
     pub port: u16 = 9490,
     pub db_path: str = "./fleet-hub.db",
+    pub ui_dir: str = "",
     pub ingest_token_env: str = "FLEET_HUB_INGEST_TOKEN",
     pub ingest_token_envs: Vec<str> = [],
     pub tick_interval_secs: i64 = 15,
@@ -163,6 +164,7 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
     let bind = "127.0.0.1"
     let port: u16 = 9490
     let db_path = "./fleet-hub.db"
+    let ui_dir = ""
     let ingest_token_env = "FLEET_HUB_INGEST_TOKEN"
     let ingest_token_envs = Vec.new<str>()
     let tick_interval_secs: i64 = 15
@@ -325,6 +327,9 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
                 fail ConfigError { message: "config field 'server.db_path' must not be empty" }
             }
             db_path = p
+        }
+        if opt_str_field(srv, "server", "ui_dir")? is .Some(p) {
+            ui_dir = p.trim()
         }
         if opt_str_field(srv, "server", "ingest_token_env")? is .Some(env_name) {
             ingest_token_env = env_name
@@ -1328,6 +1333,7 @@ pub fn parse_config_toml(raw_toml: str) -> HubFileConfig fails { ConfigError } {
         bind,
         port,
         db_path,
+        ui_dir,
         ingest_token_env,
         ingest_token_envs,
         tick_interval_secs,
@@ -1493,6 +1499,7 @@ pub fn resolve_server_config(
     cli_port: Option<u16>,
     cli_db: Option<str>,
     cli_tick_secs: Option<i64>,
+    cli_ui_dir: Option<str> = .None,
 ) -> ServerConfig needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
     let bind_str = if cli_bind is .Some(b) { b.clone() } else { file_cfg.bind.clone() }
     let bind_addr = parse_ipv4(bind_str) catch {
@@ -1500,6 +1507,7 @@ pub fn resolve_server_config(
     }
     let port = if cli_port is .Some(p) { p } else { file_cfg.port }
     let db_path = if cli_db is .Some(p) { p.clone() } else { file_cfg.db_path.clone() }
+    let ui_dir = if cli_ui_dir is .Some(p) { p.trim() } else { file_cfg.ui_dir.clone() }
     let tick_interval_secs = if cli_tick_secs is .Some(t) {
         validate_range("cli", "tick-secs", t, 1, 3600)?
     } else {
@@ -1533,6 +1541,7 @@ pub fn resolve_server_config(
 
     ServerConfig {
         db_path,
+        ui_dir,
         bind_addr,
         port,
         ingest_token,

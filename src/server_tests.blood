@@ -141,7 +141,7 @@ test "HubApp router compiles without conflicts and dispatches live routes" {
         }
         provide { HubApp(cfg) } {
             let router = http.compile_app()?
-            assert router.len() == 15
+            assert router.len() == 18
             let get_metrics_hit = http.Hit { index: 0, params: [], query: "" }
             assert router.resolve(http.Method.Get, "/metrics", "", mut get_metrics_hit) is http.Found.Some { index: 5 }
             let head_metrics_hit = http.Hit { index: 0, params: [], query: "" }

@@ -13,7 +13,7 @@ priv fn usage_text() -> str {
     fleet-hub ${version()} — centralized fleet fact/diff hub with anomaly-only UI
 
     Usage:
-      fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS]
+      fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS] [--ui-dir PATH]
       fleet-hub init-db <PATH>
       fleet-hub query <anomalies|entity|diff|sources> [--db PATH | --config PATH | --hub URL] [options]
       fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
@@ -61,6 +61,7 @@ pub fn build_serve_config(serve_args: [str]) -> ServerConfig needs { std.sys.Fs,
     let cli_port: Option<u16> = .None
     let cli_db: Option<str> = .None
     let cli_tick_secs: Option<i64> = .None
+    let cli_ui_dir: Option<str> = .None
 
     let i: u64 = 0
     while i < serve_args.len {
@@ -98,6 +99,12 @@ pub fn build_serve_config(serve_args: [str]) -> ServerConfig needs { std.sys.Fs,
             }
             cli_tick_secs = .Some(t)
             i += 2
+        } else if a == "--ui-dir" {
+            if i + 1 >= serve_args.len {
+                fail ConfigError { message: "--ui-dir requires a directory path" }
+            }
+            cli_ui_dir = .Some(serve_args[i + 1].clone())
+            i += 2
         } else {
             fail ConfigError { message: "unknown serve option: '$a'" }
         }
@@ -108,7 +115,7 @@ pub fn build_serve_config(serve_args: [str]) -> ServerConfig needs { std.sys.Fs,
     } else {
         default_file_config()
     }
-    resolve_server_config(move file_cfg, cli_bind, cli_port, cli_db, cli_tick_secs)?
+    resolve_server_config(move file_cfg, cli_bind, cli_port, cli_db, cli_tick_secs, cli_ui_dir)?
 }
 
 priv fn parse_i64_or(raw: str, fallback: i64) -> i64 needs { std.sys.Stdio } {

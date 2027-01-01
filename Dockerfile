@@ -1,5 +1,19 @@
 # syntax=docker/dockerfile:1.7
 
+FROM oven/bun:1-slim AS ui-builder
+
+WORKDIR /src
+COPY web/package.json web/bun.lock ./web/
+RUN bun install --cwd /src/web --frozen-lockfile
+
+COPY web ./web
+COPY scripts/embed_ui.ts ./scripts/embed_ui.ts
+
+RUN bun run --cwd /src/web typecheck && \
+    bun run --cwd /src/web lint && \
+    bun run --cwd /src/web test && \
+    bun run --cwd /src/web build:embed
+
 FROM debian:trixie-slim AS builder
 
 ARG BLOOD_VERSION=0.0.27
@@ -17,6 +31,7 @@ WORKDIR /src
 COPY package.blood package.lock config.example.toml ./
 COPY deploy ./deploy
 COPY src ./src
+COPY --from=ui-builder /src/src/ui_assets.blood ./src/ui_assets.blood
 
 RUN blood check && \
     blood lint && \

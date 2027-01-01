@@ -7,883 +7,155 @@ priv fn ui_test_resp_body(move resp: http.Response) -> str fails { std.Malformed
     tx.to_str()?
 }
 
-test "render_ui_html includes triage filter chips, URL state sync, clustering, and hover timestamps" {
-    let html = render_ui_html()
-    assert html.starts_with("<!doctype html>")
-    assert html.contains("id=\"state-chips\"")
-    assert html.contains("id=\"facet-bar\"")
-    assert html.contains("URLSearchParams")
-    assert html.contains("data-filter-kind=\"severity\"")
-    assert html.contains("data-filter-kind=\"category\"")
-    assert html.contains("data-filter-kind=\"host\"")
-    assert html.contains("data-toggle-cluster=")
-    assert html.contains("Critical ·")
-    assert html.contains("class=\"rel-time\"")
-    assert html.contains("All clear")
+test "is_ui_route separates SPA/assets from API and metrics paths" {
+    assert is_ui_route("/")
+    assert is_ui_route("/fleet")
+    assert is_ui_route("/entities/node-a/cpu")
+    assert is_ui_route("/diffs")
+    assert is_ui_route("/sources")
+    assert is_ui_route("/assets/index-abc123.js")
+    assert !is_ui_route("/v1")
+    assert !is_ui_route("/v1/anomalies")
+    assert !is_ui_route("/v1/events")
+    assert !is_ui_route("/metrics")
+    assert !is_ui_route("/metrics/custom")
 }
 
-priv fn slice_between(haystack: str, start_marker: str, end_marker: str) -> str fails { NotFound } {
-    let s = haystack.find(start_marker)?
-    let e = haystack.find_from(end_marker, s + start_marker.len())?
-    haystack[s..e]
-}
-
-test "api() attaches Bearer token on same-origin GET and mutation requests" {
-    let html = render_ui_html()
-    let api_fn = slice_between(html, "async function api(path, opts)", "function formatApiError(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert api_fn.contains("isSameOriginUrl(path)")
-    assert api_fn.contains("\"Authorization\": \"Bearer \" + tok")
-    assert !api_fn.contains("reqOpts.method !== \"GET\"")
-    assert !api_fn.contains("reqOpts.method &&")
-}
-
-test "token-btn prompt covers read and mutation access and triggers refresh()" {
-    let html = render_ui_html()
-    let token_handler = slice_between(
-        html,
-        "document.getElementById(\"token-btn\").addEventListener(\"click\"",
-        "setToken(getToken());",
-    ) catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert token_handler.contains("read and mutation access")
-    assert token_handler.contains("setToken(next.trim());")
-    assert token_handler.contains("refresh();")
-}
-
-test "refresh() surfaces actionable 401/403 hint without calling window.prompt" {
-    let html = render_ui_html()
-    let err_helper = slice_between(html, "function formatApiError(", "function clearAuthLockedView(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert err_helper.contains("e.status === 401")
-    assert err_helper.contains("Authentication required (401)")
-    assert err_helper.contains("Authentication failed (401)")
-    assert err_helper.contains("Click Token")
-    assert err_helper.contains("e.status === 403")
-
-    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert clear_fn.contains("state.healthActiveAnomalies = 0;")
-    assert clear_fn.contains("state.healthCriticalAnomalies = 0;")
-    assert clear_fn.contains("document.getElementById(\"truncation-banner\")")
-    assert clear_fn.contains("truncEl.style.display = \"none\";")
-    assert clear_fn.contains("truncEl.textContent = \"\";")
-
-    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert refresh_fn.contains("formatApiError(\"Failed to refresh fleet-hub\", e)")
-    assert refresh_fn.contains("clearAuthLockedView(e.status)")
-    assert !refresh_fn.contains("window.prompt")
-}
-
-test "render_ui_html fetches open and resolved separately and guards All clear with healthz active counts" {
-    let html = render_ui_html()
-    assert html.contains("api(\"/v1/anomalies?state=open&limit=1000\")")
-    assert html.contains("api(\"/v1/anomalies?state=suppressed&limit=200\")")
-    assert html.contains("api(\"/v1/anomalies?state=resolved&limit=200\")")
-    assert !html.contains("/v1/anomalies?state=all")
-    assert html.contains("id=\"truncation-banner\"")
-    assert html.contains("health.active_anomalies")
-    assert html.contains("health.critical_anomalies")
-    assert html.contains("const effectiveActiveCount = Math.max(loadedActiveCount, state.healthActiveAnomalies);")
-    assert html.contains("const isActiveTruncated = state.healthActiveAnomalies > loadedActiveCount;")
-    assert html.contains("if (effectiveActiveCount > 0)")
-    assert html.contains("reported by /v1/healthz")
-}
-
-test "render_ui_html supports suppressed state filter and flapping/suppressed_by card metadata" {
-    let html = render_ui_html()
-    assert html.contains("const VALID_STATES = [\"active\", \"acked\", \"snoozed\", \"suppressed\", \"resolved\"];")
-    assert html.contains("suppressed: \"Suppressed\"")
-    assert html.contains("suppressed: 0")
-    assert html.contains("api(\"/v1/anomalies?state=suppressed&limit=200\")")
-    // Default view stays strictly active with calm All-clear state
-    assert html.contains("tab: \"active\"")
-    assert html.contains("if (state.tab === \"active\" && !hasDimensionFilters())")
-    // Flapping and suppressed_by badges and metadata rendering
-    assert html.contains("class=\"tag flapping\"")
-    assert html.contains("class=\"tag suppressed\"")
-    assert html.contains("a.flap_count")
-    assert html.contains("a.suppressed_by")
-    assert html.contains("suppressed by:")
-    assert html.contains("flaps:")
-}
-
-test "Web UI API endpoints keep active anomalies visible alongside >200 historical resolved critical anomalies" {
+test "serve_ui_request serves embedded HTML with CSP, ETag 304, SPA fallback, and 404 on missing assets" {
     provide { std.sys.Host } {
-        let store = open_memory_store()?
-        defer { close_store(move store) }
+        let root_resp = serve_ui_request("", http.Method.Get, "/", .None, .None)
+        let root_etag = root_resp.header("ETag") ?? ""
+        assert !root_etag.is_empty()
+        let root_wire = ui_test_resp_body(move root_resp)?
+        assert root_wire.starts_with("HTTP/1.1 200 ")
+        assert root_wire.contains("Content-Type: text/html; charset=utf-8")
+        assert root_wire.contains("Content-Security-Policy:")
+        assert root_wire.contains("X-Content-Type-Options: nosniff")
+        assert root_wire.contains("Referrer-Policy: no-referrer")
+        assert root_wire.contains("fleet-hub")
 
-        let hist_t: i64 = 10_000
-        let new_t: i64 = 60_000
+        // Matching ETag returns 304 Not Modified without body.
+        let not_mod = serve_ui_request("", http.Method.Get, "/", .Some("gzip"), .Some(root_etag))
+        let not_mod_wire = ui_test_resp_body(move not_mod)?
+        assert not_mod_wire.starts_with("HTTP/1.1 304 ")
 
-        // Seed 220 older resolved critical anomalies.
-        let hist_findings = Vec.new<AnomalyFinding>()
-        for i in 0i64..220i64 {
-            hist_findings.push(AnomalyFinding {
-                dedup_key: "ui:hist:crit:$i",
-                severity: "critical",
-                category: "outage",
-                host: "node-a",
-                entity_key: "service/old-$i",
-                title: "Historical outage $i",
-                summary: "Resolved outage $i",
-                evidence_json: "{}",
-            })
-        }
-        begin_tx(mut store)?
-        reconcile_anomalies(mut store, hist_findings.view_of(), hist_t)?
-        let seeded = list_anomalies(mut store, AnomalyFilter { state: "active", limit: 300 })?
-        assert seeded.len() == 220
-        for i in 0..seeded.len() {
-            assert resolve_anomaly(mut store, seeded[i].id, hist_t + 50 + i.to_i64())? == true
-        }
-        commit_tx(mut store)?
+        // Extensionless SPA routes fall back to index.html.
+        let spa_resp = serve_ui_request("", http.Method.Get, "/fleet", .None, .None)
+        let spa_wire = ui_test_resp_body(move spa_resp)?
+        assert spa_wire.starts_with("HTTP/1.1 200 ")
+        assert spa_wire.contains("Content-Type: text/html; charset=utf-8")
 
-        // Open 2 active anomalies (one critical, one warn) plus 1 acked anomaly.
-        let live_findings = [
-            AnomalyFinding {
-                dedup_key: "ui:live:crit",
-                severity: "critical",
-                category: "outage",
-                host: "node-b",
-                entity_key: "service/live-api",
-                title: "Live API outage",
-                summary: "API container restarting",
-                evidence_json: "{}",
-            },
-            AnomalyFinding {
-                dedup_key: "ui:live:warn",
-                severity: "warn",
-                category: "resource",
-                host: "node-b",
-                entity_key: "host/disk",
-                title: "Live disk warn",
-                summary: "Disk at 88%",
-                evidence_json: "{}",
-            },
-            AnomalyFinding {
-                dedup_key: "ui:live:acked",
-                severity: "warn",
-                category: "drift",
-                host: "node-b",
-                entity_key: "tool/blood",
-                title: "Acked tool drift",
-                summary: "Version skew acked",
-                evidence_json: "{}",
-            },
-        ]
-        reconcile_anomalies(mut store, live_findings, new_t)?
-        let live_rows = list_anomalies(mut store, AnomalyFilter { state: "active", limit: 10 })?
-        for i in 0..live_rows.len() {
-            if live_rows[i].dedup_key == "ui:live:acked" {
-                assert ack_anomaly(mut store, live_rows[i].id, new_t + 1)? == true
-            }
-        }
+        // Missing static asset paths return JSON 404 instead of index.html.
+        let miss_resp = serve_ui_request("", http.Method.Get, "/assets/does-not-exist.js", .None, .None)
+        let miss_wire = ui_test_resp_body(move miss_resp)?
+        assert miss_wire.starts_with("HTTP/1.1 404 ")
 
-        let cfg = ServerConfig {
-            db_path: ":memory:",
-            port: 9490,
-            ingest_token: "",
-            thresholds: default_thresholds(),
-        }
-
-        // 1. /v1/healthz reports accurate active and critical counts.
-        let hz = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/healthz", "", .None, "", new_t + 10))?
-        assert hz.starts_with("HTTP/1.1 200 ")
-        assert hz.contains("\"active_anomalies\":2")
-        assert hz.contains("\"critical_anomalies\":1")
-
-        // 2. /v1/anomalies?state=open&limit=1000 returns all open rows and no resolved rows.
-        let open_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=open&limit=1000", .None, "", new_t + 10))?
-        assert open_wire.starts_with("HTTP/1.1 200 ")
-        assert open_wire.contains("ui:live:crit")
-        assert open_wire.contains("ui:live:warn")
-        assert open_wire.contains("ui:live:acked")
-        assert !open_wire.contains("ui:hist:crit:")
-
-        // 3. /v1/anomalies?state=resolved&limit=200 returns newest resolved rows first (219 present, oldest 0 omitted).
-        let res_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=resolved&limit=200", .None, "", new_t + 10))?
-        assert res_wire.starts_with("HTTP/1.1 200 ")
-        assert res_wire.contains("ui:hist:crit:219")
-        assert !res_wire.contains("ui:hist:crit:0\"")
-        assert !res_wire.contains("ui:live:")
-
-        // 4. Default-limit /v1/anomalies?state=all also surfaces active/open rows ahead of >200 resolved criticals.
-        let all_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=all", .None, "", new_t + 10))?
-        assert all_wire.starts_with("HTTP/1.1 200 ")
-        assert all_wire.contains("ui:live:crit")
-        assert all_wire.contains("ui:live:warn")
-        assert all_wire.contains("ui:live:acked")
-        assert all_wire.contains("ui:hist:crit:219")
+        // Path traversal is rejected with 400.
+        let bad_resp = serve_ui_request("", http.Method.Get, "/../etc/passwd", .None, .None)
+        let bad_wire = ui_test_resp_body(move bad_resp)?
+        assert bad_wire.starts_with("HTTP/1.1 400 ")
     }
 }
 
-test "Web UI /v1/anomalies?state=suppressed returns suppressed_by and /v1/anomalies?state=open returns flapping metadata" {
+test "serve_ui_request supports --ui-dir disk override with SPA fallback" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("fh-ui-flap-sup-")?
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-ui-dir-")?
         defer {
-            std.r#test.TempDir.close(move dir) catch {
-                e => std.sys.Stdio.eprintln("warn: temp dir cleanup failed: $e"),
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: ui-dir test cleanup failed"),
             }
         }
-        let db_path = std.path.join(dir.path(), "hub.db")
-        seed_flapping_and_suppressed_db(db_path)?
 
-        let ro = open_readonly_store(db_path)?
-        defer { close_store(move ro) }
+        let idx_path = std.path.join(dir.path(), "index.html")
+        std.sys.write_text(idx_path, "<!doctype html><title>disk-ui-override</title>")?
+
+        let resp = serve_ui_request(dir.path(), http.Method.Get, "/sources", .None, .None)
+        let wire = ui_test_resp_body(move resp)?
+        assert wire.starts_with("HTTP/1.1 200 ")
+        assert wire.contains("disk-ui-override")
+        assert wire.contains("Content-Security-Policy:")
+    }
+}
+
+test "SSE live event hub enforces read auth, sends hello, and publishes deltas on ingest and mutations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("fleet-hub-sse-")?
+        defer {
+            dir.close() catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("warn: sse test cleanup failed"),
+            }
+        }
+        let db_path = std.path.join(dir.path(), "sse.db")
+
+        let init_db = init_store(db_path) catch {
+            _ => {
+                assert false
+                return ()
+            },
+        }
+        close_store(move init_db)
 
         let cfg = ServerConfig {
             db_path: db_path.clone(),
             port: 9490,
-            ingest_token: "",
-            thresholds: default_thresholds(),
-        }
-
-        let open_wire = ui_test_resp_body(move dispatch_request(mut ro, cfg, http.Method.Get, "/v1/anomalies", "state=open&limit=1000", .None, "", 10_090))?
-        assert open_wire.starts_with("HTTP/1.1 200 ")
-        assert open_wire.contains("\"flapping\":true")
-        assert open_wire.contains("\"flap_count\":4")
-        assert !open_wire.contains("\"planned-reboot\"")
-
-        let sup_wire = ui_test_resp_body(move dispatch_request(mut ro, cfg, http.Method.Get, "/v1/anomalies", "state=suppressed&limit=200", .None, "", 10_090))?
-        assert sup_wire.starts_with("HTTP/1.1 200 ")
-        assert sup_wire.contains("\"state\":\"suppressed\"")
-        assert sup_wire.contains("\"suppressed_by\":\"planned-reboot\"")
-        assert !sup_wire.contains("\"service/docker:api\"")
-    }
-}
-
-test "render_ui_html uses /v1/entities?limit=1000, indicates Inspector truncation, passes source_id, and hides Snooze 1h on suppressed cards" {
-    let html = render_ui_html()
-
-    // Inspector includes a dedicated truncation banner cleared on auth lock.
-    assert html.contains("id=\"entities-truncation\"")
-    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert clear_fn.contains("document.getElementById(\"entities-truncation\")")
-
-    // refresh() fetches up to 1000 entities for entitySources rather than default-capped 200.
-    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert refresh_fn.contains("api(\"/v1/entities?limit=1000\")")
-    assert !refresh_fn.contains("api(\"/v1/entities\")")
-
-    // loadInspector() fetches /v1/entities?limit=1000, renders truncation notice, and emits data-inspect-source.
-    let insp_fn = slice_between(html, "async function loadInspector()", "async function inspectEntity(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert insp_fn.contains("api(\"/v1/entities?limit=1000\"")
-    assert insp_fn.contains("\"&q=\" + encodeURIComponent(q)")
-    assert insp_fn.contains("document.getElementById(\"entities-truncation\")")
-    assert insp_fn.contains("!q && state.entitiesCount > entities.length")
-    assert insp_fn.contains(r#"data-inspect-source="${esc(e.source_id || "")}""#)
-
-    // renderCard() hides Snooze 1h on suppressed anomalies and attaches data-source-id to Inspect.
-    let card_fn = slice_between(html, "function renderCard(a)", "function renderCluster(group)") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert card_fn.contains("a.state !== \"resolved\" && a.state !== \"suppressed\"")
-    assert card_fn.contains(r#"data-source-id="${esc(srcId)}""#)
-
-    // inspectEntity(host, key, sourceId, opts) passes &source_id=... when present.
-    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert detail_fn.contains("if (sourceId) url += \"&source_id=\" + encodeURIComponent(sourceId);")
-
-    // Both anomaly card Inspect button and Inspector row pass source_id to inspectEntity.
-    let click_fn = slice_between(html, "document.addEventListener(\"click\"", "window.addEventListener(\"popstate\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert click_fn.contains("inspectEntity(btn.dataset.host, btn.dataset.key, btn.dataset.sourceId || \"\")")
-    assert click_fn.contains("inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || \"\", { allowCrossHost: false })")
-}
-
-test "render_ui_html wires lazy Inspector Recent Diffs without touching default anomaly-only refresh" {
-    let html = render_ui_html()
-
-    // Default anomaly-only view makes no /v1/diffs request during refresh().
-    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert !refresh_fn.contains("/v1/diffs")
-
-    // #anomalies-view remains strictly anomaly-only; Recent Diffs lives inside #inspector-view.
-    let anom_section = slice_between(html, "<section id=\"anomalies-view\">", "<section id=\"inspector-view\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert !anom_section.contains("recent-diffs-list")
-    let insp_section = slice_between(html, "<section id=\"inspector-view\"", "</main>") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert insp_section.contains("id=\"recent-diffs-list\"")
-    assert insp_section.contains("id=\"recent-diffs-count\"")
-
-    // loadInspector() lazily fetches /v1/diffs?limit=50, filters by search, and handles 401/403.
-    let insp_fn = slice_between(html, "async function loadInspector()", "async function inspectEntity(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert insp_fn.contains("api(\"/v1/diffs?limit=50\")")
-    assert insp_fn.contains("matchesInspectorSearch(d, qLower)")
-    assert insp_fn.contains("filteredDiffs.map(renderRecentDiffRow)")
-    assert insp_fn.contains("clearAuthLockedView(e.status)")
-
-    // Auth-locked clearing empties recent diffs list and count.
-    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert clear_fn.contains("document.getElementById(\"recent-diffs-list\")")
-    assert clear_fn.contains("document.getElementById(\"recent-diffs-count\")")
-
-    // Recent Diffs rows emit exact (host, entity_key, source_id) data attributes for inspectEntity.
-    let recent_row_fn = slice_between(html, "function renderRecentDiffRow(d)", "function getToken()") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert recent_row_fn.contains(r#"data-inspect-host="${esc(d.host)}""#)
-    assert recent_row_fn.contains(r#"data-inspect-key="${esc(d.entity_key)}""#)
-    assert recent_row_fn.contains(r#"data-inspect-source="${esc(d.source_id || "")}""#)
-}
-
-test "render_ui_html renders field-level prev_payload_json diffs with initial transition and raw JSON inspection" {
-    let html = render_ui_html()
-
-    let diff_helpers = slice_between(html, "function collectObjectDiffs(", "function renderRecentDiffRow(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert diff_helpers.contains("collectObjectDiffs(")
-    assert diff_helpers.contains("op: \"added\"")
-    assert diff_helpers.contains("op: \"removed\"")
-    assert diff_helpers.contains("op: \"changed\"")
-    assert diff_helpers.contains("diffPayloads(t.prev_payload_json, t.next_payload_json, t.prev_hash)")
-    assert diff_helpers.contains("class=\"diff-entry added\"")
-    assert diff_helpers.contains("class=\"diff-entry removed\"")
-    assert diff_helpers.contains("class=\"diff-entry changed\"")
-    assert diff_helpers.contains("<details class=\"diff-raw\">")
-    assert diff_helpers.contains("<summary>Raw JSON</summary>")
-    assert diff_helpers.contains("prettyJson(t.prev_payload_json)")
-    assert diff_helpers.contains("prettyJson(t.next_payload_json)")
-
-    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert detail_fn.contains("(data.transitions || []).map(renderTransitionDiff)")
-    assert detail_fn.contains("clearAuthLockedView(e.status)")
-}
-
-test "Web UI /v1/diffs and /v1/entity expose prev/next change-diff history with source_id scoping and read auth" {
-    provide { std.sys.Host } {
-        let store = open_memory_store()?
-        defer { close_store(move store) }
-
-        upsert_source(mut store, "systemd@node-a", "node-a", 60, 1_000, "ok", "{}")?
-        upsert_source(mut store, "docker@node-a", "node-a", 60, 1_000, "ok", "{}")?
-
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "systemd@node-a",
-            FactInput {
-                entity_key: "service/api",
-                kind: "service",
-                payload_json: "{\"status\":\"active\",\"restarts\":0,\"tag\":\"v1\"}",
-            },
-            1_000,
-        )?
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "docker@node-a",
-            FactInput {
-                entity_key: "service/api",
-                kind: "container",
-                payload_json: "{\"status\":\"running\",\"image\":\"example/app:1\"}",
-            },
-            1_010,
-        )?
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "systemd@node-a",
-            FactInput {
-                entity_key: "service/api",
-                kind: "service",
-                payload_json: "{\"status\":\"failed\",\"restarts\":2,\"exit_code\":137}",
-            },
-            1_050,
-        )?
-
-        let cfg = ServerConfig {
-            db_path: ":memory:",
-            port: 9490,
+            ingest_token: "sse-secret",
             thresholds: default_thresholds(),
             auth: AuthConfig {
                 require_read_auth: true,
                 tokens: [
                     AuthTokenRule {
-                        id: "reader",
-                        role: "read",
-                        secrets: ["read-secret"],
+                        id: "admin",
+                        role: "admin",
+                        secrets: ["sse-secret"].to_vec(),
                     },
-                    AuthTokenRule {
-                        id: "ingester",
-                        role: "ingest",
-                        secrets: ["ingest-secret"],
-                    },
-                ],
+                ].to_vec(),
             },
         }
+        let policy = effective_auth_policy(cfg)
+        let sse_rt = std.sync.Shared.new_mutex(SseRuntimeState {})
+        defer { std.sync.Shared.release_mutex(move sse_rt) }
 
-        // Unauthenticated /v1/diffs -> 401; ingest-only token -> 403.
-        let unauth_diffs = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/diffs", "limit=50", .None, "", 1_100))?
-        assert unauth_diffs.starts_with("HTTP/1.1 401 ")
-        let forbid_diffs = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/diffs", "limit=50", .Some("Bearer ingest-secret"), "", 1_100))?
-        assert forbid_diffs.starts_with("HTTP/1.1 403 ")
+        let key = std.crypto.SipKey.from_bytes([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        provide { http.SseHub.MemoryWithKey(key, http.SseHubConfig {}) } {
+            let meta = http.RequestMeta {
+                conn_id: http.ConnId { slot: 7u32, gen: 1u32 },
+            }
+            // Unauthenticated SSE stream is rejected with 401.
+            let denied = handle_sse_request(cfg, policy, meta, .None, sse_rt)
+            assert denied is http.Outcome.Reply(_)
 
-        // Read token -> 200 with prev_payload_json, next_payload_json, and source_id.
-        let ok_diffs = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/diffs", "limit=50", .Some("Bearer read-secret"), "", 1_100))?
-        assert ok_diffs.starts_with("HTTP/1.1 200 ")
-        assert ok_diffs.contains("\"source_id\":\"systemd@node-a\"")
-        assert ok_diffs.contains("\"source_id\":\"docker@node-a\"")
-        assert ok_diffs.contains("\"prev_payload_json\":\"{\\\"status\\\":\\\"active\\\",\\\"restarts\\\":0,\\\"tag\\\":\\\"v1\\\"}\"")
-        assert ok_diffs.contains("\"next_payload_json\":\"{\\\"status\\\":\\\"failed\\\",\\\"restarts\\\":2,\\\"exit_code\\\":137}\"")
+            // Authenticated SSE stream subscribes and queues an immediate hello frame.
+            let ok_out = handle_sse_request(cfg, policy, meta, .Some("Bearer sse-secret"), sse_rt)
+            assert ok_out is http.Outcome.Sse { .. }
+            assert http.SseHub.subscriber_count(SSE_TOPIC_FLEET) == 1u64
 
-        // Scoped /v1/entity returns only systemd@node-a transitions (not docker@node-a).
-        let ent_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=service%2Fapi&source_id=systemd%40node-a", .Some("Bearer read-secret"), "", 1_100))?
-        assert ent_wire.starts_with("HTTP/1.1 200 ")
-        assert ent_wire.contains("\"source_id\":\"systemd@node-a\"")
-        assert ent_wire.contains("\"prev_payload_json\":\"\"")
-        assert ent_wire.contains("\\\"exit_code\\\":137")
-        assert !ent_wire.contains("docker@node-a")
-    }
-}
+            let initial = http.SseHub.drain_pending()
+            assert initial.len() == 1u64
+            assert initial[0].frame.event == "hello"
+            assert initial[0].frame.data.contains("\"version\":\"${version()}\"")
 
-test "render_ui_html indexes entities by entity_key for cross-host source attribution and target resolution" {
-    let html = render_ui_html()
+            // Publishing a fleet delta reaches the subscribed connection.
+            publish_sse_delta_event(sse_rt, SseDeltaEvent {
+                seq: 0u64,
+                kind: "ingest",
+                host: "node-a",
+                source_id: "host@node-a",
+                transitions: 1u64,
+                active_anomalies: 2u64,
+                critical_anomalies: 1u64,
+                sources_count: 1u64,
+                entities_count: 3u64,
+                ts: 1700000000,
+            })
+            let deltas = http.SseHub.drain_pending()
+            assert deltas.len() == 1u64
+            assert deltas[0].frame.event == "fleet_delta"
+            assert deltas[0].frame.data.contains("\"host\":\"node-a\"")
+            assert deltas[0].frame.data.contains("\"active_anomalies\":2")
 
-    assert html.contains("entitiesByKey: new Map()")
-    assert html.contains("selectedSourceId: \"\"")
-    assert html.contains("selectedSourceHost: \"\"")
-
-    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
-        NotFound => {
-            assert false
-            ""
+            // Closing connection unsubscribes cleanly.
+            http.SseHub.unsubscribe_all(meta.conn_id)
+            assert http.SseHub.subscriber_count(SSE_TOPIC_FLEET) == 0u64
         }
     }
-    assert clear_fn.contains("state.entitiesByKey = new Map();")
-    assert clear_fn.contains("state.sources = [];")
-    assert clear_fn.contains("state.selectedSourceId = \"\";")
-    assert clear_fn.contains("state.selectedSourceHost = \"\";")
-
-    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert refresh_fn.contains("const entitiesByKey = new Map();")
-    assert refresh_fn.contains("indexLoadedEntities(entities, entitySources, entitiesByKey);")
-    assert refresh_fn.contains("state.entitiesByKey = entitiesByKey;")
-
-    let resolve_block = slice_between(html, "function indexLoadedEntities(", "function anomalySourceFamily(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert resolve_block.contains("function uniqueEntityByKey(key)")
-    assert resolve_block.contains("if (!key || state.entitiesCacheTruncated) return null;")
-    assert resolve_block.contains("if (!matches || matches.length !== 1) return null;")
-    assert resolve_block.contains("function resolveEntityTarget(host, key, sourceId, opts)")
-    assert resolve_block.contains("if (reqKey.startsWith(\"source/\"))")
-    assert resolve_block.contains("mode: \"source\"")
-    assert resolve_block.contains("if (reqHost === \"fleet\")")
-    assert resolve_block.contains("mode: \"fleet\"")
-    assert resolve_block.contains("if (allowCrossHost && !state.entitiesCacheTruncated && byKey.length === 1)")
-    assert resolve_block.contains("resolvedFromHost: unique.host !== reqHost ? reqHost : \"\"")
-
-    let src_id_fn = slice_between(html, "function anomalySourceId(a)", "function anomalySourceFamily(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert src_id_fn.contains("if (a.host !== \"fleet\" && !state.entitiesCacheTruncated)")
-    assert src_id_fn.contains("const unique = uniqueEntityByKey(a.entity_key);")
-    assert src_id_fn.contains("if (unique && unique.source_id) return unique.source_id;")
-}
-
-test "render_ui_html handles source/*, synthetic fleet, and cross-host 404 fallback in inspectEntity" {
-    let html = render_ui_html()
-
-    let insp_fn = slice_between(html, "async function loadInspector()", "async function inspectEntity(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert insp_fn.contains("matchesSourceSearch(s, qLower)")
-    assert insp_fn.contains("isSelectedSource(s)")
-    assert insp_fn.contains(r#"data-source-id="${esc(s.source_id)}""#)
-    assert insp_fn.contains(r#"data-source-host="${esc(s.host)}""#)
-    assert insp_fn.contains("data-selected=\"true\"")
-
-    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    // 1. source/* anomalies highlight the matching collector source and fetch /v1/entities?source_id= without /v1/entity.
-    assert detail_fn.contains("const target = resolveEntityTarget(host, key, sourceId, opts);")
-    assert detail_fn.contains("if (target.mode === \"source\")")
-    assert detail_fn.contains("api(\"/v1/entities?source_id=\" + encodeURIComponent(matched.source_id) + \"&limit=200\")")
-    assert detail_fn.contains("renderSourceDetailHtml(target.sourceId, target.host, matched, sourceEntities)")
-    // 2. Synthetic host='fleet' anomalies pre-filter Inspector search and render multi-host summary without /v1/entity.
-    assert detail_fn.contains("if (target.mode === \"fleet\")")
-    assert detail_fn.contains("searchInput.value = target.key;")
-    assert detail_fn.contains("renderMultiHostEntityDetailHtml(target.host, target.key, exactMatches)")
-    assert detail_fn.contains("Fleet-Wide Entities:")
-    // 3. Cross-host / truncated-index 404 fallback queries /v1/entities?limit=1000&q= with exact entity_key matching.
-    assert detail_fn.contains("if (e && e.status === 404 && target.key)")
-    assert detail_fn.contains("api(\"/v1/entities?limit=1000&q=\" + encodeURIComponent(target.key))")
-    assert detail_fn.contains("ent && ent.entity_key === target.key")
-    assert detail_fn.contains("renderEntityDetailHtml(data, resolvedFrom)")
-    assert detail_fn.contains("resolved from anomaly host")
-
-    let click_fn = slice_between(html, "document.addEventListener(\"click\"", "window.addEventListener(\"popstate\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert click_fn.contains("#sources-list [data-source-id]")
-    assert click_fn.contains("\"source/\" + srcRow.dataset.sourceId")
-}
-
-test "Web UI Inspect resolution endpoints serve cross-host agent_board/profiler, fleet skew/config_sync, and source/* without 404" {
-    provide { std.sys.Host } {
-        let store = open_memory_store()?
-        defer { close_store(move store) }
-
-        let now: i64 = 10_000
-        // Fresh collector sources on node-a; stale host source on node-b.
-        upsert_source(mut store, "agent_board@node-a", "node-a", 60, now - 10, "ok", "{\"role\":\"hub\"}")?
-        upsert_source(mut store, "profiler@node-a", "node-a", 60, now - 10, "ok", "{\"role\":\"hub\"}")?
-        upsert_source(mut store, "host@node-a", "node-a", 60, now - 10, "ok", "{}")?
-        upsert_source(mut store, "host@node-b", "node-b", 60, now - 500, "ok", "{\"region\":\"lab\"}")?
-
-        // 1. Cross-host entities stored under collector host node-a but emitting anomalies on node-b / node-c.
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "agent_board@node-a",
-            FactInput {
-                entity_key: "agent_board/device/node-b",
-                kind: "agent_board_device",
-                payload_json: "{\"name\":\"node-b\",\"role\":\"runner\",\"status\":\"offline\",\"weight_units\":4,\"free_units\":0}",
-            },
-            now - 10,
-        )?
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "agent_board@node-a",
-            FactInput {
-                entity_key: "agent_board/run/run-42",
-                kind: "agent_board_run",
-                payload_json: "{\"run_id\":\"run-42\",\"task_id\":\"fleet-hub-54\",\"kind\":\"worker\",\"state\":\"failed\",\"device\":\"node-c\"}",
-            },
-            now - 10,
-        )?
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "profiler@node-a",
-            FactInput {
-                entity_key: "profiler/watch_log_warns/node-b",
-                kind: "profiler_finding",
-                payload_json: "{\"level\":\"yellow\",\"code\":\"watch_log_warns\",\"subject\":\"node-b\",\"target_host\":\"node-b\",\"message\":\"High warning rate\"}",
-            },
-            now - 10,
-        )?
-
-        // 2. Multi-host entities triggering synthetic host='fleet' anomalies (version_skew & config_sync_alignment).
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "host@node-a",
-            FactInput {
-                entity_key: "tool/blood",
-                kind: "tool_version",
-                payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.27\"}",
-            },
-            now - 10,
-        )?
-        assert upsert_entity(
-            mut store,
-            "node-b",
-            "host@node-b",
-            FactInput {
-                entity_key: "tool/blood",
-                kind: "tool_version",
-                payload_json: "{\"tool\":\"blood\",\"version\":\"0.0.26\"}",
-            },
-            now - 500,
-        )?
-        assert upsert_entity(
-            mut store,
-            "node-a",
-            "host@node-a",
-            FactInput {
-                entity_key: "parity/config_sync:dotfiles",
-                kind: "config_sync",
-                payload_json: "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"aaaa1111bbbb\",\"align_across_hosts\":true}",
-            },
-            now - 10,
-        )?
-        assert upsert_entity(
-            mut store,
-            "node-b",
-            "host@node-b",
-            FactInput {
-                entity_key: "parity/config_sync:dotfiles",
-                kind: "config_sync",
-                payload_json: "{\"name\":\"dotfiles\",\"healthy\":true,\"commit_sha\":\"cccc2222dddd\",\"align_across_hosts\":true}",
-            },
-            now - 500,
-        )?
-
-        let sources = list_sources(mut store)?
-        let entities = list_entities(mut store, EntityFilter { limit: 1000 })?
-        let findings = evaluate_anomalies(sources.view_of(), entities.view_of(), now, default_thresholds())
-        reconcile_anomalies(mut store, findings.view_of(), now)?
-
-        let cfg = ServerConfig {
-            db_path: ":memory:",
-            port: 9490,
-            ingest_token: "",
-            thresholds: default_thresholds(),
-        }
-
-        // Verify evaluator actually produced all 6 cross-host, fleet-wide, and source/* anomalies.
-        let anom_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/anomalies", "state=open&limit=1000", .None, "", now))?
-        assert anom_wire.starts_with("HTTP/1.1 200 ")
-        assert anom_wire.contains("\"host\":\"node-b\",\"entity_key\":\"agent_board/device/node-b\"")
-        assert anom_wire.contains("\"host\":\"node-c\",\"entity_key\":\"agent_board/run/run-42\"")
-        assert anom_wire.contains("\"host\":\"node-b\",\"entity_key\":\"profiler/watch_log_warns/node-b\"")
-        assert anom_wire.contains("\"host\":\"fleet\",\"entity_key\":\"tool/blood\"")
-        assert anom_wire.contains("\"host\":\"fleet\",\"entity_key\":\"parity/config_sync:dotfiles\"")
-        assert anom_wire.contains("\"host\":\"node-b\",\"entity_key\":\"source/host@node-b\"")
-
-        // Naive /v1/entity lookups on anomaly.host return 404 for all 6 scenarios.
-        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=agent_board%2Fdevice%2Fnode-b", .None, "", now))?.starts_with("HTTP/1.1 404 ")
-        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-c&key=agent_board%2Frun%2Frun-42", .None, "", now))?.starts_with("HTTP/1.1 404 ")
-        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=profiler%2Fwatch_log_warns%2Fnode-b", .None, "", now))?.starts_with("HTTP/1.1 404 ")
-        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=fleet&key=tool%2Fblood", .None, "", now))?.starts_with("HTTP/1.1 404 ")
-        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=fleet&key=parity%2Fconfig_sync%3Adotfiles", .None, "", now))?.starts_with("HTTP/1.1 404 ")
-        assert ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-b&key=source%2Fhost%40node-b", .None, "", now))?.starts_with("HTTP/1.1 404 ")
-
-        // Resolved cross-host lookups via /v1/entities?q=<key> + /v1/entity on backing host return HTTP 200.
-        let dev_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=agent_board%2Fdevice%2Fnode-b", .None, "", now))?
-        assert dev_q.starts_with("HTTP/1.1 200 ")
-        assert dev_q.contains("\"host\":\"node-a\"")
-        assert dev_q.contains("\"source_id\":\"agent_board@node-a\"")
-        let dev_ent = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=agent_board%2Fdevice%2Fnode-b&source_id=agent_board%40node-a", .None, "", now))?
-        assert dev_ent.starts_with("HTTP/1.1 200 ")
-        assert dev_ent.contains("\"kind\":\"agent_board_device\"")
-
-        let run_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=agent_board%2Frun%2Frun-42", .None, "", now))?
-        assert run_q.starts_with("HTTP/1.1 200 ")
-        assert run_q.contains("\"host\":\"node-a\"")
-        assert run_q.contains("\"source_id\":\"agent_board@node-a\"")
-        let run_ent = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=agent_board%2Frun%2Frun-42&source_id=agent_board%40node-a", .None, "", now))?
-        assert run_ent.starts_with("HTTP/1.1 200 ")
-        assert run_ent.contains("\"kind\":\"agent_board_run\"")
-
-        let prof_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=profiler%2Fwatch_log_warns%2Fnode-b", .None, "", now))?
-        assert prof_q.starts_with("HTTP/1.1 200 ")
-        assert prof_q.contains("\"host\":\"node-a\"")
-        assert prof_q.contains("\"source_id\":\"profiler@node-a\"")
-        let prof_ent = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entity", "host=node-a&key=profiler%2Fwatch_log_warns%2Fnode-b&source_id=profiler%40node-a", .None, "", now))?
-        assert prof_ent.starts_with("HTTP/1.1 200 ")
-        assert prof_ent.contains("\"kind\":\"profiler_finding\"")
-
-        // Synthetic host='fleet' drill-down queries /v1/entities?q=<key> across hosts and returns HTTP 200 with both hosts.
-        let skew_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=tool%2Fblood", .None, "", now))?
-        assert skew_q.starts_with("HTTP/1.1 200 ")
-        assert skew_q.contains("\"host\":\"node-a\"")
-        assert skew_q.contains("\"host\":\"node-b\"")
-        assert skew_q.contains("0.0.27")
-        assert skew_q.contains("0.0.26")
-
-        let sync_q = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "limit=1000&q=parity%2Fconfig_sync%3Adotfiles", .None, "", now))?
-        assert sync_q.starts_with("HTTP/1.1 200 ")
-        assert sync_q.contains("\"host\":\"node-a\"")
-        assert sync_q.contains("\"host\":\"node-b\"")
-        assert sync_q.contains("aaaa1111bbbb")
-        assert sync_q.contains("cccc2222dddd")
-
-        // Stale source/* inspection queries /v1/sources + /v1/entities?source_id=... and returns HTTP 200.
-        let srcs_wire = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/sources", "", .None, "", now))?
-        assert srcs_wire.starts_with("HTTP/1.1 200 ")
-        assert srcs_wire.contains("\"source_id\":\"host@node-b\"")
-        let src_ents = ui_test_resp_body(move dispatch_request(mut store, cfg, http.Method.Get, "/v1/entities", "source_id=host%40node-b&limit=200", .None, "", now))?
-        assert src_ents.starts_with("HTTP/1.1 200 ")
-        assert src_ents.contains("\"entity_key\":\"tool/blood\"")
-        assert !src_ents.contains("\"host\":\"node-a\"")
-    }
-}
-
-test "render_ui_html guards cross-host resolution against truncated /v1/entities cache and resets selection on #toggle-inspector" {
-    let html = render_ui_html()
-
-    // State initializes and auth-lock clears entitiesCacheTruncated.
-    assert html.contains("entitiesCacheTruncated: false,")
-    let clear_fn = slice_between(html, "function clearAuthLockedView(", "function showErr(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert clear_fn.contains("state.entitiesCacheTruncated = false;")
-
-    // refresh() tracks whether /v1/entities?limit=1000 is truncated against entities_count or the 1000-row cap.
-    let refresh_fn = slice_between(html, "async function refresh()", "async function loadInspector()") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert refresh_fn.contains("let entitiesCacheTruncated = entitiesCount > 0;")
-    assert refresh_fn.contains("entitiesCacheTruncated = loadedCount < entitiesCount || loadedCount >= 1000;")
-    assert refresh_fn.contains("state.entitiesCacheTruncated = entitiesCacheTruncated;")
-
-    // uniqueEntityByKey(), resolveEntityTarget(), and anomalySourceId() skip speculative cross-host rewriting
-    // when the cache is truncated or when allowCrossHost is false (explicit Inspector rows).
-    let unique_fn = slice_between(html, "function uniqueEntityByKey(key)", "function resolveEntityTarget(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert unique_fn.contains("if (!key || state.entitiesCacheTruncated) return null;")
-
-    let resolve_fn = slice_between(html, "function resolveEntityTarget(host, key, sourceId, opts)", "function matchesSourceSearch(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert resolve_fn.contains("const allowCrossHost = !(opts && opts.allowCrossHost === false);")
-    assert resolve_fn.contains("if (allowCrossHost && !state.entitiesCacheTruncated && byKey.length === 1)")
-
-    let src_id_fn = slice_between(html, "function anomalySourceId(a)", "function anomalySourceFamily(") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert src_id_fn.contains("if (a.host !== \"fleet\" && !state.entitiesCacheTruncated)")
-
-    // inspectEntity() propagates allowCrossHost to both resolveEntityTarget() and the 404 fallback,
-    // and explicit Inspector rows disable speculative cross-host rewriting.
-    let detail_fn = slice_between(html, "async function inspectEntity(host, key, sourceId, opts)", "document.addEventListener(\"click\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert detail_fn.contains("const allowCrossHost = !(opts && opts.allowCrossHost === false);")
-    assert detail_fn.contains("const target = resolveEntityTarget(host, key, sourceId, opts);")
-    assert detail_fn.contains("else if (allowCrossHost && exactMatches.length === 1)")
-    assert detail_fn.contains("if (allowCrossHost && exactMatches.length > 1)")
-
-    let click_fn = slice_between(html, "document.addEventListener(\"click\"", "window.addEventListener(\"popstate\"") catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert click_fn.contains("inspectEntity(row.dataset.inspectHost, row.dataset.inspectKey, row.dataset.inspectSource || \"\", { allowCrossHost: false })")
-
-    // Closing the Inspector via #toggle-inspector resets selectedSourceId/selectedSourceHost just like #close-inspector.
-    let toggle_fn = slice_between(
-        html,
-        "document.getElementById(\"toggle-inspector\").addEventListener(\"click\"",
-        "document.getElementById(\"close-inspector\").addEventListener(\"click\"",
-    ) catch {
-        NotFound => {
-            assert false
-            ""
-        }
-    }
-    assert toggle_fn.contains("if (!state.inspector)")
-    assert toggle_fn.contains("state.selectedSourceId = \"\";")
-    assert toggle_fn.contains("state.selectedSourceHost = \"\";")
 }

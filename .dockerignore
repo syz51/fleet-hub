@@ -17,5 +17,7 @@ config.local.toml
 __pycache__
 *.pyc
 .DS_Store
+# Keep web/ and scripts/ available for the ui-builder stage, but skip local caches
+web/node_modules
+web/dist
 docs
-scripts
