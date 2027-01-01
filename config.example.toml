@@ -166,6 +166,17 @@ kev_always_critical = true
 malware_always_critical = true
 # Optional advisory IDs (CVE/GHSA/RUSTSEC/USN/DSA/AVG) waived across the fleet.
 ignore_advisories = []
+# macOS Homebrew watched security-package outdated count thresholds (0 disables).
+homebrew_warn_count = 1
+homebrew_critical_count = 0
+# macOS XProtect / MRT signature freshness thresholds in days (0 disables).
+xprotect_max_age_days = 30
+xprotect_critical_age_days = 60
+# Default severity (`info`, `warn`, `critical`) for hash-only config-integrity SHA-256 drift.
+config_integrity_severity = "critical"
+# Minimum GitHub Dependabot alert severity (`low`, `medium`, `high`, `critical`) that opens an anomaly.
+# Open GitHub Secret Scanning alerts always open a `critical` anomaly.
+github_dependabot_min_severity = "high"
 
 [budget]
 # Token/cost spike ratio thresholds (% of rolling baseline, e.g. 200 = 2.0x, 400 = 4.0x; 0 disables).

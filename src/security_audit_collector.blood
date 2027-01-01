@@ -19,6 +19,10 @@ pub struct RepoAuditTarget {
     pub bun_lock: str = "",
     pub uv_lock: str = "",
     pub blood_lock: str = "",
+    pub github_repo: str = "",
+    pub probe_github_alerts: bool = false,
+    pub dependabot_alerts_json: str = "",
+    pub secret_scanning_alerts_json: str = "",
 }
 
 /// Configuration for `fleet-hub collect security-audit`.
@@ -58,6 +62,26 @@ pub struct SecurityAuditCollectConfig {
     pub probe_softwareupdate: bool = false,
     pub softwareupdate_file: str = "",
     pub macos_version: str = "",
+
+    // macOS Homebrew outdated security-package audit
+    pub probe_homebrew: bool = false,
+    pub homebrew_file: str = "",
+    pub brew_watch_packages: Vec<str> = [],
+
+    // macOS host security & TCC posture
+    pub probe_macos_posture: bool = false,
+    pub macos_posture_file: str = "",
+    pub xprotect_max_age_days: i64 = 0,
+    pub tcc_hooks: Vec<TccHookSpec> = [],
+
+    // Host access config-integrity hash drift (SHA-256 hash-only)
+    pub integrity_targets: Vec<ConfigIntegrityTarget> = [],
+    pub integrity_manifest_file: str = "",
+    pub integrity_state_file: str = "",
+
+    // GitHub repository security alerts (Secret Scanning + Dependabot)
+    pub probe_github_alerts: bool = false,
+    pub github_repos: Vec<GithubRepoSecurityTarget> = [],
 
     // Live Docker image base-OS & digest drift
     pub probe_docker: bool = false,
@@ -210,6 +234,9 @@ pub struct SecurityAuditSummaryPayload {
     pub kev_count: i64 = 0,
     pub malware_count: i64 = 0,
     pub docker_drift_count: i64 = 0,
+    pub homebrew_watched_outdated: i64 = 0,
+    pub config_integrity_drifts: i64 = 0,
+    pub github_alert_repos: i64 = 0,
     pub probe_errors: Vec<str> = [],
 }
 
@@ -3167,12 +3194,28 @@ pub fn parse_security_audit_collector_toml(raw_toml: str) -> SecurityAuditCollec
                         .Some(s) => s.trim(),
                         .None => "",
                     }
-                    if path.is_empty() && cargo_json.is_empty() && bun_json.is_empty() && cargo_lock.is_empty() && bun_lock.is_empty() && uv_lock.is_empty() && blood_lock.is_empty() {
-                        fail ConfigError { message: "config section '$sec' must set 'path' or at least one lockfile/audit JSON path" }
+                    let github_repo = match opt_str_field(entry, sec, "github_repo")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let probe_gh = match opt_bool_field(entry, sec, "probe_github_alerts")? {
+                        .Some(b) => b,
+                        .None => cfg.probe_github_alerts,
+                    }
+                    let dep_json = match opt_str_field(entry, sec, "dependabot_alerts_json")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    let ss_json = match opt_str_field(entry, sec, "secret_scanning_alerts_json")? {
+                        .Some(s) => s.trim(),
+                        .None => "",
+                    }
+                    if path.is_empty() && cargo_json.is_empty() && bun_json.is_empty() && cargo_lock.is_empty() && bun_lock.is_empty() && uv_lock.is_empty() && blood_lock.is_empty() && github_repo.is_empty() && dep_json.is_empty() && ss_json.is_empty() {
+                        fail ConfigError { message: "config section '$sec' must set 'path' or at least one lockfile/audit/GitHub alert source" }
                     }
                     let name = match opt_str_field(entry, sec, "name")? {
                         .Some(s) => s.trim(),
-                        .None => if !path.is_empty() { ms_basename_stem(path) } else { "repo-$i" },
+                        .None => if !path.is_empty() { ms_basename_stem(path) } else if !github_repo.is_empty() { github_repo.clone() } else { "repo-$i" },
                     }
                     let exposure = match opt_str_field(entry, sec, "exposure")? {
                         .Some(s) => sa_validate_exposure_field(sec, "exposure", s)?,
@@ -3198,6 +3241,10 @@ pub fn parse_security_audit_collector_toml(raw_toml: str) -> SecurityAuditCollec
                         bun_lock,
                         uv_lock,
                         blood_lock,
+                        github_repo,
+                        probe_github_alerts: probe_gh,
+                        dependabot_alerts_json: dep_json,
+                        secret_scanning_alerts_json: ss_json,
                     })
                 }
             },
@@ -3216,8 +3263,69 @@ pub fn parse_security_audit_collector_toml(raw_toml: str) -> SecurityAuditCollec
         if opt_bool_field(hp, "host_packages", "probe_softwareupdate")? is .Some(v) { cfg.probe_softwareupdate = v }
         if opt_str_field(hp, "host_packages", "softwareupdate_file")? is .Some(v) { cfg.softwareupdate_file = v.trim() }
         if opt_str_field(hp, "host_packages", "macos_version")? is .Some(v) { cfg.macos_version = v.trim() }
+        if opt_bool_field(hp, "host_packages", "probe_homebrew")? is .Some(v) { cfg.probe_homebrew = v }
+        if opt_str_field(hp, "host_packages", "homebrew_file")? is .Some(v) { cfg.homebrew_file = v.trim() }
+        if opt_str_list_field(hp, "host_packages", "brew_watch_packages")? is .Some(list) { cfg.brew_watch_packages = list }
         if opt_str_field(hp, "host_packages", "exposure")? is .Some(v) {
             cfg.host_exposure = sa_validate_exposure_field("host_packages", "exposure", v)?
+        }
+    }
+
+    if opt_table_field(doc, "root", "homebrew")? is .Some(hb) {
+        if opt_bool_field(hb, "homebrew", "enabled")? is .Some(v) { cfg.probe_homebrew = v }
+        if opt_bool_field(hb, "homebrew", "probe_live")? is .Some(v) { cfg.probe_homebrew = v }
+        if opt_str_field(hb, "homebrew", "file")? is .Some(v) { cfg.homebrew_file = v.trim() }
+        if opt_str_list_field(hb, "homebrew", "watch_packages")? is .Some(list) { cfg.brew_watch_packages = list }
+    }
+
+    if opt_table_field(doc, "root", "macos_posture")? is .Some(mp) {
+        if opt_bool_field(mp, "macos_posture", "enabled")? is .Some(v) { cfg.probe_macos_posture = v }
+        if opt_bool_field(mp, "macos_posture", "probe_live")? is .Some(v) { cfg.probe_macos_posture = v }
+        if opt_str_field(mp, "macos_posture", "posture_file")? is .Some(v) { cfg.macos_posture_file = v.trim() }
+        if opt_i64_field(mp, "macos_posture", "xprotect_max_age_days")? is .Some(v) {
+            cfg.xprotect_max_age_days = validate_range("macos_posture", "xprotect_max_age_days", v, 0, 3650)?
+        }
+    }
+
+    cfg.tcc_hooks = parse_tcc_hooks_toml(doc)?
+    let (ci_targets, ci_state, ci_manifest) = parse_config_integrity_toml(doc)?
+    cfg.integrity_targets = ci_targets
+    if !ci_state.is_empty() { cfg.integrity_state_file = ci_state }
+    if !ci_manifest.is_empty() { cfg.integrity_manifest_file = ci_manifest }
+
+    if doc.get("github_repos") is .Some(gh_val) {
+        match gh_val {
+            toml.Value.Array { items } => {
+                for i in 0..items.len() {
+                    let sec = "github_repos[$i]"
+                    let entry = items[i]
+                    if !(entry is toml.Value.Table { .. }) {
+                        fail ConfigError { message: "config field '$sec' must be a table" }
+                    }
+                    let .Some(repo_raw) = opt_str_field(entry, sec, "repo")? else {
+                        fail ConfigError { message: "config field '$sec.repo' is required" }
+                    }
+                    let repo = repo_raw.trim()
+                    if repo.is_empty() {
+                        fail ConfigError { message: "config field '$sec.repo' must not be empty" }
+                    }
+                    let exposure = match opt_str_field(entry, sec, "exposure")? {
+                        .Some(s) => sa_validate_exposure_field(sec, "exposure", s)?,
+                        .None => cfg.default_exposure.clone(),
+                    }
+                    let probe_live = opt_bool_field(entry, sec, "probe_live")? ?? false
+                    let ss_file = (opt_str_field(entry, sec, "secret_scanning_json")? ?? "").trim()
+                    let dep_file = (opt_str_field(entry, sec, "dependabot_json")? ?? "").trim()
+                    cfg.github_repos.push(GithubRepoSecurityTarget {
+                        repo,
+                        exposure,
+                        probe_live: probe_live || (ss_file.is_empty() && dep_file.is_empty()),
+                        secret_scanning_file: ss_file,
+                        dependabot_file: dep_file,
+                    })
+                }
+            },
+            _ => fail ConfigError { message: "config field 'github_repos' must be an array of tables" },
         }
     }
 
@@ -3297,6 +3405,19 @@ pub fn build_security_audit_collect_config(
     let cli_arch_file: Option<str> = .None
     let cli_malware_file: Option<str> = .None
     let cli_advisory_files = Vec.new<str>()
+    let cli_probe_homebrew: Option<bool> = .None
+    let cli_homebrew_file: Option<str> = .None
+    let cli_brew_watch = Vec.new<str>()
+    let cli_probe_macos_posture: Option<bool> = .None
+    let cli_macos_posture_file: Option<str> = .None
+    let cli_xprotect_max_age: Option<i64> = .None
+    let cli_integrity_files = Vec.new<str>()
+    let cli_integrity_manifest: Option<str> = .None
+    let cli_integrity_state: Option<str> = .None
+    let cli_probe_github_alerts: Option<bool> = .None
+    let cli_github_repos = Vec.new<str>()
+    let cli_dependabot_files = Vec.new<str>()
+    let cli_secret_scanning_files = Vec.new<str>()
     let dry_run = false
 
     let i: u64 = 0
@@ -3430,6 +3551,58 @@ pub fn build_security_audit_collect_config(
             if i + 1 >= sa_args.len { fail ConfigError { message: "--advisory-file requires a path" } }
             cli_advisory_files.push(sa_args[i + 1].clone())
             i += 2
+        } else if a == "--probe-homebrew" {
+            cli_probe_homebrew = .Some(true)
+            i += 1
+        } else if a == "--homebrew-file" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--homebrew-file requires a path" } }
+            cli_homebrew_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--brew-watch" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--brew-watch requires a package name" } }
+            cli_brew_watch.push(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--probe-macos-posture" {
+            cli_probe_macos_posture = .Some(true)
+            i += 1
+        } else if a == "--macos-posture-file" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--macos-posture-file requires a path" } }
+            cli_macos_posture_file = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--xprotect-max-age-days" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--xprotect-max-age-days requires an integer" } }
+            let n = std.num.parse_i64(sa_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --xprotect-max-age-days '${sa_args[i + 1]}'" },
+            }
+            cli_xprotect_max_age = .Some(validate_range("cli", "xprotect-max-age-days", n, 0, 3650)?)
+            i += 2
+        } else if a == "--integrity-file" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--integrity-file requires [NAME=]PATH[:EXPECTED_SHA256]" } }
+            cli_integrity_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--integrity-manifest" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--integrity-manifest requires a file path" } }
+            cli_integrity_manifest = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--integrity-state-file" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--integrity-state-file requires a file path" } }
+            cli_integrity_state = .Some(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--probe-github-alerts" {
+            cli_probe_github_alerts = .Some(true)
+            i += 1
+        } else if a == "--github-repo" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--github-repo requires OWNER/REPO" } }
+            cli_github_repos.push(sa_args[i + 1].trim())
+            i += 2
+        } else if a == "--dependabot-json" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--dependabot-json requires [OWNER/REPO=]PATH" } }
+            cli_dependabot_files.push(sa_args[i + 1].clone())
+            i += 2
+        } else if a == "--secret-scanning-json" {
+            if i + 1 >= sa_args.len { fail ConfigError { message: "--secret-scanning-json requires [OWNER/REPO=]PATH" } }
+            cli_secret_scanning_files.push(sa_args[i + 1].clone())
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -3469,6 +3642,64 @@ pub fn build_security_audit_collect_config(
     if cli_dsa_file is .Some(v) { cfg.dsa_file = v }
     if cli_arch_file is .Some(v) { cfg.arch_file = v }
     if cli_malware_file is .Some(v) { cfg.malware_file = v }
+    if cli_probe_homebrew is .Some(v) { cfg.probe_homebrew = v }
+    if cli_homebrew_file is .Some(v) { cfg.homebrew_file = v }
+    if cli_probe_macos_posture is .Some(v) { cfg.probe_macos_posture = v }
+    if cli_macos_posture_file is .Some(v) { cfg.macos_posture_file = v }
+    if cli_xprotect_max_age is .Some(v) { cfg.xprotect_max_age_days = v }
+    if cli_integrity_manifest is .Some(v) { cfg.integrity_manifest_file = v }
+    if cli_integrity_state is .Some(v) { cfg.integrity_state_file = v }
+    if cli_probe_github_alerts is .Some(v) { cfg.probe_github_alerts = v }
+
+    for k in 0..cli_brew_watch.len() { cfg.brew_watch_packages.push(cli_brew_watch[k].clone()) }
+    for k in 0..cli_integrity_files.len() {
+        cfg.integrity_targets.push(parse_integrity_file_flag(cli_integrity_files[k])?)
+    }
+    for k in 0..cli_github_repos.len() {
+        cfg.github_repos.push(GithubRepoSecurityTarget {
+            repo: cli_github_repos[k].clone(),
+            exposure: cfg.default_exposure.clone(),
+            probe_live: true,
+        })
+    }
+    for k in 0..cli_dependabot_files.len() {
+        let (rname, fpath) = sa_split_named_path(cli_dependabot_files[k])
+        let merged = for j in 0..cfg.github_repos.len() {
+            if cfg.github_repos[j].repo == rname {
+                cfg.github_repos[j].dependabot_file = fpath.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            cfg.github_repos.push(GithubRepoSecurityTarget {
+                repo: rname,
+                exposure: cfg.default_exposure.clone(),
+                probe_live: false,
+                dependabot_file: fpath,
+            })
+        }
+    }
+    for k in 0..cli_secret_scanning_files.len() {
+        let (rname, fpath) = sa_split_named_path(cli_secret_scanning_files[k])
+        let merged = for j in 0..cfg.github_repos.len() {
+            if cfg.github_repos[j].repo == rname {
+                cfg.github_repos[j].secret_scanning_file = fpath.clone()
+                break true
+            }
+        } else {
+            false
+        }
+        if !merged {
+            cfg.github_repos.push(GithubRepoSecurityTarget {
+                repo: rname,
+                exposure: cfg.default_exposure.clone(),
+                probe_live: false,
+                secret_scanning_file: fpath,
+            })
+        }
+    }
 
     for k in 0..cli_ignore.len() { cfg.ignore_advisories.push(cli_ignore[k].clone()) }
     for k in 0..cli_repos.len() {
@@ -3581,11 +3812,13 @@ priv fn sa_probe_live_docker_json() -> str needs { std.sys.Process } fails { Col
 }
 
 /// Collect security-audit facts across configured repos, live/fixture host packages,
-/// Docker container images, and advisory feeds.
-pub fn collect_security_audit_facts(
+/// Docker container images, Homebrew outdated packages, macOS security/TCC posture,
+/// hash-only config integrity drift, GitHub security alerts, and advisory feeds.
+/// Returns `(facts, next_integrity_state, any_probe_failed)` without mutating state on disk.
+pub fn collect_security_audit_facts_with_state(
     cfg: SecurityAuditCollectConfig,
     _now_secs: i64,
-) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+) -> (Vec<FactInput>, ConfigIntegrityState, bool) needs { std.sys.Host } {
     let packages = Vec.new<InstalledPackage>()
     let advisories = Vec.new<AdvisorySpec>()
     let direct_findings = Vec.new<RawAuditFinding>()
@@ -3974,6 +4207,100 @@ pub fn collect_security_audit_facts(
         facts.push(build_container_image_drift_fact(docker_drifts[i]))
     }
 
+    // 6. macOS Homebrew security-relevant package updates
+    let homebrew_watched_outdated: i64 = 0
+    if cfg.probe_homebrew || !cfg.homebrew_file.is_empty() {
+        match (try probe_homebrew_outdated_fact(cfg.homebrew_file, cfg.probe_homebrew, cfg.brew_watch_packages.view_of())) {
+            .Ok(.Some((hb_fact, w_cnt))) => {
+                homebrew_watched_outdated = w_cnt
+                facts.push(move hb_fact)
+            },
+            .Ok(.None) => (),
+            .Err(e) => {
+                any_probe_failed = true
+                probe_errors.push(e.message)
+            },
+        }
+    }
+
+    // 7. macOS host security & TCC posture
+    if cfg.probe_macos_posture || !cfg.macos_posture_file.is_empty() || !cfg.tcc_hooks.is_empty() {
+        match (try probe_macos_security_posture_fact(
+            cfg.macos_posture_file,
+            cfg.probe_macos_posture,
+            cfg.tcc_hooks.view_of(),
+            cfg.xprotect_max_age_days,
+        )) {
+            .Ok(.Some(mp_fact)) => facts.push(move mp_fact),
+            .Ok(.None) => (),
+            .Err(e) => {
+                any_probe_failed = true
+                probe_errors.push(e.message)
+            },
+        }
+    }
+
+    // 8. Host access config-integrity hash drift (SHA-256 hash-only)
+    let prev_integrity_state = load_config_integrity_state(cfg.integrity_state_file)
+    let next_integrity_state = ConfigIntegrityState {}
+    let config_integrity_drifts: i64 = 0
+    if !cfg.integrity_targets.is_empty() {
+        let (ci_facts, ci_next, ci_drifts) = collect_config_integrity_facts(
+            cfg.integrity_targets.view_of(),
+            cfg.integrity_manifest_file,
+            prev_integrity_state,
+        )
+        next_integrity_state = move ci_next
+        config_integrity_drifts = ci_drifts
+        for i in 0..ci_facts.len() {
+            facts.push(FactInput {
+                entity_key: ci_facts[i].entity_key.clone(),
+                kind: ci_facts[i].kind.clone(),
+                payload_json: ci_facts[i].payload_json.clone(),
+            })
+        }
+    } else {
+        next_integrity_state = move prev_integrity_state
+    }
+
+    // 9. GitHub repository security alerts (Secret Scanning + Dependabot)
+    let gh_targets = Vec.new<GithubRepoSecurityTarget>()
+    for i in 0..cfg.github_repos.len() {
+        gh_targets.push(GithubRepoSecurityTarget {
+            repo: cfg.github_repos[i].repo.clone(),
+            exposure: cfg.github_repos[i].exposure.clone(),
+            probe_live: cfg.github_repos[i].probe_live,
+            secret_scanning_file: cfg.github_repos[i].secret_scanning_file.clone(),
+            dependabot_file: cfg.github_repos[i].dependabot_file.clone(),
+        })
+    }
+    for ri in 0..cfg.repos.len() {
+        let r = cfg.repos[ri]
+        let has_gh = !r.github_repo.is_empty() || !r.dependabot_alerts_json.is_empty() || !r.secret_scanning_alerts_json.is_empty()
+        if !has_gh {
+            continue
+        }
+        let repo_slug = if !r.github_repo.is_empty() { r.github_repo.clone() } else { r.name.clone() }
+        let repo_exp = sa_normalize_exposure(r.exposure, cfg.default_exposure)
+        gh_targets.push(GithubRepoSecurityTarget {
+            repo: repo_slug,
+            exposure: repo_exp,
+            probe_live: r.probe_github_alerts || cfg.probe_github_alerts,
+            secret_scanning_file: r.secret_scanning_alerts_json.clone(),
+            dependabot_file: r.dependabot_alerts_json.clone(),
+        })
+    }
+    let github_alert_repos: i64 = 0
+    for gi in 0..gh_targets.len() {
+        let (gh_fact, gh_failed) = probe_github_security_alerts_fact(gh_targets[gi])
+        if gh_failed {
+            any_probe_failed = true
+            probe_errors.push("github security alerts probe failed for ${gh_targets[gi].repo}")
+        }
+        github_alert_repos += 1
+        facts.push(move gh_fact)
+    }
+
     facts.push(FactInput {
         entity_key: "security_audit/summary",
         kind: "security_audit_summary",
@@ -3992,12 +4319,24 @@ pub fn collect_security_audit_facts(
             kev_count: audit_res.kev_count,
             malware_count: audit_res.malware_count,
             docker_drift_count,
+            homebrew_watched_outdated,
+            config_integrity_drifts,
+            github_alert_repos,
             probe_errors,
         }),
     })
 
     sort_facts_by_key(mut facts)
-    (facts, any_probe_failed)
+    (facts, next_integrity_state, any_probe_failed)
+}
+
+/// Collect security-audit facts (convenience wrapper preserving the original 2-tuple return).
+pub fn collect_security_audit_facts(
+    cfg: SecurityAuditCollectConfig,
+    now_secs: i64,
+) -> (Vec<FactInput>, bool) needs { std.sys.Host } {
+    let (facts, _, failed) = collect_security_audit_facts_with_state(cfg, now_secs)
+    (facts, failed)
 }
 
 /// CLI entry point for `fleet-hub collect security-audit`.
@@ -4007,7 +4346,13 @@ pub fn run_collect_security_audit(
     dry_run: bool,
 ) -> u8 needs { std.sys.Host } {
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000
-    let (facts, any_probe_failed) = collect_security_audit_facts(cfg, now_secs)
+    let need_integrity_state = !cfg.integrity_state_file.is_empty() && !cfg.integrity_targets.is_empty()
+    let (facts, next_integrity_state, any_probe_failed) = if need_integrity_state {
+        collect_security_audit_facts_with_state(cfg, now_secs)
+    } else {
+        let (f, failed) = collect_security_audit_facts(cfg, now_secs)
+        (f, ConfigIntegrityState {}, failed)
+    }
     let source_id = if cfg.source_id.is_empty() {
         "security-audit@${cfg.host}"
     } else {
@@ -4032,6 +4377,11 @@ pub fn run_collect_security_audit(
             std.sys.Stdio.eprintln("collect security-audit error: ${e.message}")
             return 1
         },
+    }
+    if !cfg.integrity_state_file.is_empty() && !cfg.integrity_targets.is_empty() {
+        save_config_integrity_state(cfg.integrity_state_file, next_integrity_state) catch {
+            e => std.sys.Stdio.eprintln("collect security-audit warning: ${e.message}"),
+        }
     }
     std.sys.Stdio.write_out("$reply\n") catch {
         std.sys.IoError { .. } => return 1,
