@@ -1510,3 +1510,60 @@ test "dispatch_collect exits 0 on --help/-h for collect and all subcommands and 
         }
     }
 }
+
+test "serve and init-db --help and -h print usage and exit 0 without creating a DB" {
+    let serve_help = serve_usage_text()
+    assert serve_help.contains("Usage:")
+    assert serve_help.contains("fleet-hub serve")
+    assert serve_help.contains("--config PATH")
+    assert serve_help.contains("--bind IPV4")
+    assert serve_help.contains("--port PORT")
+    assert serve_help.contains("--db PATH")
+    assert serve_help.contains("--tick-secs SECS")
+    assert serve_help.contains("--ui-dir PATH")
+    assert serve_help.contains("--help, -h")
+    assert serve_help.contains("FLEET_HUB_INGEST_TOKEN")
+    assert serve_help.ends_with("\n")
+
+    let init_help = init_db_usage_text()
+    assert init_help.contains("Usage:")
+    assert init_help.contains("fleet-hub init-db <PATH>")
+    assert init_help.contains("--help, -h")
+    assert init_help.ends_with("\n")
+
+    provide { std.sys.Host } {
+        // serve --help / -h exits 0 without parsing invalid/missing options or starting the server.
+        assert dispatch_serve(["serve", "--help"]) == 0
+        assert dispatch_serve(["serve", "-h"]) == 0
+        assert dispatch_serve(["serve", "--config", "/nonexistent/hub.toml", "--help"]) == 0
+        assert dispatch_serve(["serve", "--port", "9490", "-h"]) == 0
+        assert dispatch_serve(["serve", "--unknown-flag"]) == 2
+
+        // init-db --help / -h exits 0 and must not create a DB file named --help or -h.
+        let had_help_file = std.sys.Fs.exists("--help")?
+        let had_short_help_file = std.sys.Fs.exists("-h")?
+        assert !had_help_file
+        assert !had_short_help_file
+        assert dispatch_init_db(["init-db", "--help"]) == 0
+        assert dispatch_init_db(["init-db", "-h"]) == 0
+        assert !std.sys.Fs.exists("--help")?
+        assert !std.sys.Fs.exists("-h")?
+        assert dispatch_init_db(["init-db"]) == 2
+
+        // init-db <PATH> --help / -h also exits 0 without creating <PATH>, while init-db <PATH> creates it.
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-init-db-help-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("test.db")?
+        assert dispatch_init_db(["init-db", db_path.clone(), "--help"]) == 0
+        assert !std.sys.Fs.exists(db_path)?
+        assert dispatch_init_db(["init-db", db_path.clone(), "-h"]) == 0
+        assert !std.sys.Fs.exists(db_path)?
+
+        assert dispatch_init_db(["init-db", db_path.clone()]) == 0
+        assert std.sys.Fs.exists(db_path)?
+    }
+}

@@ -72,6 +72,9 @@ pub fn collect_subcommand_usage_text(sub: str) -> Option<str> {
 }
 
 priv fn has_help_flag(args: [str], start: u64) -> bool {
+    if start >= args.len {
+        return false
+    }
     for i in start..args.len {
         if args[i] == "--help" || args[i] == "-h" {
             return true
