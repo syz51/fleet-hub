@@ -3947,20 +3947,18 @@ priv fn build_board_state_map(entities: [EntityRecord]) -> Map<str, BoardMetaSta
         let paused_at = json_str(e.payload_json, "paused_at", "").trim()
         let closed_at = json_str(e.payload_json, "closed_at", "").trim()
         let closed_at_ts = json_i64(e.payload_json, "closed_at", 0)
-        let raw_status = std.text.ascii_lower_str(json_str(e.payload_json, "status", "").trim())
-        let status = if !raw_status.is_empty() {
-            raw_status
-        } else if json_bool(e.payload_json, "closed", false) || closed_at_ts > 0 || (!closed_at.is_empty() && closed_at != "0") {
-            "closed"
-        } else if json_bool(e.payload_json, "retired", false) {
-            "retired"
-        } else if json_bool(e.payload_json, "archived", false) {
-            "archived"
-        } else if !paused_at.is_empty() {
-            "paused"
-        } else {
-            "active"
-        }
+        let is_closed = json_bool(e.payload_json, "closed", false) ||
+            closed_at_ts > 0 ||
+            (!closed_at.is_empty() && closed_at != "0")
+        let is_retired = json_bool(e.payload_json, "retired", false)
+        let is_archived = json_bool(e.payload_json, "archived", false)
+        let status = ab_normalize_board_status(
+            json_str(e.payload_json, "status", ""),
+            is_closed,
+            is_retired,
+            is_archived,
+            paused_at,
+        )
         let autopilot = json_bool(e.payload_json, "autopilot", false)
         let bkind = std.text.ascii_lower_str(json_str(e.payload_json, "kind", "project").trim())
         let governance = std.text.ascii_lower_str(json_str(e.payload_json, "governance", "").trim())

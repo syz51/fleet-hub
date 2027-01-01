@@ -1092,3 +1092,124 @@ test "agent-board ingest envelope opens critical outage anomaly and resolves on 
         assert resolved2[0].dedup_key == "agent_board_unreachable:node-a"
     }
 }
+
+test "ab_parse_one_board prioritizes closed/retired/archived flags and paused_at over active/paused status" {
+    let now: i64 = 1_798_624_800
+    let boards_json = """
+        [
+          {"slug": "active-closed-flag", "status": "active", "closed": true},
+          {"slug": "paused-closed-flag", "status": "paused", "closed": true},
+          {"slug": "active-closed-at-str", "status": "active", "closed_at": "2026-12-30T00:00:00Z"},
+          {"slug": "paused-closed-at-str", "status": "paused", "closed_at": "2026-12-30T00:00:00Z"},
+          {"slug": "active-closed-at-int", "status": "active", "closed_at": 1798624800},
+          {"slug": "paused-closed-at-int", "status": "paused", "closed_at": 1798624800},
+          {"slug": "active-retired-flag", "status": "active", "retired": true},
+          {"slug": "paused-retired-flag", "status": "paused", "retired": true},
+          {"slug": "active-archived-flag", "status": "active", "archived": true},
+          {"slug": "paused-archived-flag", "status": "paused", "archived": true},
+          {"slug": "active-paused-at", "status": "active", "paused_at": "2026-12-30T08:00:00Z"},
+          {"slug": "paused-clean", "status": "paused", "closed": false, "closed_at": 0},
+          {"slug": "active-clean", "status": "active", "closed": false, "retired": false, "archived": false, "closed_at": "0"},
+          {"slug": "active-neg-closed-at", "status": "active", "closed_at": -1},
+          {"slug": "retired-with-closed-at", "status": "retired", "closed_at": "2026-12-30T00:00:00Z"},
+          {"slug": "inactive-with-closed", "status": "inactive", "closed": true},
+          {"slug": "deleted-with-closed", "status": "deleted", "closed": true}
+        ]
+    """
+    let boards = parse_agent_board_boards_json(boards_json)?
+    assert boards.len() == 17
+    assert boards[0].status == "closed"
+    assert boards[1].status == "closed"
+    assert boards[2].status == "closed"
+    assert boards[3].status == "closed"
+    assert boards[4].status == "closed"
+    assert boards[5].status == "closed"
+    assert boards[6].status == "retired"
+    assert boards[7].status == "retired"
+    assert boards[8].status == "archived"
+    assert boards[9].status == "archived"
+    assert boards[10].status == "paused"
+    assert boards[11].status == "paused"
+    assert boards[12].status == "active"
+    assert boards[13].status == "active"
+    assert boards[14].status == "retired"
+    assert boards[15].status == "inactive"
+    assert boards[16].status == "deleted"
+
+    // End-to-end snapshot assembly: boards_active, open_asks, and broken_blockers all suppress
+    // boards whose active/paused status is overridden by closed/retired/archived metadata.
+    let asks_json = """
+        [
+          {"id": 1, "board": "active-closed-flag", "task": "t-1", "status": "open", "question": "Suppressed?"},
+          {"id": 2, "board": "paused-closed-flag", "task": "t-2", "status": "open", "question": "Suppressed?"},
+          {"id": 3, "board": "active-closed-at-str", "task": "t-3", "status": "open", "question": "Suppressed?"},
+          {"id": 4, "board": "paused-closed-at-int", "task": "t-4", "status": "open", "question": "Suppressed?"},
+          {"id": 5, "board": "active-retired-flag", "task": "t-5", "status": "open", "question": "Suppressed?"},
+          {"id": 6, "board": "paused-archived-flag", "task": "t-6", "status": "open", "question": "Suppressed?"},
+          {"id": 7, "board": "active-paused-at", "task": "t-7", "status": "open", "question": "Paused via paused_at?"},
+          {"id": 8, "board": "paused-clean", "task": "t-8", "status": "open", "question": "Plain paused?"},
+          {"id": 9, "board": "active-clean", "task": "t-9", "status": "open", "question": "Active ask?"}
+        ]
+    """
+    let tasks_json = """
+        [
+          {"id": "t-1", "board": "active-closed-flag", "status": "open", "title": "Closed active", "blockers": ["t-drop"]},
+          {"id": "t-2", "board": "paused-closed-flag", "status": "open", "title": "Closed paused", "blockers": ["t-drop"]},
+          {"id": "t-3", "board": "active-closed-at-str", "status": "open", "title": "Closed_at active", "blockers": ["t-drop"]},
+          {"id": "t-4", "board": "paused-closed-at-int", "status": "open", "title": "Closed_at paused", "blockers": ["t-drop"]},
+          {"id": "t-5", "board": "active-retired-flag", "status": "open", "title": "Retired active", "blockers": ["t-drop"]},
+          {"id": "t-6", "board": "paused-archived-flag", "status": "open", "title": "Archived paused", "blockers": ["t-drop"]},
+          {"id": "t-7", "board": "active-paused-at", "status": "open", "title": "Paused_at task", "blockers": ["t-drop"]},
+          {"id": "t-8", "board": "paused-clean", "status": "open", "title": "Paused task", "blockers": ["t-drop"]},
+          {"id": "t-9", "board": "active-clean", "status": "open", "title": "Active task", "blockers": ["t-drop"]}
+        ]
+    """
+    let dropped_tasks_json = """
+        [
+          {"id": "t-drop", "board": "active-closed-flag", "status": "dropped", "title": "Old dropped"}
+        ]
+    """
+    let facts = assemble_agent_board_snapshot_facts(AgentBoardSnapshotInputs {
+        host: "node-a",
+        endpoint: "board",
+        mode: "cli",
+        boards_json,
+        runs_json: "[]",
+        asks_json,
+        leases_json: "[]",
+        devices_json: "[]",
+        tasks_json,
+        tasks_complete: true,
+        dropped_tasks_json,
+        open_tasks_complete: true,
+        now_secs: now,
+    })?
+
+    let saw_health = false
+    let saw_paused_at_ask = false
+    let ask_count: i64 = 0
+    let bb_count: i64 = 0
+    for i in 0..facts.len() {
+        if facts[i].kind == "agent_board_health" {
+            saw_health = true
+            let health = std.json.decode<AgentBoardHealthPayload>(facts[i].payload_json)?
+            assert health.boards_total == 17
+            assert health.boards_active == 2
+            assert health.boards_paused == 2
+            assert health.open_asks == 3
+            assert health.broken_blockers == 3
+        } else if facts[i].kind == "agent_board_ask" {
+            ask_count += 1
+            let ask = std.json.decode<AgentBoardAskPayload>(facts[i].payload_json)?
+            if ask.ask_id == "7" {
+                saw_paused_at_ask = true
+                assert ask.board_status == "paused"
+            }
+        } else if facts[i].kind == "agent_board_broken_blocker" {
+            bb_count += 1
+        }
+    }
+    assert saw_health && saw_paused_at_ask
+    assert ask_count == 3
+    assert bb_count == 3
+}

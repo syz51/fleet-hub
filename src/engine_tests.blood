@@ -1346,3 +1346,139 @@ test "eval_agent_board_broken_blocker suppresses closed and retired boards via p
     assert findings[3].dedup_key == "agent_board_broken_blocker:keep-unlisted:b-1"
     assert findings[3].severity == "warn"
 }
+
+test "build_board_state_map prioritizes closed/retired/archived flags and paused_at over active/paused status" {
+    let sources: Vec<SourceRecord> = []
+    let entities = [
+        // Boards with status='active' or status='paused' overridden by closed/closed_at/retired/archived flags
+        mk_entity("node-a", "agent-board/board:act-closed", "agent_board_board",
+            "{\"slug\":\"act-closed\",\"status\":\"active\",\"closed\":true,\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:pau-closed", "agent_board_board",
+            "{\"slug\":\"pau-closed\",\"status\":\"paused\",\"closed\":true,\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:act-closed-str", "agent_board_board",
+            "{\"slug\":\"act-closed-str\",\"status\":\"active\",\"closed_at\":\"2026-12-30T00:00:00Z\",\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:pau-closed-int", "agent_board_board",
+            "{\"slug\":\"pau-closed-int\",\"status\":\"paused\",\"closed_at\":1798624800,\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:act-retired", "agent_board_board",
+            "{\"slug\":\"act-retired\",\"status\":\"active\",\"retired\":true,\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:pau-retired", "agent_board_board",
+            "{\"slug\":\"pau-retired\",\"status\":\"paused\",\"retired\":true,\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:act-archived", "agent_board_board",
+            "{\"slug\":\"act-archived\",\"status\":\"active\",\"archived\":true,\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:pau-archived", "agent_board_board",
+            "{\"slug\":\"pau-archived\",\"status\":\"paused\",\"archived\":true,\"autopilot\":true}"),
+        // status='active' promoted to 'paused' via non-empty paused_at
+        mk_entity("node-a", "agent-board/board:act-paused-at", "agent_board_board",
+            "{\"slug\":\"act-paused-at\",\"status\":\"active\",\"paused_at\":\"2026-12-30T08:00:00Z\",\"autopilot\":true}"),
+        // Control active and paused boards
+        mk_entity("node-a", "agent-board/board:ctrl-active", "agent_board_board",
+            "{\"slug\":\"ctrl-active\",\"status\":\"active\",\"closed\":false,\"closed_at\":\"0\",\"autopilot\":true}"),
+        mk_entity("node-a", "agent-board/board:ctrl-paused", "agent_board_board",
+            "{\"slug\":\"ctrl-paused\",\"status\":\"paused\",\"closed\":false,\"closed_at\":0,\"autopilot\":true}"),
+
+        // Open asks on flag-closed/retired/archived boards -> all suppressed
+        mk_entity("node-a", "agent-board/ask:1", "agent_board_ask",
+            "{\"ask_id\":\"1\",\"board\":\"act-closed\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        mk_entity("node-a", "agent-board/ask:2", "agent_board_ask",
+            "{\"ask_id\":\"2\",\"board\":\"pau-closed\",\"board_status\":\"paused\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        mk_entity("node-a", "agent-board/ask:3", "agent_board_ask",
+            "{\"ask_id\":\"3\",\"board\":\"act-closed-str\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        mk_entity("node-a", "agent-board/ask:4", "agent_board_ask",
+            "{\"ask_id\":\"4\",\"board\":\"pau-closed-int\",\"board_status\":\"paused\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        mk_entity("node-a", "agent-board/ask:5", "agent_board_ask",
+            "{\"ask_id\":\"5\",\"board\":\"act-retired\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        mk_entity("node-a", "agent-board/ask:6", "agent_board_ask",
+            "{\"ask_id\":\"6\",\"board\":\"pau-retired\",\"board_status\":\"paused\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        mk_entity("node-a", "agent-board/ask:7", "agent_board_ask",
+            "{\"ask_id\":\"7\",\"board\":\"act-archived\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        mk_entity("node-a", "agent-board/ask:8", "agent_board_ask",
+            "{\"ask_id\":\"8\",\"board\":\"pau-archived\",\"board_status\":\"paused\",\"status\":\"open\",\"question\":\"Suppressed\"}"),
+        // Open asks on active+paused_at, ctrl-active, ctrl-paused -> retained (paused ones tagged)
+        mk_entity("node-a", "agent-board/ask:9", "agent_board_ask",
+            "{\"ask_id\":\"9\",\"board\":\"act-paused-at\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Paused via paused_at\"}"),
+        mk_entity("node-a", "agent-board/ask:10", "agent_board_ask",
+            "{\"ask_id\":\"10\",\"board\":\"ctrl-active\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Active ask\"}"),
+        mk_entity("node-a", "agent-board/ask:11", "agent_board_ask",
+            "{\"ask_id\":\"11\",\"board\":\"ctrl-paused\",\"board_status\":\"active\",\"status\":\"open\",\"question\":\"Paused ask\"}"),
+
+        // Broken blockers on flag-closed/retired/archived boards -> all suppressed
+        mk_entity("node-a", "agent-board/broken-blocker:bb-1:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-1\",\"board\":\"act-closed\",\"board_status\":\"active\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-2:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-2\",\"board\":\"pau-closed\",\"board_status\":\"paused\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-3:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-3\",\"board\":\"act-closed-str\",\"board_status\":\"active\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-4:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-4\",\"board\":\"pau-closed-int\",\"board_status\":\"paused\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-5:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-5\",\"board\":\"act-retired\",\"board_status\":\"active\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-6:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-6\",\"board\":\"pau-retired\",\"board_status\":\"paused\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-7:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-7\",\"board\":\"act-archived\",\"board_status\":\"active\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-8:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-8\",\"board\":\"pau-archived\",\"board_status\":\"paused\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        // Broken blockers on active+paused_at, ctrl-active, ctrl-paused -> retained
+        mk_entity("node-a", "agent-board/broken-blocker:bb-9:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-9\",\"board\":\"act-paused-at\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-10:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-10\",\"board\":\"ctrl-active\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+        mk_entity("node-a", "agent-board/broken-blocker:bb-11:d", "agent_board_broken_blocker",
+            "{\"task_id\":\"bb-11\",\"board\":\"ctrl-paused\",\"task_status\":\"open\",\"blocker_id\":\"d\",\"reason\":\"dropped\"}"),
+
+        // Meta-process compliance facts on flag-closed/retired/archived & paused boards -> all suppressed except ctrl-active
+        mk_entity("node-a", "meta_process/act-closed:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/act-closed", "act-closed", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/pau-closed:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/pau-closed", "pau-closed", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/act-closed-str:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/act-closed-str", "act-closed-str", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/pau-closed-int:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/pau-closed-int", "pau-closed-int", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/act-retired:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/act-retired", "act-retired", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/pau-archived:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/pau-archived", "pau-archived", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/act-paused-at:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/act-paused-at", "act-paused-at", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/ctrl-paused:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/ctrl-paused", "ctrl-paused", true, "active", "project", true, "", false, false, false)),
+        mk_entity("node-a", "meta_process/ctrl-active:repo", "meta_process_compliance",
+            mk_failing_meta_process_payload("github.com/example/ctrl-active", "ctrl-active", true, "active", "project", true, "", false, false, false)),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, 2000, default_thresholds())
+    // Expected: 3 asks (9, 10, 11) + 3 broken blockers (bb-9, bb-10, bb-11) + 1 meta-process (ctrl-active) = 7
+    assert findings.len() == 7
+
+    let saw_ask_9 = false
+    let saw_ask_10 = false
+    let saw_ask_11 = false
+    let saw_bb_9 = false
+    let saw_bb_10 = false
+    let saw_bb_11 = false
+    let saw_mp_active = false
+    for i in 0..findings.len() {
+        let k = findings[i].dedup_key
+        if k == "agent_board_open_ask:9" {
+            saw_ask_9 = true
+            assert findings[i].title.contains("[paused board]")
+        } else if k == "agent_board_open_ask:10" {
+            saw_ask_10 = true
+            assert !findings[i].title.contains("[paused board]")
+        } else if k == "agent_board_open_ask:11" {
+            saw_ask_11 = true
+            assert findings[i].title.contains("[paused board]")
+        } else if k == "agent_board_broken_blocker:bb-9:d" {
+            saw_bb_9 = true
+        } else if k == "agent_board_broken_blocker:bb-10:d" {
+            saw_bb_10 = true
+        } else if k == "agent_board_broken_blocker:bb-11:d" {
+            saw_bb_11 = true
+        } else if k.starts_with("meta_process_compliance:") {
+            assert k.contains("ctrl-active")
+            saw_mp_active = true
+        }
+    }
+    assert saw_ask_9 && saw_ask_10 && saw_ask_11 && saw_bb_9 && saw_bb_10 && saw_bb_11 && saw_mp_active
+}

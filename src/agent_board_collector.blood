@@ -385,6 +385,57 @@ priv fn ab_is_active_run_state(low: str) -> bool {
     }
 }
 
+priv fn ab_cur_has_nonempty_timestamp(obj: std.json.Cursor, key: str) -> bool {
+    let f_opt = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(fc) = f_opt else {
+        return false
+    }
+    let k = fc.kind() catch {
+        std.json.Bad { .. } => return false,
+    }
+    match k {
+        std.json.Kind.Str => {
+            let s = ((try fc.as_str()).ok() ?? "").trim()
+            !s.is_empty() && s != "0"
+        },
+        std.json.Kind.Number => {
+            if (try fc.as_i64()) is .Ok(n) {
+                n > 0
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn ab_normalize_board_status(
+    raw_status: str,
+    is_closed: bool,
+    is_retired: bool,
+    is_archived: bool,
+    paused_at: str,
+) -> str {
+    let st = std.text.ascii_lower_str(raw_status.trim())
+    if ab_is_closed_or_retired_board_status(st) {
+        st
+    } else if is_closed {
+        "closed"
+    } else if is_retired {
+        "retired"
+    } else if is_archived {
+        "archived"
+    } else if !st.is_empty() && st != "active" {
+        st
+    } else if !paused_at.trim().is_empty() {
+        "paused"
+    } else {
+        "active"
+    }
+}
+
 priv fn ab_parse_one_board(obj: std.json.Cursor) -> Option<AgentBoardBoardPayload> {
     let k = obj.kind() catch {
         std.json.Bad { .. } => return .None,
@@ -397,23 +448,18 @@ priv fn ab_parse_one_board(obj: std.json.Cursor) -> Option<AgentBoardBoardPayloa
         return .None
     }
     let title = ab_cur_str(obj, "title", "")
-    let paused_at = ab_cur_str(obj, "paused_at", "")
-    let (closed_ts, closed_raw) = ab_cur_timestamp(obj, "closed_at")
-    let has_closed_at = closed_ts > 0 || (!closed_raw.is_empty() && closed_raw != "0")
-    let raw_status = std.text.ascii_lower_str(ab_cur_str(obj, "status", "").trim())
-    let status = if !raw_status.is_empty() {
-        raw_status
-    } else if ab_cur_bool(obj, "closed", false) || has_closed_at {
-        "closed"
-    } else if ab_cur_bool(obj, "retired", false) {
-        "retired"
-    } else if ab_cur_bool(obj, "archived", false) {
-        "archived"
-    } else if !paused_at.trim().is_empty() {
-        "paused"
-    } else {
-        "active"
-    }
+    let paused_at = ab_cur_str(obj, "paused_at", "").trim()
+    let has_closed_at = ab_cur_has_nonempty_timestamp(obj, "closed_at")
+    let is_closed = ab_cur_bool(obj, "closed", false) || has_closed_at
+    let is_retired = ab_cur_bool(obj, "retired", false)
+    let is_archived = ab_cur_bool(obj, "archived", false)
+    let status = ab_normalize_board_status(
+        ab_cur_str(obj, "status", ""),
+        is_closed,
+        is_retired,
+        is_archived,
+        paused_at,
+    )
     let autopilot = ab_cur_bool(obj, "autopilot", false)
     let bkind = std.text.ascii_lower_str(ab_cur_str(obj, "kind", "project").trim())
     let kind = if bkind.is_empty() { "project" } else { bkind }
