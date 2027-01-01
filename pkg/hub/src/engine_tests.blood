@@ -1928,3 +1928,89 @@ test "eval_repo_state surfaces unpushed commits and stale branches under worktre
     assert res[2].summary.contains("unpushed_commits=1")
     assert res[2].summary.contains("stale_branches=4")
 }
+
+test "eval_tailscale_peer alerts on sustained high RTT and frequent DERP fallback while suppressing transient spikes and allow_derp peers" {
+    let now: i64 = 1_798_632_000
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let entities = [
+        // Healthy peer: low RTT, 0% DERP -> 0 anomalies.
+        mk_entity("node-a", "mesh/peer:node-ok", "tailscale_peer", "{\"name\":\"node-ok\",\"present\":true,\"online\":true,\"connection_mode\":\"direct\",\"rtt_ms\":18,\"high_rtt_streak\":0,\"derp_fallback_pct\":0,\"derp_samples\":0,\"derp_window_samples\":10}"),
+        // Transient RTT spike (streak=2 < 3) + too few DERP samples (2 < 4) -> 0 anomalies.
+        mk_entity("node-a", "mesh/peer:node-transient", "tailscale_peer", "{\"name\":\"node-transient\",\"present\":true,\"online\":true,\"connection_mode\":\"direct\",\"rtt_ms\":420,\"high_rtt_streak\":2,\"derp_fallback_pct\":50,\"derp_samples\":1,\"derp_window_samples\":2}"),
+        // Sustained high RTT (warn: 220ms, streak=3) + frequent DERP fallback (warn: 30%, 3/10) -> 2 warn anomalies.
+        mk_entity("node-a", "mesh/peer:node-warn", "tailscale_peer", "{\"name\":\"node-warn\",\"present\":true,\"online\":true,\"connection_mode\":\"direct\",\"rtt_ms\":220,\"rtt_p90_ms\":260,\"rtt_max_ms\":290,\"high_rtt_streak\":3,\"derp_fallback_pct\":30,\"derp_samples\":3,\"derp_window_samples\":10}"),
+        // Sustained critical RTT (410ms, streak=4) + critical DERP fallback (70%, 7/10) -> 2 critical anomalies.
+        mk_entity("node-a", "mesh/peer:node-crit", "tailscale_peer", "{\"name\":\"node-crit\",\"present\":true,\"online\":true,\"connection_mode\":\"direct\",\"rtt_ms\":410,\"high_rtt_streak\":4,\"derp_fallback_pct\":70,\"derp_samples\":7,\"derp_window_samples\":10}"),
+        // allow_derp peer with 80% DERP fallback -> NO DERP fallback anomaly; low RTT -> 0 anomalies.
+        mk_entity("node-a", "mesh/peer:laptop-nat", "tailscale_peer", "{\"name\":\"laptop-nat\",\"present\":true,\"online\":true,\"connection_mode\":\"derp\",\"allow_derp\":true,\"rtt_ms\":45,\"high_rtt_streak\":0,\"derp_fallback_pct\":80,\"derp_samples\":8,\"derp_window_samples\":10}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, fleet_core.default_thresholds())
+    assert findings.len() == 4
+
+    assert findings[0].dedup_key == "tailscale_peer_rtt:node-a:node-warn"
+    assert findings[0].severity == "warn"
+    assert findings[0].category == "network"
+    assert findings[0].summary.contains("220ms")
+    assert findings[0].summary.contains("p90=260ms")
+
+    assert findings[1].dedup_key == "tailscale_derp_fallback:node-a:node-warn"
+    assert findings[1].severity == "warn"
+    assert findings[1].summary.contains("30%")
+    assert findings[1].summary.contains("3/10")
+
+    assert findings[2].dedup_key == "tailscale_peer_rtt:node-a:node-crit"
+    assert findings[2].severity == "critical"
+    assert findings[2].summary.contains("410ms")
+
+    assert findings[3].dedup_key == "tailscale_derp_fallback:node-a:node-crit"
+    assert findings[3].severity == "critical"
+    assert findings[3].summary.contains("70%")
+}
+
+test "eval_ci_velocity evaluates fail rate, queue wait, duration quantiles, 24h merged PR floor, and missing/stale telemetry" {
+    let now: i64 = 1_760_000_000
+    let fresh = now - 300
+    let sources: Vec<fleet_core.SourceRecord> = []
+    let entities = [
+        // Healthy GitHub Actions summary -> 0 anomalies.
+        mk_entity("node-a", "budget/ci_velocity:github_actions:ok-repo", "ci_velocity", "{\"provider\":\"github_actions\",\"scope\":\"ok-repo\",\"window\":\"24h\",\"merged_prs_24h\":12,\"runs_total\":50,\"runs_passed\":46,\"runs_failed\":4,\"pass_rate_pct\":92,\"fail_rate_pct\":8,\"queue_wait_p50_secs\":15,\"queue_wait_p90_secs\":90,\"queue_wait_max_secs\":220,\"duration_p50_secs\":180,\"duration_p90_secs\":420,\"duration_max_secs\":780,\"observed_at\":$fresh}"),
+        // Tiny run count (2 < min_runs=3) with 50% fail rate -> suppressed!
+        mk_entity("node-a", "budget/ci_velocity:circleci:tiny-sample", "ci_velocity", "{\"provider\":\"circleci\",\"scope\":\"tiny-sample\",\"window\":\"24h\",\"merged_prs_24h\":1,\"runs_total\":2,\"runs_passed\":1,\"runs_failed\":1,\"fail_rate_pct\":50,\"queue_wait_p90_secs\":40,\"observed_at\":$fresh}"),
+        // Warn on queue-wait p90 (420s >= 300s) and fail rate (25% >= 20%) -> warn.
+        mk_entity("node-a", "budget/ci_velocity:github_actions:slow-queue", "ci_velocity", "{\"provider\":\"github_actions\",\"scope\":\"slow-queue\",\"window\":\"24h\",\"merged_prs_24h\":8,\"runs_total\":20,\"runs_passed\":15,\"runs_failed\":5,\"queue_wait_p50_secs\":60,\"queue_wait_p90_secs\":420,\"queue_wait_max_secs\":550,\"duration_p50_secs\":200,\"duration_p90_secs\":500,\"observed_at\":$fresh}"),
+        // Critical on CircleCI fail rate (45% >= 40%) and duration max (4200s >= 3600s) -> critical.
+        mk_entity("node-a", "budget/ci_velocity:circleci:flaky-org", "ci_velocity", "{\"provider\":\"circleci\",\"scope\":\"flaky-org\",\"window\":\"24h\",\"merged_prs_24h\":3,\"runs_total\":20,\"runs_passed\":11,\"runs_failed\":9,\"duration_p90_secs\":1500,\"duration_max_secs\":4200,\"observed_at\":$fresh}"),
+        // Third-party runner with opt-in merged_prs_24h floor breach -> warn.
+        mk_entity("node-a", "budget/ci_velocity:buildkite:runner-pool", "ci_velocity", "{\"provider\":\"buildkite\",\"scope\":\"runner-pool\",\"window\":\"24h\",\"merged_prs_24h\":1,\"runs_total\":10,\"runs_passed\":10,\"runs_failed\":0,\"merged_prs_24h_warn_min\":3,\"merged_prs_24h_critical_min\":1,\"observed_at\":$fresh}"),
+        // Missing telemetry -> budget_telemetry_missing warn (not ci_velocity).
+        mk_entity("node-a", "budget/ci_velocity:missing-gha", "ci_velocity", "{\"provider\":\"github_actions\",\"scope\":\"missing-gha\",\"telemetry_missing\":true,\"telemetry_error\":\"ci-velocity.json unreadable\"}"),
+        // Stale telemetry (36h old) -> budget_telemetry_stale warn.
+        mk_entity("node-a", "budget/ci_velocity:github_actions:stale-repo", "ci_velocity", "{\"provider\":\"github_actions\",\"scope\":\"stale-repo\",\"runs_total\":10,\"runs_passed\":10,\"runs_failed\":0,\"observed_at\":${now - 129_600}}"),
+    ]
+
+    let findings = evaluate_anomalies(sources.view_of(), entities, now, fleet_core.default_thresholds())
+    assert findings.len() == 5
+
+    assert findings[0].dedup_key == "ci_velocity:node-a:github_actions/slow-queue"
+    assert findings[0].severity == "warn"
+    assert findings[0].category == "ci"
+    assert findings[0].summary.contains("fail_rate=25%")
+    assert findings[0].summary.contains("queue_wait p90=420s")
+
+    assert findings[1].dedup_key == "ci_velocity:node-a:circleci/flaky-org"
+    assert findings[1].severity == "critical"
+    assert findings[1].category == "ci"
+    assert findings[1].summary.contains("fail_rate=45%")
+    assert findings[1].summary.contains("duration max=4200s")
+
+    assert findings[2].dedup_key == "ci_velocity:node-a:buildkite/runner-pool"
+    assert findings[2].severity == "warn"
+    assert findings[2].summary.contains("merged_prs_24h=1 < warn min 3")
+
+    assert findings[3].dedup_key == "budget_telemetry_missing:node-a:budget/ci_velocity:missing-gha"
+    assert findings[3].severity == "warn"
+
+    assert findings[4].dedup_key == "budget_telemetry_stale:node-a:budget/ci_velocity:github_actions:stale-repo"
+    assert findings[4].severity == "warn"
+}

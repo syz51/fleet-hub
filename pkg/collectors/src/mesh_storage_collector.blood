@@ -43,6 +43,19 @@ pub struct MeshStorageCollectConfig {
     // Tailscale mesh settings
     pub tailscale_enabled: bool = true,
     pub tailscale_status_file: str = "",
+    pub tailscale_rtt_file: str = "",
+    pub tailscale_state_file: str = "",
+    pub probe_rtt: bool = false,
+    pub rtt_peers: Vec<str> = [],
+    pub rtt_ping_count: i64 = 3,
+    pub rtt_ping_timeout_secs: i64 = 5,
+    pub rtt_warn_ms: i64 = -1,
+    pub rtt_critical_ms: i64 = -1,
+    pub rtt_sustained_samples: i64 = -1,
+    pub derp_fallback_warn_pct: i64 = -1,
+    pub derp_fallback_critical_pct: i64 = -1,
+    pub derp_window_samples: i64 = 10,
+    pub derp_fallback_min_samples: i64 = -1,
     pub always_on_peers: Vec<str> = [],
     pub always_on_tags: Vec<str> = [],
     pub allow_derp_peers: Vec<str> = [],
@@ -86,10 +99,12 @@ pub struct TailscaleStatusPayload {
     pub always_on_offline: i64 = 0,
     pub unexpected_derp_count: i64 = 0,
     pub expiring_keys_count: i64 = 0,
+    pub high_rtt_peers_count: i64 = 0,
+    pub frequent_derp_peers_count: i64 = 0,
     pub error: str = "",
 }
 
-/// Per-peer Tailscale online, DERP relay, and node key expiry payload (`kind: "tailscale_peer"`).
+/// Per-peer Tailscale online, DERP relay, latency/RTT, and node key expiry payload (`kind: "tailscale_peer"`).
 /// Volatile counters (`RxBytes`, `TxBytes`, `LastSeen`, `LastHandshake`) are intentionally omitted
 /// so steady-state heartbeats do not churn the SQLite `transitions` table.
 @derive(std.Json)
@@ -107,6 +122,20 @@ pub struct TailscalePeerPayload {
     pub active_derp_relay: str = "",
     pub allow_derp: bool = false,
     pub unexpected_derp: bool = false,
+    pub rtt_ms: i64 = -1,
+    pub rtt_p90_ms: i64 = -1,
+    pub rtt_max_ms: i64 = -1,
+    pub rtt_samples: i64 = 0,
+    pub high_rtt_streak: i64 = -1,
+    pub derp_fallback_pct: i64 = -1,
+    pub derp_samples: i64 = 0,
+    pub derp_window_samples: i64 = 0,
+    pub rtt_warn_ms: i64 = -1,
+    pub rtt_critical_ms: i64 = -1,
+    pub rtt_sustained_samples: i64 = -1,
+    pub derp_fallback_warn_pct: i64 = -1,
+    pub derp_fallback_critical_pct: i64 = -1,
+    pub derp_fallback_min_samples: i64 = -1,
     pub key_expiry_disabled: bool = false,
     pub key_expired: bool = false,
     pub key_expiry_at: str = "",
@@ -114,6 +143,37 @@ pub struct TailscalePeerPayload {
     pub key_expiry_warn_days: i64 = 14,
     pub key_expiry_critical_days: i64 = 3,
     pub tags: Vec<str> = [],
+}
+
+/// Parsed Tailscale peer RTT and DERP relay sample (from `tailscale ping`, RTT JSON, or inline fields).
+@derive(std.Json)
+pub struct TailscalePeerRttSample {
+    pub peer: str = "",
+    pub rtt_ms: i64 = -1,
+    pub rtt_p90_ms: i64 = -1,
+    pub rtt_max_ms: i64 = -1,
+    pub rtt_samples: i64 = 0,
+    pub high_rtt_streak: i64 = -1,
+    pub derp_fallback_pct: i64 = -1,
+    pub derp_samples: i64 = 0,
+    pub derp_window_samples: i64 = 0,
+    pub derp_relay: str = "",
+    pub via_derp: bool = false,
+    pub has_via_derp: bool = false,
+}
+
+/// Rolling per-peer RTT streak and DERP fallback history persisted in `tailscale_state_file`.
+@derive(std.Json)
+pub struct TailscalePeerRollState {
+    pub peer: str,
+    pub high_rtt_streak: i64 = 0,
+    pub recent_derp: Vec<i64> = [],
+}
+
+/// Persisted state file for `mesh-storage` Tailscale RTT streak and DERP fallback window.
+@derive(std.Json)
+pub struct MeshStorageState {
+    pub peers: Vec<TailscalePeerRollState> = [],
 }
 
 /// Structured backup freshness, integrity verification, and health payload (`kind: "backup_status"`).
@@ -567,6 +627,19 @@ priv fn parse_tailscale_node_obj(
     let key_expiry_disabled = !key_expired && key_expiry_ts <= 0
     let key_expiry_at = if key_expiry_disabled { "" } else { raw_key_expiry }
 
+    let rtt_ms = ms_cur_first_rounded_i64(obj, ["rtt_ms", "RttMs", "latency_ms", "LatencyMs", "rtt_p50_ms", "avg_rtt_ms"]) ?? -1
+    let rtt_p90_ms = ms_cur_first_rounded_i64(obj, ["rtt_p90_ms", "p90_rtt_ms", "latency_p90_ms"]) ?? -1
+    let rtt_max_ms = ms_cur_first_rounded_i64(obj, ["rtt_max_ms", "max_rtt_ms", "latency_max_ms"]) ?? -1
+    let rtt_samples = ms_cur_first_i64(obj, ["rtt_samples", "sample_count", "samples"]) ?? 0
+    let high_rtt_streak = ms_cur_first_i64(obj, ["high_rtt_streak", "sustained_high_rtt_samples", "rtt_streak"]) ?? -1
+    let derp_samples = ms_cur_first_i64(obj, ["derp_samples", "derp_count"]) ?? 0
+    let derp_window_samples = ms_cur_first_i64(obj, ["derp_window_samples", "total_samples", "window_samples"]) ?? 0
+    let raw_derp_pct = ms_cur_first_rounded_i64(obj, ["derp_fallback_pct", "DerpFallbackPct", "derp_rate_pct"])
+    let derp_fallback_pct = match raw_derp_pct {
+        .Some(v) => if v < 0 { 0 } else if v > 100 { 100 } else { v },
+        .None => if derp_window_samples > 0 { compute_pct_safe(derp_samples, derp_window_samples) } else { -1 },
+    }
+
     TailscalePeerPayload {
         name,
         hostname,
@@ -581,6 +654,20 @@ priv fn parse_tailscale_node_obj(
         active_derp_relay,
         allow_derp,
         unexpected_derp,
+        rtt_ms,
+        rtt_p90_ms,
+        rtt_max_ms,
+        rtt_samples,
+        high_rtt_streak,
+        derp_fallback_pct,
+        derp_samples,
+        derp_window_samples,
+        rtt_warn_ms: cfg.rtt_warn_ms,
+        rtt_critical_ms: cfg.rtt_critical_ms,
+        rtt_sustained_samples: cfg.rtt_sustained_samples,
+        derp_fallback_warn_pct: cfg.derp_fallback_warn_pct,
+        derp_fallback_critical_pct: cfg.derp_fallback_critical_pct,
+        derp_fallback_min_samples: cfg.derp_fallback_min_samples,
         key_expiry_disabled,
         key_expired,
         key_expiry_at,
@@ -844,6 +931,556 @@ priv fn build_tailscale_error_fact(backend_state: str, err: str) -> fleet_core.F
             error: err.clone(),
         }),
     }
+}
+
+priv fn ms_cur_opt_rounded_i64(obj: std.json.Cursor, key: str) -> Option<i64> {
+    let f_opt = obj.opt_field(key) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(fc) = f_opt else {
+        return .None
+    }
+    let k = fc.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    match k {
+        std.json.Kind.Number => {
+            if (try fc.as_i64()) is .Ok(v) {
+                return .Some(v)
+            }
+            if (try fc.as_f64()) is .Ok(fv) {
+                if fv != fv || fv > 9_000_000_000_000_000.0 || fv < -9_000_000_000_000_000.0 {
+                    return .None
+                }
+                let rounded = if fv < 0.0 { (fv - 0.5).to_i64() } else { (fv + 0.5).to_i64() }
+                return .Some(rounded)
+            }
+            .None
+        },
+        std.json.Kind.Str => {
+            let s = (try fc.as_str()).ok() ?? ""
+            let clean = s.trim()
+            if clean.is_empty() {
+                return .None
+            }
+            if clean.ends_with("ms") || clean.ends_with("us") || clean.ends_with("µs") || clean.ends_with("s") {
+                if parse_duration_ms(clean) is .Some(ms) {
+                    return .Some(ms)
+                }
+            }
+            let trimmed = if clean.ends_with("%") && clean.len() >= 2 {
+                clean[0..(clean.len() - 1)].trim()
+            } else {
+                clean
+            }
+            let parsed = std.num.parse_i64(trimmed) catch {
+                std.Malformed { .. } | std.Overflow => return .None,
+            }
+            .Some(parsed)
+        },
+        _ => .None,
+    }
+}
+
+priv fn ms_cur_first_rounded_i64(obj: std.json.Cursor, keys: [str]) -> Option<i64> {
+    for i in 0..keys.len {
+        if ms_cur_opt_rounded_i64(obj, keys[i]) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// Parse a Go-style latency duration string (e.g. `"148.4ms"`, `"1.25s"`, `"980µs"`, `"12ms"`) into rounded milliseconds.
+/// Positive sub-millisecond durations clamp to `1` ms so live probes stay distinct from `0`.
+pub fn parse_duration_ms(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    while !s.is_empty() {
+        let last = s.byte(s.len() - 1)
+        if last == ',' || last == ';' || last == '.' || last == ')' {
+            s = s[0..(s.len() - 1)].trim()
+        } else {
+            break
+        }
+    }
+    if s.is_empty() {
+        return .None
+    }
+    let scale_ms: f64 = 1.0
+    let num_str = s.clone()
+    if s.ends_with("ms") && s.len() > 2 {
+        num_str = s[0..(s.len() - 2)].trim()
+        scale_ms = 1.0
+    } else if s.ends_with("µs") && s.len() > 3 {
+        num_str = s[0..(s.len() - 3)].trim()
+        scale_ms = 0.001
+    } else if s.ends_with("us") && s.len() > 2 {
+        num_str = s[0..(s.len() - 2)].trim()
+        scale_ms = 0.001
+    } else if s.ends_with("ns") && s.len() > 2 {
+        num_str = s[0..(s.len() - 2)].trim()
+        scale_ms = 0.000001
+    } else if s.ends_with("s") && s.len() > 1 {
+        num_str = s[0..(s.len() - 1)].trim()
+        scale_ms = 1000.0
+    } else {
+        return .None
+    }
+    let val = std.num.parse_f64(num_str) catch {
+        std.Malformed { .. } => return .None,
+    }
+    if val != val || val < 0.0 || val > 3_600_000_000.0 {
+        return .None
+    }
+    let ms_f = val * scale_ms
+    if ms_f > 0.0 && ms_f < 0.5 {
+        return .Some(1)
+    }
+    .Some((ms_f + 0.5).to_i64())
+}
+
+/// Parse `tailscale ping` output lines (`pong from <peer> (...) via <addr|DERP(region)> in <dur>`) into an aggregated peer RTT sample.
+pub fn parse_tailscale_ping_output(peer: str, raw: str) -> Option<TailscalePeerRttSample> {
+    let rtts = Vec.new<i64>()
+    let derp_pongs: i64 = 0
+    let last_relay = ""
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if !low.starts_with("pong from ") {
+            continue
+        }
+        let in_idx = low.find(" in ") catch {
+            NotFound => continue,
+        }
+        let after_in = line[(in_idx + 4)..line.len()].trim()
+        let toks = ms_split_ws(after_in)
+        if toks.is_empty() {
+            continue
+        }
+        let .Some(ms) = parse_duration_ms(toks[0]) else {
+            continue
+        }
+        rtts.push(ms)
+
+        if (try low.find(" via derp(")) is .Ok(didx) {
+            derp_pongs += 1
+            let start = didx + 10
+            if start < line.len() {
+                let tail = line[start..line.len()].clone()
+                if (try tail.find(")")) is .Ok(close_idx) {
+                    let r = tail[0..close_idx].trim()
+                    if !r.is_empty() {
+                        last_relay = r
+                    }
+                }
+            }
+        }
+    }
+
+    if rtts.is_empty() {
+        return .None
+    }
+    rtts.sort()
+    let n = rtts.len()
+    let n_i64 = n.to_i64()
+    let p50 = rtts[n / 2]
+    let p90_idx = ((n * 90 + 99) / 100) - 1
+    let clamped_p90_idx = if p90_idx >= n { n - 1 } else { p90_idx }
+    let p90 = rtts[clamped_p90_idx]
+    let max_ms = rtts[n - 1]
+    let derp_pct = compute_pct_safe(derp_pongs, n_i64)
+    let via_derp = derp_pongs > 0 && derp_pongs * 2 >= n_i64
+
+    .Some(TailscalePeerRttSample {
+        peer: ms_trim_trailing_dot(peer),
+        rtt_ms: p50,
+        rtt_p90_ms: p90,
+        rtt_max_ms: max_ms,
+        rtt_samples: n_i64,
+        high_rtt_streak: -1,
+        derp_fallback_pct: derp_pct,
+        derp_samples: derp_pongs,
+        derp_window_samples: n_i64,
+        derp_relay: last_relay,
+        via_derp,
+        has_via_derp: true,
+    })
+}
+
+priv fn parse_one_rtt_sample_obj(obj: std.json.Cursor, fallback_peer: str) -> Option<TailscalePeerRttSample> {
+    let peer_raw = ms_cur_first_str(obj, ["peer", "name", "hostname", "dns_name"])
+    let peer = ms_trim_trailing_dot(if peer_raw.is_empty() { fallback_peer } else { peer_raw })
+    if peer.is_empty() {
+        return .None
+    }
+    let rtt_ms = ms_cur_first_rounded_i64(obj, ["rtt_ms", "latency_ms", "rtt_p50_ms", "avg_rtt_ms"]) ?? -1
+    let rtt_p90_ms = ms_cur_first_rounded_i64(obj, ["rtt_p90_ms", "p90_rtt_ms", "latency_p90_ms"]) ?? -1
+    let rtt_max_ms = ms_cur_first_rounded_i64(obj, ["rtt_max_ms", "max_rtt_ms", "latency_max_ms"]) ?? -1
+    let rtt_samples = ms_cur_first_i64(obj, ["rtt_samples", "samples", "sample_count", "ping_count"]) ?? 0
+    let high_rtt_streak = ms_cur_first_i64(obj, ["high_rtt_streak", "sustained_high_rtt_samples", "rtt_streak"]) ?? -1
+    let derp_samples = ms_cur_first_i64(obj, ["derp_samples", "derp_count", "derp_pongs"]) ?? 0
+    let derp_win_raw = ms_cur_first_i64(obj, ["derp_window_samples", "total_samples", "window_samples"])
+    let derp_window_samples = match derp_win_raw {
+        .Some(v) => v,
+        .None => if derp_samples > 0 && rtt_samples > 0 { rtt_samples } else { 0 },
+    }
+    let raw_derp_pct = ms_cur_first_rounded_i64(obj, ["derp_fallback_pct", "derp_rate_pct"])
+    let derp_fallback_pct = match raw_derp_pct {
+        .Some(v) => if v < 0 { 0 } else if v > 100 { 100 } else { v },
+        .None => if derp_window_samples > 0 { compute_pct_safe(derp_samples, derp_window_samples) } else { -1 },
+    }
+    let derp_relay = ms_cur_first_str(obj, ["derp_relay", "active_derp_relay", "relay"])
+    let via_derp_opt = ms_cur_opt_bool(obj, "via_derp")
+    let has_via_derp = via_derp_opt.is_some()
+    let via_derp = via_derp_opt ?? false
+
+    if rtt_ms < 0 && rtt_p90_ms < 0 && rtt_max_ms < 0 && derp_fallback_pct < 0 && !has_via_derp {
+        return .None
+    }
+    .Some(TailscalePeerRttSample {
+        peer,
+        rtt_ms,
+        rtt_p90_ms,
+        rtt_max_ms,
+        rtt_samples,
+        high_rtt_streak,
+        derp_fallback_pct,
+        derp_samples,
+        derp_window_samples,
+        derp_relay,
+        via_derp,
+        has_via_derp,
+    })
+}
+
+priv fn ms_insert_rtt_sample(mut out: Map<str, TailscalePeerRttSample>, move s: TailscalePeerRttSample) {
+    let key = std.text.ascii_lower_str(ms_trim_trailing_dot(s.peer))
+    if !key.is_empty() {
+        out.insert(move key, move s)
+    }
+}
+
+/// Parse external Tailscale peer RTT & DERP fallback JSON (`{"peers":[...]}`, `{"peers":{...}}`, array, or peer map).
+pub fn parse_tailscale_rtt_json(raw_json: str) -> Map<str, TailscalePeerRttSample> fails { fleet_core.CollectorError } {
+    let trimmed = raw_json.trim()
+    let kind = ms_validate_json_doc(trimmed, "tailscale RTT JSON")?
+    let bytes = std.bytes.of_str(trimmed)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out = Map.new<str, TailscalePeerRttSample>()
+
+    match kind {
+        std.json.Kind.Array => {
+            loop {
+                let elem_opt = cur.next_elem() catch {
+                    e => fail fleet_core.CollectorError { message: "malformed tailscale RTT array element: $e" },
+                }
+                let .Some(elem) = elem_opt else { break }
+                if (try elem.kind()) is .Ok(std.json.Kind.Object) {
+                    if parse_one_rtt_sample_obj(elem, "") is .Some(s) {
+                        ms_insert_rtt_sample(mut out, move s)
+                    }
+                }
+            }
+        },
+        std.json.Kind.Object => {
+            if (cur.opt_field("peers") catch { std.json.Bad { .. } => .None }) is .Some(sub_init) {
+                let sub = sub_init
+                match (try sub.kind()) {
+                    .Ok(std.json.Kind.Array) => {
+                        loop {
+                            let elem_opt = sub.next_elem() catch {
+                                e => fail fleet_core.CollectorError { message: "malformed tailscale RTT peers element: $e" },
+                            }
+                            let .Some(elem) = elem_opt else { break }
+                            if (try elem.kind()) is .Ok(std.json.Kind.Object) {
+                                if parse_one_rtt_sample_obj(elem, "") is .Some(s) {
+                                    ms_insert_rtt_sample(mut out, move s)
+                                }
+                            }
+                        }
+                        return out
+                    },
+                    .Ok(std.json.Kind.Object) => {
+                        loop {
+                            let fld_opt = sub.next_field() catch {
+                                e => fail fleet_core.CollectorError { message: "malformed tailscale RTT peers map: $e" },
+                            }
+                            let .Some(fld) = fld_opt else { break }
+                            let k = fld.key_str() catch { std.json.Bad { .. } => continue }
+                            if (try fld.value.kind()) is .Ok(std.json.Kind.Object) {
+                                if parse_one_rtt_sample_obj(fld.value, k) is .Some(s) {
+                                    ms_insert_rtt_sample(mut out, move s)
+                                }
+                            }
+                        }
+                        return out
+                    },
+                    _ => (),
+                }
+            }
+            // Fallback: treat top-level object as either a single peer sample or a map of peer -> sample object.
+            if parse_one_rtt_sample_obj(cur, "") is .Some(single) {
+                ms_insert_rtt_sample(mut out, move single)
+                return out
+            }
+            let map_cur = std.json.Cursor.new(bytes.view_of())
+            loop {
+                let fld_opt = map_cur.next_field() catch {
+                    std.json.Bad { .. } => break,
+                }
+                let .Some(fld) = fld_opt else { break }
+                let k = fld.key_str() catch { std.json.Bad { .. } => continue }
+                if (try fld.value.kind()) is .Ok(std.json.Kind.Object) {
+                    if parse_one_rtt_sample_obj(fld.value, k) is .Some(s) {
+                        ms_insert_rtt_sample(mut out, move s)
+                    }
+                }
+            }
+        },
+        _ => fail fleet_core.CollectorError { message: "tailscale RTT JSON must be an object or array" },
+    }
+    out
+}
+
+priv fn ms_lookup_rtt_sample(
+    rtt_map: Map<str, TailscalePeerRttSample>,
+    name: str,
+    hostname: str,
+    dns_name: str,
+) -> Option<TailscalePeerRttSample> {
+    let k1 = std.text.ascii_lower_str(ms_trim_trailing_dot(name))
+    if !k1.is_empty() {
+        if rtt_map.lookup(k1) is .Some(s) { return .Some(s) }
+    }
+    let k2 = std.text.ascii_lower_str(ms_trim_trailing_dot(hostname))
+    if !k2.is_empty() {
+        if rtt_map.lookup(k2) is .Some(s) { return .Some(s) }
+    }
+    let k3 = std.text.ascii_lower_str(ms_trim_trailing_dot(dns_name))
+    if !k3.is_empty() {
+        if rtt_map.lookup(k3) is .Some(s) { return .Some(s) }
+    }
+    let k4 = std.text.ascii_lower_str(ms_short_dns_label(dns_name))
+    if !k4.is_empty() {
+        if rtt_map.lookup(k4) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn load_mesh_storage_state(path: str) -> MeshStorageState needs { std.sys.Fs } {
+    if path.is_empty() {
+        return MeshStorageState {}
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return MeshStorageState {},
+    }
+    std.json.decode<MeshStorageState>(text) catch {
+        std.json.Bad { .. } => MeshStorageState {},
+    }
+}
+
+priv fn save_mesh_storage_state(path: str, st: MeshStorageState) needs { std.sys.Fs, std.sys.Stdio } {
+    if path.is_empty() {
+        return
+    }
+    let encoded = std.json.encode(st)
+    std.sys.write_text(path, encoded) catch {
+        e => std.sys.Stdio.eprintln("mesh-storage state save warning ('$path'): $e"),
+    }
+}
+
+priv fn ms_find_or_add_roll_state(mut state: MeshStorageState, peer_key: str) -> u64 {
+    for i in 0..state.peers.len() {
+        if state.peers[i].peer == peer_key {
+            return i
+        }
+    }
+    state.peers.push(TailscalePeerRollState {
+        peer: peer_key.clone(),
+        high_rtt_streak: 0,
+        recent_derp: Vec.new<i64>(),
+    })
+    state.peers.len() - 1
+}
+
+/// Overlay parsed RTT / DERP samples and optional rolling state onto `tailscale_status` and `tailscale_peer` facts.
+pub fn apply_tailscale_rtt_and_state(
+    facts: [fleet_core.FactInput],
+    rtt_map: Map<str, TailscalePeerRttSample>,
+    mut state: MeshStorageState,
+    cfg: MeshStorageCollectConfig,
+    use_state: bool,
+) -> Vec<fleet_core.FactInput> {
+    let out = Vec.with_capacity<fleet_core.FactInput>(facts.len)
+    let local_rtt_warn = if cfg.rtt_warn_ms > 0 { cfg.rtt_warn_ms } else { 150 }
+    let local_rtt_sustained = if cfg.rtt_sustained_samples > 0 { cfg.rtt_sustained_samples } else { 3 }
+    let local_derp_warn = if cfg.derp_fallback_warn_pct > 0 { cfg.derp_fallback_warn_pct } else { 25 }
+    let local_derp_min = if cfg.derp_fallback_min_samples > 0 { cfg.derp_fallback_min_samples } else { 4 }
+    let max_win = if cfg.derp_window_samples < 1 {
+        1
+    } else if cfg.derp_window_samples > 100 {
+        100
+    } else {
+        cfg.derp_window_samples
+    }
+
+    let high_rtt_peers: i64 = 0
+    let frequent_derp_peers: i64 = 0
+    let unexpected_derp_peers: i64 = 0
+    let status_idx: Option<u64> = .None
+
+    for i in 0..facts.len {
+        let f = facts[i]
+        if f.kind == "tailscale_status" {
+            status_idx = .Some(out.len())
+            out.push(fleet_core.FactInput {
+                entity_key: f.entity_key.clone(),
+                kind: f.kind.clone(),
+                payload_json: f.payload_json.clone(),
+                host: f.host.clone(),
+            })
+            continue
+        }
+        if f.kind != "tailscale_peer" {
+            out.push(fleet_core.FactInput {
+                entity_key: f.entity_key.clone(),
+                kind: f.kind.clone(),
+                payload_json: f.payload_json.clone(),
+                host: f.host.clone(),
+            })
+            continue
+        }
+        let p = std.json.decode<TailscalePeerPayload>(f.payload_json) catch {
+            std.json.Bad { .. } => {
+                out.push(fleet_core.FactInput {
+                    entity_key: f.entity_key.clone(),
+                    kind: f.kind.clone(),
+                    payload_json: f.payload_json.clone(),
+                    host: f.host.clone(),
+                })
+                continue
+            },
+        }
+        if !p.is_self && p.present {
+            let sample_opt = ms_lookup_rtt_sample(rtt_map, p.name, p.hostname, p.dns_name)
+            let sample_has_via_derp = false
+            let sample_via_derp = false
+            let sample_had_streak = false
+            let sample_had_derp_pct = false
+
+            if sample_opt is .Some(s) {
+                if s.rtt_ms >= 0 { p.rtt_ms = s.rtt_ms }
+                if s.rtt_p90_ms >= 0 { p.rtt_p90_ms = s.rtt_p90_ms }
+                if s.rtt_max_ms >= 0 { p.rtt_max_ms = s.rtt_max_ms }
+                if s.rtt_samples > 0 { p.rtt_samples = s.rtt_samples }
+                if s.high_rtt_streak >= 0 {
+                    p.high_rtt_streak = s.high_rtt_streak
+                    sample_had_streak = true
+                }
+                if s.derp_fallback_pct >= 0 {
+                    p.derp_fallback_pct = s.derp_fallback_pct
+                    p.derp_samples = s.derp_samples
+                    p.derp_window_samples = s.derp_window_samples
+                    sample_had_derp_pct = true
+                }
+                if s.has_via_derp {
+                    sample_has_via_derp = true
+                    sample_via_derp = s.via_derp
+                    if s.via_derp && p.online {
+                        p.connection_mode = "derp"
+                        if !s.derp_relay.is_empty() {
+                            p.active_derp_relay = s.derp_relay.clone()
+                        }
+                        p.unexpected_derp = !p.allow_derp
+                    }
+                }
+            }
+
+            if use_state {
+                let peer_key = std.text.ascii_lower_str(ms_trim_trailing_dot(p.name))
+                if !peer_key.is_empty() {
+                    let ridx = ms_find_or_add_roll_state(mut state, peer_key)
+                    if p.rtt_ms >= 0 {
+                        if p.rtt_ms >= local_rtt_warn {
+                            state.peers[ridx].high_rtt_streak += 1
+                        } else {
+                            state.peers[ridx].high_rtt_streak = 0
+                        }
+                        if !sample_had_streak {
+                            p.high_rtt_streak = state.peers[ridx].high_rtt_streak
+                        }
+                    }
+                    if p.online {
+                        let obs_opt: Option<i64> = if p.connection_mode == "derp" || (sample_has_via_derp && sample_via_derp) {
+                            .Some(1)
+                        } else if p.connection_mode == "direct" || (sample_has_via_derp && !sample_via_derp) {
+                            .Some(0)
+                        } else {
+                            .None
+                        }
+                        if obs_opt is .Some(flag) {
+                            state.peers[ridx].recent_derp.push(flag)
+                            let cur_len = state.peers[ridx].recent_derp.len().to_i64()
+                            if cur_len > max_win {
+                                let trim_start = (cur_len - max_win).to_u64()
+                                let trimmed = Vec.with_capacity<i64>(max_win.to_u64())
+                                for k in trim_start..state.peers[ridx].recent_derp.len() {
+                                    trimmed.push(state.peers[ridx].recent_derp[k])
+                                }
+                                state.peers[ridx].recent_derp = trimmed
+                            }
+                        }
+                        let win_len = state.peers[ridx].recent_derp.len().to_i64()
+                        if win_len > 0 && !sample_had_derp_pct {
+                            let d_cnt: i64 = 0
+                            for k in 0..state.peers[ridx].recent_derp.len() {
+                                if state.peers[ridx].recent_derp[k] > 0 {
+                                    d_cnt += 1
+                                }
+                            }
+                            p.derp_samples = d_cnt
+                            p.derp_window_samples = win_len
+                            p.derp_fallback_pct = compute_pct_safe(d_cnt, win_len)
+                        }
+                    }
+                }
+            }
+
+            if p.unexpected_derp && p.online {
+                unexpected_derp_peers += 1
+            }
+            if p.online && p.rtt_ms >= local_rtt_warn && ((p.high_rtt_streak >= local_rtt_sustained) || (p.high_rtt_streak < 0 && p.rtt_samples >= local_rtt_sustained)) {
+                high_rtt_peers += 1
+            }
+            if p.online && !p.allow_derp && p.derp_fallback_pct >= local_derp_warn && (p.derp_window_samples <= 0 || p.derp_window_samples >= local_derp_min) {
+                frequent_derp_peers += 1
+            }
+        }
+
+        out.push(fleet_core.FactInput {
+            entity_key: f.entity_key.clone(),
+            kind: f.kind.clone(),
+            payload_json: std.json.encode(p),
+            host: f.host.clone(),
+        })
+    }
+
+    if status_idx is .Some(sidx) {
+        if (try std.json.decode<TailscaleStatusPayload>(out[sidx].payload_json)) is .Ok(sp) {
+            sp.unexpected_derp_count = unexpected_derp_peers
+            sp.high_rtt_peers_count = high_rtt_peers
+            sp.frequent_derp_peers_count = frequent_derp_peers
+            out[sidx].payload_json = std.json.encode(sp)
+        }
+    }
+
+    out
 }
 
 // ============================================================================
@@ -1924,6 +2561,72 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
         if ms_toml_opt_str(ts, "tailscale", "status_file")? is .Some(p) {
             cfg.tailscale_status_file = p.trim()
         }
+        if ms_toml_opt_str(ts, "tailscale", "rtt_file")? is .Some(p) {
+            cfg.tailscale_rtt_file = p.trim()
+        }
+        if ms_toml_opt_str(ts, "tailscale", "state_file")? is .Some(p) {
+            cfg.tailscale_state_file = p.trim()
+        }
+        if ms_toml_opt_bool(ts, "tailscale", "probe_rtt")? is .Some(b) {
+            cfg.probe_rtt = b
+        }
+        if ms_toml_opt_str_list(ts, "tailscale", "rtt_peers")? is .Some(l) {
+            cfg.rtt_peers = l
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "rtt_ping_count")? is .Some(v) {
+            if v < 1 || v > 10 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.rtt_ping_count' must be between 1 and 10 (got $v)" }
+            }
+            cfg.rtt_ping_count = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "rtt_ping_timeout_secs")? is .Some(v) {
+            if v < 1 || v > 30 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.rtt_ping_timeout_secs' must be between 1 and 30 (got $v)" }
+            }
+            cfg.rtt_ping_timeout_secs = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "rtt_warn_ms")? is .Some(v) {
+            if v < 0 || v > 60_000 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.rtt_warn_ms' must be between 0 and 60000 (got $v)" }
+            }
+            cfg.rtt_warn_ms = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "rtt_critical_ms")? is .Some(v) {
+            if v < 0 || v > 60_000 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.rtt_critical_ms' must be between 0 and 60000 (got $v)" }
+            }
+            cfg.rtt_critical_ms = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "rtt_sustained_samples")? is .Some(v) {
+            if v < 1 || v > 100 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.rtt_sustained_samples' must be between 1 and 100 (got $v)" }
+            }
+            cfg.rtt_sustained_samples = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "derp_fallback_warn_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.derp_fallback_warn_pct' must be between 0 and 100 (got $v)" }
+            }
+            cfg.derp_fallback_warn_pct = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "derp_fallback_critical_pct")? is .Some(v) {
+            if v < 0 || v > 100 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.derp_fallback_critical_pct' must be between 0 and 100 (got $v)" }
+            }
+            cfg.derp_fallback_critical_pct = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "derp_window_samples")? is .Some(v) {
+            if v < 1 || v > 100 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.derp_window_samples' must be between 1 and 100 (got $v)" }
+            }
+            cfg.derp_window_samples = v
+        }
+        if ms_toml_opt_i64(ts, "tailscale", "derp_fallback_min_samples")? is .Some(v) {
+            if v < 1 || v > 100 {
+                fail fleet_core.ConfigError { message: "config field 'tailscale.derp_fallback_min_samples' must be between 1 and 100 (got $v)" }
+            }
+            cfg.derp_fallback_min_samples = v
+        }
         if ms_toml_opt_str_list(ts, "tailscale", "always_on_peers")? is .Some(l) {
             cfg.always_on_peers = l
         }
@@ -1951,6 +2654,12 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
     }
     if cfg.key_expiry_warn_days > 0 && cfg.key_expiry_critical_days > cfg.key_expiry_warn_days {
         fail fleet_core.ConfigError { message: "tailscale.key_expiry_critical_days (${cfg.key_expiry_critical_days}) must not exceed key_expiry_warn_days (${cfg.key_expiry_warn_days})" }
+    }
+    if cfg.rtt_warn_ms > 0 && cfg.rtt_critical_ms > 0 && cfg.rtt_warn_ms > cfg.rtt_critical_ms {
+        fail fleet_core.ConfigError { message: "tailscale.rtt_warn_ms (${cfg.rtt_warn_ms}) must not exceed rtt_critical_ms (${cfg.rtt_critical_ms})" }
+    }
+    if cfg.derp_fallback_warn_pct > 0 && cfg.derp_fallback_critical_pct > 0 && cfg.derp_fallback_warn_pct > cfg.derp_fallback_critical_pct {
+        fail fleet_core.ConfigError { message: "tailscale.derp_fallback_warn_pct (${cfg.derp_fallback_warn_pct}) must not exceed derp_fallback_critical_pct (${cfg.derp_fallback_critical_pct})" }
     }
 
     if ms_toml_opt_table(doc, "root", "backups")? is .Some(bk) {
@@ -2232,6 +2941,19 @@ pub fn build_mesh_storage_collect_config(
     let cli_interval: Option<i64> = .None
     let cli_ts_enabled: Option<bool> = .None
     let cli_ts_file: Option<str> = .None
+    let cli_ts_rtt_file: Option<str> = .None
+    let cli_ts_state_file: Option<str> = .None
+    let cli_probe_rtt: Option<bool> = .None
+    let cli_rtt_peers = Vec.new<str>()
+    let cli_rtt_ping_count: Option<i64> = .None
+    let cli_rtt_ping_timeout: Option<i64> = .None
+    let cli_rtt_warn_ms: Option<i64> = .None
+    let cli_rtt_crit_ms: Option<i64> = .None
+    let cli_rtt_sustained: Option<i64> = .None
+    let cli_derp_warn_pct: Option<i64> = .None
+    let cli_derp_crit_pct: Option<i64> = .None
+    let cli_derp_window: Option<i64> = .None
+    let cli_derp_min_samples: Option<i64> = .None
     let cli_always_on = Vec.new<str>()
     let cli_always_on_tags = Vec.new<str>()
     let cli_allow_derp = Vec.new<str>()
@@ -2285,6 +3007,111 @@ pub fn build_mesh_storage_collect_config(
         } else if a == "--tailscale-status-file" {
             if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--tailscale-status-file requires a file path" } }
             cli_ts_file = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--tailscale-rtt-file" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--tailscale-rtt-file requires a file path" } }
+            cli_ts_rtt_file = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--state-file" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--state-file requires a file path" } }
+            cli_ts_state_file = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--probe-rtt" {
+            cli_probe_rtt = .Some(true)
+            i += 1
+        } else if a == "--rtt-peer" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--rtt-peer requires a peer name" } }
+            cli_rtt_peers.push(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--rtt-ping-count" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--rtt-ping-count requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --rtt-ping-count '${ms_args[i + 1]}'" },
+            }
+            if n < 1 || n > 10 {
+                fail fleet_core.ConfigError { message: "--rtt-ping-count must be between 1 and 10 (got $n)" }
+            }
+            cli_rtt_ping_count = .Some(n)
+            i += 2
+        } else if a == "--rtt-ping-timeout-secs" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--rtt-ping-timeout-secs requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --rtt-ping-timeout-secs '${ms_args[i + 1]}'" },
+            }
+            if n < 1 || n > 30 {
+                fail fleet_core.ConfigError { message: "--rtt-ping-timeout-secs must be between 1 and 30 (got $n)" }
+            }
+            cli_rtt_ping_timeout = .Some(n)
+            i += 2
+        } else if a == "--rtt-warn-ms" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--rtt-warn-ms requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --rtt-warn-ms '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 60_000 {
+                fail fleet_core.ConfigError { message: "--rtt-warn-ms must be between 0 and 60000 (got $n)" }
+            }
+            cli_rtt_warn_ms = .Some(n)
+            i += 2
+        } else if a == "--rtt-critical-ms" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--rtt-critical-ms requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --rtt-critical-ms '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 60_000 {
+                fail fleet_core.ConfigError { message: "--rtt-critical-ms must be between 0 and 60000 (got $n)" }
+            }
+            cli_rtt_crit_ms = .Some(n)
+            i += 2
+        } else if a == "--rtt-sustained-samples" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--rtt-sustained-samples requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --rtt-sustained-samples '${ms_args[i + 1]}'" },
+            }
+            if n < 1 || n > 100 {
+                fail fleet_core.ConfigError { message: "--rtt-sustained-samples must be between 1 and 100 (got $n)" }
+            }
+            cli_rtt_sustained = .Some(n)
+            i += 2
+        } else if a == "--derp-fallback-warn-pct" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--derp-fallback-warn-pct requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --derp-fallback-warn-pct '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 {
+                fail fleet_core.ConfigError { message: "--derp-fallback-warn-pct must be between 0 and 100 (got $n)" }
+            }
+            cli_derp_warn_pct = .Some(n)
+            i += 2
+        } else if a == "--derp-fallback-critical-pct" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--derp-fallback-critical-pct requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --derp-fallback-critical-pct '${ms_args[i + 1]}'" },
+            }
+            if n < 0 || n > 100 {
+                fail fleet_core.ConfigError { message: "--derp-fallback-critical-pct must be between 0 and 100 (got $n)" }
+            }
+            cli_derp_crit_pct = .Some(n)
+            i += 2
+        } else if a == "--derp-window-samples" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--derp-window-samples requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --derp-window-samples '${ms_args[i + 1]}'" },
+            }
+            if n < 1 || n > 100 {
+                fail fleet_core.ConfigError { message: "--derp-window-samples must be between 1 and 100 (got $n)" }
+            }
+            cli_derp_window = .Some(n)
+            i += 2
+        } else if a == "--derp-fallback-min-samples" {
+            if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--derp-fallback-min-samples requires an integer" } }
+            let n = std.num.parse_i64(ms_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail fleet_core.ConfigError { message: "invalid --derp-fallback-min-samples '${ms_args[i + 1]}'" },
+            }
+            if n < 1 || n > 100 {
+                fail fleet_core.ConfigError { message: "--derp-fallback-min-samples must be between 1 and 100 (got $n)" }
+            }
+            cli_derp_min_samples = .Some(n)
             i += 2
         } else if a == "--always-on-peer" {
             if i + 1 >= ms_args.len { fail fleet_core.ConfigError { message: "--always-on-peer requires a peer name" } }
@@ -2434,6 +3261,21 @@ pub fn build_mesh_storage_collect_config(
     if cli_interval is .Some(iv) { cfg.interval_secs = iv }
     if cli_ts_enabled is .Some(b) { cfg.tailscale_enabled = b }
     if cli_ts_file is .Some(p) { cfg.tailscale_status_file = p }
+    if cli_ts_rtt_file is .Some(p) { cfg.tailscale_rtt_file = p }
+    if cli_ts_state_file is .Some(p) { cfg.tailscale_state_file = p }
+    if cli_probe_rtt is .Some(b) { cfg.probe_rtt = b }
+    if cli_rtt_ping_count is .Some(v) { cfg.rtt_ping_count = v }
+    if cli_rtt_ping_timeout is .Some(v) { cfg.rtt_ping_timeout_secs = v }
+    if cli_rtt_warn_ms is .Some(v) { cfg.rtt_warn_ms = v }
+    if cli_rtt_crit_ms is .Some(v) { cfg.rtt_critical_ms = v }
+    if cli_rtt_sustained is .Some(v) { cfg.rtt_sustained_samples = v }
+    if cli_derp_warn_pct is .Some(v) { cfg.derp_fallback_warn_pct = v }
+    if cli_derp_crit_pct is .Some(v) { cfg.derp_fallback_critical_pct = v }
+    if cli_derp_window is .Some(v) { cfg.derp_window_samples = v }
+    if cli_derp_min_samples is .Some(v) { cfg.derp_fallback_min_samples = v }
+    for j in 0..cli_rtt_peers.len() {
+        if !cli_rtt_peers[j].is_empty() { cfg.rtt_peers.push(cli_rtt_peers[j].clone()) }
+    }
     if cli_key_warn is .Some(v) { cfg.key_expiry_warn_days = v }
     if cli_key_crit is .Some(v) { cfg.key_expiry_critical_days = v }
     if cli_backup_max_age is .Some(v) { cfg.backup_max_age_secs = v }
@@ -2486,6 +3328,12 @@ pub fn build_mesh_storage_collect_config(
 
     if cfg.key_expiry_warn_days > 0 && cfg.key_expiry_critical_days > cfg.key_expiry_warn_days {
         fail fleet_core.ConfigError { message: "--key-expiry-critical-days (${cfg.key_expiry_critical_days}) must not exceed --key-expiry-warn-days (${cfg.key_expiry_warn_days})" }
+    }
+    if cfg.rtt_warn_ms > 0 && cfg.rtt_critical_ms > 0 && cfg.rtt_warn_ms > cfg.rtt_critical_ms {
+        fail fleet_core.ConfigError { message: "--rtt-warn-ms (${cfg.rtt_warn_ms}) must not exceed --rtt-critical-ms (${cfg.rtt_critical_ms})" }
+    }
+    if cfg.derp_fallback_warn_pct > 0 && cfg.derp_fallback_critical_pct > 0 && cfg.derp_fallback_warn_pct > cfg.derp_fallback_critical_pct {
+        fail fleet_core.ConfigError { message: "--derp-fallback-warn-pct (${cfg.derp_fallback_warn_pct}) must not exceed --derp-fallback-critical-pct (${cfg.derp_fallback_critical_pct})" }
     }
     if cfg.pool_warn_pct > cfg.pool_critical_pct {
         fail fleet_core.ConfigError { message: "--pool-warn-pct (${cfg.pool_warn_pct}) must not exceed --pool-critical-pct (${cfg.pool_critical_pct})" }
@@ -2546,11 +3394,79 @@ pub fn collect_mesh_storage_facts(
             let parsed_res = try parse_tailscale_status_json(raw_ts, cfg, now_secs)
             match parsed_res {
                 .Ok(ts_facts) => {
-                    for i in 0..ts_facts.len() {
+                    let rtt_map = Map.new<str, TailscalePeerRttSample>()
+                    if !cfg.tailscale_rtt_file.is_empty() {
+                        match (try ms_read_bounded_text(cfg.tailscale_rtt_file)) {
+                            .Ok(raw_rtt) => {
+                                match (try parse_tailscale_rtt_json(raw_rtt)) {
+                                    .Ok(m) => rtt_map = m,
+                                    .Err(e) => {
+                                        any_probe_failed = true
+                                        facts.push(build_probe_alert_fact("tailscale-rtt", cfg.host, e.message))
+                                    },
+                                }
+                            },
+                            .Err(e) => {
+                                any_probe_failed = true
+                                facts.push(build_probe_alert_fact("tailscale-rtt", cfg.host, e.message))
+                            },
+                        }
+                    } else if cfg.probe_rtt {
+                        let ping_count_s = "${cfg.rtt_ping_count}"
+                        let ping_timeout_s = "${cfg.rtt_ping_timeout_secs}s"
+                        for i in 0..ts_facts.len() {
+                            if ts_facts[i].kind != "tailscale_peer" {
+                                continue
+                            }
+                            let peer = std.json.decode<TailscalePeerPayload>(ts_facts[i].payload_json) catch {
+                                std.json.Bad { .. } => continue,
+                            }
+                            if peer.is_self || !peer.present || !peer.online {
+                                continue
+                            }
+                            if !cfg.rtt_peers.is_empty() && !ms_peer_matches_list(cfg.rtt_peers.view_of(), peer.name, peer.hostname, peer.dns_name) {
+                                continue
+                            }
+                            let target = if !peer.dns_name.is_empty() { peer.dns_name.clone() } else { peer.name.clone() }
+                            match run_cmd_exec("tailscale", ["ping", "-c", ping_count_s.clone(), "--timeout", ping_timeout_s.clone(), target]) {
+                                CmdExecResult.Ok { stdout, .. } => {
+                                    if parse_tailscale_ping_output(peer.name, stdout) is .Some(s) {
+                                        ms_insert_rtt_sample(mut rtt_map, move s)
+                                    }
+                                },
+                                CmdExecResult.Nonzero { stdout, .. } => {
+                                    if parse_tailscale_ping_output(peer.name, stdout) is .Some(s) {
+                                        ms_insert_rtt_sample(mut rtt_map, move s)
+                                    }
+                                },
+                                CmdExecResult.Missing => break,
+                            }
+                        }
+                    }
+
+                    let use_state = !cfg.tailscale_state_file.is_empty()
+                    let final_ts_facts = if use_state || rtt_map.len() > 0 {
+                        let st = if use_state { load_mesh_storage_state(cfg.tailscale_state_file) } else { MeshStorageState {} }
+                        let updated = apply_tailscale_rtt_and_state(
+                            ts_facts.view_of(),
+                            rtt_map,
+                            mut st,
+                            cfg,
+                            use_state,
+                        )
+                        if use_state {
+                            save_mesh_storage_state(cfg.tailscale_state_file, st)
+                        }
+                        updated
+                    } else {
+                        ts_facts
+                    }
+
+                    for i in 0..final_ts_facts.len() {
                         facts.push(fleet_core.FactInput {
-                            entity_key: ts_facts[i].entity_key.clone(),
-                            kind: ts_facts[i].kind.clone(),
-                            payload_json: ts_facts[i].payload_json.clone(),
+                            entity_key: final_ts_facts[i].entity_key.clone(),
+                            kind: final_ts_facts[i].kind.clone(),
+                            payload_json: final_ts_facts[i].payload_json.clone(),
                         })
                     }
                 },

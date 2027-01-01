@@ -2246,6 +2246,99 @@ priv fn eval_tailscale_peer(
         })
     }
 
+    let is_self = json_bool(e.payload_json, "is_self", false)
+    if present && online && !is_self {
+        let rtt_ms = json_i64(e.payload_json, "rtt_ms", -1)
+        let rtt_p90_ms = json_i64(e.payload_json, "rtt_p90_ms", -1)
+        let rtt_max_ms = json_i64(e.payload_json, "rtt_max_ms", -1)
+        let rtt_samples = json_i64(e.payload_json, "rtt_samples", 0)
+        let high_rtt_streak = json_i64(e.payload_json, "high_rtt_streak", -1)
+
+        let rtt_warn = resolve_budget_threshold(json_i64(e.payload_json, "rtt_warn_ms", -1), cfg.mesh_peer_rtt_warn_ms)
+        let rtt_crit = resolve_budget_threshold(json_i64(e.payload_json, "rtt_critical_ms", -1), cfg.mesh_peer_rtt_critical_ms)
+        let rtt_sustained = resolve_budget_threshold(json_i64(e.payload_json, "rtt_sustained_samples", -1), cfg.mesh_peer_rtt_sustained_samples)
+        let eff_sustained = if rtt_sustained <= 0 { 1 } else { rtt_sustained }
+
+        let is_sustained = if high_rtt_streak >= 0 {
+            high_rtt_streak >= eff_sustained
+        } else if rtt_samples > 0 {
+            rtt_samples >= eff_sustained
+        } else {
+            eff_sustained <= 1
+        }
+        if rtt_ms >= 0 && is_sustained {
+            let rtt_sev = if rtt_crit > 0 && rtt_ms >= rtt_crit {
+                "critical"
+            } else if rtt_warn > 0 && rtt_ms >= rtt_warn {
+                "warn"
+            } else {
+                ""
+            }
+            if !rtt_sev.is_empty() {
+                let stats = Vec.new<str>()
+                if rtt_p90_ms >= 0 { stats.push("p90=${rtt_p90_ms}ms") }
+                if rtt_max_ms >= 0 { stats.push("max=${rtt_max_ms}ms") }
+                if high_rtt_streak > 0 {
+                    stats.push("streak=$high_rtt_streak")
+                } else if rtt_samples > 0 {
+                    stats.push("samples=$rtt_samples")
+                }
+                let stat_tag = if stats.is_empty() { "" } else { " (${std.text.join(stats, ", ")})" }
+                out.push(fleet_core.AnomalyFinding {
+                    dedup_key: "tailscale_peer_rtt:${e.host}:$name",
+                    severity: rtt_sev,
+                    category: "network",
+                    host: e.host.clone(),
+                    entity_key: e.entity_key.clone(),
+                    title: "Sustained high Tailscale RTT to $name (${rtt_ms}ms)",
+                    summary: "Tailscale peer '$name' from ${e.host} has sustained RTT ${rtt_ms}ms$stat_tag (warn >= ${rtt_warn}ms, critical >= ${rtt_crit}ms, sustained >= ${eff_sustained} sample(s))",
+                    evidence_json: e.payload_json.clone(),
+                })
+            }
+        }
+
+        if !allow_derp {
+            let derp_samples = json_i64(e.payload_json, "derp_samples", 0)
+            let derp_window = json_i64(e.payload_json, "derp_window_samples", 0)
+            let raw_derp_pct = json_i64(e.payload_json, "derp_fallback_pct", -1)
+            let derp_pct = if raw_derp_pct >= 0 {
+                clamp_i64(raw_derp_pct, 0, 100)
+            } else if derp_window > 0 {
+                clamp_i64(fleet_core.safe_ratio_x100(derp_samples, derp_window), 0, 100)
+            } else {
+                -1
+            }
+            let derp_warn = resolve_budget_threshold(json_i64(e.payload_json, "derp_fallback_warn_pct", -1), cfg.mesh_derp_fallback_warn_pct)
+            let derp_crit = resolve_budget_threshold(json_i64(e.payload_json, "derp_fallback_critical_pct", -1), cfg.mesh_derp_fallback_critical_pct)
+            let derp_min = resolve_budget_threshold(json_i64(e.payload_json, "derp_fallback_min_samples", -1), cfg.mesh_derp_fallback_min_samples)
+            let eff_min = if derp_min <= 0 { 1 } else { derp_min }
+            let has_enough = if derp_window > 0 { derp_window >= eff_min } else { raw_derp_pct >= 0 }
+            if derp_pct >= 0 && has_enough {
+                let derp_sev = if derp_crit > 0 && derp_pct >= derp_crit {
+                    "critical"
+                } else if derp_warn > 0 && derp_pct >= derp_warn {
+                    "warn"
+                } else {
+                    ""
+                }
+                if !derp_sev.is_empty() {
+                    let sample_ctx = if derp_window > 0 { " ($derp_samples/$derp_window samples)" } else { "" }
+                    let relay_tag = if relay.is_empty() { "" } else { " via DERP($relay)" }
+                    out.push(fleet_core.AnomalyFinding {
+                        dedup_key: "tailscale_derp_fallback:${e.host}:$name",
+                        severity: derp_sev,
+                        category: "network",
+                        host: e.host.clone(),
+                        entity_key: e.entity_key.clone(),
+                        title: "Frequent DERP fallback for peer $name (${derp_pct}%)",
+                        summary: "Tailscale peer '$name' from ${e.host} fell back to DERP in ${derp_pct}% of observations$sample_ctx$relay_tag (warn >= ${derp_warn}%, critical >= ${derp_crit}%)",
+                        evidence_json: e.payload_json.clone(),
+                    })
+                }
+            }
+        }
+    }
+
     let key_disabled = json_bool(e.payload_json, "key_expiry_disabled", false)
     let key_expired = json_bool(e.payload_json, "key_expired", false)
     let key_expiry_ts = json_i64(e.payload_json, "key_expiry_ts", 0)
@@ -2918,6 +3011,149 @@ priv fn eval_ci_quota(e: fleet_core.EntityRecord, now_secs: i64, cfg: fleet_core
             entity_key: e.entity_key.clone(),
             title: "Low CI $unit headroom: $label",
             summary: "CI quota for '$label'$quota_ctx breached headroom thresholds: ${std.text.join(reasons, "; ")}",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+}
+
+priv fn eval_ci_velocity(e: fleet_core.EntityRecord, now_secs: i64, cfg: fleet_core.ThresholdsConfig, mut out: Vec<fleet_core.AnomalyFinding>) {
+    let provider = json_str(e.payload_json, "provider", "ci")
+    let scope = json_str(e.payload_json, "scope", e.entity_key)
+    let window = json_str(e.payload_json, "window", "24h")
+    let label = if scope.is_empty() { provider.clone() } else { "$provider/$scope" }
+    if eval_budget_telemetry_health(e, "CI velocity", label, now_secs, cfg, mut out) {
+        return
+    }
+
+    let merged_prs_24h = json_i64(e.payload_json, "merged_prs_24h", -1)
+    let runs_total = json_i64(e.payload_json, "runs_total", 0)
+    let runs_passed = json_i64(e.payload_json, "runs_passed", 0)
+    let runs_failed = json_i64(e.payload_json, "runs_failed", 0)
+    let raw_pass_pct = json_i64(e.payload_json, "pass_rate_pct", -1)
+    let raw_fail_pct = json_i64(e.payload_json, "fail_rate_pct", -1)
+
+    let eff_fail_pct = if raw_fail_pct >= 0 {
+        clamp_i64(raw_fail_pct, 0, 100)
+    } else if runs_total > 0 {
+        clamp_i64(fleet_core.safe_ratio_x100(runs_failed, runs_total), 0, 100)
+    } else if raw_pass_pct >= 0 {
+        100 - clamp_i64(raw_pass_pct, 0, 100)
+    } else {
+        -1
+    }
+    let eff_pass_pct = if raw_pass_pct >= 0 {
+        clamp_i64(raw_pass_pct, 0, 100)
+    } else if runs_total > 0 {
+        clamp_i64(fleet_core.safe_ratio_x100(runs_passed, runs_total), 0, 100)
+    } else if eff_fail_pct >= 0 {
+        100 - eff_fail_pct
+    } else {
+        -1
+    }
+
+    let qw_p50 = json_i64(e.payload_json, "queue_wait_p50_secs", -1)
+    let qw_p90 = json_i64(e.payload_json, "queue_wait_p90_secs", -1)
+    let qw_max = json_i64(e.payload_json, "queue_wait_max_secs", -1)
+    let dur_p50 = json_i64(e.payload_json, "duration_p50_secs", -1)
+    let dur_p90 = json_i64(e.payload_json, "duration_p90_secs", -1)
+    let dur_max = json_i64(e.payload_json, "duration_max_secs", -1)
+
+    let fail_warn = resolve_budget_threshold(json_i64(e.payload_json, "fail_rate_warn_pct", -1), cfg.budget_ci_fail_rate_warn_pct)
+    let fail_crit = resolve_budget_threshold(json_i64(e.payload_json, "fail_rate_critical_pct", -1), cfg.budget_ci_fail_rate_critical_pct)
+    let min_runs_raw = resolve_budget_threshold(json_i64(e.payload_json, "min_runs", -1), cfg.budget_ci_min_runs)
+    let eff_min_runs = if min_runs_raw <= 0 { 1 } else { min_runs_raw }
+
+    let qw_p90_warn = resolve_budget_threshold(json_i64(e.payload_json, "queue_wait_p90_warn_secs", -1), cfg.budget_ci_queue_wait_p90_warn_secs)
+    let qw_p90_crit = resolve_budget_threshold(json_i64(e.payload_json, "queue_wait_p90_critical_secs", -1), cfg.budget_ci_queue_wait_p90_critical_secs)
+    let qw_max_warn = resolve_budget_threshold(json_i64(e.payload_json, "queue_wait_max_warn_secs", -1), cfg.budget_ci_queue_wait_max_warn_secs)
+    let qw_max_crit = resolve_budget_threshold(json_i64(e.payload_json, "queue_wait_max_critical_secs", -1), cfg.budget_ci_queue_wait_max_critical_secs)
+
+    let dur_p90_warn = resolve_budget_threshold(json_i64(e.payload_json, "duration_p90_warn_secs", -1), cfg.budget_ci_duration_p90_warn_secs)
+    let dur_p90_crit = resolve_budget_threshold(json_i64(e.payload_json, "duration_p90_critical_secs", -1), cfg.budget_ci_duration_p90_critical_secs)
+    let dur_max_warn = resolve_budget_threshold(json_i64(e.payload_json, "duration_max_warn_secs", -1), cfg.budget_ci_duration_max_warn_secs)
+    let dur_max_crit = resolve_budget_threshold(json_i64(e.payload_json, "duration_max_critical_secs", -1), cfg.budget_ci_duration_max_critical_secs)
+
+    let pr_warn_min = resolve_budget_threshold(json_i64(e.payload_json, "merged_prs_24h_warn_min", -1), cfg.budget_ci_merged_prs_24h_warn_min)
+    let pr_crit_min = resolve_budget_threshold(json_i64(e.payload_json, "merged_prs_24h_critical_min", -1), cfg.budget_ci_merged_prs_24h_critical_min)
+
+    let sev = ""
+    let reasons = Vec.new<str>()
+
+    let enough_runs = runs_total <= 0 || runs_total >= eff_min_runs
+    if eff_fail_pct >= 0 && enough_runs {
+        let run_ctx = if runs_total > 0 { ", $runs_failed/$runs_total failed" } else { "" }
+        let pass_ctx = if eff_pass_pct >= 0 { "pass=${eff_pass_pct}%$run_ctx" } else { "runs=$runs_total$run_ctx" }
+        if fail_crit > 0 && eff_fail_pct >= fail_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("fail_rate=${eff_fail_pct}% ($pass_ctx; critical >= ${fail_crit}%)")
+        } else if fail_warn > 0 && eff_fail_pct >= fail_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("fail_rate=${eff_fail_pct}% ($pass_ctx; warn >= ${fail_warn}%)")
+        }
+    }
+
+    if qw_p90 >= 0 {
+        if qw_p90_crit > 0 && qw_p90 >= qw_p90_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("queue_wait p90=${qw_p90}s (critical >= ${qw_p90_crit}s)")
+        } else if qw_p90_warn > 0 && qw_p90 >= qw_p90_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("queue_wait p90=${qw_p90}s (warn >= ${qw_p90_warn}s)")
+        }
+    }
+    if qw_max >= 0 {
+        if qw_max_crit > 0 && qw_max >= qw_max_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("queue_wait max=${qw_max}s (critical >= ${qw_max_crit}s)")
+        } else if qw_max_warn > 0 && qw_max >= qw_max_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("queue_wait max=${qw_max}s (warn >= ${qw_max_warn}s)")
+        }
+    }
+
+    if dur_p90 >= 0 {
+        if dur_p90_crit > 0 && dur_p90 >= dur_p90_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("duration p90=${dur_p90}s (critical >= ${dur_p90_crit}s)")
+        } else if dur_p90_warn > 0 && dur_p90 >= dur_p90_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("duration p90=${dur_p90}s (warn >= ${dur_p90_warn}s)")
+        }
+    }
+    if dur_max >= 0 {
+        if dur_max_crit > 0 && dur_max >= dur_max_crit {
+            sev = max_severity(sev, "critical")
+            reasons.push("duration max=${dur_max}s (critical >= ${dur_max_crit}s)")
+        } else if dur_max_warn > 0 && dur_max >= dur_max_warn {
+            sev = max_severity(sev, "warn")
+            reasons.push("duration max=${dur_max}s (warn >= ${dur_max_warn}s)")
+        }
+    }
+
+    if merged_prs_24h >= 0 && (pr_warn_min > 0 || pr_crit_min > 0) {
+        if pr_crit_min > 0 && merged_prs_24h < pr_crit_min {
+            sev = max_severity(sev, "critical")
+            reasons.push("merged_prs_24h=$merged_prs_24h < critical min $pr_crit_min")
+        } else if pr_warn_min > 0 && merged_prs_24h < pr_warn_min {
+            sev = max_severity(sev, "warn")
+            reasons.push("merged_prs_24h=$merged_prs_24h < warn min $pr_warn_min")
+        }
+    }
+
+    if !reasons.is_empty() {
+        let extras = Vec.new<str>()
+        if merged_prs_24h >= 0 { extras.push("merged_prs_24h=$merged_prs_24h") }
+        if qw_p50 >= 0 { extras.push("queue_p50=${qw_p50}s") }
+        if dur_p50 >= 0 { extras.push("dur_p50=${dur_p50}s") }
+        let extra_ctx = if extras.is_empty() { "" } else { "; ${std.text.join(extras, ", ")}" }
+        out.push(fleet_core.AnomalyFinding {
+            dedup_key: "ci_velocity:${e.host}:$label",
+            severity: sev,
+            category: "ci",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "CI velocity / queue degradation: $label ($window)",
+            summary: "CI summary for '$label' ($window$extra_ctx) breached thresholds: ${std.text.join(reasons, "; ")}",
             evidence_json: e.payload_json.clone(),
         })
     }
@@ -6083,6 +6319,7 @@ pub fn evaluate_anomalies(
             "token_burn" => eval_token_burn(e, now_secs, cfg, mut out),
             "ai_quota" => eval_ai_quota(e, now_secs, cfg, mut out),
             "ci_quota" => eval_ci_quota(e, now_secs, cfg, mut out),
+            "ci_velocity" => eval_ci_velocity(e, now_secs, cfg, mut out),
             "cloud_budget" => eval_cloud_budget(e, now_secs, cfg, mut out),
             "tailscale_status" => eval_tailscale_status(e, mut out),
             "tailscale_peer" => eval_tailscale_peer(e, now_secs, cfg, mut out),

@@ -23,6 +23,19 @@ pub struct BudgetSourceSpec {
     pub remaining_critical_pct: i64 = -1,
     pub remaining_warn_floor: i64 = -1,
     pub remaining_critical_floor: i64 = -1,
+    pub fail_rate_warn_pct: i64 = -1,
+    pub fail_rate_critical_pct: i64 = -1,
+    pub ci_min_runs: i64 = -1,
+    pub queue_wait_p90_warn_secs: i64 = -1,
+    pub queue_wait_p90_critical_secs: i64 = -1,
+    pub queue_wait_max_warn_secs: i64 = -1,
+    pub queue_wait_max_critical_secs: i64 = -1,
+    pub duration_p90_warn_secs: i64 = -1,
+    pub duration_p90_critical_secs: i64 = -1,
+    pub duration_max_warn_secs: i64 = -1,
+    pub duration_max_critical_secs: i64 = -1,
+    pub merged_prs_24h_warn_min: i64 = -1,
+    pub merged_prs_24h_critical_min: i64 = -1,
     pub cloud_warn_pct: i64 = -1,
     pub cloud_critical_pct: i64 = -1,
     pub spend_warn_cents: i64 = -1,
@@ -113,6 +126,45 @@ pub struct CiQuotaPayload {
     pub remaining_critical_pct: i64 = -1,
     pub remaining_warn_floor: i64 = -1,
     pub remaining_critical_floor: i64 = -1,
+}
+
+/// Normalized CI velocity, run pass/fail rate, and queue-wait/duration summary payload (`kind: "ci_velocity"`).
+@derive(std.Json)
+pub struct CiVelocityPayload {
+    pub provider: str,
+    pub scope: str,
+    pub window: str = "24h",
+    pub merged_prs_24h: i64 = -1,
+    pub runs_total: i64 = 0,
+    pub runs_passed: i64 = 0,
+    pub runs_failed: i64 = 0,
+    pub runs_cancelled: i64 = 0,
+    pub pass_rate_pct: i64 = -1,
+    pub fail_rate_pct: i64 = -1,
+    pub queue_wait_p50_secs: i64 = -1,
+    pub queue_wait_p90_secs: i64 = -1,
+    pub queue_wait_max_secs: i64 = -1,
+    pub duration_p50_secs: i64 = -1,
+    pub duration_p90_secs: i64 = -1,
+    pub duration_max_secs: i64 = -1,
+    pub source_label: str = "",
+    pub observed_at: i64 = 0,
+    pub max_age_secs: i64 = -1,
+    pub telemetry_missing: bool = false,
+    pub telemetry_error: str = "",
+    pub fail_rate_warn_pct: i64 = -1,
+    pub fail_rate_critical_pct: i64 = -1,
+    pub min_runs: i64 = -1,
+    pub queue_wait_p90_warn_secs: i64 = -1,
+    pub queue_wait_p90_critical_secs: i64 = -1,
+    pub queue_wait_max_warn_secs: i64 = -1,
+    pub queue_wait_max_critical_secs: i64 = -1,
+    pub duration_p90_warn_secs: i64 = -1,
+    pub duration_p90_critical_secs: i64 = -1,
+    pub duration_max_warn_secs: i64 = -1,
+    pub duration_max_critical_secs: i64 = -1,
+    pub merged_prs_24h_warn_min: i64 = -1,
+    pub merged_prs_24h_critical_min: i64 = -1,
 }
 
 /// Normalized cloud storage, egress, noncurrent-version, and upload-cap budget payload (`kind: "cloud_budget"`).
@@ -376,6 +428,23 @@ priv fn make_missing_budget_fact(kind: str, spec: BudgetSourceSpec, err_msg: str
                 payload_json: std.json.encode(CiQuotaPayload {
                     provider,
                     account,
+                    source_label: label,
+                    telemetry_missing: true,
+                    telemetry_error: err_msg.clone(),
+                }),
+            }
+        },
+        "ci_velocity" => {
+            let provider = if !spec.provider.is_empty() { normalize_ci_provider(spec.provider) } else { "ci" }
+            let scope = if !spec.account.is_empty() { spec.account.clone() } else { label.clone() }
+            let p_seg = sanitize_entity_segment(provider)
+            let s_seg = sanitize_entity_segment(scope)
+            fleet_core.FactInput {
+                entity_key: "budget/ci_velocity:missing-$p_seg-$s_seg",
+                kind: "ci_velocity",
+                payload_json: std.json.encode(CiVelocityPayload {
+                    provider,
+                    scope,
                     source_label: label,
                     telemetry_missing: true,
                     telemetry_error: err_msg.clone(),
@@ -941,6 +1010,295 @@ pub fn parse_ci_quota_json(
     out
 }
 
+priv fn normalize_ci_provider(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "github" | "github-actions" | "github_actions" | "gh-actions" | "gh_actions" | "gha" => "github_actions",
+        "circle" | "circleci" | "circle-ci" | "circle_ci" => "circleci",
+        "gitlab" | "gitlab-ci" | "gitlab_ci" => "gitlab_ci",
+        "self-hosted" | "self_hosted" | "selfhosted" => "self_hosted",
+        "" => "ci",
+        _ => low,
+    }
+}
+
+priv fn bj_opt_secs(cur: std.json.Cursor, sec_keys: [str], ms_keys: [str]) -> Option<i64> {
+    if bj_first_i64(cur, sec_keys) is .Some(s) {
+        return .Some(if s < 0 { 0 } else { s })
+    }
+    if bj_first_i64(cur, ms_keys) is .Some(ms) {
+        if ms <= 0 {
+            return .Some(0)
+        }
+        return .Some((ms + 500) / 1000)
+    }
+    .None
+}
+
+priv fn bj_opt_nested_quantiles_secs(
+    cur: std.json.Cursor,
+    obj_keys: [str],
+) -> (Option<i64>, Option<i64>, Option<i64>) {
+    for i in 0..obj_keys.len {
+        if (try cur.opt_field(obj_keys[i])) is .Ok(.Some(sub)) {
+            if (try sub.kind()) is .Ok(std.json.Kind.Object) {
+                let p50 = bj_opt_secs(sub, ["p50", "p50_secs", "median", "median_secs"], ["p50_ms", "median_ms"])
+                let p90 = bj_opt_secs(sub, ["p90", "p90_secs"], ["p90_ms"])
+                let mx = bj_opt_secs(sub, ["max", "max_secs"], ["max_ms"])
+                if p50.is_some() || p90.is_some() || mx.is_some() {
+                    return (p50, p90, mx)
+                }
+            }
+        }
+    }
+    (.None, .None, .None)
+}
+
+priv fn bj_opt_rate_pct(cur: std.json.Cursor, pct_keys: [str], unit_ratio_keys: [str]) -> Option<i64> {
+    if bj_first_i64(cur, pct_keys) is .Some(p) {
+        return .Some(clamp_pct(p))
+    }
+    for i in 0..unit_ratio_keys.len {
+        let flt_res = try cur.opt_f64(unit_ratio_keys[i])
+        if flt_res is .Ok(.Some(fv)) {
+            if fv == fv && fv >= 0.0 && fv <= 100.0 {
+                let scaled = if fv <= 1.0 { fv * 100.0 } else { fv }
+                return .Some(clamp_pct((scaled + 0.5).to_i64()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_one_ci_velocity_obj(
+    cur: std.json.Cursor,
+    spec: BudgetSourceSpec,
+    inherited_ts: i64,
+    default_max_age: i64,
+) -> Option<fleet_core.FactInput> {
+    let label = budget_source_label(spec)
+    let explicit_missing = bj_first_bool(cur, ["telemetry_missing", "missing"], false)
+    let explicit_err = bj_first_str(cur, ["telemetry_error", "error"], "")
+
+    let fallback_prov = if !spec.provider.is_empty() { spec.provider.clone() } else { "ci" }
+    let raw_provider = bj_first_str(cur, ["provider", "ci_provider", "platform", "runner_provider", "runner"], fallback_prov)
+    let provider = normalize_ci_provider(raw_provider)
+
+    let fallback_scope = if !spec.account.is_empty() { spec.account.clone() } else { label.clone() }
+    let scope = bj_first_str(
+        cur,
+        ["scope", "repo", "repository", "account", "org", "owner", "organization", "runner_pool", "pool", "workflow", "pipeline", "name"],
+        fallback_scope,
+    )
+    let window = bj_first_str(cur, ["window", "period"], "24h")
+
+    let merged_prs_opt = bj_first_i64(cur, ["merged_prs_24h", "prs_merged_24h", "merged_pr_count_24h", "merged_prs"])
+    let runs_total_opt = bj_first_i64(cur, ["runs_total", "total_runs", "ci_runs_total", "workflow_runs_total", "runs"])
+    let runs_passed_opt = bj_first_i64(cur, ["runs_passed", "passed_runs", "runs_succeeded", "success_runs", "passed"])
+    let runs_failed_opt = bj_first_i64(cur, ["runs_failed", "failed_runs", "failure_runs", "failed"])
+    let runs_cancelled = bj_first_i64(cur, ["runs_cancelled", "cancelled_runs", "canceled_runs", "cancelled"]) ?? 0
+
+    let pass_rate_opt = bj_opt_rate_pct(cur, ["pass_rate_pct", "ci_pass_rate_pct"], ["pass_rate"])
+    let fail_rate_opt = bj_opt_rate_pct(cur, ["fail_rate_pct", "ci_fail_rate_pct", "failure_rate_pct"], ["fail_rate", "failure_rate"])
+
+    let (nq_p50, nq_p90, nq_max) = bj_opt_nested_quantiles_secs(cur, ["queue_wait_secs", "queue_wait", "queue_secs"])
+    let qw_p50_opt: Option<i64> = match bj_opt_secs(cur, ["queue_wait_p50_secs", "queue_p50_secs", "queue_wait_median_secs"], ["queue_wait_p50_ms", "queue_p50_ms"]) {
+        .Some(v) => .Some(v),
+        .None => nq_p50,
+    }
+    let qw_p90_opt: Option<i64> = match bj_opt_secs(cur, ["queue_wait_p90_secs", "queue_p90_secs"], ["queue_wait_p90_ms", "queue_p90_ms"]) {
+        .Some(v) => .Some(v),
+        .None => nq_p90,
+    }
+    let qw_max_opt: Option<i64> = match bj_opt_secs(cur, ["queue_wait_max_secs", "queue_max_secs"], ["queue_wait_max_ms", "queue_max_ms"]) {
+        .Some(v) => .Some(v),
+        .None => nq_max,
+    }
+
+    let (nd_p50, nd_p90, nd_max) = bj_opt_nested_quantiles_secs(cur, ["duration_secs", "duration", "run_duration_secs", "run_duration"])
+    let dur_p50_opt: Option<i64> = match bj_opt_secs(cur, ["duration_p50_secs", "run_duration_p50_secs", "duration_median_secs"], ["duration_p50_ms", "run_duration_p50_ms"]) {
+        .Some(v) => .Some(v),
+        .None => nd_p50,
+    }
+    let dur_p90_opt: Option<i64> = match bj_opt_secs(cur, ["duration_p90_secs", "run_duration_p90_secs"], ["duration_p90_ms", "run_duration_p90_ms"]) {
+        .Some(v) => .Some(v),
+        .None => nd_p90,
+    }
+    let dur_max_opt: Option<i64> = match bj_opt_secs(cur, ["duration_max_secs", "run_duration_max_secs"], ["duration_max_ms", "run_duration_max_ms"]) {
+        .Some(v) => .Some(v),
+        .None => nd_max,
+    }
+
+    let has_signal = explicit_missing || merged_prs_opt.is_some() || runs_total_opt.is_some() ||
+        runs_passed_opt.is_some() || runs_failed_opt.is_some() || pass_rate_opt.is_some() ||
+        fail_rate_opt.is_some() || qw_p50_opt.is_some() || qw_p90_opt.is_some() || qw_max_opt.is_some() ||
+        dur_p50_opt.is_some() || dur_p90_opt.is_some() || dur_max_opt.is_some()
+    if !has_signal {
+        return .None
+    }
+
+    let runs_passed = runs_passed_opt ?? 0
+    let runs_failed = runs_failed_opt ?? 0
+    let runs_total = match runs_total_opt {
+        .Some(t) => if t < 0 { 0 } else { t },
+        .None => if runs_passed_opt.is_some() || runs_failed_opt.is_some() {
+            let sum = runs_passed + runs_failed + (if runs_cancelled > 0 { runs_cancelled } else { 0 })
+            if sum < 0 { 0 } else { sum }
+        } else {
+            0
+        },
+    }
+    if runs_total > 0 && runs_failed_opt.is_none() && runs_passed_opt.is_some() {
+        let rem = runs_total - runs_passed - (if runs_cancelled > 0 { runs_cancelled } else { 0 })
+        runs_failed = if rem > 0 { rem } else { 0 }
+    } else if runs_total > 0 && runs_passed_opt.is_none() && runs_failed_opt.is_some() {
+        let rem = runs_total - runs_failed - (if runs_cancelled > 0 { runs_cancelled } else { 0 })
+        runs_passed = if rem > 0 { rem } else { 0 }
+    }
+
+    let pass_rate_pct = match pass_rate_opt {
+        .Some(p) => p,
+        .None => if runs_total > 0 {
+            clamp_pct(fleet_core.safe_ratio_x100(runs_passed, runs_total))
+        } else if fail_rate_opt is .Some(f) {
+            clamp_pct(100 - f)
+        } else {
+            -1
+        },
+    }
+    let fail_rate_pct = match fail_rate_opt {
+        .Some(f) => f,
+        .None => if runs_total > 0 {
+            clamp_pct(fleet_core.safe_ratio_x100(runs_failed, runs_total))
+        } else if pass_rate_pct >= 0 {
+            clamp_pct(100 - pass_rate_pct)
+        } else {
+            -1
+        },
+    }
+
+    let obs_ts = bj_opt_ts(cur, inherited_ts)
+    let entry_max_age = bj_opt_i64(cur, "max_age_secs") ?? -1
+    let eff_max_age = budget_effective_max_age(entry_max_age, spec.max_age_secs, default_max_age)
+    let target_host = bj_entry_host(cur)
+
+    let payload = CiVelocityPayload {
+        provider: provider.clone(),
+        scope: scope.clone(),
+        window,
+        merged_prs_24h: merged_prs_opt ?? -1,
+        runs_total,
+        runs_passed,
+        runs_failed,
+        runs_cancelled: if runs_cancelled < 0 { 0 } else { runs_cancelled },
+        pass_rate_pct,
+        fail_rate_pct,
+        queue_wait_p50_secs: qw_p50_opt ?? -1,
+        queue_wait_p90_secs: qw_p90_opt ?? -1,
+        queue_wait_max_secs: qw_max_opt ?? -1,
+        duration_p50_secs: dur_p50_opt ?? -1,
+        duration_p90_secs: dur_p90_opt ?? -1,
+        duration_max_secs: dur_max_opt ?? -1,
+        source_label: label,
+        observed_at: obs_ts,
+        max_age_secs: eff_max_age,
+        telemetry_missing: explicit_missing,
+        telemetry_error: explicit_err,
+        fail_rate_warn_pct: budget_first_override(bj_opt_i64(cur, "fail_rate_warn_pct") ?? -1, spec.fail_rate_warn_pct),
+        fail_rate_critical_pct: budget_first_override(bj_opt_i64(cur, "fail_rate_critical_pct") ?? -1, spec.fail_rate_critical_pct),
+        min_runs: budget_first_override(bj_first_i64(cur, ["min_runs", "ci_min_runs"]) ?? -1, spec.ci_min_runs),
+        queue_wait_p90_warn_secs: budget_first_override(bj_opt_i64(cur, "queue_wait_p90_warn_secs") ?? -1, spec.queue_wait_p90_warn_secs),
+        queue_wait_p90_critical_secs: budget_first_override(bj_opt_i64(cur, "queue_wait_p90_critical_secs") ?? -1, spec.queue_wait_p90_critical_secs),
+        queue_wait_max_warn_secs: budget_first_override(bj_opt_i64(cur, "queue_wait_max_warn_secs") ?? -1, spec.queue_wait_max_warn_secs),
+        queue_wait_max_critical_secs: budget_first_override(bj_opt_i64(cur, "queue_wait_max_critical_secs") ?? -1, spec.queue_wait_max_critical_secs),
+        duration_p90_warn_secs: budget_first_override(bj_opt_i64(cur, "duration_p90_warn_secs") ?? -1, spec.duration_p90_warn_secs),
+        duration_p90_critical_secs: budget_first_override(bj_opt_i64(cur, "duration_p90_critical_secs") ?? -1, spec.duration_p90_critical_secs),
+        duration_max_warn_secs: budget_first_override(bj_opt_i64(cur, "duration_max_warn_secs") ?? -1, spec.duration_max_warn_secs),
+        duration_max_critical_secs: budget_first_override(bj_opt_i64(cur, "duration_max_critical_secs") ?? -1, spec.duration_max_critical_secs),
+        merged_prs_24h_warn_min: budget_first_override(bj_opt_i64(cur, "merged_prs_24h_warn_min") ?? -1, spec.merged_prs_24h_warn_min),
+        merged_prs_24h_critical_min: budget_first_override(bj_opt_i64(cur, "merged_prs_24h_critical_min") ?? -1, spec.merged_prs_24h_critical_min),
+    }
+    let key = "budget/ci_velocity:${sanitize_entity_segment(provider)}:${sanitize_entity_segment(scope)}"
+    .Some(fleet_core.FactInput {
+        entity_key: key,
+        kind: "ci_velocity",
+        payload_json: std.json.encode(payload),
+        host: target_host,
+    })
+}
+
+priv fn parse_ci_velocity_array(
+    arr_cur: std.json.Cursor,
+    spec: BudgetSourceSpec,
+    inherited_ts: i64,
+    default_max_age: i64,
+    mut out: Vec<fleet_core.FactInput>,
+) {
+    let cur = arr_cur
+    loop {
+        let next_res = try cur.next_elem()
+        let .Ok(.Some(elem)) = next_res else { break }
+        if (try elem.kind()) is .Ok(std.json.Kind.Object) {
+            if parse_one_ci_velocity_obj(elem, spec, inherited_ts, default_max_age) is .Some(f) {
+                out.push(f)
+            }
+        }
+    }
+}
+
+/// Parse CI velocity & queue-wait summary JSON (GitHub Actions, CircleCI, third-party runners) into `ci_velocity` facts.
+pub fn parse_ci_velocity_json(
+    raw_json: str,
+    spec: BudgetSourceSpec,
+    default_max_age: i64,
+) -> Vec<fleet_core.FactInput> {
+    let out = Vec.new<fleet_core.FactInput>()
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        out.push(make_missing_budget_fact("ci_velocity", spec, "empty CI velocity telemetry JSON"))
+        return out
+    }
+    let raw = std.bytes.of_str(trimmed)
+    if !bj_validate_json(raw.view_of()) {
+        out.push(make_missing_budget_fact("ci_velocity", spec, "malformed CI velocity telemetry JSON"))
+        return out
+    }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => {
+            out.push(make_missing_budget_fact("ci_velocity", spec, "malformed CI velocity telemetry JSON"))
+            return out
+        },
+    }
+    match kind {
+        std.json.Kind.Array => parse_ci_velocity_array(cur, spec, 0, default_max_age, mut out),
+        std.json.Kind.Object => {
+            let root_ts = bj_opt_ts(cur, 0)
+            let list_keys = ["ci_velocity", "ci_velocities", "ci_metrics", "providers", "runners", "entries", "items"]
+            for i in 0..list_keys.len() {
+                if (try cur.opt_field(list_keys[i])) is .Ok(.Some(sub)) {
+                    if (try sub.kind()) is .Ok(std.json.Kind.Array) {
+                        parse_ci_velocity_array(sub, spec, root_ts, default_max_age, mut out)
+                    }
+                }
+            }
+            if out.is_empty() {
+                if parse_one_ci_velocity_obj(cur, spec, root_ts, default_max_age) is .Some(f) {
+                    out.push(f)
+                }
+            }
+        },
+        _ => {
+            out.push(make_missing_budget_fact("ci_velocity", spec, "CI velocity telemetry JSON must be an object or array"))
+            return out
+        },
+    }
+    if out.is_empty() {
+        out.push(make_missing_budget_fact("ci_velocity", spec, "no CI velocity or queue-wait metrics found in telemetry JSON"))
+    }
+    out
+}
+
 priv fn parse_one_cloud_budget_obj(
     cur: std.json.Cursor,
     spec: BudgetSourceSpec,
@@ -1240,6 +1598,21 @@ pub fn parse_unified_budget_json(
         }
     }
 
+    let ci_vel_keys = ["ci_velocity", "ci_velocities", "ci_metrics", "ci_queue"]
+    for i in 0..ci_vel_keys.len() {
+        if (try cur.opt_field(ci_vel_keys[i])) is .Ok(.Some(sub)) {
+            match (try sub.kind()) {
+                .Ok(std.json.Kind.Array) => parse_ci_velocity_array(sub, spec, root_ts, default_max_age, mut out),
+                .Ok(std.json.Kind.Object) => {
+                    if parse_one_ci_velocity_obj(sub, spec, root_ts, default_max_age) is .Some(f) {
+                        out.push(f)
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
     let cloud_keys = ["cloud_budget", "cloud_budgets"]
     for i in 0..cloud_keys.len() {
         if (try cur.opt_field(cloud_keys[i])) is .Ok(.Some(sub)) {
@@ -1288,6 +1661,7 @@ pub fn collect_budget_facts_from_disk(cfg: BudgetCollectConfig) -> Vec<fleet_cor
                 "token_burn" => parse_token_burn_json(text, spec, cfg.max_age_secs),
                 "ai_quota" => parse_ai_quota_json(text, spec, cfg.max_age_secs),
                 "ci_quota" => parse_ci_quota_json(text, spec, cfg.max_age_secs),
+                "ci_velocity" => parse_ci_velocity_json(text, spec, cfg.max_age_secs),
                 "cloud_budget" => parse_cloud_budget_json(text, spec, cfg.max_age_secs),
                 _ => parse_unified_budget_json(text, spec, cfg.max_age_secs),
             }
@@ -1365,8 +1739,8 @@ priv fn bcfg_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec
 priv fn validate_budget_source_kind(section: str, raw: str) -> str fails { fleet_core.ConfigError } {
     let low = std.text.ascii_lower_str(raw.trim())
     match low {
-        "unified" | "token_burn" | "ai_quota" | "ci_quota" | "cloud_budget" => low,
-        _ => fail fleet_core.ConfigError { message: "config '$section.kind' must be unified, token_burn, ai_quota, ci_quota, or cloud_budget (got '$raw')" },
+        "unified" | "token_burn" | "ai_quota" | "ci_quota" | "ci_velocity" | "cloud_budget" => low,
+        _ => fail fleet_core.ConfigError { message: "config '$section.kind' must be unified, token_burn, ai_quota, ci_quota, ci_velocity, or cloud_budget (got '$raw')" },
     }
 }
 
@@ -1420,6 +1794,11 @@ pub fn parse_budget_collector_toml(raw_toml: str) -> BudgetCollectConfig fails {
         if bcfg_opt_str_list(col, "collector", "ci_quota_inputs")? is .Some(paths) {
             for i in 0..paths.len() {
                 cfg.sources.push(BudgetSourceSpec { kind: "ci_quota", path: paths[i].clone() })
+            }
+        }
+        if bcfg_opt_str_list(col, "collector", "ci_velocity_inputs")? is .Some(paths) {
+            for i in 0..paths.len() {
+                cfg.sources.push(BudgetSourceSpec { kind: "ci_velocity", path: paths[i].clone() })
             }
         }
         if bcfg_opt_str_list(col, "collector", "cloud_budget_inputs")? is .Some(paths) {
@@ -1477,6 +1856,19 @@ pub fn parse_budget_collector_toml(raw_toml: str) -> BudgetCollectConfig fails {
                     if bcfg_opt_i64(entry, sec, "remaining_critical_pct")? is .Some(v) { spec.remaining_critical_pct = v }
                     if bcfg_opt_i64(entry, sec, "remaining_warn_floor")? is .Some(v) { spec.remaining_warn_floor = v }
                     if bcfg_opt_i64(entry, sec, "remaining_critical_floor")? is .Some(v) { spec.remaining_critical_floor = v }
+                    if bcfg_opt_i64(entry, sec, "fail_rate_warn_pct")? is .Some(v) { spec.fail_rate_warn_pct = v }
+                    if bcfg_opt_i64(entry, sec, "fail_rate_critical_pct")? is .Some(v) { spec.fail_rate_critical_pct = v }
+                    if bcfg_opt_i64(entry, sec, "ci_min_runs")? is .Some(v) { spec.ci_min_runs = v }
+                    if bcfg_opt_i64(entry, sec, "queue_wait_p90_warn_secs")? is .Some(v) { spec.queue_wait_p90_warn_secs = v }
+                    if bcfg_opt_i64(entry, sec, "queue_wait_p90_critical_secs")? is .Some(v) { spec.queue_wait_p90_critical_secs = v }
+                    if bcfg_opt_i64(entry, sec, "queue_wait_max_warn_secs")? is .Some(v) { spec.queue_wait_max_warn_secs = v }
+                    if bcfg_opt_i64(entry, sec, "queue_wait_max_critical_secs")? is .Some(v) { spec.queue_wait_max_critical_secs = v }
+                    if bcfg_opt_i64(entry, sec, "duration_p90_warn_secs")? is .Some(v) { spec.duration_p90_warn_secs = v }
+                    if bcfg_opt_i64(entry, sec, "duration_p90_critical_secs")? is .Some(v) { spec.duration_p90_critical_secs = v }
+                    if bcfg_opt_i64(entry, sec, "duration_max_warn_secs")? is .Some(v) { spec.duration_max_warn_secs = v }
+                    if bcfg_opt_i64(entry, sec, "duration_max_critical_secs")? is .Some(v) { spec.duration_max_critical_secs = v }
+                    if bcfg_opt_i64(entry, sec, "merged_prs_24h_warn_min")? is .Some(v) { spec.merged_prs_24h_warn_min = v }
+                    if bcfg_opt_i64(entry, sec, "merged_prs_24h_critical_min")? is .Some(v) { spec.merged_prs_24h_critical_min = v }
                     if bcfg_opt_i64(entry, sec, "cloud_warn_pct")? is .Some(v) { spec.cloud_warn_pct = v }
                     if bcfg_opt_i64(entry, sec, "cloud_critical_pct")? is .Some(v) { spec.cloud_critical_pct = v }
                     if bcfg_opt_i64(entry, sec, "spend_warn_cents")? is .Some(v) { spec.spend_warn_cents = v }
@@ -1590,6 +1982,12 @@ pub fn build_budget_collect_config(
             }
             cli_sources.push(BudgetSourceSpec { kind: "ci_quota", path: b_args[i + 1].clone() })
             i += 2
+        } else if a == "--ci-velocity-json" {
+            if i + 1 >= b_args.len {
+                fail fleet_core.ConfigError { message: "--ci-velocity-json requires a file path" }
+            }
+            cli_sources.push(BudgetSourceSpec { kind: "ci_velocity", path: b_args[i + 1].clone() })
+            i += 2
         } else if a == "--cloud-budget-json" {
             if i + 1 >= b_args.len {
                 fail fleet_core.ConfigError { message: "--cloud-budget-json requires a file path" }
@@ -1638,6 +2036,19 @@ pub fn build_budget_collect_config(
             remaining_critical_pct: s.remaining_critical_pct,
             remaining_warn_floor: s.remaining_warn_floor,
             remaining_critical_floor: s.remaining_critical_floor,
+            fail_rate_warn_pct: s.fail_rate_warn_pct,
+            fail_rate_critical_pct: s.fail_rate_critical_pct,
+            ci_min_runs: s.ci_min_runs,
+            queue_wait_p90_warn_secs: s.queue_wait_p90_warn_secs,
+            queue_wait_p90_critical_secs: s.queue_wait_p90_critical_secs,
+            queue_wait_max_warn_secs: s.queue_wait_max_warn_secs,
+            queue_wait_max_critical_secs: s.queue_wait_max_critical_secs,
+            duration_p90_warn_secs: s.duration_p90_warn_secs,
+            duration_p90_critical_secs: s.duration_p90_critical_secs,
+            duration_max_warn_secs: s.duration_max_warn_secs,
+            duration_max_critical_secs: s.duration_max_critical_secs,
+            merged_prs_24h_warn_min: s.merged_prs_24h_warn_min,
+            merged_prs_24h_critical_min: s.merged_prs_24h_critical_min,
             cloud_warn_pct: s.cloud_warn_pct,
             cloud_critical_pct: s.cloud_critical_pct,
             spend_warn_cents: s.spend_warn_cents,
@@ -1647,7 +2058,7 @@ pub fn build_budget_collect_config(
         })
     }
     if cfg.sources.is_empty() {
-        fail fleet_core.ConfigError { message: "collect budget requires at least one input (--input, --token-json, --ai-quota-json, --ci-quota-json, --cloud-budget-json, or --config)" }
+        fail fleet_core.ConfigError { message: "collect budget requires at least one input (--input, --token-json, --ai-quota-json, --ci-quota-json, --ci-velocity-json, --cloud-budget-json, or --config)" }
     }
     (cfg, dry_run)
 }

@@ -791,3 +791,259 @@ test "mesh-storage backup integrity parses inline and standalone check JSON, cat
         assert f5[0].payload_json.contains("\"integrity_ok\":false")
     }
 }
+
+test "parse_duration_ms and parse_tailscale_ping_output aggregate RTT quantiles and DERP relay ratio" {
+    assert fleet_collectors.parse_duration_ms("12ms") == .Some(12)
+    assert fleet_collectors.parse_duration_ms("148.6ms") == .Some(149)
+    assert fleet_collectors.parse_duration_ms("1.25s") == .Some(1250)
+    assert fleet_collectors.parse_duration_ms("420µs") == .Some(1)
+    assert fleet_collectors.parse_duration_ms("350us") == .Some(1)
+    assert fleet_collectors.parse_duration_ms("invalid") == .None
+
+    let mixed_ping = """
+    pong from node-b (192.0.2.20) via DERP(tok) in 182.4ms
+    pong from node-b (192.0.2.20) via DERP(tok) in 210ms
+    pong from node-b (192.0.2.20) via 198.51.100.20:41641 in 24.2ms
+    pong from node-b (192.0.2.20) via DERP(tok) in 240ms
+    """
+    let sample = fleet_collectors.parse_tailscale_ping_output("node-b", mixed_ping) ?? fleet_collectors.TailscalePeerRttSample {}
+    assert sample.peer == "node-b"
+    assert sample.rtt_samples == 4
+    assert sample.rtt_ms == 210
+    assert sample.rtt_p90_ms == 240
+    assert sample.rtt_max_ms == 240
+    assert sample.derp_samples == 3
+    assert sample.derp_window_samples == 4
+    assert sample.derp_fallback_pct == 75
+    assert sample.derp_relay == "tok"
+    assert sample.has_via_derp && sample.via_derp
+
+    let direct_ping = """
+    pong from node-c (192.0.2.30) via 198.51.100.30:41641 in 11ms
+    pong from node-c (192.0.2.30) via 198.51.100.30:41641 in 14ms
+    pong from node-c (192.0.2.30) via 198.51.100.30:41641 in 19ms
+    """
+    let direct_sample = fleet_collectors.parse_tailscale_ping_output("node-c", direct_ping) ?? fleet_collectors.TailscalePeerRttSample {}
+    assert direct_sample.rtt_ms == 14
+    assert direct_sample.rtt_max_ms == 19
+    assert direct_sample.derp_samples == 0
+    assert direct_sample.derp_fallback_pct == 0
+    assert direct_sample.has_via_derp && !direct_sample.via_derp
+
+    assert fleet_collectors.parse_tailscale_ping_output("node-x", "timed out waiting for pong\n").is_none()
+}
+
+test "parse_tailscale_rtt_json handles array, peers map, and top-level map formats" {
+    let arr_json = """
+    {
+      "peers": [
+        { "peer": "node-b", "rtt_ms": 195.4, "rtt_p90_ms": 230, "rtt_max_ms": 260, "rtt_samples": 5, "high_rtt_streak": 3, "derp_samples": 3, "derp_window_samples": 10, "relay": "tok" },
+        { "name": "node-c.mesh.example.", "latency_ms": "18ms", "derp_fallback_pct": 0 }
+      ]
+    }
+    """
+    let m1 = fleet_collectors.parse_tailscale_rtt_json(arr_json)?
+    assert m1.len() == 2
+    let sb = m1.lookup("node-b") ?? fleet_collectors.TailscalePeerRttSample {}
+    assert sb.rtt_ms == 195
+    assert sb.rtt_p90_ms == 230
+    assert sb.rtt_max_ms == 260
+    assert sb.high_rtt_streak == 3
+    assert sb.derp_fallback_pct == 30
+    assert sb.derp_relay == "tok"
+    let sc = m1.lookup("node-c.mesh.example") ?? fleet_collectors.TailscalePeerRttSample {}
+    assert sc.rtt_ms == 18
+    assert sc.derp_fallback_pct == 0
+
+    let map_json = """
+    {
+      "node-d": { "rtt_ms": 410, "high_rtt_streak": 4, "via_derp": true, "derp_relay": "sfo" }
+    }
+    """
+    let m2 = fleet_collectors.parse_tailscale_rtt_json(map_json)?
+    let sd = m2.lookup("node-d") ?? fleet_collectors.TailscalePeerRttSample {}
+    assert sd.rtt_ms == 410
+    assert sd.high_rtt_streak == 4
+    assert sd.has_via_derp && sd.via_derp
+
+    assert (try fleet_collectors.parse_tailscale_rtt_json("{bad json")).is_err()
+    assert (try fleet_collectors.parse_tailscale_rtt_json("")).is_err()
+}
+
+test "mesh-storage tracks sustained Tailscale peer RTT streaks and rolling DERP fallback rate across ticks" {
+    let now_secs: i64 = 1_798_632_000
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ts-rtt-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let ts_file = tmp.join("ts-status.json")?
+        let rtt_file = tmp.join("ts-rtt.json")?
+        let state_file = tmp.join("ts-state.json")?
+
+        let status_direct = """
+        {
+          "Version": "1.78.1",
+          "BackendState": "Running",
+          "Health": [],
+          "Self": { "HostName": "node-a", "DNSName": "node-a.mesh.example.", "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+          "Peer": {
+            "nodekey:1": { "HostName": "node-b", "DNSName": "node-b.mesh.example.", "Online": true, "Active": true, "CurAddr": "198.51.100.20:41641", "Relay": "tok", "KeyExpiry": "0001-01-01T00:00:00Z" },
+            "nodekey:2": { "HostName": "laptop-a", "DNSName": "laptop-a.mesh.example.", "Online": true, "Active": true, "CurAddr": "", "Relay": "sfo", "KeyExpiry": "0001-01-01T00:00:00Z" }
+          }
+        }
+        """
+        let status_derp = """
+        {
+          "Version": "1.78.1",
+          "BackendState": "Running",
+          "Health": [],
+          "Self": { "HostName": "node-a", "DNSName": "node-a.mesh.example.", "Online": true, "KeyExpiry": "0001-01-01T00:00:00Z" },
+          "Peer": {
+            "nodekey:1": { "HostName": "node-b", "DNSName": "node-b.mesh.example.", "Online": true, "Active": true, "CurAddr": "", "Relay": "tok", "KeyExpiry": "0001-01-01T00:00:00Z" },
+            "nodekey:2": { "HostName": "laptop-a", "DNSName": "laptop-a.mesh.example.", "Online": true, "Active": true, "CurAddr": "", "Relay": "sfo", "KeyExpiry": "0001-01-01T00:00:00Z" }
+          }
+        }
+        """
+        std.sys.write_text(ts_file, status_direct)?
+        std.sys.write_text(rtt_file, "{\"peers\":[{\"peer\":\"node-b\",\"rtt_ms\":210,\"rtt_p90_ms\":240,\"rtt_max_ms\":260,\"rtt_samples\":3}]}")?
+
+        let cfg = fleet_collectors.MeshStorageCollectConfig {
+            host: "node-a",
+            tailscale_enabled: true,
+            tailscale_status_file: ts_file.clone(),
+            tailscale_rtt_file: rtt_file.clone(),
+            tailscale_state_file: state_file.clone(),
+            allow_derp_peers: ["laptop-a"].to_vec(),
+            derp_window_samples: 5,
+        }
+        let empty_sources: Vec<fleet_core.SourceRecord> = []
+
+        // Tick 1 & Tick 2: high RTT (210ms), but streak is 1 then 2 (< 3 sustained) -> 0 RTT alerts!
+        let (f1, fail1) = fleet_collectors.collect_mesh_storage_facts(cfg, now_secs)
+        assert !fail1
+        let find1 = evaluate_anomalies(empty_sources.view_of(), ms_test_entities("node-a", f1.view_of(), now_secs).view_of(), now_secs, fleet_core.default_thresholds())
+        assert !ms_has_finding(find1.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+
+        let (f2, fail2) = fleet_collectors.collect_mesh_storage_facts(cfg, now_secs + 60)
+        assert !fail2
+        let find2 = evaluate_anomalies(empty_sources.view_of(), ms_test_entities("node-a", f2.view_of(), now_secs + 60).view_of(), now_secs + 60, fleet_core.default_thresholds())
+        assert !ms_has_finding(find2.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+
+        // Tick 3: 3rd consecutive high RTT sample + switch node-b to DERP -> fires tailscale_peer_rtt (warn)
+        std.sys.write_text(ts_file, status_derp)?
+        let (f3, fail3) = fleet_collectors.collect_mesh_storage_facts(cfg, now_secs + 120)
+        assert !fail3
+        let find3 = evaluate_anomalies(empty_sources.view_of(), ms_test_entities("node-a", f3.view_of(), now_secs + 120).view_of(), now_secs + 120, fleet_core.default_thresholds())
+        assert ms_has_finding(find3.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+        // Only 3 DERP window samples so far (< min_samples=4) -> no tailscale_derp_fallback yet.
+        assert !ms_has_finding(find3.view_of(), "tailscale_derp_fallback:node-a:node-b", "warn")
+
+        // Tick 4: 4th sample (2/4 = 50% DERP) + RTT jumps to 420ms -> critical RTT + warn DERP fallback!
+        // laptop-a is in allow_derp_peers so it must NOT trigger tailscale_derp_fallback.
+        std.sys.write_text(rtt_file, "{\"peers\":[{\"peer\":\"node-b\",\"rtt_ms\":420,\"rtt_max_ms\":480,\"rtt_samples\":3}]}")?
+        let (f4, fail4) = fleet_collectors.collect_mesh_storage_facts(cfg, now_secs + 180)
+        assert !fail4
+        let find4 = evaluate_anomalies(empty_sources.view_of(), ms_test_entities("node-a", f4.view_of(), now_secs + 180).view_of(), now_secs + 180, fleet_core.default_thresholds())
+        assert ms_has_finding(find4.view_of(), "tailscale_peer_rtt:node-a:node-b", "critical")
+        assert ms_has_finding(find4.view_of(), "tailscale_derp_fallback:node-a:node-b", "warn")
+        assert !ms_has_finding(find4.view_of(), "tailscale_derp_fallback:node-a:laptop-a", "warn")
+        assert !ms_has_finding(find4.view_of(), "tailscale_derp_fallback:node-a:laptop-a", "critical")
+
+        // Tick 5: 3/5 = 60% DERP -> critical DERP fallback; RTT drops to 22ms -> streak resets to 0 and RTT alert clears!
+        std.sys.write_text(rtt_file, "{\"peers\":[{\"peer\":\"node-b\",\"rtt_ms\":22,\"rtt_samples\":3}]}")?
+        let (f5, fail5) = fleet_collectors.collect_mesh_storage_facts(cfg, now_secs + 240)
+        assert !fail5
+        let find5 = evaluate_anomalies(empty_sources.view_of(), ms_test_entities("node-a", f5.view_of(), now_secs + 240).view_of(), now_secs + 240, fleet_core.default_thresholds())
+        assert !ms_has_finding(find5.view_of(), "tailscale_peer_rtt:node-a:node-b", "warn")
+        assert !ms_has_finding(find5.view_of(), "tailscale_peer_rtt:node-a:node-b", "critical")
+        assert ms_has_finding(find5.view_of(), "tailscale_derp_fallback:node-a:node-b", "critical")
+
+        // Unreadable rtt_file sets any_probe_failed = true and surfaces a probe alert without dropping peer facts.
+        let bad_rtt_cfg = fleet_collectors.MeshStorageCollectConfig {
+            host: "node-a",
+            tailscale_enabled: true,
+            tailscale_status_file: ts_file,
+            tailscale_rtt_file: tmp.join("missing-rtt.json")?,
+        }
+        let (_, bad_fail) = fleet_collectors.collect_mesh_storage_facts(bad_rtt_cfg, now_secs + 300)
+        assert bad_fail
+    }
+}
+
+test "parse_mesh_storage_collector_toml and CLI parse Tailscale RTT and DERP fallback options" {
+    let toml_cfg = fleet_collectors.parse_mesh_storage_collector_toml("""
+    [collector]
+    host = "node-a"
+
+    [tailscale]
+    enabled = true
+    probe_rtt = true
+    rtt_file = "/var/lib/fleet-hub/ts-rtt.json"
+    state_file = "/var/lib/fleet-hub/ts-state.json"
+    rtt_peers = ["node-b", "node-c"]
+    rtt_ping_count = 4
+    rtt_ping_timeout_secs = 8
+    rtt_warn_ms = 120
+    rtt_critical_ms = 300
+    rtt_sustained_samples = 2
+    derp_fallback_warn_pct = 20
+    derp_fallback_critical_pct = 50
+    derp_window_samples = 12
+    derp_fallback_min_samples = 5
+    """)?
+    assert toml_cfg.probe_rtt
+    assert toml_cfg.tailscale_rtt_file == "/var/lib/fleet-hub/ts-rtt.json"
+    assert toml_cfg.tailscale_state_file == "/var/lib/fleet-hub/ts-state.json"
+    assert toml_cfg.rtt_peers.len() == 2
+    assert toml_cfg.rtt_ping_count == 4
+    assert toml_cfg.rtt_ping_timeout_secs == 8
+    assert toml_cfg.rtt_warn_ms == 120
+    assert toml_cfg.rtt_critical_ms == 300
+    assert toml_cfg.rtt_sustained_samples == 2
+    assert toml_cfg.derp_fallback_warn_pct == 20
+    assert toml_cfg.derp_fallback_critical_pct == 50
+    assert toml_cfg.derp_window_samples == 12
+    assert toml_cfg.derp_fallback_min_samples == 5
+
+    assert (try fleet_collectors.parse_mesh_storage_collector_toml("[tailscale]\nrtt_warn_ms = 400\nrtt_critical_ms = 200\n")).is_err()
+    assert (try fleet_collectors.parse_mesh_storage_collector_toml("[tailscale]\nderp_fallback_warn_pct = 70\nderp_fallback_critical_pct = 40\n")).is_err()
+
+    provide { std.sys.Host } {
+        let (cli_cfg, dry) = fleet_collectors.build_mesh_storage_collect_config([
+            "--host", "node-a",
+            "--probe-rtt",
+            "--tailscale-rtt-file", "/tmp/rtt.json",
+            "--state-file", "/tmp/state.json",
+            "--rtt-peer", "node-b",
+            "--rtt-ping-count", "5",
+            "--rtt-ping-timeout-secs", "7",
+            "--rtt-warn-ms", "140",
+            "--rtt-critical-ms", "320",
+            "--rtt-sustained-samples", "4",
+            "--derp-fallback-warn-pct", "30",
+            "--derp-fallback-critical-pct", "65",
+            "--derp-window-samples", "15",
+            "--derp-fallback-min-samples", "6",
+            "--dry-run",
+        ])?
+        assert dry
+        assert cli_cfg.probe_rtt
+        assert cli_cfg.tailscale_rtt_file == "/tmp/rtt.json"
+        assert cli_cfg.tailscale_state_file == "/tmp/state.json"
+        assert cli_cfg.rtt_peers.len() == 1 && cli_cfg.rtt_peers[0] == "node-b"
+        assert cli_cfg.rtt_ping_count == 5
+        assert cli_cfg.rtt_warn_ms == 140
+        assert cli_cfg.rtt_critical_ms == 320
+        assert cli_cfg.rtt_sustained_samples == 4
+        assert cli_cfg.derp_fallback_warn_pct == 30
+        assert cli_cfg.derp_fallback_critical_pct == 65
+        assert cli_cfg.derp_window_samples == 15
+        assert cli_cfg.derp_fallback_min_samples == 6
+
+        assert (try fleet_collectors.build_mesh_storage_collect_config(["--rtt-warn-ms", "400", "--rtt-critical-ms", "100"])).is_err()
+        assert (try fleet_collectors.build_mesh_storage_collect_config(["--derp-fallback-warn-pct", "80", "--derp-fallback-critical-pct", "50"])).is_err()
+    }
+}

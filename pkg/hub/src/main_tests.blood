@@ -1567,3 +1567,81 @@ test "serve and init-db --help and -h print usage and exit 0 without creating a 
         assert std.sys.Fs.exists(db_path)?
     }
 }
+
+test "parse_config_toml validates [mesh] RTT/DERP and [budget] CI velocity thresholds and config.example.toml defaults" {
+    let raw = """
+        [mesh]
+        key_expiry_warn_days = 14
+        key_expiry_critical_days = 3
+        peer_rtt_warn_ms = 120
+        peer_rtt_critical_ms = 300
+        peer_rtt_sustained_samples = 4
+        derp_fallback_warn_pct = 20
+        derp_fallback_critical_pct = 55
+        derp_fallback_min_samples = 5
+
+        [budget]
+        ci_fail_rate_warn_pct = 15
+        ci_fail_rate_critical_pct = 35
+        ci_min_runs = 5
+        ci_queue_wait_p90_warn_secs = 240
+        ci_queue_wait_p90_critical_secs = 720
+        ci_queue_wait_max_warn_secs = 480
+        ci_queue_wait_max_critical_secs = 1500
+        ci_duration_p90_warn_secs = 900
+        ci_duration_p90_critical_secs = 1800
+        ci_duration_max_warn_secs = 1500
+        ci_duration_max_critical_secs = 3000
+        ci_merged_prs_24h_warn_min = 4
+        ci_merged_prs_24h_critical_min = 1
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.mesh_peer_rtt_warn_ms == 120
+    assert cfg.thresholds.mesh_peer_rtt_critical_ms == 300
+    assert cfg.thresholds.mesh_peer_rtt_sustained_samples == 4
+    assert cfg.thresholds.mesh_derp_fallback_warn_pct == 20
+    assert cfg.thresholds.mesh_derp_fallback_critical_pct == 55
+    assert cfg.thresholds.mesh_derp_fallback_min_samples == 5
+    assert cfg.thresholds.budget_ci_fail_rate_warn_pct == 15
+    assert cfg.thresholds.budget_ci_fail_rate_critical_pct == 35
+    assert cfg.thresholds.budget_ci_min_runs == 5
+    assert cfg.thresholds.budget_ci_queue_wait_p90_warn_secs == 240
+    assert cfg.thresholds.budget_ci_queue_wait_p90_critical_secs == 720
+    assert cfg.thresholds.budget_ci_queue_wait_max_warn_secs == 480
+    assert cfg.thresholds.budget_ci_queue_wait_max_critical_secs == 1500
+    assert cfg.thresholds.budget_ci_duration_p90_warn_secs == 900
+    assert cfg.thresholds.budget_ci_duration_p90_critical_secs == 1800
+    assert cfg.thresholds.budget_ci_duration_max_warn_secs == 1500
+    assert cfg.thresholds.budget_ci_duration_max_critical_secs == 3000
+    assert cfg.thresholds.budget_ci_merged_prs_24h_warn_min == 4
+    assert cfg.thresholds.budget_ci_merged_prs_24h_critical_min == 1
+
+    // Inverted bounds must fail fast.
+    assert (try parse_config_toml("[mesh]\npeer_rtt_warn_ms = 400\npeer_rtt_critical_ms = 200\n")).is_err()
+    assert (try parse_config_toml("[mesh]\nderp_fallback_warn_pct = 70\nderp_fallback_critical_pct = 40\n")).is_err()
+    assert (try parse_config_toml("[mesh]\npeer_rtt_sustained_samples = 0\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_fail_rate_warn_pct = 50\nci_fail_rate_critical_pct = 25\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_queue_wait_p90_warn_secs = 900\nci_queue_wait_p90_critical_secs = 300\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_queue_wait_max_warn_secs = 1800\nci_queue_wait_max_critical_secs = 600\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_duration_p90_warn_secs = 2400\nci_duration_p90_critical_secs = 1200\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_duration_max_warn_secs = 3600\nci_duration_max_critical_secs = 1800\n")).is_err()
+    assert (try parse_config_toml("[budget]\nci_merged_prs_24h_warn_min = 2\nci_merged_prs_24h_critical_min = 5\n")).is_err()
+
+    // config.example.toml loads cleanly with documented defaults.
+    provide { std.sys.Host } {
+        let ex = load_config_file("config.example.toml")?
+        assert ex.thresholds.mesh_peer_rtt_warn_ms == 150
+        assert ex.thresholds.mesh_peer_rtt_critical_ms == 350
+        assert ex.thresholds.mesh_peer_rtt_sustained_samples == 3
+        assert ex.thresholds.mesh_derp_fallback_warn_pct == 25
+        assert ex.thresholds.mesh_derp_fallback_critical_pct == 60
+        assert ex.thresholds.mesh_derp_fallback_min_samples == 4
+        assert ex.thresholds.budget_ci_fail_rate_warn_pct == 20
+        assert ex.thresholds.budget_ci_fail_rate_critical_pct == 40
+        assert ex.thresholds.budget_ci_min_runs == 3
+        assert ex.thresholds.budget_ci_queue_wait_p90_warn_secs == 300
+        assert ex.thresholds.budget_ci_queue_wait_p90_critical_secs == 900
+        assert ex.thresholds.budget_ci_duration_p90_warn_secs == 1200
+        assert ex.thresholds.budget_ci_duration_p90_critical_secs == 2400
+    }
+}
