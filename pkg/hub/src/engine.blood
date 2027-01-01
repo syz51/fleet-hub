@@ -1453,6 +1453,45 @@ priv fn eval_kernel_health(e: fleet_core.EntityRecord, cfg: fleet_core.Threshold
         })
     }
 
+    let panic_delta = json_i64(e.payload_json, "panic_burst_delta", 0)
+    let pp_warn = json_i64(e.payload_json, "panic_burst_warn", -1)
+    let pp_crit = json_i64(e.payload_json, "panic_burst_critical", -1)
+    let eff_panic_warn = if pp_warn >= 0 {
+        pp_warn
+    } else if cfg.stability_panic_burst_warn > 0 {
+        cfg.stability_panic_burst_warn
+    } else if pp_crit >= 0 || cfg.stability_panic_burst_critical > 0 {
+        0
+    } else {
+        1
+    }
+    let eff_panic_crit = if pp_crit >= 0 {
+        pp_crit
+    } else if cfg.stability_panic_burst_critical > 0 {
+        cfg.stability_panic_burst_critical
+    } else if pp_warn >= 0 || cfg.stability_panic_burst_warn > 0 {
+        0
+    } else {
+        3
+    }
+    if panic_delta > 0 && ((eff_panic_warn > 0 && panic_delta >= eff_panic_warn) || (eff_panic_crit > 0 && panic_delta >= eff_panic_crit)) {
+        let sev = if eff_panic_crit > 0 && panic_delta >= eff_panic_crit { "critical" } else { "warn" }
+        let raw_log_src = json_str(e.payload_json, "error_log_source", "")
+        let log_src = if raw_log_src.is_empty() { "DiagnosticReports" } else { raw_log_src }
+        let panic_sum = json_str(e.payload_json, "panic_burst_summary", "")
+        let sample_tag = if panic_sum.is_empty() { "" } else { ": $panic_sum" }
+        out.push(fleet_core.AnomalyFinding {
+            dedup_key: "kernel_panic_burst:${e.host}",
+            severity: sev,
+            category: "stability",
+            host: e.host.clone(),
+            entity_key: e.entity_key.clone(),
+            title: "Kernel panic burst on ${e.host} (+$panic_delta via $log_src)",
+            summary: "Detected $panic_delta new kernel panic report(s) via $log_src on ${e.host} (warn >= $eff_panic_warn, critical >= $eff_panic_crit)$sample_tag",
+            evidence_json: e.payload_json.clone(),
+        })
+    }
+
     let err_delta = json_i64(e.payload_json, "error_burst_delta", 0)
     let p_warn = json_i64(e.payload_json, "error_burst_warn", -1)
     let p_crit = json_i64(e.payload_json, "error_burst_critical", -1)

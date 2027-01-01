@@ -180,9 +180,10 @@ snapper_used_critical_gib = 100
 # Clock / NTP sync drift thresholds (absolute offset in milliseconds; 0 disables).
 ntp_offset_warn_ms = 100
 ntp_offset_critical_ms = 1000
-# Severity emitted when /var/run/reboot-required or Arch running-vs-installed kernel mismatch is detected.
+# Severity emitted when /var/run/reboot-required, Arch kernel mismatch, or macOS softwareupdate restart is detected.
 kernel_reboot_required_severity = "warn"
 # Kernel error log burst thresholds per collection interval (`journalctl -k -p err` / `dmesg` deltas; 0 disables).
+# On macOS, `check_kernel_health = true` also scans `/Library/Logs/DiagnosticReports` for new kernel panics.
 kernel_error_burst_warn = 5
 kernel_error_burst_critical = 20
 
