@@ -79,7 +79,45 @@ pub fn collect_subcommand_usage_text(sub: str) -> Option<str> {
     .Some("$text\n")
 }
 
+/// Help text for `fleet-hub serve --help` / `-h`.
+pub fn serve_usage_text() -> str {
+    let text = """
+    Usage:
+      fleet-hub serve [--config PATH] [--bind IPV4] [--port PORT] [--db PATH] [--tick-secs SECS] [--ui-dir PATH]
+
+    Options:
+      --config PATH     Load TOML hub configuration file
+      --bind IPV4       IPv4 listen address (default: 127.0.0.1)
+      --port PORT       TCP listen port 1..65535 (default: 9490)
+      --db PATH         SQLite database path (default: ./fleet-hub.db)
+      --tick-secs SECS  Background evaluator tick interval in seconds (default: 15)
+      --ui-dir PATH     Serve web UI assets from directory instead of embedded bundle
+      --help, -h        Print this help text and exit 0
+
+    Environment:
+      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest, DELETE /v1/sources, and anomaly mutations
+    """
+    "$text\n"
+}
+
+/// Help text for `fleet-hub init-db --help` / `-h`.
+pub fn init_db_usage_text() -> str {
+    let text = """
+    Usage:
+      fleet-hub init-db <PATH>
+
+    Initialize a SQLite database at <PATH> with the fleet-hub schema and WAL mode.
+
+    Options:
+      --help, -h   Print this help text and exit 0
+    """
+    "$text\n"
+}
+
 priv fn has_help_flag(args: [str], start: u64) -> bool {
+    if start >= args.len {
+        return false
+    }
     for i in start..args.len {
         if args[i] == "--help" || args[i] == "-h" {
             return true
@@ -1646,6 +1684,63 @@ priv fn dispatch_source(args: [str]) -> u8 needs { std.sys.Host } {
     run_source_retire(cfg)
 }
 
+priv fn dispatch_init_db(args: [str]) -> u8 needs { std.sys.Host } {
+    if has_help_flag(args, 1) {
+        std.sys.Stdio.write_out(init_db_usage_text()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    if args.len < 2 {
+        std.sys.Stdio.eprintln("usage: fleet-hub init-db <PATH>")
+        return 2
+    }
+    let store = open_store(args[1]) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    defer { close_store(move store) }
+    let mode = store_journal_mode(mut store) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    let sources = list_sources(mut store) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 1
+        },
+    }
+    let msg = "ok: initialized ${args[1]} (journal_mode=$mode, ${sources.len()} sources)\n"
+    std.sys.Stdio.write_out(msg) catch {
+        std.sys.IoError { .. } => return 1,
+    }
+    0
+}
+
+priv fn dispatch_serve(args: [str]) -> u8 needs { std.sys.Host } {
+    if has_help_flag(args, 1) {
+        std.sys.Stdio.write_out(serve_usage_text()) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
+    let serve_args = Vec.new<str>()
+    for i in 1..args.len {
+        serve_args.push(args[i].clone())
+    }
+    let cfg = build_serve_config(serve_args.view_of()) catch {
+        e => {
+            std.sys.Stdio.eprintln("error: ${e.message}")
+            return 2
+        },
+    }
+    run_server(cfg)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -1662,47 +1757,10 @@ pub fn main() -> u8 {
             return 0
         }
         if args[0] == "init-db" {
-            if args.len() < 2 {
-                std.sys.Stdio.eprintln("usage: fleet-hub init-db <PATH>")
-                return 2
-            }
-            let store = open_store(args[1]) catch {
-                e => {
-                    std.sys.Stdio.eprintln("error: ${e.message}")
-                    return 1
-                },
-            }
-            defer { close_store(move store) }
-            let mode = store_journal_mode(mut store) catch {
-                e => {
-                    std.sys.Stdio.eprintln("error: ${e.message}")
-                    return 1
-                },
-            }
-            let sources = list_sources(mut store) catch {
-                e => {
-                    std.sys.Stdio.eprintln("error: ${e.message}")
-                    return 1
-                },
-            }
-            let msg = "ok: initialized ${args[1]} (journal_mode=$mode, ${sources.len()} sources)\n"
-            std.sys.Stdio.write_out(msg) catch {
-                std.sys.IoError { .. } => return 1,
-            }
-            return 0
+            return dispatch_init_db(args.view_of())
         }
         if args[0] == "serve" {
-            let serve_args = Vec.new<str>()
-            for i in 1..args.len() {
-                serve_args.push(args[i].clone())
-            }
-            let cfg = build_serve_config(serve_args.view_of()) catch {
-                e => {
-                    std.sys.Stdio.eprintln("error: ${e.message}")
-                    return 2
-                },
-            }
-            return run_server(cfg)
+            return dispatch_serve(args.view_of())
         }
         if args[0] == "collect" {
             return dispatch_collect(args.view_of())
