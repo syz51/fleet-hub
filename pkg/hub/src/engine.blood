@@ -3570,7 +3570,7 @@ priv fn is_ascii_digits(s: str) -> bool {
     true
 }
 
-/// Normalize a version string according to skew comparison granularity (`exact`, `major.minor`, `major`).
+/// Normalize a version string according to skew comparison granularity (`exact`, `major.minor.patch`, `major.minor`, `major`).
 pub fn normalize_version_for_compare(raw_ver: str, granularity: str) -> str {
     let trimmed = raw_ver.trim()
     let mode = std.text.ascii_lower_str(granularity.trim())
@@ -3606,6 +3606,12 @@ pub fn normalize_version_for_compare(raw_ver: str, granularity: str) -> str {
     if mode == "major.minor" {
         if segs.len() >= 2 && is_ascii_digits(segs[0]) && is_ascii_digits(segs[1]) {
             return "${segs[0]}.${segs[1]}"
+        }
+        return trimmed
+    }
+    if mode == "major.minor.patch" {
+        if segs.len() >= 3 && is_ascii_digits(segs[0]) && is_ascii_digits(segs[1]) && is_ascii_digits(segs[2]) {
+            return "${segs[0]}.${segs[1]}.${segs[2]}"
         }
         return trimmed
     }
