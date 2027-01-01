@@ -1341,3 +1341,114 @@ test "parse_config_toml validates [stability] and [storage] backup integrity thr
         ])).is_err()
     }
 }
+
+test "collect --help and -h resolve collector list and per-subcommand usage" {
+    let collectors = [
+        "host",
+        "workstation",
+        "schedule",
+        "profiler",
+        "repo",
+        "security",
+        "security-audit",
+        "prometheus",
+        "agent-board",
+        "budget",
+        "mesh-storage",
+        "drift",
+        "cockpit",
+        "probe",
+        "meta-process",
+    ]
+
+    let overview = collect_usage_text()
+    assert overview.contains("fleet-hub collect <collector> [options]")
+    assert overview.contains("--help | -h")
+    assert overview.contains("FLEET_HUB_INGEST_TOKEN")
+    assert overview.ends_with("\n")
+
+    assert resolve_collect_help(["collect", "--help"]) == .Some(overview.clone())
+    assert resolve_collect_help(["collect", "-h"]) == .Some(overview.clone())
+    assert resolve_collect_help(["collect"]).is_none()
+    assert resolve_collect_help(["collect", "nonexistent", "--help"]).is_none()
+    assert resolve_collect_help(["collect", "nonexistent", "-h"]).is_none()
+    assert resolve_collect_help(["collect", "security", "--dry-run"]).is_none()
+
+    for i in 0..collectors.len() {
+        let sub = collectors[i].clone()
+        assert overview.contains(sub)
+
+        let .Some(sub_help) = collect_subcommand_usage_text(sub) else {
+            assert false
+            continue
+        }
+        assert sub_help.contains("Usage:")
+        assert sub_help.contains("fleet-hub collect $sub ")
+        assert sub_help.contains("--dry-run")
+        assert sub_help.contains("--help, -h")
+        assert sub_help.ends_with("\n")
+        assert resolve_collect_help(["collect", sub.clone(), "--help"]) == .Some(sub_help.clone())
+        assert resolve_collect_help(["collect", sub.clone(), "-h"]) == .Some(sub_help.clone())
+        assert resolve_collect_help(["collect", sub.clone(), "--host", "node-a", "--help"]) == .Some(sub_help)
+    }
+
+    // Spot-check key subcommand flags (including security from the bug report).
+    let .Some(sec_help) = collect_subcommand_usage_text("security") else {
+        assert false
+        return
+    }
+    assert sec_help.contains("--snapshot-file PATH")
+    assert sec_help.contains("--sshd-log PATH")
+    assert sec_help.contains("--nft-file PATH")
+    assert sec_help.contains("--protected-port PORT")
+
+    let .Some(prof_help) = collect_subcommand_usage_text("profiler") else {
+        assert false
+        return
+    }
+    assert prof_help.contains("--input PATH")
+
+    let .Some(host_help) = collect_subcommand_usage_text("host") else {
+        assert false
+        return
+    }
+    assert host_help.contains("--cgroup-slice NAME")
+    assert host_help.contains("--detect-reboots")
+
+    assert collect_subcommand_usage_text("unknown").is_none()
+}
+
+test "dispatch_collect exits 0 on --help/-h for collect and all subcommands and 2 on invalid collector" {
+    provide { std.sys.Host } {
+        assert dispatch_collect(["collect"]) == 2
+        assert dispatch_collect(["collect", "--help"]) == 0
+        assert dispatch_collect(["collect", "-h"]) == 0
+        assert dispatch_collect(["collect", "unknown", "--help"]) == 2
+        assert dispatch_collect(["collect", "unknown", "-h"]) == 2
+        assert dispatch_collect(["collect", "unknown"]) == 2
+
+        let collectors = [
+            "host",
+            "workstation",
+            "schedule",
+            "profiler",
+            "repo",
+            "security",
+            "security-audit",
+            "prometheus",
+            "agent-board",
+            "budget",
+            "mesh-storage",
+            "drift",
+            "cockpit",
+            "probe",
+            "meta-process",
+        ]
+        for i in 0..collectors.len() {
+            let sub = collectors[i].clone()
+            assert dispatch_collect(["collect", sub.clone(), "--help"]) == 0
+            assert dispatch_collect(["collect", sub.clone(), "-h"]) == 0
+            assert dispatch_collect(["collect", sub, "--host", "node-a", "--help"]) == 0
+        }
+    }
+}

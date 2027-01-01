@@ -8,7 +8,117 @@ pub fn format_banner() -> str {
     "fleet-hub ${version()}\n"
 }
 
+priv fn collect_subcommand_usage_line(sub: str) -> Option<str> {
+    match sub {
+        "host" => .Some("fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--dry-run]"),
+        "workstation" => .Some("fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--check-homebrew] [--homebrew-file PATH] [--brew-watch PKG]... [--check-macos-posture] [--macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]"),
+        "schedule" => .Some("fleet-hub collect schedule [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--launchd-ignore LABEL]... [--macos-runner] [--linux-power] [--power-supply-dir DIR] [--no-require-ac] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--expect-disksleep-zero] [--pmset-expect KEY=VAL]... [--container-vm NAME]... [--apfs-mount PATH] [--apfs-warn N] [--apfs-critical N] [--systemd-user] [--no-systemd-user] [--no-systemd-system] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-oneshot UNIT]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--systemd-user-oneshot UNIT]... [--timer-max-age-secs N] [--timer-grace-secs N] [--dry-run]"),
+        "profiler" => .Some("fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]"),
+        "repo" => .Some("fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--check-security-alerts] [--dependabot-json PATH] [--secret-scanning-json PATH] [--hub URL] [--interval SECS] [--dry-run]"),
+        "security" => .Some("fleet-hub collect security [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--snapshot-file PATH] [--snapshot-dir DIR] [--sshd-log PATH] [--vault-log PATH] [--ci-guard-log PATH] [--hub-auth-log PATH] [--nft-file PATH] [--ufw-status-file PATH] [--ufw-raw-file PATH] [--ufw-log PATH] [--state-file PATH] [--expected-drop-rule PAT]... [--expected-drop-port PORT]... [--protected-port PORT]... [--protected-interface IFACE]... [--max-samples N] [--dry-run]"),
+        "security-audit" => .Some("fleet-hub collect security-audit [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--default-exposure public|internal|local|dev] [--min-severity info|low|medium|high|critical] [--ignore-advisory ID]... [--repo [NAME=]PATH[:EXPOSURE]]... [--run-cargo-audit] [--run-bun-audit] [--cargo-audit-json [NAME=]PATH]... [--bun-audit-json [NAME=]PATH]... [--probe-dpkg | --dpkg-file PATH] [--os-release-file PATH] [--os-distro ID] [--os-codename NAME] [--probe-pacman | --pacman-file PATH] [--probe-softwareupdate | --softwareupdate-file PATH] [--macos-version VER] [--probe-homebrew | --homebrew-file PATH] [--brew-watch PKG]... [--probe-macos-posture | --macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--probe-github-alerts] [--github-repo OWNER/REPO]... [--dependabot-json [REPO=]PATH]... [--secret-scanning-json [REPO=]PATH]... [--probe-docker | --docker-images-file PATH] [--docker-reference-file PATH] [--kev-file PATH] [--usn-file PATH] [--dsa-file PATH] [--arch-file PATH] [--malware-file PATH] [--advisory-file PATH]... [--dry-run]"),
+        "prometheus" => .Some("fleet-hub collect prometheus --host NAME [--source-id ID] [--alertmanager-url URL] [--prometheus-url URL] [--alertmanager-token-env ENV] [--prometheus-token-env ENV] [--watchdog-name NAME] [--require-watchdog | --no-require-watchdog] [--ignore-job JOB]... [--timeout SECS] [--hub URL] [--interval SECS] [--dry-run]"),
+        "agent-board" => .Some("fleet-hub collect agent-board --host NAME [--hub URL] [--interval SECS] [--board-bin PATH | --board-url URL] [--board-token-env ENV] [--runs-limit N] [--run-window-secs SECS] [--stuck-run-secs SECS] [--stale-lease-secs SECS] [--device-stale-secs SECS] [--schedule-json PATH]... [--no-local-schedules] [--watch-log [HOST=]PATH]... [--log-window-secs SECS] [--log-warn-threshold N] [--log-error-threshold N] [--deploy-train-json PATH] [--deploy-train-max-age-secs SECS] [--no-check-blockers] [--dry-run]"),
+        "budget" => .Some("fleet-hub collect budget [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]"),
+        "mesh-storage" => .Some("fleet-hub collect mesh-storage [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--no-tailscale] [--tailscale-status-file PATH] [--always-on-peer NAME]... [--always-on-tag TAG]... [--allow-derp-peer NAME]... [--ignore-peer NAME]... [--key-expiry-warn-days N] [--key-expiry-critical-days N] [--backup-json [NAME=]PATH]... [--restic-json [NAME=]PATH]... [--backup-path NAME=PATH[:MAX_AGE_SECS]]... [--backup-max-age-secs N] [--backup-integrity-max-age-secs N] [--backup-integrity-critical-age-secs N] [--pool-json [NAME=]PATH]... [--pool-path NAME=PATH[:WARN:CRIT]]... [--zpool-file PATH] [--probe-zpool] [--pool-warn-pct N] [--pool-critical-pct N] [--pool-max-age-secs N] [--dry-run]"),
+        "drift" => .Some("fleet-hub collect drift [--config PATH] [--host NAME] [--role ROLE] [--source-id ID] [--hub URL] [--interval SECS] [--sqlite [NAME=]PATH]... [--state-dir [NAME=]PATH]... [--require-tool NAME]... [--path-override PATH] [--shell SH] [--skill-dir DIR]... [--require-skill NAME]... [--config-sync-path DIR] [--config-sync-status PATH] [--config-sync-expected-sha SHA] [--config-sync-max-age-secs N] [--runner-config PATH] [--active-boards-file PATH] [--active-board SLUG]... [--retired-board SLUG]... [--terraform-json [ROOT=]PATH]... [--terraform-max-age-secs N] [--dry-run]"),
+        "cockpit" => .Some("fleet-hub collect cockpit [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--since SPEC] [--session-limit N] [--source NAME]... [--worktree-root DIR]... [--schedule-config PATH] [--schedule-state-dir DIR] [--orca-query QUERY]... [--orca-environment SEL] [--stuck-age-secs SECS] [--loop-threshold N] [--worktree-stale-secs SECS] [--no-session-search] [--no-orca] [--no-worktrees] [--no-schedule] [--dry-run]"),
+        "probe" => .Some("fleet-hub collect probe [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--http [NAME=]URL]... [--cert [NAME=]PATH]... [--gh-auth] [--auth-file [NAME=]PATH]... [--vault-addr URL] [--vault-health-file PATH] [--secret-agent-unit UNIT] [--secret-template [NAME=]PATH[:MAX_AGE_SECS]]... [--postgres [NAME=]DSN]... [--postgres-file [NAME=]PATH]... [--expiry NAME=DATE]... [--expiry-file PATH]... [--domain [NAME=]DOMAIN]... [--domain-file [NAME=]PATH]... [--dns [NAME=]DOMAIN[:TYPE[:EXPECTED]]]... [--cloudflared [NAME=]METRICS_URL]... [--cloudflared-metrics-file [NAME=]PATH]... [--cloudflared-log-file [NAME=]PATH]... [--proxy-target URL] [--proxy [NAME=]PROXY_URL]... [--cert-warn-days N] [--cert-critical-days N] [--auth-warn-days N] [--auth-critical-days N] [--expiry-warn-days N] [--expiry-critical-days N] [--domain-warn-days N] [--domain-critical-days N] [--template-max-age-secs N] [--template-critical-age-secs N] [--dry-run]"),
+        "meta-process" => .Some("fleet-hub collect meta-process [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--boards-file PATH | --board-bin PATH] [--repos-txt PATH] [--repo-root DIR]... [--public-repo SLUG]... [--exclude-board SLUG]... [--exclude-repo SLUG]... [--dry-run]"),
+        _ => .None,
+    }
+}
+
+/// Help text for `fleet-hub collect --help` / `-h`.
+pub fn collect_usage_text() -> str {
+    let text = """
+    Usage:
+      fleet-hub collect <collector> [options]
+      fleet-hub collect <collector> --help | -h
+
+    Collectors:
+      host            Host metrics, mounts, services, cgroups, I/O schedulers, reboots, and crashes
+      workstation     Workstation tools, containers, thermal/power, Homebrew, macOS posture, and integrity
+      schedule        launchd, systemd units/timers, macOS runner, Linux power, and container VMs
+      profiler        Ingest profiler snapshot JSON from --input PATH
+      repo            Git repository status, deployed SHA drift, and GitHub security alerts
+      security        sshd, Vault, CI guard, hub auth logs, and nftables/UFW firewall posture
+      security-audit  Repo/OS/Docker/Homebrew/GitHub vulnerability and advisory auditing
+      prometheus      Alertmanager alerts, watchdog, and Prometheus scrape target health
+      agent-board     Agent board runs, leases, device staleness, schedules, and deploy train
+      budget          Token usage, AI/CI quota, and cloud budget telemetry files
+      mesh-storage    Tailscale mesh peers, backup freshness/integrity, and storage pools/zpool
+      drift           SQLite/state-dir bloat, tool/skill/project parity, config sync, and Terraform drift
+      cockpit         Session search, worktree staleness, schedule state, and Orca status
+      probe           HTTP, TLS cert, auth, Vault/secret templates, Postgres, expiry, domain/DNS, cloudflared, and proxy probes
+      meta-process    Cross-board/repo governance and hygiene checks
+
+    Run `fleet-hub collect <collector> --help` for options specific to a collector.
+
+    Environment:
+      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest
+    """
+    "$text\n"
+}
+
+/// Help text for `fleet-hub collect <subcommand> --help` / `-h`.
+pub fn collect_subcommand_usage_text(sub: str) -> Option<str> {
+    let .Some(line) = collect_subcommand_usage_line(sub) else {
+        return .None
+    }
+    let text = """
+    Usage:
+      $line
+
+    Options:
+      --help, -h   Print this help text and exit 0
+
+    Environment:
+      FLEET_HUB_INGEST_TOKEN   Optional bearer token required for POST /v1/ingest
+    """
+    .Some("$text\n")
+}
+
+priv fn has_help_flag(args: [str], start: u64) -> bool {
+    for i in start..args.len {
+        if args[i] == "--help" || args[i] == "-h" {
+            return true
+        }
+    }
+    false
+}
+
+/// Resolve help output for `fleet-hub collect ...` args (slice starting with `"collect"`).
+pub fn resolve_collect_help(args: [str]) -> Option<str> {
+    if args.len < 2 {
+        return .None
+    }
+    let sub = args[1]
+    if sub == "--help" || sub == "-h" {
+        return .Some(collect_usage_text())
+    }
+    if has_help_flag(args, 2) {
+        return collect_subcommand_usage_text(sub)
+    }
+    .None
+}
+
 priv fn usage_text() -> str {
+    let host_line = collect_subcommand_usage_line("host") ?? ""
+    let ws_line = collect_subcommand_usage_line("workstation") ?? ""
+    let sched_line = collect_subcommand_usage_line("schedule") ?? ""
+    let prof_line = collect_subcommand_usage_line("profiler") ?? ""
+    let repo_line = collect_subcommand_usage_line("repo") ?? ""
+    let sec_line = collect_subcommand_usage_line("security") ?? ""
+    let sa_line = collect_subcommand_usage_line("security-audit") ?? ""
+    let prom_line = collect_subcommand_usage_line("prometheus") ?? ""
+    let ab_line = collect_subcommand_usage_line("agent-board") ?? ""
+    let budget_line = collect_subcommand_usage_line("budget") ?? ""
+    let ms_line = collect_subcommand_usage_line("mesh-storage") ?? ""
+    let drift_line = collect_subcommand_usage_line("drift") ?? ""
+    let ck_line = collect_subcommand_usage_line("cockpit") ?? ""
+    let probe_line = collect_subcommand_usage_line("probe") ?? ""
+    let mp_line = collect_subcommand_usage_line("meta-process") ?? ""
     """
     fleet-hub ${version()} — centralized fleet fact/diff hub with anomaly-only UI
 
@@ -18,21 +128,22 @@ priv fn usage_text() -> str {
       fleet-hub query <anomalies|entity|diff|sources> [--db PATH | --config PATH | --hub URL] [options]
       fleet-hub mcp [--db PATH | --config PATH | --hub URL] [--token-env ENV] [--max-bytes N]
       fleet-hub source retire --host NAME --source-id ID (--hub URL | --db PATH | --config PATH) [--token-env ENV]
-      fleet-hub collect host --host NAME [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--mount PATH]... [--cgroup-slice NAME]... [--expect-io-scheduler DEV=SCHED]... [--state-file PATH] [--runaway-cpu-pct N] [--runaway-min-secs N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--dry-run]
-      fleet-hub collect workstation [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--tool NAME]... [--expected-stopped NAME]... [--watch-user-unit UNIT]... [--check-ufw] [--check-homebrew] [--homebrew-file PATH] [--brew-watch PKG]... [--check-macos-posture] [--macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--no-thermal] [--no-power] [--require-ac] [--power-supply-dir DIR] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--detect-reboots] [--track-crashes] [--panic-warn N] [--panic-critical N] [--crash-warn N] [--crash-critical N] [--diagnostic-reports-dir DIR] [--pstore-dir DIR] [--no-systemd-user] [--softwareupdate-full-scan] [--dry-run]
-      fleet-hub collect schedule [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--launchd-prefix PREFIX]... [--launchd-label LABEL]... [--launchd-keepalive LABEL]... [--launchd-schedule LABEL]... [--macos-runner] [--linux-power] [--power-supply-dir DIR] [--no-require-ac] [--battery-warn-pct N] [--battery-critical-pct N] [--battery-wear-warn-pct N] [--battery-wear-critical-pct N] [--battery-cycles-warn N] [--battery-cycles-critical N] [--container-vm NAME]... [--systemd-user] [--systemd-unit UNIT]... [--systemd-timer TIMER]... [--systemd-user-unit UNIT]... [--systemd-user-timer TIMER]... [--timer-max-age-secs N] [--dry-run]
-      fleet-hub collect profiler --host NAME --input PATH [--hub URL] [--interval SECS] [--dry-run]
-      fleet-hub collect repo --host NAME [--repo OWNER/REPO] [--branch NAME] [--path DIR] [--service NAME --deployed-sha SHA] [--expected-sha SHA] [--check-security-alerts] [--dependabot-json PATH] [--secret-scanning-json PATH] [--hub URL] [--dry-run]
-      fleet-hub collect security [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--snapshot-file PATH] [--snapshot-dir DIR] [--sshd-log PATH] [--vault-log PATH] [--ci-guard-log PATH] [--hub-auth-log PATH] [--nft-file PATH] [--ufw-status-file PATH] [--ufw-raw-file PATH] [--ufw-log PATH] [--state-file PATH] [--expected-drop-rule PAT]... [--expected-drop-port PORT]... [--protected-port PORT]... [--protected-interface IFACE]... [--max-samples N] [--dry-run]
-      fleet-hub collect security-audit [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--default-exposure public|internal|local|dev] [--min-severity info|low|medium|high|critical] [--ignore-advisory ID]... [--repo [NAME=]PATH[:EXPOSURE]]... [--run-cargo-audit] [--run-bun-audit] [--cargo-audit-json [NAME=]PATH]... [--bun-audit-json [NAME=]PATH]... [--probe-dpkg | --dpkg-file PATH] [--os-release-file PATH] [--os-distro ID] [--os-codename NAME] [--probe-pacman | --pacman-file PATH] [--probe-softwareupdate | --softwareupdate-file PATH] [--macos-version VER] [--probe-homebrew | --homebrew-file PATH] [--brew-watch PKG]... [--probe-macos-posture | --macos-posture-file PATH] [--xprotect-max-age-days N] [--integrity-file [NAME=]PATH[:SHA256]]... [--integrity-manifest PATH] [--integrity-state-file PATH] [--probe-github-alerts] [--github-repo OWNER/REPO]... [--dependabot-json [REPO=]PATH]... [--secret-scanning-json [REPO=]PATH]... [--probe-docker | --docker-images-file PATH] [--docker-reference-file PATH] [--kev-file PATH] [--usn-file PATH] [--dsa-file PATH] [--arch-file PATH] [--malware-file PATH] [--advisory-file PATH]... [--dry-run]
-      fleet-hub collect prometheus --host NAME [--alertmanager-url URL] [--prometheus-url URL] [--watchdog-name NAME] [--no-require-watchdog] [--ignore-job JOB]... [--hub URL] [--interval SECS] [--dry-run]
-      fleet-hub collect agent-board --host NAME [--hub URL] [--interval SECS] [--board-bin PATH | --board-url URL] [--board-token-env ENV] [--runs-limit N] [--run-window-secs SECS] [--stuck-run-secs SECS] [--stale-lease-secs SECS] [--device-stale-secs SECS] [--schedule-json PATH]... [--no-local-schedules] [--watch-log [HOST=]PATH]... [--log-window-secs SECS] [--log-warn-threshold N] [--log-error-threshold N] [--deploy-train-json PATH] [--deploy-train-max-age-secs SECS] [--no-check-blockers] [--dry-run]
-      fleet-hub collect budget [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--max-age-secs SECS] [--input PATH]... [--token-json PATH]... [--ai-quota-json PATH]... [--ci-quota-json PATH]... [--cloud-budget-json PATH]... [--dry-run]
-      fleet-hub collect mesh-storage [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--no-tailscale] [--tailscale-status-file PATH] [--always-on-peer NAME]... [--always-on-tag TAG]... [--allow-derp-peer NAME]... [--ignore-peer NAME]... [--key-expiry-warn-days N] [--key-expiry-critical-days N] [--backup-json [NAME=]PATH]... [--restic-json [NAME=]PATH]... [--backup-path NAME=PATH[:MAX_AGE_SECS]]... [--backup-max-age-secs N] [--backup-integrity-max-age-secs N] [--backup-integrity-critical-age-secs N] [--pool-json [NAME=]PATH]... [--pool-path NAME=PATH[:WARN:CRIT]]... [--zpool-file PATH] [--probe-zpool] [--pool-warn-pct N] [--pool-critical-pct N] [--pool-max-age-secs N] [--dry-run]
-      fleet-hub collect drift [--config PATH] [--host NAME] [--role ROLE] [--source-id ID] [--hub URL] [--interval SECS] [--sqlite [NAME=]PATH]... [--state-dir [NAME=]PATH]... [--require-tool NAME]... [--path-override PATH] [--shell SH] [--skill-dir DIR]... [--require-skill NAME]... [--config-sync-path DIR] [--config-sync-status PATH] [--config-sync-expected-sha SHA] [--config-sync-max-age-secs N] [--runner-config PATH] [--active-boards-file PATH] [--active-board SLUG]... [--retired-board SLUG]... [--terraform-json [ROOT=]PATH]... [--terraform-max-age-secs N] [--dry-run]
-      fleet-hub collect cockpit [--config PATH] [--host NAME] [--hub URL] [--interval SECS] [--since SPEC] [--session-limit N] [--source NAME]... [--worktree-root DIR]... [--schedule-config PATH] [--schedule-state-dir DIR] [--orca-query QUERY]... [--stuck-age-secs SECS] [--loop-threshold N] [--worktree-stale-secs SECS] [--no-session-search] [--no-orca] [--no-worktrees] [--no-schedule] [--dry-run]
-      fleet-hub collect probe [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--http [NAME=]URL]... [--cert [NAME=]PATH]... [--gh-auth] [--auth-file [NAME=]PATH]... [--vault-addr URL] [--vault-health-file PATH] [--secret-agent-unit UNIT] [--secret-template [NAME=]PATH[:MAX_AGE_SECS]]... [--postgres [NAME=]DSN]... [--postgres-file [NAME=]PATH]... [--expiry NAME=DATE]... [--expiry-file PATH]... [--domain [NAME=]DOMAIN]... [--domain-file [NAME=]PATH]... [--dns [NAME=]DOMAIN[:TYPE[:EXPECTED]]]... [--cloudflared [NAME=]METRICS_URL]... [--cloudflared-metrics-file [NAME=]PATH]... [--cloudflared-log-file [NAME=]PATH]... [--proxy-target URL] [--proxy [NAME=]PROXY_URL]... [--cert-warn-days N] [--cert-critical-days N] [--auth-warn-days N] [--auth-critical-days N] [--expiry-warn-days N] [--expiry-critical-days N] [--domain-warn-days N] [--domain-critical-days N] [--template-max-age-secs N] [--template-critical-age-secs N] [--dry-run]
-      fleet-hub collect meta-process [--config PATH] [--host NAME] [--source-id ID] [--hub URL] [--interval SECS] [--boards-file PATH | --board-bin PATH] [--repos-txt PATH] [--repo-root DIR]... [--public-repo SLUG]... [--exclude-board SLUG]... [--exclude-repo SLUG]... [--dry-run]
+      fleet-hub collect --help | -h
+      $host_line
+      $ws_line
+      $sched_line
+      $prof_line
+      $repo_line
+      $sec_line
+      $sa_line
+      $prom_line
+      $ab_line
+      $budget_line
+      $ms_line
+      $drift_line
+      $ck_line
+      $probe_line
+      $mp_line
       fleet-hub --version | -V
       fleet-hub --help | -h
 
@@ -867,6 +978,12 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("usage: fleet-hub collect <host|workstation|schedule|profiler|repo|security|security-audit|prometheus|agent-board|budget|mesh-storage|drift|cockpit|probe|meta-process> [options]")
         return 2
     }
+    if resolve_collect_help(args) is .Some(help) {
+        std.sys.Stdio.write_out(help) catch {
+            std.sys.IoError { .. } => return 1,
+        }
+        return 0
+    }
     let sub = args[1]
     let token = std.sys.Env.var("FLEET_HUB_INGEST_TOKEN") ?? ""
     if sub == "workstation" {
@@ -1211,7 +1328,7 @@ priv fn dispatch_collect(args: [str]) -> u8 needs { std.sys.Host } {
             dry_run,
         }),
         _ => {
-            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, security, security-audit, prometheus, agent-board, budget, mesh-storage, drift, cockpit, or probe)")
+            std.sys.Stdio.eprintln("unknown collector: $sub (expected host, workstation, schedule, profiler, repo, security, security-audit, prometheus, agent-board, budget, mesh-storage, drift, cockpit, probe, or meta-process)")
             2
         },
     }
