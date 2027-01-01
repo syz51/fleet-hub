@@ -1626,10 +1626,13 @@ priv fn has_time_dependent_entities(mut store: HubStore) -> bool needs { std.sys
             'backup_status',
             'storage_pool',
             'config_sync',
+            'terraform_drift',
             'http_probe',
             'cert_expiry',
             'auth_probe',
             'secret_delivery',
+            'postgres_health',
+            'static_expiry',
             'agent_board_device'
         )
         LIMIT 1

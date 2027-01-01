@@ -1,0 +1,281 @@
+namespace fleet_hub
+
+priv fn exp_test_entity(host: str, fact: FactInput, now: i64) -> EntityRecord {
+    EntityRecord {
+        host: if fact.host.is_empty() { host.clone() } else { fact.host.clone() },
+        entity_key: fact.entity_key.clone(),
+        source_id: "probe@$host",
+        kind: fact.kind.clone(),
+        payload_json: fact.payload_json.clone(),
+        payload_hash: hash_payload(fact.payload_json),
+        first_seen_at: now,
+        last_seen_at: now,
+        updated_at: now,
+    }
+}
+
+test "static expiry calendar evaluates PATs, VPS renewals, and dynamic wall-clock transitions" {
+    provide { std.sys.Host } {
+        // 2027-06-01T00:00:00Z
+        let exp_ts = parse_openssl_date_secs("2027-06-01")
+        assert exp_ts > 0
+
+        // 1. PAT 30 days out -> healthy (0 findings).
+        let now_30d = exp_ts - 30 * 86_400
+        let (f_pat, failed) = probe_static_expiry_target(
+            StaticExpirySpec {
+                name: "github-deploy-pat",
+                item_kind: "pat",
+                provider: "github",
+                expires_at: "2027-06-01",
+                warn_days: 14,
+                critical_days: 3,
+            },
+            now_30d,
+            14, 3, 80, 95,
+        )
+        assert !failed
+        let ents = [exp_test_entity("node-a", f_pat, now_30d)]
+        assert evaluate_anomalies([], ents, now_30d, default_thresholds()).is_empty()
+
+        // 2. Advance wall clock to 10 days before expiry -> warn (category=security).
+        let now_10d = exp_ts - 10 * 86_400
+        let w_findings = evaluate_anomalies([], ents, now_10d, default_thresholds())
+        assert w_findings.len() == 1
+        assert w_findings[0].dedup_key == "static_expiry:node-a:github-deploy-pat"
+        assert w_findings[0].severity == "warn"
+        assert w_findings[0].category == "security"
+
+        // 3. Advance wall clock to 2 days before expiry -> critical.
+        let now_2d = exp_ts - 2 * 86_400
+        let c_findings = evaluate_anomalies([], ents, now_2d, default_thresholds())
+        assert c_findings.len() == 1
+        assert c_findings[0].severity == "critical"
+
+        // 4. Advance wall clock past expiry -> critical Expired.
+        let now_past = exp_ts + 86_400
+        let e_findings = evaluate_anomalies([], ents, now_past, default_thresholds())
+        assert e_findings.len() == 1
+        assert e_findings[0].severity == "critical"
+        assert e_findings[0].title.starts_with("Expired (pat):")
+
+        // 5. VPS renewal with custom 30d/7d thresholds -> category=budget + auto-renew note.
+        let (f_vps, _) = probe_static_expiry_target(
+            StaticExpirySpec {
+                name: "vps-node-a",
+                item_kind: "vps_renewal",
+                provider: "example-cloud",
+                expires_at: "2027-06-01",
+                warn_days: 30,
+                critical_days: 7,
+                auto_renew: true,
+            },
+            exp_ts - 20 * 86_400,
+            14, 3, 80, 95,
+        )
+        let vps_findings = evaluate_anomalies([], [exp_test_entity("node-a", f_vps, exp_ts - 20 * 86_400)], exp_ts - 20 * 86_400, default_thresholds())
+        assert vps_findings.len() == 1
+        assert vps_findings[0].dedup_key == "static_expiry:node-a:vps-node-a"
+        assert vps_findings[0].severity == "warn"
+        assert vps_findings[0].category == "budget"
+        assert vps_findings[0].summary.contains("auto-renew enabled")
+    }
+}
+
+test "static expiry calendar evaluates monthly bandwidth/traffic caps (static, usage_file, combined)" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-expiry-bw-")?
+        defer { let _ = try tmp.close() }
+        let now: i64 = 1_800_000_000
+
+        // 1. Static used/limit below warn -> healthy.
+        let (f_ok, _) = probe_static_expiry_target(
+            StaticExpirySpec {
+                name: "bw-ok",
+                item_kind: "bandwidth",
+                used: 1200,
+                limit: 2000,
+                unit: "GB",
+                warn_pct: 80,
+                critical_pct: 95,
+            },
+            now,
+            14, 3, 80, 95,
+        )
+        assert evaluate_anomalies([], [exp_test_entity("node-a", f_ok, now)], now, default_thresholds()).is_empty()
+
+        // 2. File-backed live traffic counter hitting 85% warn and 96% critical.
+        let usage_path = std.path.join(tmp.path(), "traffic.json")
+        std.sys.write_text(usage_path, "{\"used_gb\": 1700, \"limit_gb\": 2000, \"observed_at\": ${now - 60}}")?
+        let (f_warn, fail_warn) = probe_static_expiry_target(
+            StaticExpirySpec {
+                name: "node-a-traffic",
+                item_kind: "bandwidth",
+                provider: "example-cloud",
+                limit: 2000,
+                unit: "GB",
+                period: "monthly",
+                usage_file: usage_path.clone(),
+                usage_max_age_secs: 3600,
+            },
+            now,
+            14, 3, 80, 95,
+        )
+        assert !fail_warn
+        let w_res = evaluate_anomalies([], [exp_test_entity("node-a", f_warn, now)], now, default_thresholds())
+        assert w_res.len() == 1
+        assert w_res[0].dedup_key == "static_usage_cap:node-a:node-a-traffic"
+        assert w_res[0].severity == "warn"
+        assert w_res[0].category == "budget"
+
+        // Stale usage counter + critical 96% cap + expiring renewal in ONE combined entry.
+        let exp_ts = now + 2 * 86_400
+        let exp_iso = std.time.format_rfc3339(std.time.Timestamp { ns: exp_ts * 1_000_000_000 })
+        std.sys.write_text(usage_path, "{\"used_gb\": 1920, \"limit_gb\": 2000, \"observed_at\": ${now - 7200}}")?
+        let (f_combo, _) = probe_static_expiry_target(
+            StaticExpirySpec {
+                name: "vps-combo",
+                item_kind: "vps_renewal",
+                expires_at: exp_iso,
+                warn_days: 14,
+                critical_days: 3,
+                limit: 2000,
+                unit: "GB",
+                usage_file: usage_path,
+                usage_max_age_secs: 3600,
+            },
+            now,
+            14, 3, 80, 95,
+        )
+        let combo_res = evaluate_anomalies([], [exp_test_entity("node-a", f_combo, now)], now, default_thresholds())
+        assert combo_res.len() == 3
+        assert combo_res[0].dedup_key == "static_expiry:node-a:vps-combo"
+        assert combo_res[0].severity == "critical"
+        assert combo_res[1].dedup_key == "static_usage_cap:node-a:vps-combo"
+        assert combo_res[1].severity == "critical"
+        assert combo_res[2].dedup_key == "static_usage_stale:node-a:vps-combo"
+        assert combo_res[2].severity == "warn"
+    }
+}
+
+test "parse_probe_collector_toml, parse_static_expiry_calendar_json, and build_probe_collect_config parse postgres and expiry entries" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-probe-pg-exp-")?
+        defer { let _ = try tmp.close() }
+
+        let cal_json_path = std.path.join(tmp.path(), "calendar.json")
+        std.sys.write_text(cal_json_path, """
+            {
+                "renewals": [
+                    {"name": "ci-pat", "kind": "pat", "expires_at": "2027-07-01", "warn_days": 21, "critical_days": 5},
+                    {"name": "edge-bw", "kind": "bandwidth", "used": 900, "limit": 1000, "unit": "GB", "warn_pct": 80, "critical_pct": 95}
+                ]
+            }
+        """)?
+
+        let cfg_path = std.path.join(tmp.path(), "probe.toml")
+        std.sys.write_text(cfg_path, """
+            host = "node-a"
+
+            [probe]
+            postgres_conn_warn_pct = 75
+            postgres_conn_critical_pct = 90
+            expiry_warn_days = 21
+            expiry_critical_days = 5
+            expiry_usage_warn_pct = 75
+            expiry_usage_critical_pct = 90
+
+            [[probe.postgres]]
+            name = "app-db"
+            dsn_env = "FLEET_HUB_PG_DSN"
+            database = "app"
+            db_size_warn_mb = 2048
+            db_size_critical_mb = 8192
+
+            [[probe.expiry]]
+            name = "vps-renewal"
+            kind = "vps_renewal"
+            expires_at = "2027-09-01"
+            warn_days = 30
+            critical_days = 7
+        """)?
+
+        let (cfg, dry) = build_probe_collect_config([
+            "--config", cfg_path,
+            "--postgres-file", "replica=/var/lib/fleet-hub/pg-replica.json",
+            "--expiry", "manual-key=2027-08-01",
+            "--expiry-file", cal_json_path,
+            "--dry-run",
+        ])?
+        assert dry
+        assert cfg.postgres_conn_warn_pct == 75
+        assert cfg.postgres_conn_critical_pct == 90
+        assert cfg.expiry_warn_days == 21
+        assert cfg.expiry_critical_days == 5
+        assert cfg.postgres_targets.len() == 2
+        assert cfg.postgres_targets[0].name == "app-db"
+        assert cfg.postgres_targets[1].name == "replica"
+        assert cfg.expiry_targets.len() == 4
+        assert cfg.expiry_targets[0].name == "vps-renewal"
+        assert cfg.expiry_targets[1].name == "manual-key"
+        assert cfg.expiry_targets[2].name == "ci-pat"
+        assert cfg.expiry_targets[3].name == "edge-bw"
+
+        // Reject inverted thresholds.
+        assert (try parse_probe_collector_toml("[probe]\nexpiry_warn_days = 3\nexpiry_critical_days = 10\n")).is_err()
+        assert (try parse_probe_collector_toml("[probe]\npostgres_conn_warn_pct = 95\npostgres_conn_critical_pct = 80\n")).is_err()
+        assert (try parse_static_expiry_calendar_json("[{\"name\": \"bad\"}]")).is_err()
+        assert (try build_probe_collect_config(["--expiry", "missing-date"])).is_err()
+    }
+}
+
+test "store maintenance tick re-evaluates time-dependent static_expiry, terraform_drift, and postgres_health entities" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-time-eval-")?
+        defer { let _ = try tmp.close() }
+        let db_path = std.path.join(tmp.path(), "hub.db")
+        let store = open_store(db_path)?
+        defer { close_store(move store) }
+
+        let t0: i64 = 1_800_000_000
+        let exp_ts = t0 + 20 * 86_400
+        let exp_iso = std.time.format_rfc3339(std.time.Timestamp { ns: exp_ts * 1_000_000_000 })
+        let (f_exp, _) = probe_static_expiry_target(
+            StaticExpirySpec { name: "ops-pat", item_kind: "pat", expires_at: exp_iso, warn_days: 14, critical_days: 3 },
+            t0, 14, 3, 80, 95,
+        )
+        let (f_tf, _) = parse_terraform_drift_json(
+            TerraformRootSpec { root: "core-net", status_file: "/var/lib/tf/core-net.json" },
+            "{\"exit_code\": 0, \"observed_at\": $t0}",
+            t0, 86_400, 172_800,
+        )
+        let (f_pg, _) = parse_postgres_status_json(
+            PostgresProbeSpec { name: "main-db", database: "app" },
+            "{\"ready\": true, \"total_connections\": 10, \"max_connections\": 100, \"restore_drill_ts\": $t0, \"restore_drill_ok\": true}",
+            t0, 80, 95, 0, 0, 20, 40, 86_400, 259_200, 86_400, 172_800,
+        )
+
+        upsert_source(mut store, "probe@node-a", "node-a", 604_800, t0, "ok", "{}")?
+        let _ = upsert_entity(mut store, "node-a", "probe@node-a", f_exp, t0)?
+        let _ = upsert_entity(mut store, "node-a", "probe@node-a", f_tf, t0)?
+        let _ = upsert_entity(mut store, "node-a", "probe@node-a", f_pg, t0)?
+        let _ = run_maintenance_tick(mut store, t0, default_thresholds())?
+        assert list_anomalies(mut store, AnomalyFilter { state: "active" })?.is_empty()
+
+        // Advance wall clock by 10 days: PAT is 10d left (warn), TF plan is 10d stale (critical), PG restore drill is 10d stale (critical).
+        let t1 = t0 + 10 * 86_400
+        let _ = run_maintenance_tick(mut store, t1, default_thresholds())?
+        let active = list_anomalies(mut store, AnomalyFilter { state: "active" })?
+        let found_exp = false
+        let found_tf = false
+        let found_pg = false
+        for i in 0..active.len() {
+            if active[i].dedup_key == "static_expiry:node-a:ops-pat" { found_exp = true }
+            if active[i].dedup_key == "terraform_stale:node-a:core-net" { found_tf = true }
+            if active[i].dedup_key == "postgres_restore_drill:node-a:main-db" { found_pg = true }
+        }
+        assert found_exp
+        assert found_tf
+        assert found_pg
+    }
+}

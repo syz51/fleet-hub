@@ -1214,3 +1214,56 @@ test "parse_config_toml validates new [security_audit] posture thresholds" {
     assert (try parse_config_toml("[security_audit]\nconfig_integrity_severity = \"urgent\"\n")).is_err()
     assert (try parse_config_toml("[security_audit]\ngithub_dependabot_min_severity = \"urgent\"\n")).is_err()
 }
+
+test "parse_config_toml validates postgres, terraform, and static expiry thresholds" {
+    let raw = """
+        [drift]
+        terraform_max_age_secs = 43200
+        terraform_critical_age_secs = 86400
+        terraform_drift_severity = "critical"
+
+        [probe]
+        postgres_conn_warn_pct = 75
+        postgres_conn_critical_pct = 90
+        postgres_db_size_warn_mb = 4096
+        postgres_db_size_critical_mb = 16384
+        postgres_dead_tuple_warn_pct = 15
+        postgres_dead_tuple_critical_pct = 35
+        postgres_autovacuum_max_age_secs = 43200
+        postgres_autovacuum_critical_age_secs = 172800
+        postgres_restore_drill_max_age_secs = 1209600
+        postgres_restore_drill_critical_age_secs = 2592000
+        expiry_warn_days = 21
+        expiry_critical_days = 5
+        expiry_usage_warn_pct = 75
+        expiry_usage_critical_pct = 92
+    """
+    let cfg = parse_config_toml(raw)?
+    assert cfg.thresholds.terraform_max_age_secs == 43_200
+    assert cfg.thresholds.terraform_critical_age_secs == 86_400
+    assert cfg.thresholds.terraform_drift_severity == "critical"
+    assert cfg.thresholds.probe_postgres_conn_warn_pct == 75
+    assert cfg.thresholds.probe_postgres_conn_critical_pct == 90
+    assert cfg.thresholds.probe_postgres_db_size_warn_mb == 4096
+    assert cfg.thresholds.probe_postgres_db_size_critical_mb == 16384
+    assert cfg.thresholds.probe_postgres_dead_tuple_warn_pct == 15
+    assert cfg.thresholds.probe_postgres_dead_tuple_critical_pct == 35
+    assert cfg.thresholds.probe_postgres_autovacuum_max_age_secs == 43_200
+    assert cfg.thresholds.probe_postgres_autovacuum_critical_age_secs == 172_800
+    assert cfg.thresholds.probe_postgres_restore_drill_max_age_secs == 1_209_600
+    assert cfg.thresholds.probe_postgres_restore_drill_critical_age_secs == 2_592_000
+    assert cfg.thresholds.probe_expiry_warn_days == 21
+    assert cfg.thresholds.probe_expiry_critical_days == 5
+    assert cfg.thresholds.probe_expiry_usage_warn_pct == 75
+    assert cfg.thresholds.probe_expiry_usage_critical_pct == 92
+
+    assert (try parse_config_toml("[drift]\nterraform_max_age_secs = 86400\nterraform_critical_age_secs = 3600\n")).is_err()
+    assert (try parse_config_toml("[drift]\nterraform_drift_severity = \"bogus\"\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_conn_warn_pct = 95\npostgres_conn_critical_pct = 80\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_db_size_warn_mb = 200\npostgres_db_size_critical_mb = 100\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_dead_tuple_warn_pct = 50\npostgres_dead_tuple_critical_pct = 20\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_autovacuum_max_age_secs = 86400\npostgres_autovacuum_critical_age_secs = 3600\n")).is_err()
+    assert (try parse_config_toml("[probe]\npostgres_restore_drill_max_age_secs = 86400\npostgres_restore_drill_critical_age_secs = 3600\n")).is_err()
+    assert (try parse_config_toml("[probe]\nexpiry_warn_days = 5\nexpiry_critical_days = 14\n")).is_err()
+    assert (try parse_config_toml("[probe]\nexpiry_usage_warn_pct = 95\nexpiry_usage_critical_pct = 80\n")).is_err()
+}

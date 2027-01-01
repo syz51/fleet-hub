@@ -94,10 +94,26 @@ pub struct ProbeCollectConfig {
     pub auth_critical_days: i64 = 1,
     pub secret_template_max_age_secs: i64 = 86_400,
     pub secret_template_critical_age_secs: i64 = 172_800,
+    pub postgres_conn_warn_pct: i64 = 80,
+    pub postgres_conn_critical_pct: i64 = 95,
+    pub postgres_db_size_warn_mb: i64 = 0,
+    pub postgres_db_size_critical_mb: i64 = 0,
+    pub postgres_dead_tuple_warn_pct: i64 = 20,
+    pub postgres_dead_tuple_critical_pct: i64 = 40,
+    pub postgres_autovacuum_max_age_secs: i64 = 86_400,
+    pub postgres_autovacuum_critical_age_secs: i64 = 259_200,
+    pub postgres_restore_drill_max_age_secs: i64 = 2_592_000,
+    pub postgres_restore_drill_critical_age_secs: i64 = 5_184_000,
+    pub expiry_warn_days: i64 = 14,
+    pub expiry_critical_days: i64 = 3,
+    pub expiry_usage_warn_pct: i64 = 80,
+    pub expiry_usage_critical_pct: i64 = 95,
     pub http_targets: Vec<HttpProbeSpec> = [],
     pub cert_targets: Vec<CertExpirySpec> = [],
     pub auth_targets: Vec<AuthProbeSpec> = [],
     pub secret_delivery_targets: Vec<SecretDeliverySpec> = [],
+    pub postgres_targets: Vec<PostgresProbeSpec> = [],
+    pub expiry_targets: Vec<StaticExpirySpec> = [],
 }
 
 pub fn default_probe_config() -> ProbeCollectConfig {
@@ -2855,6 +2871,231 @@ priv fn parse_secret_delivery_entries(parent: toml.Value, sec_prefix: str, key: 
     }
 }
 
+priv fn parse_postgres_entries(parent: toml.Value, sec_prefix: str, key: str, mut out: Vec<PostgresProbeSpec>) fails { ConfigError } {
+    let .Some(arr) = parent.get(key) else {
+        return
+    }
+    match arr {
+        toml.Value.Array { items } => {
+            for i in 0..items.len() {
+                let sec = "${sec_prefix}.${key}[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let name = (prb_opt_str(ent, sec, "name")? ?? "").trim()
+                let dsn = (prb_opt_str(ent, sec, "dsn")? ?? "").trim()
+                let dsn_env = (prb_opt_str(ent, sec, "dsn_env")? ?? "").trim()
+                let pg_host = (prb_opt_str(ent, sec, "pg_host")? ?? (prb_opt_str(ent, sec, "host")? ?? "")).trim()
+                let pg_port = match prb_opt_i64(ent, sec, "pg_port")? {
+                    .Some(v) => prb_validate_range(sec, "pg_port", v, 1, 65535)?,
+                    .None => match prb_opt_i64(ent, sec, "port")? {
+                        .Some(v) => prb_validate_range(sec, "port", v, 1, 65535)?,
+                        .None => 5432,
+                    },
+                }
+                let pg_user = (prb_opt_str(ent, sec, "pg_user")? ?? (prb_opt_str(ent, sec, "user")? ?? "")).trim()
+                let database = (prb_opt_str(ent, sec, "database")? ?? (prb_opt_str(ent, sec, "dbname")? ?? "")).trim()
+                let password_env = (prb_opt_str(ent, sec, "password_env")? ?? "").trim()
+                let status_file = (prb_opt_str(ent, sec, "status_file")? ?? "").trim()
+                if dsn.is_empty() && dsn_env.is_empty() && pg_host.is_empty() && database.is_empty() && status_file.is_empty() {
+                    fail ConfigError { message: "config section '$sec' must specify 'status_file', 'dsn', 'dsn_env', 'pg_host', or 'database'" }
+                }
+                let restore_drill_marker = (prb_opt_str(ent, sec, "restore_drill_marker")? ?? "").trim()
+                let timeout_secs = match prb_opt_i64(ent, sec, "timeout_secs")? {
+                    .Some(v) => prb_validate_range(sec, "timeout_secs", v, 1, 60)?,
+                    .None => 10,
+                }
+                let query_metrics = prb_opt_bool(ent, sec, "query_metrics")? ?? true
+                let conn_warn_pct = match prb_opt_i64(ent, sec, "conn_warn_pct")? {
+                    .Some(v) => prb_validate_range(sec, "conn_warn_pct", v, 0, 100)?,
+                    .None => 0,
+                }
+                let conn_critical_pct = match prb_opt_i64(ent, sec, "conn_critical_pct")? {
+                    .Some(v) => prb_validate_range(sec, "conn_critical_pct", v, 0, 100)?,
+                    .None => 0,
+                }
+                if conn_warn_pct > 0 && conn_critical_pct > 0 && conn_warn_pct > conn_critical_pct {
+                    fail ConfigError { message: "${sec}.conn_warn_pct ($conn_warn_pct) must not exceed conn_critical_pct ($conn_critical_pct)" }
+                }
+                let db_size_warn_mb = match prb_opt_i64(ent, sec, "db_size_warn_mb")? {
+                    .Some(v) => prb_validate_range(sec, "db_size_warn_mb", v, 0, 100_000_000)?,
+                    .None => 0,
+                }
+                let db_size_critical_mb = match prb_opt_i64(ent, sec, "db_size_critical_mb")? {
+                    .Some(v) => prb_validate_range(sec, "db_size_critical_mb", v, 0, 100_000_000)?,
+                    .None => 0,
+                }
+                if db_size_warn_mb > 0 && db_size_critical_mb > 0 && db_size_warn_mb > db_size_critical_mb {
+                    fail ConfigError { message: "${sec}.db_size_warn_mb ($db_size_warn_mb) must not exceed db_size_critical_mb ($db_size_critical_mb)" }
+                }
+                let dead_tuple_warn_pct = match prb_opt_i64(ent, sec, "dead_tuple_warn_pct")? {
+                    .Some(v) => prb_validate_range(sec, "dead_tuple_warn_pct", v, 0, 100)?,
+                    .None => 0,
+                }
+                let dead_tuple_critical_pct = match prb_opt_i64(ent, sec, "dead_tuple_critical_pct")? {
+                    .Some(v) => prb_validate_range(sec, "dead_tuple_critical_pct", v, 0, 100)?,
+                    .None => 0,
+                }
+                if dead_tuple_warn_pct > 0 && dead_tuple_critical_pct > 0 && dead_tuple_warn_pct > dead_tuple_critical_pct {
+                    fail ConfigError { message: "${sec}.dead_tuple_warn_pct ($dead_tuple_warn_pct) must not exceed dead_tuple_critical_pct ($dead_tuple_critical_pct)" }
+                }
+                let autovacuum_max_age_secs = match prb_opt_i64(ent, sec, "autovacuum_max_age_secs")? {
+                    .Some(v) => prb_validate_range(sec, "autovacuum_max_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                let autovacuum_critical_age_secs = match prb_opt_i64(ent, sec, "autovacuum_critical_age_secs")? {
+                    .Some(v) => prb_validate_range(sec, "autovacuum_critical_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                if autovacuum_max_age_secs > 0 && autovacuum_critical_age_secs > 0 && autovacuum_critical_age_secs < autovacuum_max_age_secs {
+                    fail ConfigError { message: "${sec}.autovacuum_critical_age_secs ($autovacuum_critical_age_secs) must not be less than autovacuum_max_age_secs ($autovacuum_max_age_secs)" }
+                }
+                let restore_drill_max_age_secs = match prb_opt_i64(ent, sec, "restore_drill_max_age_secs")? {
+                    .Some(v) => prb_validate_range(sec, "restore_drill_max_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                let restore_drill_critical_age_secs = match prb_opt_i64(ent, sec, "restore_drill_critical_age_secs")? {
+                    .Some(v) => prb_validate_range(sec, "restore_drill_critical_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                if restore_drill_max_age_secs > 0 && restore_drill_critical_age_secs > 0 && restore_drill_critical_age_secs < restore_drill_max_age_secs {
+                    fail ConfigError { message: "${sec}.restore_drill_critical_age_secs ($restore_drill_critical_age_secs) must not be less than restore_drill_max_age_secs ($restore_drill_max_age_secs)" }
+                }
+                out.push(PostgresProbeSpec {
+                    name,
+                    dsn,
+                    dsn_env,
+                    pg_host,
+                    pg_port,
+                    pg_user,
+                    database,
+                    password_env,
+                    status_file,
+                    restore_drill_marker,
+                    timeout_secs,
+                    query_metrics,
+                    conn_warn_pct,
+                    conn_critical_pct,
+                    db_size_warn_mb,
+                    db_size_critical_mb,
+                    dead_tuple_warn_pct,
+                    dead_tuple_critical_pct,
+                    autovacuum_max_age_secs,
+                    autovacuum_critical_age_secs,
+                    restore_drill_max_age_secs,
+                    restore_drill_critical_age_secs,
+                })
+            }
+        },
+        _ => fail ConfigError { message: "config field '${sec_prefix}.${key}' must be an array of tables" },
+    }
+}
+
+priv fn parse_expiry_entries(parent: toml.Value, sec_prefix: str, key: str, mut out: Vec<StaticExpirySpec>) fails { ConfigError } {
+    let .Some(arr) = parent.get(key) else {
+        return
+    }
+    match arr {
+        toml.Value.Array { items } => {
+            for i in 0..items.len() {
+                let sec = "${sec_prefix}.${key}[$i]"
+                let ent = items[i]
+                if !(ent is toml.Value.Table { .. }) {
+                    fail ConfigError { message: "config field '$sec' must be a table" }
+                }
+                let name = (prb_opt_str(ent, sec, "name")? ?? "").trim()
+                if name.is_empty() {
+                    fail ConfigError { message: "config field '${sec}.name' is required" }
+                }
+                let item_kind = (prb_opt_str(ent, sec, "kind")? ?? (prb_opt_str(ent, sec, "item_kind")? ?? "expiry")).trim()
+                let provider = (prb_opt_str(ent, sec, "provider")? ?? "").trim()
+                let owner = (prb_opt_str(ent, sec, "owner")? ?? "").trim()
+                let target_host = (prb_opt_str(ent, sec, "host")? ?? (prb_opt_str(ent, sec, "target_host")? ?? "")).trim()
+                let expires_at = (prb_opt_str(ent, sec, "expires_at")? ?? (prb_opt_str(ent, sec, "renew_at")? ?? (prb_opt_str(ent, sec, "due_at")? ?? ""))).trim()
+                let warn_days = match prb_opt_i64(ent, sec, "warn_days")? {
+                    .Some(v) => prb_validate_range(sec, "warn_days", v, 0, 3650)?,
+                    .None => 0,
+                }
+                let critical_days = match prb_opt_i64(ent, sec, "critical_days")? {
+                    .Some(v) => prb_validate_range(sec, "critical_days", v, 0, 3650)?,
+                    .None => 0,
+                }
+                if warn_days > 0 && critical_days > warn_days {
+                    fail ConfigError { message: "${sec}.critical_days ($critical_days) must not exceed warn_days ($warn_days)" }
+                }
+                let auto_renew = prb_opt_bool(ent, sec, "auto_renew")? ?? false
+                let used = match prb_opt_i64(ent, sec, "used")? {
+                    .Some(v) => prb_validate_range(sec, "used", v, 0, 1_000_000_000_000)?,
+                    .None => -1,
+                }
+                let limit = match prb_opt_i64(ent, sec, "limit")? {
+                    .Some(v) => prb_validate_range(sec, "limit", v, 0, 1_000_000_000_000)?,
+                    .None => 0,
+                }
+                let used_pct = match prb_opt_i64(ent, sec, "used_pct")? {
+                    .Some(v) => prb_validate_range(sec, "used_pct", v, 0, 1000)?,
+                    .None => -1,
+                }
+                let unit = (prb_opt_str(ent, sec, "unit")? ?? "GB").trim()
+                let period = (prb_opt_str(ent, sec, "period")? ?? "").trim()
+                let reset_day = match prb_opt_i64(ent, sec, "reset_day")? {
+                    .Some(v) => prb_validate_range(sec, "reset_day", v, 0, 31)?,
+                    .None => 0,
+                }
+                let usage_file = (prb_opt_str(ent, sec, "usage_file")? ?? "").trim()
+                let usage_max_age_secs = match prb_opt_i64(ent, sec, "usage_max_age_secs")? {
+                    .Some(v) => prb_validate_range(sec, "usage_max_age_secs", v, 0, 31_536_000)?,
+                    .None => 0,
+                }
+                let warn_pct = match prb_opt_i64(ent, sec, "warn_pct")? {
+                    .Some(v) => prb_validate_range(sec, "warn_pct", v, 0, 100)?,
+                    .None => 0,
+                }
+                let critical_pct = match prb_opt_i64(ent, sec, "critical_pct")? {
+                    .Some(v) => prb_validate_range(sec, "critical_pct", v, 0, 100)?,
+                    .None => 0,
+                }
+                if warn_pct > 0 && critical_pct > 0 && warn_pct > critical_pct {
+                    fail ConfigError { message: "${sec}.warn_pct ($warn_pct) must not exceed critical_pct ($critical_pct)" }
+                }
+                let severity = match prb_opt_str(ent, sec, "severity")? {
+                    .Some(s) => prb_validate_severity(sec, "severity", s)?,
+                    .None => "",
+                }
+                let notes = (prb_opt_str(ent, sec, "notes")? ?? "").trim()
+                if expires_at.is_empty() && used < 0 && used_pct < 0 && usage_file.is_empty() {
+                    fail ConfigError { message: "config section '$sec' must specify 'expires_at', 'used'/'limit', 'used_pct', or 'usage_file'" }
+                }
+                out.push(StaticExpirySpec {
+                    name,
+                    item_kind,
+                    provider,
+                    owner,
+                    target_host,
+                    expires_at,
+                    warn_days,
+                    critical_days,
+                    auto_renew,
+                    used,
+                    limit,
+                    used_pct,
+                    unit,
+                    period,
+                    reset_day,
+                    usage_file,
+                    usage_max_age_secs,
+                    warn_pct,
+                    critical_pct,
+                    severity,
+                    notes,
+                })
+            }
+        },
+        _ => fail ConfigError { message: "config field '${sec_prefix}.${key}' must be an array of tables" },
+    }
+}
+
 /// Parse a `fleet-hub collect probe` TOML configuration document.
 pub fn parse_probe_collector_toml(raw_toml: str) -> ProbeCollectConfig fails { ConfigError } {
     let doc = toml.parse(raw_toml) catch {
@@ -2897,17 +3138,63 @@ pub fn parse_probe_collector_toml(raw_toml: str) -> ProbeCollectConfig fails { C
         if prb_opt_i64(prb, "probe", "secret_template_critical_age_secs")? is .Some(v) {
             cfg.secret_template_critical_age_secs = prb_validate_range("probe", "secret_template_critical_age_secs", v, 0, 31_536_000)?
         }
+        if prb_opt_i64(prb, "probe", "postgres_conn_warn_pct")? is .Some(v) {
+            cfg.postgres_conn_warn_pct = prb_validate_range("probe", "postgres_conn_warn_pct", v, 0, 100)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_conn_critical_pct")? is .Some(v) {
+            cfg.postgres_conn_critical_pct = prb_validate_range("probe", "postgres_conn_critical_pct", v, 0, 100)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_db_size_warn_mb")? is .Some(v) {
+            cfg.postgres_db_size_warn_mb = prb_validate_range("probe", "postgres_db_size_warn_mb", v, 0, 100_000_000)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_db_size_critical_mb")? is .Some(v) {
+            cfg.postgres_db_size_critical_mb = prb_validate_range("probe", "postgres_db_size_critical_mb", v, 0, 100_000_000)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_dead_tuple_warn_pct")? is .Some(v) {
+            cfg.postgres_dead_tuple_warn_pct = prb_validate_range("probe", "postgres_dead_tuple_warn_pct", v, 0, 100)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_dead_tuple_critical_pct")? is .Some(v) {
+            cfg.postgres_dead_tuple_critical_pct = prb_validate_range("probe", "postgres_dead_tuple_critical_pct", v, 0, 100)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_autovacuum_max_age_secs")? is .Some(v) {
+            cfg.postgres_autovacuum_max_age_secs = prb_validate_range("probe", "postgres_autovacuum_max_age_secs", v, 0, 31_536_000)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_autovacuum_critical_age_secs")? is .Some(v) {
+            cfg.postgres_autovacuum_critical_age_secs = prb_validate_range("probe", "postgres_autovacuum_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_restore_drill_max_age_secs")? is .Some(v) {
+            cfg.postgres_restore_drill_max_age_secs = prb_validate_range("probe", "postgres_restore_drill_max_age_secs", v, 0, 31_536_000)?
+        }
+        if prb_opt_i64(prb, "probe", "postgres_restore_drill_critical_age_secs")? is .Some(v) {
+            cfg.postgres_restore_drill_critical_age_secs = prb_validate_range("probe", "postgres_restore_drill_critical_age_secs", v, 0, 31_536_000)?
+        }
+        if prb_opt_i64(prb, "probe", "expiry_warn_days")? is .Some(v) {
+            cfg.expiry_warn_days = prb_validate_range("probe", "expiry_warn_days", v, 0, 3650)?
+        }
+        if prb_opt_i64(prb, "probe", "expiry_critical_days")? is .Some(v) {
+            cfg.expiry_critical_days = prb_validate_range("probe", "expiry_critical_days", v, 0, 3650)?
+        }
+        if prb_opt_i64(prb, "probe", "expiry_usage_warn_pct")? is .Some(v) {
+            cfg.expiry_usage_warn_pct = prb_validate_range("probe", "expiry_usage_warn_pct", v, 0, 100)?
+        }
+        if prb_opt_i64(prb, "probe", "expiry_usage_critical_pct")? is .Some(v) {
+            cfg.expiry_usage_critical_pct = prb_validate_range("probe", "expiry_usage_critical_pct", v, 0, 100)?
+        }
         parse_http_entries(prb, "probe", "http", mut cfg.http_targets)?
         parse_cert_entries(prb, "probe", "certs", mut cfg.cert_targets)?
         parse_auth_entries(prb, "probe", "auth", mut cfg.auth_targets)?
         parse_secret_delivery_entries(prb, "probe", "secret_delivery", mut cfg.secret_delivery_targets)?
+        parse_postgres_entries(prb, "probe", "postgres", mut cfg.postgres_targets)?
+        parse_expiry_entries(prb, "probe", "expiry", mut cfg.expiry_targets)?
     }
 
-    // Also allow top-level array tables (`[[http]]`, `[[certs]]`, `[[auth]]`, `[[secret_delivery]]`).
+    // Also allow top-level array tables (`[[http]]`, `[[certs]]`, `[[auth]]`, `[[secret_delivery]]`, `[[postgres]]`, `[[expiry]]`).
     parse_http_entries(doc, "root", "http", mut cfg.http_targets)?
     parse_cert_entries(doc, "root", "certs", mut cfg.cert_targets)?
     parse_auth_entries(doc, "root", "auth", mut cfg.auth_targets)?
     parse_secret_delivery_entries(doc, "root", "secret_delivery", mut cfg.secret_delivery_targets)?
+    parse_postgres_entries(doc, "root", "postgres", mut cfg.postgres_targets)?
+    parse_expiry_entries(doc, "root", "expiry", mut cfg.expiry_targets)?
 
     if cfg.cert_warn_days > 0 && cfg.cert_critical_days > cfg.cert_warn_days {
         fail ConfigError { message: "probe.cert_critical_days (${cfg.cert_critical_days}) must not exceed probe.cert_warn_days (${cfg.cert_warn_days})" }
@@ -2917,6 +3204,27 @@ pub fn parse_probe_collector_toml(raw_toml: str) -> ProbeCollectConfig fails { C
     }
     if cfg.secret_template_max_age_secs > 0 && cfg.secret_template_critical_age_secs > 0 && cfg.secret_template_critical_age_secs < cfg.secret_template_max_age_secs {
         fail ConfigError { message: "probe.secret_template_critical_age_secs (${cfg.secret_template_critical_age_secs}) must not be less than probe.secret_template_max_age_secs (${cfg.secret_template_max_age_secs})" }
+    }
+    if cfg.postgres_conn_warn_pct > 0 && cfg.postgres_conn_critical_pct > 0 && cfg.postgres_conn_warn_pct > cfg.postgres_conn_critical_pct {
+        fail ConfigError { message: "probe.postgres_conn_warn_pct (${cfg.postgres_conn_warn_pct}) must not exceed postgres_conn_critical_pct (${cfg.postgres_conn_critical_pct})" }
+    }
+    if cfg.postgres_db_size_warn_mb > 0 && cfg.postgres_db_size_critical_mb > 0 && cfg.postgres_db_size_warn_mb > cfg.postgres_db_size_critical_mb {
+        fail ConfigError { message: "probe.postgres_db_size_warn_mb (${cfg.postgres_db_size_warn_mb}) must not exceed postgres_db_size_critical_mb (${cfg.postgres_db_size_critical_mb})" }
+    }
+    if cfg.postgres_dead_tuple_warn_pct > 0 && cfg.postgres_dead_tuple_critical_pct > 0 && cfg.postgres_dead_tuple_warn_pct > cfg.postgres_dead_tuple_critical_pct {
+        fail ConfigError { message: "probe.postgres_dead_tuple_warn_pct (${cfg.postgres_dead_tuple_warn_pct}) must not exceed postgres_dead_tuple_critical_pct (${cfg.postgres_dead_tuple_critical_pct})" }
+    }
+    if cfg.postgres_autovacuum_max_age_secs > 0 && cfg.postgres_autovacuum_critical_age_secs > 0 && cfg.postgres_autovacuum_critical_age_secs < cfg.postgres_autovacuum_max_age_secs {
+        fail ConfigError { message: "probe.postgres_autovacuum_critical_age_secs (${cfg.postgres_autovacuum_critical_age_secs}) must not be less than postgres_autovacuum_max_age_secs (${cfg.postgres_autovacuum_max_age_secs})" }
+    }
+    if cfg.postgres_restore_drill_max_age_secs > 0 && cfg.postgres_restore_drill_critical_age_secs > 0 && cfg.postgres_restore_drill_critical_age_secs < cfg.postgres_restore_drill_max_age_secs {
+        fail ConfigError { message: "probe.postgres_restore_drill_critical_age_secs (${cfg.postgres_restore_drill_critical_age_secs}) must not be less than postgres_restore_drill_max_age_secs (${cfg.postgres_restore_drill_max_age_secs})" }
+    }
+    if cfg.expiry_warn_days > 0 && cfg.expiry_critical_days > cfg.expiry_warn_days {
+        fail ConfigError { message: "probe.expiry_critical_days (${cfg.expiry_critical_days}) must not exceed expiry_warn_days (${cfg.expiry_warn_days})" }
+    }
+    if cfg.expiry_usage_warn_pct > 0 && cfg.expiry_usage_critical_pct > 0 && cfg.expiry_usage_warn_pct > cfg.expiry_usage_critical_pct {
+        fail ConfigError { message: "probe.expiry_usage_warn_pct (${cfg.expiry_usage_warn_pct}) must not exceed expiry_usage_critical_pct (${cfg.expiry_usage_critical_pct})" }
     }
     cfg
 }
@@ -2957,9 +3265,13 @@ pub fn build_probe_collect_config(
     let cli_auth_crit: Option<i64> = .None
     let cli_tpl_max: Option<i64> = .None
     let cli_tpl_crit: Option<i64> = .None
+    let cli_expiry_warn: Option<i64> = .None
+    let cli_expiry_crit: Option<i64> = .None
     let cli_http = Vec.new<HttpProbeSpec>()
     let cli_certs = Vec.new<CertExpirySpec>()
     let cli_auth = Vec.new<AuthProbeSpec>()
+    let cli_postgres = Vec.new<PostgresProbeSpec>()
+    let cli_expiry = Vec.new<StaticExpirySpec>()
     let cli_vault_addr = ""
     let cli_vault_file = ""
     let cli_agent_unit = ""
@@ -3113,6 +3425,64 @@ pub fn build_probe_collect_config(
             }
             cli_tpl_crit = .Some(prb_validate_range("cli", "template-critical-age-secs", n, 0, 31_536_000)?)
             i += 2
+        } else if a == "--postgres" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--postgres requires [NAME=]DSN" } }
+            let (name, dsn) = split_name_value_cli(probe_args[i + 1])
+            if dsn.is_empty() { fail ConfigError { message: "--postgres DSN must not be empty" } }
+            cli_postgres.push(PostgresProbeSpec {
+                name,
+                dsn,
+            })
+            i += 2
+        } else if a == "--postgres-file" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--postgres-file requires [NAME=]PATH" } }
+            let (name, path) = split_name_value_cli(probe_args[i + 1])
+            if path.is_empty() { fail ConfigError { message: "--postgres-file path must not be empty" } }
+            cli_postgres.push(PostgresProbeSpec {
+                name,
+                status_file: path,
+            })
+            i += 2
+        } else if a == "--expiry" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--expiry requires NAME=DATE" } }
+            let (name, expires_at) = split_name_value_cli(probe_args[i + 1])
+            if name.is_empty() || expires_at.is_empty() {
+                fail ConfigError { message: "--expiry requires NAME=DATE (e.g. pat-name=2027-06-01)" }
+            }
+            cli_expiry.push(StaticExpirySpec {
+                name,
+                expires_at,
+            })
+            i += 2
+        } else if a == "--expiry-file" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--expiry-file requires a path" } }
+            let path = probe_args[i + 1].trim()
+            let text = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => fail ConfigError { message: "unable to read expiry file '$path'" },
+                std.Malformed { .. } => fail ConfigError { message: "expiry file '$path' is not valid UTF-8" },
+            }
+            if text.trim().starts_with("{") || text.trim().starts_with("[") {
+                let loaded = parse_static_expiry_calendar_json(text)?
+                for item in move loaded { cli_expiry.push(move item) }
+            } else {
+                let loaded_cfg = parse_probe_collector_toml(text)?
+                for item in move loaded_cfg.expiry_targets { cli_expiry.push(move item) }
+            }
+            i += 2
+        } else if a == "--expiry-warn-days" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--expiry-warn-days requires an integer" } }
+            let n = std.num.parse_i64(probe_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --expiry-warn-days '${probe_args[i + 1]}'" },
+            }
+            cli_expiry_warn = .Some(prb_validate_range("cli", "expiry-warn-days", n, 0, 3650)?)
+            i += 2
+        } else if a == "--expiry-critical-days" {
+            if i + 1 >= probe_args.len { fail ConfigError { message: "--expiry-critical-days requires an integer" } }
+            let n = std.num.parse_i64(probe_args[i + 1]) catch {
+                std.Malformed { .. } | std.Overflow => fail ConfigError { message: "invalid --expiry-critical-days '${probe_args[i + 1]}'" },
+            }
+            cli_expiry_crit = .Some(prb_validate_range("cli", "expiry-critical-days", n, 0, 3650)?)
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -3141,6 +3511,8 @@ pub fn build_probe_collect_config(
         }
     }
     if cli_tpl_crit is .Some(v) { cfg.secret_template_critical_age_secs = v }
+    if cli_expiry_warn is .Some(v) { cfg.expiry_warn_days = v }
+    if cli_expiry_crit is .Some(v) { cfg.expiry_critical_days = v }
 
     if cfg.cert_warn_days > 0 && cfg.cert_critical_days > cfg.cert_warn_days {
         fail ConfigError { message: "cert_critical_days (${cfg.cert_critical_days}) must not exceed cert_warn_days (${cfg.cert_warn_days})" }
@@ -3151,10 +3523,15 @@ pub fn build_probe_collect_config(
     if cfg.secret_template_max_age_secs > 0 && cfg.secret_template_critical_age_secs > 0 && cfg.secret_template_critical_age_secs < cfg.secret_template_max_age_secs {
         fail ConfigError { message: "secret_template_critical_age_secs (${cfg.secret_template_critical_age_secs}) must not be less than secret_template_max_age_secs (${cfg.secret_template_max_age_secs})" }
     }
+    if cfg.expiry_warn_days > 0 && cfg.expiry_critical_days > cfg.expiry_warn_days {
+        fail ConfigError { message: "expiry_critical_days (${cfg.expiry_critical_days}) must not exceed expiry_warn_days (${cfg.expiry_warn_days})" }
+    }
 
     for item in move cli_http { cfg.http_targets.push(move item) }
     for item in move cli_certs { cfg.cert_targets.push(move item) }
     for item in move cli_auth { cfg.auth_targets.push(move item) }
+    for item in move cli_postgres { cfg.postgres_targets.push(move item) }
+    for item in move cli_expiry { cfg.expiry_targets.push(move item) }
     if !cli_vault_addr.is_empty() || !cli_vault_file.is_empty() || !cli_agent_unit.is_empty() || !cli_templates.is_empty() {
         cfg.secret_delivery_targets.push(SecretDeliverySpec {
             name: "vault",
@@ -3219,6 +3596,38 @@ pub fn collect_probe_facts(
             now_secs,
             cfg.secret_template_max_age_secs,
             cfg.secret_template_critical_age_secs,
+        )
+        if failed { any_failed = true }
+        facts.push(f)
+    }
+
+    for i in 0..cfg.postgres_targets.len() {
+        let (f, failed) = probe_postgres_target(
+            cfg.postgres_targets[i],
+            now_secs,
+            cfg.postgres_conn_warn_pct,
+            cfg.postgres_conn_critical_pct,
+            cfg.postgres_db_size_warn_mb,
+            cfg.postgres_db_size_critical_mb,
+            cfg.postgres_dead_tuple_warn_pct,
+            cfg.postgres_dead_tuple_critical_pct,
+            cfg.postgres_autovacuum_max_age_secs,
+            cfg.postgres_autovacuum_critical_age_secs,
+            cfg.postgres_restore_drill_max_age_secs,
+            cfg.postgres_restore_drill_critical_age_secs,
+        )
+        if failed { any_failed = true }
+        facts.push(f)
+    }
+
+    for i in 0..cfg.expiry_targets.len() {
+        let (f, failed) = probe_static_expiry_target(
+            cfg.expiry_targets[i],
+            now_secs,
+            cfg.expiry_warn_days,
+            cfg.expiry_critical_days,
+            cfg.expiry_usage_warn_pct,
+            cfg.expiry_usage_critical_pct,
         )
         if failed { any_failed = true }
         facts.push(f)

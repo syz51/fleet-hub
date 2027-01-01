@@ -233,6 +233,10 @@ state_dir_entries_critical = 2000
 # Managed dotfiles / config-sync freshness thresholds (seconds; 0 disables).
 config_sync_max_age_secs = 86400
 config_sync_critical_age_secs = 172800
+# Terraform plan drift summary freshness thresholds (seconds; 0 disables) and drift severity.
+terraform_max_age_secs = 86400
+terraform_critical_age_secs = 172800
+terraform_drift_severity = "warn"
 
 [probe]
 # TLS and client/mTLS X.509 certificate expiry thresholds (days remaining; 0 disables).
@@ -246,6 +250,62 @@ auth_critical_days = 1
 # Rendered secret template freshness thresholds (seconds; measured via stat() mtime only; 0 disables).
 secret_template_max_age_secs = 86400
 secret_template_critical_age_secs = 172800
+# PostgreSQL read-only health thresholds (0 disables a specific threshold unless overridden per target).
+postgres_conn_warn_pct = 80
+postgres_conn_critical_pct = 95
+postgres_db_size_warn_mb = 0
+postgres_db_size_critical_mb = 0
+postgres_dead_tuple_warn_pct = 20
+postgres_dead_tuple_critical_pct = 40
+postgres_autovacuum_max_age_secs = 86400
+postgres_autovacuum_critical_age_secs = 259200
+postgres_restore_drill_max_age_secs = 2592000
+postgres_restore_drill_critical_age_secs = 5184000
+# Declarative static expiry/renewal calendar and monthly traffic/bandwidth cap defaults.
+expiry_warn_days = 14
+expiry_critical_days = 3
+expiry_usage_warn_pct = 80
+expiry_usage_critical_pct = 95
+
+# Collector-side examples (used with `fleet-hub collect probe --config <path>`):
+# [[probe.postgres]]
+# name = "app-db"
+# dsn_env = "FLEET_HUB_PG_DSN"
+# database = "app"
+# restore_drill_marker = "/var/lib/fleet-hub/pg-restore-drill.json"
+#
+# [[probe.expiry]]
+# name = "github-deploy-pat"
+# kind = "pat"
+# provider = "github"
+# expires_at = "2027-06-01"
+# warn_days = 14
+# critical_days = 3
+#
+# [[probe.expiry]]
+# name = "vps-node-a-renewal"
+# kind = "vps_renewal"
+# provider = "example-cloud"
+# expires_at = "2027-08-15"
+# warn_days = 30
+# critical_days = 7
+#
+# [[probe.expiry]]
+# name = "vps-node-a-bandwidth"
+# kind = "bandwidth"
+# provider = "example-cloud"
+# unit = "GB"
+# period = "monthly"
+# limit = 2000
+# usage_file = "/var/lib/fleet-hub/node-a-traffic.json"
+# warn_pct = 80
+# critical_pct = 95
+#
+# Collector-side Terraform plan drift example (used with `fleet-hub collect drift --config <path>`):
+# [[terraform.roots]]
+# root = "prod-network"
+# status_file = "/var/lib/fleet-hub/terraform/prod-network-plan.json"
+# max_age_secs = 86400
 
 [meta_process]
 # Fleet-wide meta-process compliance mode across active board-backed repositories:
