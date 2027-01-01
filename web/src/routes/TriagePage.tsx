@@ -450,7 +450,7 @@ export function TriagePage() {
             <button
               type="button"
               onClick={() => toggleEvidence(p.id)}
-              class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
+              class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)] sm:min-h-8 sm:min-w-0"
               style={{
                 background: isExpanded() ? "var(--accent-soft)" : "var(--surface-elevated)",
                 "border-color": isExpanded() ? "var(--accent-border)" : "var(--border)",
@@ -465,7 +465,7 @@ export function TriagePage() {
                 const rec = item();
                 if (rec) fleetStore.setInspectorTarget({ host: rec.host, key: rec.entity_key });
               }}
-              class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
+              class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)] sm:min-h-8 sm:min-w-0"
               style={{
                 background: "var(--surface-elevated)",
                 "border-color": "var(--border)",
@@ -479,7 +479,7 @@ export function TriagePage() {
                 type="button"
                 disabled={isBusy()}
                 onClick={() => void runAction(p.id, "ack")}
-                class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
+                class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)] sm:min-h-8 sm:min-w-0"
                 style={{
                   background: "var(--surface-elevated)",
                   "border-color": "var(--border)",
@@ -500,7 +500,7 @@ export function TriagePage() {
                 type="button"
                 disabled={isBusy()}
                 onClick={() => void runAction(p.id, "resolve")}
-                class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
+                class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)] sm:min-h-8 sm:min-w-0"
                 style={{
                   background: "var(--surface-elevated)",
                   "border-color": "var(--border)",
@@ -602,7 +602,8 @@ export function TriagePage() {
         </div>
       </Show>
 
-      {/* State toolbar + view controls */}
+      {/* State toolbar + view controls (mounted once initial boot sync completes to keep CLS=0) */}
+      <Show when={!fleetStore.bootLoading()}>
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Anomaly state filter">
           <For each={VALID_STATES}>
@@ -616,12 +617,11 @@ export function TriagePage() {
                 <button
                   type="button"
                   onClick={() => updateSearch({ state: st })}
-                  class="inline-flex min-h-9 items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition-colors"
+                  class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-2 rounded-full border px-3 py-1 text-xs font-medium transition-colors sm:min-h-9 sm:min-w-0"
                   style={{
                     background: selected() ? "var(--accent-soft)" : "var(--surface)",
                     "border-color": selected() ? "var(--accent-border)" : "var(--border)",
                     color: selected() ? "var(--accent)" : "var(--text-secondary)",
-                    opacity: count() === 0 && !selected() && !isLazyUnloaded() ? 0.65 : 1,
                   }}
                 >
                   <span>{STATE_LABELS[st]}</span>
@@ -641,26 +641,13 @@ export function TriagePage() {
         </div>
 
         <div class="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => updateSearch({ grouped: !grouped() })}
-            class="inline-flex min-h-8 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium"
-            style={{
-              background: grouped() ? "var(--surface-elevated)" : "var(--surface)",
-              "border-color": "var(--border)",
-              color: "var(--text-secondary)",
-            }}
-          >
-            <Icon name="layers" size={13} />
-            <span>{grouped() ? "Grouped" : "Flat list"}</span>
-          </button>
           <Show when={grouped() && clusterKeys().length > 0}>
             <button
               type="button"
               onClick={() => {
                 setOpenClusters(allClustersOpen() ? new Set<string>() : new Set<string>(clusterKeys()));
               }}
-              class="inline-flex min-h-8 items-center rounded-lg border px-2.5 py-1 text-xs font-medium"
+              class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg border px-2.5 py-1 text-xs font-medium sm:min-h-8 sm:min-w-0"
               style={{
                 background: "var(--surface)",
                 "border-color": "var(--border)",
@@ -670,8 +657,22 @@ export function TriagePage() {
               {allClustersOpen() ? "Collapse clusters" : "Expand clusters"}
             </button>
           </Show>
+          <button
+            type="button"
+            onClick={() => updateSearch({ grouped: !grouped() })}
+            class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium sm:min-h-8 sm:min-w-0"
+            style={{
+              background: grouped() ? "var(--surface-elevated)" : "var(--surface)",
+              "border-color": "var(--border)",
+              color: "var(--text-secondary)",
+            }}
+          >
+            <Icon name="layers" size={13} />
+            <span>{grouped() ? "Grouped" : "Flat list"}</span>
+          </button>
         </div>
       </div>
+      </Show>
 
       {/* Facet chip bar (shown whenever current state has items or filters are active) */}
       <Show when={stateRows().length > 0 || hasFilters()}>
@@ -693,12 +694,11 @@ export function TriagePage() {
                     <button
                       type="button"
                       onClick={() => updateSearch({ severity: selected() ? "" : sev })}
-                      class="inline-flex min-h-7 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium"
+                      class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium sm:min-h-7 sm:min-w-0"
                       style={{
                         background: selected() ? st.soft : "var(--surface-subtle)",
                         "border-color": selected() ? st.accent : "var(--border)",
                         color: selected() ? st.text : "var(--text-secondary)",
-                        opacity: count() === 0 && !selected() ? 0.5 : 1,
                       }}
                     >
                       <span class="h-1.5 w-1.5 rounded-full" style={{ background: st.accent }} />
@@ -727,7 +727,7 @@ export function TriagePage() {
                       <button
                         type="button"
                         onClick={() => updateSearch({ category: selected() ? "" : cat })}
-                        class="inline-flex min-h-7 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px]"
+                        class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] sm:min-h-7 sm:min-w-0"
                         style={{
                           background: selected() ? "var(--accent-soft)" : "var(--surface-subtle)",
                           "border-color": selected() ? "var(--accent-border)" : "var(--border)",
@@ -758,7 +758,7 @@ export function TriagePage() {
                       <button
                         type="button"
                         onClick={() => updateSearch({ host: selected() ? "" : h })}
-                        class="inline-flex min-h-7 items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px]"
+                        class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] sm:min-h-7 sm:min-w-0"
                         style={{
                           background: selected() ? "var(--accent-soft)" : "var(--surface-subtle)",
                           "border-color": selected() ? "var(--accent-border)" : "var(--border)",
@@ -775,7 +775,7 @@ export function TriagePage() {
                   <button
                     type="button"
                     onClick={() => updateSearch({ severity: "", category: "", host: "" })}
-                    class="ml-auto rounded-md px-2 py-1 text-xs font-medium hover:underline"
+                    class="ml-auto inline-flex min-h-[40px] items-center rounded-md px-2 py-1 text-xs font-medium hover:underline sm:min-h-0"
                     style={{ color: "var(--accent)" }}
                   >
                     Clear filters

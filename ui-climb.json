@@ -1,0 +1,194 @@
+{
+  "version": 2,
+  "name": "fleet-hub",
+  "brief": "ui-brief.md",
+  "root": ".",
+  "baseline": "origin/main",
+  "setup": [
+    ["bun", "install", "--cwd", "web", "--frozen-lockfile"],
+    ["blood", "build", "fleet_hub.main", "-o", "./fleet-hub"]
+  ],
+  "checks": [
+    ["bun", "run", "--cwd", "web", "typecheck"],
+    ["bun", "run", "--cwd", "web", "lint"],
+    ["bun", "run", "--cwd", "web", "test"],
+    ["bun", "run", "--cwd", "web", "build"],
+    ["bun", "run", "--cwd", "web", "embed:check"],
+    ["python3", "scripts/check_public_hygiene.py"]
+  ],
+  "serve": {
+    "command": ["bun", "run", "scripts/ui_fixture_server.ts", "--port", "{port}"],
+    "ready": "/v1/healthz",
+    "timeoutMs": 120000
+  },
+  "viewports": {
+    "desktop": { "width": 1440, "height": 900 },
+    "phone": { "width": 390, "height": 844 }
+  },
+  "settleMs": 350,
+  "screens": [
+    {
+      "id": "triage",
+      "title": "Triage Queue",
+      "path": "/",
+      "views": ["desktop-dark", "desktop-light", "phone-dark"],
+      "steps": [{ "waitFor": "article" }]
+    },
+    {
+      "id": "fleet",
+      "title": "Fleet Matrix",
+      "path": "/fleet",
+      "views": ["desktop-dark", "desktop-light", "phone-dark"],
+      "steps": [{ "waitFor": "table" }]
+    },
+    {
+      "id": "entities",
+      "title": "Entities Explorer",
+      "path": "/entities",
+      "views": ["desktop-dark", "desktop-light", "phone-dark"],
+      "steps": [{ "waitFor": "[data-ui-scroll-anchor] button" }]
+    },
+    {
+      "id": "diffs",
+      "title": "Live Change Stream",
+      "path": "/diffs",
+      "views": ["desktop-dark", "desktop-light", "phone-dark"],
+      "steps": [{ "waitFor": "h1" }]
+    },
+    {
+      "id": "sources",
+      "title": "Collector Sources",
+      "path": "/sources",
+      "views": ["desktop-dark", "desktop-light", "phone-dark"],
+      "steps": [{ "waitFor": "table" }]
+    }
+  ],
+  "journeys": [
+    {
+      "id": "triage-inspector",
+      "title": "Triage Facet Filter to Inspector Drawer and Esc Dismiss",
+      "path": "/",
+      "views": ["desktop-dark", "desktop-light"],
+      "steps": [
+        {
+          "id": "initial",
+          "label": "Triage queue",
+          "actions": [{ "waitFor": "article" }]
+        },
+        {
+          "id": "filtered",
+          "label": "Filter critical",
+          "actions": [
+            { "click": "button:has-text('critical')" },
+            { "wait": 200 }
+          ]
+        },
+        {
+          "id": "inspector",
+          "label": "Open inspector",
+          "actions": [
+            { "click": "article >> button:has-text('Inspect') >> nth=0" },
+            { "waitFor": "[role='dialog'] pre" }
+          ]
+        },
+        {
+          "id": "dismissed",
+          "label": "Esc dismiss",
+          "actions": [
+            { "press": "Escape" },
+            { "wait": 250 }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "command-palette",
+      "title": "Cmd+K Command Palette Navigation",
+      "path": "/",
+      "views": ["desktop-dark", "desktop-light"],
+      "steps": [
+        {
+          "id": "initial",
+          "label": "Triage home",
+          "actions": [{ "waitFor": "article" }]
+        },
+        {
+          "id": "open",
+          "label": "Open Cmd+K",
+          "actions": [
+            { "press": "Control+k" },
+            { "waitFor": "[role='dialog'] input[type='search']" }
+          ]
+        },
+        {
+          "id": "search",
+          "label": "Filter Fleet",
+          "actions": [
+            { "fill": "[role='dialog'] input[type='search']=Fleet Matrix" },
+            { "wait": 200 }
+          ]
+        },
+        {
+          "id": "navigated",
+          "label": "Navigate to Fleet",
+          "actions": [
+            { "press": "Enter" },
+            { "waitFor": "h1:has-text('Fleet Matrix')" }
+          ]
+        }
+      ]
+    }
+  ],
+  "jobChecks": [
+    {
+      "id": "triage-priority-hierarchy",
+      "screen": "triage",
+      "assertion": "Critical anomalies are pinned cleanly at the top of the triage queue above non-critical items and clusters, with clear severity badges, host/category tags, and zero healthy-host clutter."
+    },
+    {
+      "id": "triage-facet-and-inspector",
+      "screen": "triage-inspector",
+      "assertion": "Filtering by severity narrows the triage queue cleanly, clicking Inspect opens the slide-over entity drawer with metadata and payload history, and Escape dismisses the drawer cleanly back to the queue."
+    },
+    {
+      "id": "command-palette-jump",
+      "screen": "command-palette",
+      "assertion": "Opening the command palette reveals a focused search modal that filters views cleanly and navigates to the Fleet Matrix on Enter."
+    },
+    {
+      "id": "fleet-matrix-signal",
+      "screen": "fleet",
+      "assertion": "The Fleet Matrix keeps healthy cells visually quiet while highlighting degraded host-domain cells with crisp tabular anomaly counts."
+    },
+    {
+      "id": "entities-scannable",
+      "screen": "entities",
+      "assertion": "The Entities Explorer displays scannable tabular rows with host, entity key, and freshness columns plus filter controls without clipped labels or horizontal overflow."
+    },
+    {
+      "id": "diffs-transition-stream",
+      "screen": "diffs",
+      "assertion": "The Live Change Stream displays field-level payload transitions with clear added, changed, and removed visual cues in readable monospace typography."
+    },
+    {
+      "id": "sources-freshness-table",
+      "screen": "sources",
+      "assertion": "The Collector Sources table clearly communicates heartbeat freshness, expected interval, status badges, and retire actions with aligned tabular numbers."
+    },
+    {
+      "id": "theme-and-responsive-parity",
+      "screen": "all",
+      "assertion": "Dark and light OKLCH themes across desktop and mobile viewports maintain high contrast, semantic-only color discipline, crisp 1px hairlines, and unobstructed navigation."
+    }
+  ],
+  "judge": {
+    "model": "gemini-4-neon",
+    "effort": "medium",
+    "structuralEffort": "high"
+  },
+  "budgetUsd": {
+    "call": 2,
+    "round": 15,
+    "run": 100
+  }
+}

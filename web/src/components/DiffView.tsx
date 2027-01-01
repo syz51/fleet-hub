@@ -30,7 +30,7 @@ export function DiffView(props: {
             <button
               type="button"
               onClick={() => props.onInspect?.()}
-              class="font-semibold hover:underline"
+              class="inline-flex min-h-[40px] items-center text-left font-semibold hover:underline sm:min-h-0"
               style={{ color: "var(--accent)" }}
             >
               {props.transition.host} / {props.transition.entity_key}

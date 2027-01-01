@@ -88,8 +88,10 @@ export function FleetPage() {
             Quiet when healthy — degraded operational domains light up with active anomaly counts.
           </p>
         </div>
-        <span class="font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-          {hosts().length} hosts · {sources().length} sources · {entities().length} entities loaded
+        <span class="min-h-[16px] font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
+          <Show when={fleetStore.coreLoaded() && fleetStore.entitiesLoaded()}>
+            {hosts().length} hosts · {sources().length} sources · {entities().length} entities loaded
+          </Show>
         </span>
       </div>
 
@@ -136,7 +138,7 @@ export function FleetPage() {
                       <button
                         type="button"
                         onClick={() => void navigate({ to: "/", search: { host: row.host } as never })}
-                        class="flex items-center gap-2 text-left font-mono text-xs font-semibold hover:underline"
+                        class="flex min-h-[40px] min-w-[40px] items-center gap-2 text-left font-mono text-xs font-semibold hover:underline sm:min-h-0 sm:min-w-0"
                         style={{ color: "var(--text)" }}
                       >
                         <span
@@ -193,7 +195,7 @@ export function FleetPage() {
                                 }
                               }}
                               title={`${row.host} · ${d.label}: ${cell().entities} entities, ${totalIssues()} active anomalies`}
-                              class="inline-flex min-h-8 min-w-12 flex-col items-center justify-center rounded-lg border px-2 py-1 font-mono text-[11px] tabular-nums transition-colors hover:border-[var(--border-strong)]"
+                              class="inline-flex min-h-[40px] min-w-[44px] flex-col items-center justify-center rounded-lg border px-2 py-1 font-mono text-[11px] tabular-nums transition-colors hover:border-[var(--border-strong)] sm:min-h-8"
                               style={{
                                 background: bg(),
                                 "border-color": totalIssues() > 0 ? fg() : "var(--border)",

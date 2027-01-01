@@ -1208,6 +1208,52 @@ test "run_maintenance_tick surfaces and escalates budget_telemetry_stale for a c
     }
 }
 
+test "run_maintenance_tick surfaces and escalates macos_xprotect for a macos_security_posture-only store" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let t0: i64 = 35_000_000
+        let cfg = fleet_core.ThresholdsConfig {
+            security_audit_xprotect_max_age_days: 2,
+            security_audit_xprotect_critical_age_days: 4,
+            compaction_interval_secs: 0,
+        }
+
+        // Low-frequency collector stays fresh across the whole test window.
+        upsert_source(mut store, "sec-audit@node-a", "node-a", 604_800, t0, "ok", "{}")?
+
+        // Store contains ONLY a macos_security_posture entity (no other time-dependent entities).
+        let _ = upsert_entity(mut store, "node-a", "sec-audit@node-a", fleet_core.FactInput {
+            entity_key: "macos_security_posture/node-a",
+            kind: "macos_security_posture",
+            payload_json: "{\"filevault_checked\":true,\"filevault_enabled\":true,\"firewall_checked\":true,\"firewall_enabled\":true,\"xprotect_checked\":true,\"xprotect_version\":\"5280\",\"xprotect_updated_at\":$t0}",
+        }, t0)?
+
+        // At t0 XProtect signatures are fresh: 0 anomalies.
+        let t_init = run_maintenance_tick(mut store, t0, cfg)?
+        assert t_init.stale_findings == 0
+        assert list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?.len() == 0
+
+        // At t0 + 2d (>= warn_days, < critical_days): opens warn macos_xprotect without new ingests.
+        let t_warn = run_maintenance_tick(mut store, t0 + (2 * 86_400), cfg)?
+        assert t_warn.stale_findings == 0
+        let active_warn = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?
+        assert active_warn.len() == 1
+        assert active_warn[0].dedup_key == "macos_xprotect:node-a"
+        assert active_warn[0].severity == "warn"
+        assert active_warn[0].category == "security"
+
+        // At t0 + 4d (>= critical_days): escalates to critical without new ingests.
+        let t_crit = run_maintenance_tick(mut store, t0 + (4 * 86_400), cfg)?
+        assert t_crit.stale_findings == 0
+        let active_crit = list_anomalies(mut store, fleet_core.AnomalyFilter { state: "active" })?
+        assert active_crit.len() == 1
+        assert active_crit[0].dedup_key == "macos_xprotect:node-a"
+        assert active_crit[0].severity == "critical"
+    }
+}
+
 test "reopening resolved anomaly resets first_seen_at and digest_notified_mask while preserving id" {
     provide { std.sys.Host } {
         let store = open_memory_store()?
