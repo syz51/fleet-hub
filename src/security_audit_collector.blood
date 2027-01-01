@@ -3062,6 +3062,36 @@ pub fn build_container_image_drift_fact(drift: ContainerImageDriftPayload) -> Fa
     }
 }
 
+/// Resolve the effective collector `source_id` (`cfg.source_id` or `"security-audit@<host>"`).
+pub fn security_audit_source_id(cfg: SecurityAuditCollectConfig) -> str {
+    let raw = cfg.source_id.trim()
+    if !raw.is_empty() {
+        return raw
+    }
+    let host = cfg.host.trim()
+    let eff_host = if host.is_empty() { "localhost" } else { host }
+    "security-audit@$eff_host"
+}
+
+/// Build the source-scoped summary `entity_key` (`security_audit/summary/<source-seg>`).
+/// Keeps summaries from distinct collectors on the same host (e.g. `security-audit@node-a`
+/// and `github-security-alerts@node-a`) independently queryable without overwriting each other.
+pub fn security_audit_summary_entity_key(cfg: SecurityAuditCollectConfig) -> str {
+    let source_id = security_audit_source_id(cfg)
+    let base_seg = sanitize_entity_segment(source_id)
+    if source_id.len() <= 64 {
+        return "security_audit/summary/$base_seg"
+    }
+    let cut = if base_seg.len() > 55 { 55 } else { base_seg.len() }
+    while cut > 0 && base_seg.byte(cut - 1) == '-' {
+        cut -= 1
+    }
+    let prefix = if cut == 0 { "source" } else { base_seg[0..cut].clone() }
+    let h = hash_payload(source_id)
+    let hash8 = if h.len() > 8 { h[0..8].clone() } else { h }
+    "security_audit/summary/$prefix-$hash8"
+}
+
 // ---------------------------------------------------------------------------
 // Config parsing (TOML + CLI flags)
 // ---------------------------------------------------------------------------
@@ -4302,7 +4332,7 @@ pub fn collect_security_audit_facts_with_state(
     }
 
     facts.push(FactInput {
-        entity_key: "security_audit/summary",
+        entity_key: security_audit_summary_entity_key(cfg),
         kind: "security_audit_summary",
         payload_json: std.json.encode(SecurityAuditSummaryPayload {
             repos_scanned,
@@ -4353,11 +4383,7 @@ pub fn run_collect_security_audit(
         let (f, failed) = collect_security_audit_facts(cfg, now_secs)
         (f, ConfigIntegrityState {}, failed)
     }
-    let source_id = if cfg.source_id.is_empty() {
-        "security-audit@${cfg.host}"
-    } else {
-        cfg.source_id.clone()
-    }
+    let source_id = security_audit_source_id(cfg)
     let envelope = build_ingest_json(
         source_id,
         cfg.host,

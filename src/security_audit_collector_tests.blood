@@ -623,7 +623,10 @@ test "collect_security_audit_facts end-to-end correlates repo lockfiles, host sn
             match facts[i].kind {
                 "security_advisory" => adv_count += 1,
                 "container_image_drift" => drift_count += 1,
-                "security_audit_summary" => summary_count += 1,
+                "security_audit_summary" => {
+                    assert facts[i].entity_key == "security_audit/summary/security-audit-node-a"
+                    summary_count += 1
+                },
                 _ => (),
             }
         }
@@ -706,4 +709,128 @@ test "multi-branch cargo-audit patched array selects branch fix and transitive a
     assert res.advisories[0].sources.contains("cisa-kev")
     assert res.advisories[0].sources.contains("ghsa")
     assert res.advisories[0].sources.contains("osv")
+}
+
+test "security_audit_summary entity_key is scoped by source_id so security-audit and github-security-alerts coexist in query entity" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-sa-summary-scope-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+
+        // Default and explicit default source_id produce the identical summary key.
+        let default_cfg = default_security_audit_config()
+        default_cfg.host = "node-a"
+        let explicit_default_cfg = default_security_audit_config()
+        explicit_default_cfg.host = "node-a"
+        explicit_default_cfg.source_id = "security-audit@node-a"
+        assert security_audit_source_id(default_cfg) == "security-audit@node-a"
+        assert security_audit_summary_entity_key(default_cfg) == "security_audit/summary/security-audit-node-a"
+        assert security_audit_summary_entity_key(explicit_default_cfg) == "security_audit/summary/security-audit-node-a"
+
+        // Long (>64B) source_ids with identical 64-byte prefixes stay distinct via hash suffix.
+        let long_a = default_security_audit_config()
+        long_a.host = "node-a"
+        long_a.source_id = "security-audit@very-long-hostname-for-collision-check.example.internal:scope-a"
+        let long_b = default_security_audit_config()
+        long_b.host = "node-a"
+        long_b.source_id = "security-audit@very-long-hostname-for-collision-check.example.internal:scope-b"
+        assert security_audit_summary_entity_key(long_a) != security_audit_summary_entity_key(long_b)
+        assert security_audit_summary_entity_key(long_a).starts_with("security_audit/summary/")
+        assert security_audit_summary_entity_key(long_b).starts_with("security_audit/summary/")
+
+        // Collector 1: lockfile security-audit@node-a
+        let repo_dir = tmp.join("app-repo")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.write_text(
+            std.path.join(repo_dir, "Cargo.lock"),
+            "[[package]]\nname = \"serde\"\nversion = \"1.0.210\"\n",
+        )?
+        let sa_cfg = default_security_audit_config()
+        sa_cfg.host = "node-a"
+        sa_cfg.repos = [RepoAuditTarget { name: "app-repo", path: repo_dir, exposure: "internal" }]
+        let (sa_facts, sa_failed) = collect_security_audit_facts(sa_cfg, 1_760_000_100)
+        assert !sa_failed
+        let sa_source_id = security_audit_source_id(sa_cfg)
+        let sa_summary_key = security_audit_summary_entity_key(sa_cfg)
+        assert sa_source_id == "security-audit@node-a"
+        assert sa_summary_key == "security_audit/summary/security-audit-node-a"
+
+        // Collector 2: github-security-alerts@node-a on the same host
+        let dep_file = tmp.join("dependabot.json")?
+        std.sys.write_text(dep_file, "[]")?
+        let ss_file = tmp.join("secret_scanning.json")?
+        std.sys.write_text(ss_file, "[]")?
+        let gh_cfg = default_security_audit_config()
+        gh_cfg.host = "node-a"
+        gh_cfg.source_id = "github-security-alerts@node-a"
+        gh_cfg.github_repos = [GithubRepoSecurityTarget {
+            repo: "example/app",
+            exposure: "public",
+            probe_live: false,
+            secret_scanning_file: ss_file,
+            dependabot_file: dep_file,
+        }]
+        let (gh_facts, gh_failed) = collect_security_audit_facts(gh_cfg, 1_760_000_200)
+        assert !gh_failed
+        let gh_source_id = security_audit_source_id(gh_cfg)
+        let gh_summary_key = security_audit_summary_entity_key(gh_cfg)
+        assert gh_source_id == "github-security-alerts@node-a"
+        assert gh_summary_key == "security_audit/summary/github-security-alerts-node-a"
+
+        // Ingest both collectors into a real SQLite HubStore sequentially (github-security-alerts later).
+        let db_path = tmp.join("hub.db")?
+        let store = init_store(db_path)?
+        defer { close_store(move store) }
+        let srv_cfg = ServerConfig { db_path: db_path.clone() }
+
+        let sa_body = build_ingest_json(sa_source_id, "node-a", 3600, 1_760_000_100, true, sa_facts.view_of())
+        let sa_resp = dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, sa_body, 1_760_000_100)
+        assert sa_resp.status == 200
+
+        let gh_body = build_ingest_json(gh_source_id, "node-a", 3600, 1_760_000_200, true, gh_facts.view_of())
+        let gh_resp = dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, gh_body, 1_760_000_200)
+        assert gh_resp.status == 200
+
+        // List mode: both summaries coexist under kind=security_audit_summary and q=security_audit/summary.
+        let by_kind = query_entity_store(mut store, EntityQueryOptions {
+            host: "node-a",
+            kind: "security_audit_summary",
+        })?
+        assert by_kind.count == 2
+        let by_query = query_entity_store(mut store, EntityQueryOptions {
+            host: "node-a",
+            query: "security_audit/summary",
+        })?
+        assert by_query.count == 2
+
+        // Detail mode without --source-id: each summary and its transitions remain completely isolated.
+        let sa_detail = query_entity_store(mut store, EntityQueryOptions {
+            host: "node-a",
+            key: sa_summary_key,
+        })?
+        assert sa_detail.found
+        assert sa_detail.items.len() == 1
+        assert sa_detail.items[0].source_id == "security-audit@node-a"
+        assert sa_detail.items[0].payload.contains("\"repos_scanned\":1")
+        assert sa_detail.items[0].payload.contains("\"packages_scanned\":1")
+        assert sa_detail.items[0].payload.contains("\"github_alert_repos\":0")
+        assert sa_detail.transitions.len() == 1
+        assert sa_detail.transitions[0].source_id == "security-audit@node-a"
+
+        let gh_detail = query_entity_store(mut store, EntityQueryOptions {
+            host: "node-a",
+            key: gh_summary_key,
+        })?
+        assert gh_detail.found
+        assert gh_detail.items.len() == 1
+        assert gh_detail.items[0].source_id == "github-security-alerts@node-a"
+        assert gh_detail.items[0].payload.contains("\"repos_scanned\":0")
+        assert gh_detail.items[0].payload.contains("\"packages_scanned\":0")
+        assert gh_detail.items[0].payload.contains("\"github_alert_repos\":1")
+        assert gh_detail.transitions.len() == 1
+        assert gh_detail.transitions[0].source_id == "github-security-alerts@node-a"
+    }
 }
