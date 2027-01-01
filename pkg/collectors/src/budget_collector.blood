@@ -8,6 +8,7 @@ pub struct BudgetSourceSpec {
     pub provider: str = "",
     pub account: str = "",
     pub metric: str = "",
+    pub period: str = "",
     pub max_age_secs: i64 = -1,
     pub spike_warn_ratio_x100: i64 = -1,
     pub spike_critical_ratio_x100: i64 = -1,
@@ -193,6 +194,35 @@ pub struct CloudBudgetPayload {
     pub spend_critical_cents: i64 = -1,
     pub noncurrent_warn_pct: i64 = -1,
     pub noncurrent_critical_pct: i64 = -1,
+}
+
+/// Normalized actual cloud billing/invoice spend payload (`kind: "cloud_spend"`),
+/// distinct from storage/quota utilization (`kind: "cloud_budget"`).
+@derive(std.Json)
+pub struct CloudSpendPayload {
+    pub provider: str,
+    pub account: str = "",
+    pub service: str = "",
+    pub period: str = "monthly",
+    pub billing_cycle: str = "",
+    pub amount_cents: i64 = 0,
+    pub baseline_cents: i64 = 0,
+    pub ceiling_cents: i64 = 0,
+    pub forecast_cents: i64 = 0,
+    pub currency: str = "USD",
+    pub spike_ratio_x100: i64 = 0,
+    pub ceiling_pct: i64 = -1,
+    pub source_label: str = "",
+    pub observed_at: i64 = 0,
+    pub max_age_secs: i64 = -1,
+    pub telemetry_missing: bool = false,
+    pub telemetry_error: str = "",
+    pub warn_pct: i64 = -1,
+    pub critical_pct: i64 = -1,
+    pub spike_warn_ratio_x100: i64 = -1,
+    pub spike_critical_ratio_x100: i64 = -1,
+    pub spend_warn_cents: i64 = -1,
+    pub spend_critical_cents: i64 = -1,
 }
 
 priv const GDRIVE_DAILY_UPLOAD_CAP_GB: i64 = 750
@@ -464,6 +494,25 @@ priv fn make_missing_budget_fact(kind: str, spec: BudgetSourceSpec, err_msg: str
                     provider,
                     resource,
                     metric,
+                    source_label: label,
+                    telemetry_missing: true,
+                    telemetry_error: err_msg.clone(),
+                }),
+            }
+        },
+        "cloud_spend" => {
+            let provider = if !spec.provider.is_empty() { spec.provider.clone() } else { "cloud" }
+            let account = if !spec.account.is_empty() { spec.account.clone() } else { label.clone() }
+            let period = if !spec.period.is_empty() { spec.period.clone() } else { "monthly" }
+            let p_seg = sanitize_entity_segment(provider)
+            let a_seg = sanitize_entity_segment(account)
+            fleet_core.FactInput {
+                entity_key: "budget/spend:missing-$p_seg-$a_seg",
+                kind: "cloud_spend",
+                payload_json: std.json.encode(CloudSpendPayload {
+                    provider,
+                    account,
+                    period,
                     source_label: label,
                     telemetry_missing: true,
                     telemetry_error: err_msg.clone(),
@@ -1506,6 +1555,226 @@ pub fn parse_cloud_budget_json(
     out
 }
 
+priv fn bj_ascii_upper(raw: str) -> str {
+    let s = raw.trim()
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'a' && c <= 'z' {
+            b.push_byte(c - 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => s,
+    }
+}
+
+priv fn normalize_spend_period(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "" | "month" | "monthly" | "mtd" | "month_to_date" | "month-to-date" => "monthly",
+        "day" | "daily" | "today" => "daily",
+        _ => low,
+    }
+}
+
+priv fn parse_one_cloud_spend_obj(
+    cur: std.json.Cursor,
+    spec: BudgetSourceSpec,
+    inherited_ts: i64,
+    default_max_age: i64,
+) -> Option<fleet_core.FactInput> {
+    let label = budget_source_label(spec)
+    let explicit_missing = bj_first_bool(cur, ["telemetry_missing", "missing"], false)
+    let explicit_err = bj_first_str(cur, ["telemetry_error", "error"], "")
+
+    let fallback_prov = if !spec.provider.is_empty() { spec.provider.clone() } else { "cloud" }
+    let provider = bj_first_str(cur, ["provider", "cloud", "vendor"], fallback_prov)
+    let fallback_acct = if !spec.account.is_empty() { spec.account.clone() } else { label.clone() }
+    let account = bj_first_str(cur, ["account", "account_id", "billing_account", "project", "subscription", "name"], fallback_acct)
+    let service = bj_first_str(cur, ["service", "product", "cost_center"], "")
+    let fallback_period = if !spec.period.is_empty() { spec.period.clone() } else { "monthly" }
+    let period = normalize_spend_period(bj_first_str(cur, ["period", "window", "granularity"], fallback_period))
+    let billing_cycle = bj_first_str(cur, ["billing_cycle", "invoice_month", "month", "date", "cycle"], "")
+
+    let has_cny = bj_opt_cents_from_whole(cur, "amount_cny").is_some() ||
+        bj_opt_cents_from_whole(cur, "spend_cny").is_some() ||
+        bj_opt_cents_from_whole(cur, "baseline_cny").is_some() ||
+        bj_opt_cents_from_whole(cur, "ceiling_cny").is_some()
+    let has_eur = bj_opt_cents_from_whole(cur, "amount_eur").is_some() ||
+        bj_opt_cents_from_whole(cur, "spend_eur").is_some() ||
+        bj_opt_cents_from_whole(cur, "baseline_eur").is_some() ||
+        bj_opt_cents_from_whole(cur, "ceiling_eur").is_some()
+
+    let amount_opt = bj_first_cents(
+        cur,
+        ["amount_cents", "actual_spend_cents", "spend_cents", "invoice_cents", "total_cents", "cost_cents"],
+        ["amount", "actual_spend", "spend", "invoice_amount", "total", "amount_usd", "spend_usd", "amount_cny", "spend_cny", "amount_eur", "spend_eur", "cost"],
+    )
+    let baseline_opt = bj_first_cents(
+        cur,
+        ["baseline_cents", "spend_baseline_cents", "avg_spend_cents", "expected_cents"],
+        ["baseline", "baseline_amount", "avg_spend", "expected", "baseline_usd", "baseline_cny", "baseline_eur"],
+    )
+    let ceiling_opt = bj_first_cents(
+        cur,
+        ["ceiling_cents", "budget_cents", "limit_cents", "spend_ceiling_cents", "cap_cents"],
+        ["ceiling", "budget", "limit", "cap", "ceiling_usd", "budget_usd", "ceiling_cny", "budget_cny", "ceiling_eur", "budget_eur"],
+    )
+    let forecast_opt = bj_first_cents(
+        cur,
+        ["forecast_cents", "projected_cents"],
+        ["forecast", "projected", "forecast_usd", "forecast_cny", "forecast_eur"],
+    )
+    let default_ccy = if has_cny { "CNY" } else if has_eur { "EUR" } else { "USD" }
+    let currency = bj_ascii_upper(bj_first_str(cur, ["currency", "currency_code"], default_ccy))
+    let explicit_spike = bj_ratio_x100_field(cur, ["spike_ratio_x100", "spike_pct"], ["spike_ratio"])
+    let explicit_ceil_pct = bj_first_i64(cur, ["ceiling_pct", "budget_pct", "used_pct"])
+
+    let has_signal = explicit_missing || amount_opt.is_some() || baseline_opt.is_some() ||
+        ceiling_opt.is_some() || explicit_spike > 0 || explicit_ceil_pct.is_some()
+    if !has_signal {
+        return .None
+    }
+
+    let amount_cents = amount_opt ?? 0
+    let baseline_cents = baseline_opt ?? 0
+    let ceiling_cents = ceiling_opt ?? 0
+    let forecast_cents = forecast_opt ?? 0
+
+    let spike_ratio_x100 = if explicit_spike > 0 {
+        explicit_spike
+    } else if baseline_cents > 0 && amount_cents > 0 {
+        fleet_core.safe_ratio_x100(amount_cents, baseline_cents)
+    } else {
+        0
+    }
+    let ceiling_pct = if explicit_ceil_pct is .Some(p) {
+        p
+    } else if ceiling_cents > 0 && amount_cents >= 0 {
+        fleet_core.safe_ratio_x100(amount_cents, ceiling_cents)
+    } else {
+        -1
+    }
+
+    let obs_ts = bj_opt_ts(cur, inherited_ts)
+    let entry_max_age = bj_opt_i64(cur, "max_age_secs") ?? -1
+    let eff_max_age = budget_effective_max_age(entry_max_age, spec.max_age_secs, default_max_age)
+    let target_host = bj_entry_host(cur)
+
+    let payload = CloudSpendPayload {
+        provider: provider.clone(),
+        account: account.clone(),
+        service: service.clone(),
+        period: period.clone(),
+        billing_cycle,
+        amount_cents,
+        baseline_cents,
+        ceiling_cents,
+        forecast_cents,
+        currency,
+        spike_ratio_x100,
+        ceiling_pct,
+        source_label: label,
+        observed_at: obs_ts,
+        max_age_secs: eff_max_age,
+        telemetry_missing: explicit_missing,
+        telemetry_error: explicit_err,
+        warn_pct: budget_first_override(bj_opt_i64(cur, "warn_pct") ?? -1, spec.cloud_warn_pct),
+        critical_pct: budget_first_override(bj_opt_i64(cur, "critical_pct") ?? -1, spec.cloud_critical_pct),
+        spike_warn_ratio_x100: budget_first_override(bj_opt_i64(cur, "spike_warn_ratio_x100") ?? -1, spec.spike_warn_ratio_x100),
+        spike_critical_ratio_x100: budget_first_override(bj_opt_i64(cur, "spike_critical_ratio_x100") ?? -1, spec.spike_critical_ratio_x100),
+        spend_warn_cents: budget_first_override(bj_first_cents(cur, ["spend_warn_cents"], ["spend_warn", "spend_warn_usd", "spend_warn_cny", "spend_warn_eur"]) ?? -1, spec.spend_warn_cents),
+        spend_critical_cents: budget_first_override(bj_first_cents(cur, ["spend_critical_cents"], ["spend_critical", "spend_critical_usd", "spend_critical_cny", "spend_critical_eur"]) ?? -1, spec.spend_critical_cents),
+    }
+    let key = if service.is_empty() {
+        "budget/spend:${sanitize_entity_segment(provider)}:${sanitize_entity_segment(account)}:${sanitize_entity_segment(period)}"
+    } else {
+        "budget/spend:${sanitize_entity_segment(provider)}:${sanitize_entity_segment(account)}:${sanitize_entity_segment(service)}:${sanitize_entity_segment(period)}"
+    }
+    .Some(fleet_core.FactInput {
+        entity_key: key,
+        kind: "cloud_spend",
+        payload_json: std.json.encode(payload),
+        host: target_host,
+    })
+}
+
+priv fn parse_cloud_spend_array(
+    arr_cur: std.json.Cursor,
+    spec: BudgetSourceSpec,
+    inherited_ts: i64,
+    default_max_age: i64,
+    mut out: Vec<fleet_core.FactInput>,
+) {
+    let cur = arr_cur
+    loop {
+        let next_res = try cur.next_elem()
+        let .Ok(.Some(elem)) = next_res else { break }
+        if (try elem.kind()) is .Ok(std.json.Kind.Object) {
+            if parse_one_cloud_spend_obj(elem, spec, inherited_ts, default_max_age) is .Some(f) {
+                out.push(f)
+            }
+        }
+    }
+}
+
+/// Parse normalized monthly/daily actual cloud billing/invoice spend JSON into `cloud_spend` facts,
+/// distinct from storage/quota utilization (`cloud_budget`).
+pub fn parse_cloud_spend_json(
+    raw_json: str,
+    spec: BudgetSourceSpec,
+    default_max_age: i64,
+) -> Vec<fleet_core.FactInput> {
+    let out = Vec.new<fleet_core.FactInput>()
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        out.push(make_missing_budget_fact("cloud_spend", spec, "empty cloud spend telemetry JSON"))
+        return out
+    }
+    let raw = std.bytes.of_str(trimmed)
+    if !bj_validate_json(raw.view_of()) {
+        out.push(make_missing_budget_fact("cloud_spend", spec, "malformed cloud spend telemetry JSON"))
+        return out
+    }
+    let cur = std.json.Cursor.new(raw.view_of())
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => {
+            out.push(make_missing_budget_fact("cloud_spend", spec, "malformed cloud spend telemetry JSON"))
+            return out
+        },
+    }
+    match kind {
+        std.json.Kind.Array => parse_cloud_spend_array(cur, spec, 0, default_max_age, mut out),
+        std.json.Kind.Object => {
+            let root_ts = bj_opt_ts(cur, 0)
+            let list_keys = ["cloud_spend", "cloud_spends", "cloud_billing", "invoices", "billing", "spend", "entries", "items"]
+            for i in 0..list_keys.len() {
+                if (try cur.opt_field(list_keys[i])) is .Ok(.Some(sub)) {
+                    if (try sub.kind()) is .Ok(std.json.Kind.Array) {
+                        parse_cloud_spend_array(sub, spec, root_ts, default_max_age, mut out)
+                    }
+                }
+            }
+            if out.is_empty() {
+                if parse_one_cloud_spend_obj(cur, spec, root_ts, default_max_age) is .Some(f) {
+                    out.push(f)
+                }
+            }
+        },
+        _ => {
+            out.push(make_missing_budget_fact("cloud_spend", spec, "cloud spend telemetry JSON must be an object or array"))
+            return out
+        },
+    }
+    if out.is_empty() {
+        out.push(make_missing_budget_fact("cloud_spend", spec, "no cloud spend fields found in telemetry JSON"))
+    }
+    out
+}
+
 /// Parse a unified budget telemetry JSON document containing any combination of
 /// `token_burn`, `ai_quota`, `ci_quota`, and `cloud_budget` sections.
 pub fn parse_unified_budget_json(
@@ -1628,6 +1897,21 @@ pub fn parse_unified_budget_json(
         }
     }
 
+    let spend_keys = ["cloud_spend", "cloud_spends", "cloud_billing", "invoices"]
+    for i in 0..spend_keys.len() {
+        if (try cur.opt_field(spend_keys[i])) is .Ok(.Some(sub)) {
+            match (try sub.kind()) {
+                .Ok(std.json.Kind.Array) => parse_cloud_spend_array(sub, spec, root_ts, default_max_age, mut out),
+                .Ok(std.json.Kind.Object) => {
+                    if parse_one_cloud_spend_obj(sub, spec, root_ts, default_max_age) is .Some(f) {
+                        out.push(f)
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+
     if out.is_empty() {
         out.push(make_missing_budget_fact("token_burn", spec, "no budget telemetry sections found in unified JSON"))
     }
@@ -1663,6 +1947,7 @@ pub fn collect_budget_facts_from_disk(cfg: BudgetCollectConfig) -> Vec<fleet_cor
                 "ci_quota" => parse_ci_quota_json(text, spec, cfg.max_age_secs),
                 "ci_velocity" => parse_ci_velocity_json(text, spec, cfg.max_age_secs),
                 "cloud_budget" => parse_cloud_budget_json(text, spec, cfg.max_age_secs),
+                "cloud_spend" => parse_cloud_spend_json(text, spec, cfg.max_age_secs),
                 _ => parse_unified_budget_json(text, spec, cfg.max_age_secs),
             }
         } else {
@@ -1739,8 +2024,9 @@ priv fn bcfg_opt_str_list(tbl: toml.Value, section: str, key: str) -> Option<Vec
 priv fn validate_budget_source_kind(section: str, raw: str) -> str fails { fleet_core.ConfigError } {
     let low = std.text.ascii_lower_str(raw.trim())
     match low {
-        "unified" | "token_burn" | "ai_quota" | "ci_quota" | "ci_velocity" | "cloud_budget" => low,
-        _ => fail fleet_core.ConfigError { message: "config '$section.kind' must be unified, token_burn, ai_quota, ci_quota, ci_velocity, or cloud_budget (got '$raw')" },
+        "unified" | "token_burn" | "ai_quota" | "ci_quota" | "ci_velocity" | "cloud_budget" | "cloud_spend" => low,
+        "cloud_billing" | "billing" | "invoice" => "cloud_spend",
+        _ => fail fleet_core.ConfigError { message: "config '$section.kind' must be unified, token_burn, ai_quota, ci_quota, ci_velocity, cloud_budget, or cloud_spend (got '$raw')" },
     }
 }
 
@@ -1806,6 +2092,11 @@ pub fn parse_budget_collector_toml(raw_toml: str) -> BudgetCollectConfig fails {
                 cfg.sources.push(BudgetSourceSpec { kind: "cloud_budget", path: paths[i].clone() })
             }
         }
+        if bcfg_opt_str_list(col, "collector", "cloud_spend_inputs")? is .Some(paths) {
+            for i in 0..paths.len() {
+                cfg.sources.push(BudgetSourceSpec { kind: "cloud_spend", path: paths[i].clone() })
+            }
+        }
     }
 
     if doc.get("sources") is .Some(srcs_val) {
@@ -1835,6 +2126,7 @@ pub fn parse_budget_collector_toml(raw_toml: str) -> BudgetCollectConfig fails {
                         provider: match bcfg_opt_str(entry, sec, "provider")? { .Some(v) => v.trim(), .None => "" },
                         account: match bcfg_opt_str(entry, sec, "account")? { .Some(v) => v.trim(), .None => "" },
                         metric: match bcfg_opt_str(entry, sec, "metric")? { .Some(v) => v.trim(), .None => "" },
+                        period: match bcfg_opt_str(entry, sec, "period")? { .Some(v) => v.trim(), .None => "" },
                     }
                     if bcfg_opt_i64(entry, sec, "max_age_secs")? is .Some(v) {
                         if v < 0 || v > 2_592_000 {
@@ -1994,6 +2286,12 @@ pub fn build_budget_collect_config(
             }
             cli_sources.push(BudgetSourceSpec { kind: "cloud_budget", path: b_args[i + 1].clone() })
             i += 2
+        } else if a == "--cloud-spend-json" {
+            if i + 1 >= b_args.len {
+                fail fleet_core.ConfigError { message: "--cloud-spend-json requires a file path" }
+            }
+            cli_sources.push(BudgetSourceSpec { kind: "cloud_spend", path: b_args[i + 1].clone() })
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -2021,6 +2319,7 @@ pub fn build_budget_collect_config(
             provider: s.provider.clone(),
             account: s.account.clone(),
             metric: s.metric.clone(),
+            period: s.period.clone(),
             max_age_secs: s.max_age_secs,
             spike_warn_ratio_x100: s.spike_warn_ratio_x100,
             spike_critical_ratio_x100: s.spike_critical_ratio_x100,
@@ -2058,7 +2357,7 @@ pub fn build_budget_collect_config(
         })
     }
     if cfg.sources.is_empty() {
-        fail fleet_core.ConfigError { message: "collect budget requires at least one input (--input, --token-json, --ai-quota-json, --ci-quota-json, --ci-velocity-json, --cloud-budget-json, or --config)" }
+        fail fleet_core.ConfigError { message: "collect budget requires at least one input (--input, --token-json, --ai-quota-json, --ci-quota-json, --ci-velocity-json, --cloud-budget-json, --cloud-spend-json, or --config)" }
     }
     (cfg, dry_run)
 }

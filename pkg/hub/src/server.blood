@@ -466,6 +466,9 @@ priv fn render_metrics(mut store: HubStore) -> http.Response needs { std.sys.Fs 
     let stats = get_store_stats(mut store) catch {
         e => return http.Response.error_json(500, "store_error", e.message),
     }
+    let notif = load_notification_delivery_health(mut store) catch {
+        e => return http.Response.error_json(500, "store_error", e.message),
+    }
     let body = "# HELP fleet_hub_up 1 when fleet-hub is serving requests.\n"
     body.push("# TYPE fleet_hub_up gauge\n")
     body.push("fleet_hub_up 1\n")
@@ -480,6 +483,18 @@ priv fn render_metrics(mut store: HubStore) -> http.Response needs { std.sys.Fs 
     body.push("fleet_hub_anomalies_active{severity=\"critical\"} ${stats.critical_anomalies}\n")
     body.push("fleet_hub_anomalies_active{severity=\"warn\"} ${stats.warn_anomalies}\n")
     body.push("fleet_hub_anomalies_active{severity=\"info\"} ${stats.info_anomalies}\n")
+    body.push("# HELP fleet_hub_notification_last_success_timestamp_seconds Unix timestamp of last successful digest notification delivery by channel.\n")
+    body.push("# TYPE fleet_hub_notification_last_success_timestamp_seconds gauge\n")
+    body.push("fleet_hub_notification_last_success_timestamp_seconds{channel=\"webhook\"} ${notif.webhook.last_success_at}\n")
+    body.push("fleet_hub_notification_last_success_timestamp_seconds{channel=\"email\"} ${notif.email.last_success_at}\n")
+    body.push("# HELP fleet_hub_notification_last_failure_timestamp_seconds Unix timestamp of last failed digest notification delivery by channel.\n")
+    body.push("# TYPE fleet_hub_notification_last_failure_timestamp_seconds gauge\n")
+    body.push("fleet_hub_notification_last_failure_timestamp_seconds{channel=\"webhook\"} ${notif.webhook.last_failure_at}\n")
+    body.push("fleet_hub_notification_last_failure_timestamp_seconds{channel=\"email\"} ${notif.email.last_failure_at}\n")
+    body.push("# HELP fleet_hub_notification_consecutive_failures Consecutive failed digest notification deliveries by channel.\n")
+    body.push("# TYPE fleet_hub_notification_consecutive_failures gauge\n")
+    body.push("fleet_hub_notification_consecutive_failures{channel=\"webhook\"} ${notif.webhook.consecutive_failures}\n")
+    body.push("fleet_hub_notification_consecutive_failures{channel=\"email\"} ${notif.email.consecutive_failures}\n")
     http.Response.text(200, body).with_content_type("text/plain; version=0.0.4; charset=utf-8")
 }
 
@@ -1230,6 +1245,11 @@ priv fn run_background_tick_detailed(cfg: ServerConfig, now_secs: i64) -> (bool,
         }
         if !dig.email_error.is_empty() {
             std.sys.Stdio.eprintln("warn: email digest delivery failed: ${dig.email_error}")
+        }
+        if dig.health_changed {
+            run_startup_reconcile(mut store, now_secs, cfg.thresholds) catch {
+                e => std.sys.Stdio.eprintln("warn: notification health reconcile failed: ${e.message}"),
+            }
         }
     }
     (true, tick_res)

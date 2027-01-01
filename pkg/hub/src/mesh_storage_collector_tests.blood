@@ -792,6 +792,189 @@ test "mesh-storage backup integrity parses inline and standalone check JSON, cat
     }
 }
 
+test "Tailscale key-expiry-only peer mode tracks key expiry for mobile/laptop peers without offline or DERP alerts" {
+    let now_secs = fleet_core.parse_timestamp_secs("2027-01-01T12:00:00Z")
+    // server-a: always-on and offline -> offline alert
+    // laptop-a: key_expiry_only_peers, offline, key expires in 5 days -> warn key expiry ONLY (no offline alert)
+    // phone-a: tag:mobile (key_expiry_only_tags), online via DERP, key expired -> critical key expiry ONLY (no DERP alert)
+    let raw_ts = """
+        {
+            "BackendState": "Running",
+            "Version": "1.78.0",
+            "CurrentTailnet": {"Name": "example-tailnet"},
+            "Self": {
+                "HostName": "hub-node",
+                "DNSName": "hub-node.example.invalid.",
+                "OS": "linux",
+                "Online": true,
+                "KeyExpiry": "0001-01-01T00:00:00Z"
+            },
+            "Peer": {
+                "nodekey:1": {
+                    "HostName": "server-a",
+                    "DNSName": "server-a.example.invalid.",
+                    "OS": "linux",
+                    "Online": false,
+                    "Active": false,
+                    "KeyExpiry": "0001-01-01T00:00:00Z"
+                },
+                "nodekey:2": {
+                    "HostName": "laptop-a",
+                    "DNSName": "laptop-a.example.invalid.",
+                    "OS": "macOS",
+                    "Online": false,
+                    "Active": false,
+                    "Tags": ["tag:workstation"],
+                    "KeyExpiry": "2027-01-06T12:00:00Z"
+                },
+                "nodekey:3": {
+                    "HostName": "phone-a",
+                    "DNSName": "phone-a.example.invalid.",
+                    "OS": "iOS",
+                    "Online": true,
+                    "Active": true,
+                    "CurAddr": "",
+                    "Relay": "sin",
+                    "Tags": ["tag:mobile"],
+                    "Expired": true,
+                    "KeyExpiry": "2026-12-20T00:00:00Z"
+                }
+            }
+        }
+    """
+
+    let cfg = fleet_collectors.MeshStorageCollectConfig {
+        host: "hub-node",
+        always_on_peers: ["server-a", "tablet-missing"].to_vec(),
+        always_on_tags: ["tag:workstation"].to_vec(),
+        key_expiry_only_peers: ["laptop-a", "tablet-missing"].to_vec(),
+        key_expiry_only_tags: ["tag:mobile"].to_vec(),
+        key_expiry_warn_days: 14,
+        key_expiry_critical_days: 3,
+    }
+    let facts = fleet_collectors.parse_tailscale_status_json(raw_ts, cfg, now_secs)?
+
+    // tablet-missing is in key_expiry_only_peers so it must NOT synthesize a missing always-on peer fact.
+    let saw_tablet_missing = false
+    let entities = Vec.new<fleet_core.EntityRecord>()
+    for i in 0..facts.len() {
+        if facts[i].entity_key == "mesh/peer:tablet-missing" {
+            saw_tablet_missing = true
+        }
+        if facts[i].entity_key == "mesh/peer:laptop-a" {
+            let p = std.json.decode<fleet_collectors.TailscalePeerPayload>(facts[i].payload_json)?
+            assert p.key_expiry_only == true
+            assert p.always_on == false
+            assert p.online == false
+        }
+        if facts[i].entity_key == "mesh/peer:phone-a" {
+            let p = std.json.decode<fleet_collectors.TailscalePeerPayload>(facts[i].payload_json)?
+            assert p.key_expiry_only == true
+            assert p.unexpected_derp == false
+        }
+        entities.push(fleet_core.EntityRecord {
+            host: "hub-node",
+            source_id: "mesh-storage@hub-node",
+            entity_key: facts[i].entity_key.clone(),
+            kind: facts[i].kind.clone(),
+            payload_json: facts[i].payload_json.clone(),
+            payload_hash: "ts-$i",
+            first_seen_at: now_secs,
+            last_seen_at: now_secs,
+            updated_at: now_secs,
+        })
+    }
+    assert !saw_tablet_missing
+
+    let no_srcs = Vec.new<fleet_core.SourceRecord>()
+    let anoms = evaluate_anomalies(no_srcs.view_of(), entities.view_of(), now_secs, fleet_core.default_thresholds())
+    assert anoms.len() == 3
+
+    let saw_server_offline = false
+    let saw_laptop_key = false
+    let saw_phone_key = false
+    for i in 0..anoms.len() {
+        assert anoms[i].dedup_key != "tailscale_peer_offline:hub-node:laptop-a"
+        assert anoms[i].dedup_key != "tailscale_derp_relay:hub-node:phone-a"
+        match anoms[i].dedup_key {
+            "tailscale_peer_offline:hub-node:server-a" => {
+                assert anoms[i].severity == "critical"
+                saw_server_offline = true
+            },
+            "tailscale_key_expiry:hub-node:laptop-a" => {
+                assert anoms[i].severity == "warn"
+                saw_laptop_key = true
+            },
+            "tailscale_key_expiry:hub-node:phone-a" => {
+                assert anoms[i].severity == "critical"
+                saw_phone_key = true
+            },
+            _ => assert false,
+        }
+    }
+    assert saw_server_offline
+    assert saw_laptop_key
+    assert saw_phone_key
+}
+
+test "mesh-storage TOML and CLI support key-expiry-only peers and Wi-Fi/LAN link probes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-ms-link-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let wifi_file = tmp.join("nmcli.txt")?
+        let ping_file = tmp.join("ping.txt")?
+        let cfg_file = tmp.join("mesh-storage.toml")?
+
+        std.sys.write_text(wifi_file, "wlan0:wifi:connected:OfficeNet\nyes:wlan0:OfficeNet:82\n")?
+        std.sys.write_text(ping_file, "3 packets transmitted, 3 received, 0% packet loss, time 2001ms\nrtt min/avg/max/mdev = 1.0/1.5/2.0/0.3 ms\n")?
+        std.sys.write_text(cfg_file, """
+            [collector]
+            host = "node-a"
+
+            [tailscale]
+            enabled = false
+            key_expiry_only_peers = ["laptop-a"]
+            key_expiry_only_tags = ["tag:mobile"]
+
+            [link]
+            check_wifi = true
+            wifi_file = "$wifi_file"
+            check_gateway = true
+            gateway_ip = "192.0.2.1"
+            gateway_ping_file = "$ping_file"
+        """)?
+
+        let (cfg, dry) = fleet_collectors.build_mesh_storage_collect_config([
+            "--config", cfg_file,
+            "--key-expiry-only-peer", "phone-b",
+            "--key-expiry-only-tag", "tag:laptop",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.key_expiry_only_peers.len() == 2
+        assert cfg.key_expiry_only_tags.len() == 2
+        assert cfg.link.check_wifi == true
+        assert cfg.link.check_gateway == true
+
+        let (facts, failed) = fleet_collectors.collect_mesh_storage_facts(cfg, 1_767_100_000)
+        assert !failed
+        assert facts.len() == 1
+        assert facts[0].kind == "link_quality"
+        assert facts[0].entity_key == "net/link:wlan0"
+        let p = std.json.decode<fleet_collectors.LinkQualityPayload>(facts[0].payload_json)?
+        assert p.source == "nmcli"
+        assert p.connected == true
+        assert p.signal_pct == 82
+        assert p.gateway_checked == true
+        assert p.gateway_reachable == true
+        assert p.gateway_loss_pct == 0
+    }
+}
+
 test "parse_duration_ms and parse_tailscale_ping_output aggregate RTT quantiles and DERP relay ratio" {
     assert fleet_collectors.parse_duration_ms("12ms") == .Some(12)
     assert fleet_collectors.parse_duration_ms("148.6ms") == .Some(149)

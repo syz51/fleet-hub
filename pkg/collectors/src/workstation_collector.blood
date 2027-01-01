@@ -142,6 +142,67 @@ pub struct HealthHookSpec {
     pub expect_contains: str = "",
 }
 
+/// Configuration for optional Wi-Fi RSSI/disconnect and LAN gateway reachability probes.
+pub struct LinkProbeConfig {
+    pub check_wifi: bool = false,
+    pub wifi_interface: str = "",
+    pub wifi_file: str = "",
+    pub wifi_disconnect_log_file: str = "",
+    pub expect_wifi_connected: bool = true,
+    pub check_gateway: bool = false,
+    pub gateway_ip: str = "",
+    pub gateway_route_file: str = "",
+    pub gateway_ping_file: str = "",
+    pub gateway_ping_count: i64 = 3,
+    pub gateway_timeout_secs: i64 = 2,
+}
+
+/// Parsed Wi-Fi link signal and association sample from Linux (`iw`/`nmcli`) or macOS tools.
+pub struct WifiLinkSample {
+    pub interface: str = "wifi",
+    pub source: str = "",
+    pub connected: bool = false,
+    pub ssid: str = "",
+    pub has_rssi: bool = false,
+    pub rssi_dbm: i64 = 0,
+    pub has_noise: bool = false,
+    pub noise_dbm: i64 = 0,
+    pub signal_pct: i64 = -1,
+    pub disconnects_count: i64 = 0,
+}
+
+/// Parsed LAN gateway reachability probe summary from `ping`.
+pub struct GatewayProbeResult {
+    pub gateway_ip: str = "",
+    pub reachable: bool = true,
+    pub loss_pct: i64 = -1,
+    pub rtt_ms: i64 = -1,
+    pub error: str = "",
+}
+
+/// Structured Wi-Fi / LAN link quality payload (`kind: "link_quality"`).
+@derive(std.Json)
+pub struct LinkQualityPayload {
+    pub interface: str = "wifi",
+    pub source: str = "",
+    pub wifi_checked: bool = false,
+    pub connected: bool = true,
+    pub expect_connected: bool = true,
+    pub ssid: str = "",
+    pub has_rssi: bool = false,
+    pub rssi_dbm: i64 = 0,
+    pub has_noise: bool = false,
+    pub noise_dbm: i64 = 0,
+    pub signal_pct: i64 = -1,
+    pub disconnects_count: i64 = 0,
+    pub gateway_checked: bool = false,
+    pub gateway_ip: str = "",
+    pub gateway_reachable: bool = true,
+    pub gateway_loss_pct: i64 = -1,
+    pub gateway_rtt_ms: i64 = -1,
+    pub gateway_error: str = "",
+}
+
 /// Full configuration for `fleet-hub collect workstation`.
 pub struct WorkstationCollectConfig {
     pub host: str = "localhost",
@@ -185,6 +246,7 @@ pub struct WorkstationCollectConfig {
     pub crash_burst_critical: i64 = -1,
     pub diagnostic_reports_dir: str = "",
     pub pstore_dir: str = "",
+    pub link: LinkProbeConfig = LinkProbeConfig {},
     pub hardware: HardwareHealthCollectConfig = HardwareHealthCollectConfig {},
     pub vms: Vec<VmWatchSpec> = [],
     pub hooks: Vec<HealthHookSpec> = [],
@@ -1818,7 +1880,928 @@ pub fn parse_workstation_collector_toml(raw_toml: str) -> WorkstationCollectConf
     if cfg.hardware.battery_cycles_warn < 0 { cfg.hardware.battery_cycles_warn = cfg.battery_cycles_warn }
     if cfg.hardware.battery_cycles_critical < 0 { cfg.hardware.battery_cycles_critical = cfg.battery_cycles_critical }
 
+    if doc.get("link") is .Some(lnk_val) {
+        if !(lnk_val is toml.Value.Table { .. }) {
+            fail fleet_core.ConfigError { message: "collector config 'link' must be a table" }
+        }
+        cfg.link = parse_link_probe_toml(lnk_val, "link")?
+    }
+
     cfg
+}
+
+/// Parse a `[link]` TOML table shared by `workstation` and `mesh-storage` collectors.
+pub fn parse_link_probe_toml(tbl: toml.Value, section: str) -> LinkProbeConfig fails { fleet_core.ConfigError } {
+    let lcfg = LinkProbeConfig {}
+    if ws_opt_bool(tbl, section, "check_wifi")? is .Some(v) { lcfg.check_wifi = v }
+    if ws_opt_str(tbl, section, "wifi_interface")? is .Some(v) { lcfg.wifi_interface = v.trim() }
+    if ws_opt_str(tbl, section, "wifi_file")? is .Some(v) { lcfg.wifi_file = v.trim() }
+    if ws_opt_str(tbl, section, "wifi_disconnect_log_file")? is .Some(v) { lcfg.wifi_disconnect_log_file = v.trim() }
+    if ws_opt_bool(tbl, section, "expect_wifi_connected")? is .Some(v) { lcfg.expect_wifi_connected = v }
+    if ws_opt_bool(tbl, section, "check_gateway")? is .Some(v) { lcfg.check_gateway = v }
+    if ws_opt_str(tbl, section, "gateway_ip")? is .Some(v) { lcfg.gateway_ip = v.trim() }
+    if ws_opt_str(tbl, section, "gateway_route_file")? is .Some(v) { lcfg.gateway_route_file = v.trim() }
+    if ws_opt_str(tbl, section, "gateway_ping_file")? is .Some(v) { lcfg.gateway_ping_file = v.trim() }
+    if ws_opt_i64(tbl, section, "gateway_ping_count")? is .Some(v) {
+        if v < 1 || v > 10 {
+            fail fleet_core.ConfigError { message: "collector config '${section}.gateway_ping_count' must be 1..10 (got $v)" }
+        }
+        lcfg.gateway_ping_count = v
+    }
+    if ws_opt_i64(tbl, section, "gateway_timeout_secs")? is .Some(v) {
+        if v < 1 || v > 30 {
+            fail fleet_core.ConfigError { message: "collector config '${section}.gateway_timeout_secs' must be 1..30 (got $v)" }
+        }
+        lcfg.gateway_timeout_secs = v
+    }
+    lcfg
+}
+
+priv fn parse_leading_signed_int(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let idx: u64 = 0
+    if s.byte(0) == '-' || s.byte(0) == '+' {
+        idx = 1
+    }
+    let start_digits = idx
+    while idx < s.len() && s.byte(idx) >= '0' && s.byte(idx) <= '9' {
+        idx += 1
+    }
+    if idx == start_digits {
+        return .None
+    }
+    let num_s = s[0..idx].clone()
+    let parsed = std.num.parse_i64(num_s) catch {
+        std.Malformed { .. } | std.Overflow => return .None,
+    }
+    .Some(parsed)
+}
+
+priv fn parse_rounded_nonneg_float(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let idx: u64 = 0
+    let seen_dot = false
+    let digits: u64 = 0
+    while idx < s.len() {
+        let b = s.byte(idx)
+        if b >= '0' && b <= '9' {
+            digits += 1
+            idx += 1
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            idx += 1
+        } else {
+            break
+        }
+    }
+    if digits == 0 {
+        return .None
+    }
+    let num_s = s[0..idx].clone()
+    let fv = std.num.parse_f64(num_s) catch {
+        std.Malformed { .. } => return .None,
+    }
+    if fv != fv || fv < 0.0 || fv > 1_000_000_000.0 {
+        return .None
+    }
+    .Some((fv + 0.5).to_i64())
+}
+
+/// Extract wireless interface names from `iw dev` output.
+pub fn parse_iw_dev_interfaces(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Interface ") {
+            let name = line[10..line.len()].trim()
+            if !name.is_empty() && !vec_contains_str(out.view_of(), name) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// Parse Linux `iw dev <iface> link` output into a Wi-Fi link sample.
+pub fn parse_iw_link_output(iface: str, raw: str) -> WifiLinkSample {
+    let eff_iface = if iface.trim().is_empty() { "wlan0" } else { iface.trim() }
+    let trimmed = raw.trim()
+    let low_all = std.text.ascii_lower_str(trimmed)
+    if trimmed.is_empty() || low_all.contains("not connected") {
+        return WifiLinkSample {
+            interface: eff_iface,
+            source: "iw",
+            connected: false,
+        }
+    }
+    let connected = false
+    let ssid = ""
+    let has_rssi = false
+    let rssi_dbm: i64 = 0
+    let lines = trimmed.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("connected to ") {
+            connected = true
+            if (try line.find("(on ")) is .Ok(on_idx) {
+                let tail = line[(on_idx + 4)..line.len()].clone()
+                let end = tail.find(")") catch {
+                    NotFound => tail.len(),
+                }
+                let dev = tail[0..end].trim()
+                if !dev.is_empty() && iface.trim().is_empty() {
+                    eff_iface = dev
+                }
+            }
+        } else if low.starts_with("ssid:") {
+            ssid = line[5..line.len()].trim()
+        } else if low.starts_with("signal:") {
+            let rest = line[7..line.len()].trim()
+            if parse_leading_signed_int(rest) is .Some(v) {
+                rssi_dbm = v
+                has_rssi = true
+            }
+        }
+    }
+    WifiLinkSample {
+        interface: eff_iface,
+        source: "iw",
+        connected,
+        ssid,
+        has_rssi,
+        rssi_dbm,
+    }
+}
+
+priv fn split_nmcli_terse_fields(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && i + 1 < n {
+            let next = line.byte(i + 1)
+            if next == ':' || next == '\\' {
+                if start < i {
+                    cur.push(line[start..i])
+                }
+                if next == ':' {
+                    cur.push(":")
+                } else {
+                    cur.push("\\")
+                }
+                i += 2
+                start = i
+                continue
+            }
+        }
+        if b == ':' {
+            if start < i {
+                cur.push(line[start..i])
+            }
+            out.push(cur)
+            cur = ""
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start < n {
+        cur.push(line[start..n])
+    }
+    out.push(cur)
+    out
+}
+
+/// Parse Linux `nmcli -t` Wi-Fi output (supports `dev status` and/or `dev wifi list` terse lines).
+pub fn parse_nmcli_wifi_output(raw: str, preferred_iface: str) -> Option<WifiLinkSample> {
+    let pref = preferred_iface.trim()
+    let found = false
+    let iface = if pref.is_empty() { "wlan0" } else { pref.clone() }
+    let connected = false
+    let ssid = ""
+    let signal_pct: i64 = -1
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let cols = split_nmcli_terse_fields(line)
+        // Format A: `nmcli -t -f DEVICE,TYPE,STATE,CONNECTION dev status`
+        if cols.len() >= 3 && std.text.ascii_lower_str(cols[1].trim()) == "wifi" {
+            let dev = cols[0].trim()
+            if !pref.is_empty() && dev != pref {
+                continue
+            }
+            found = true
+            if !dev.is_empty() {
+                iface = dev
+            }
+            let st = std.text.ascii_lower_str(cols[2].trim())
+            if st == "connected" || st.starts_with("connected ") {
+                connected = true
+                if cols.len() >= 4 {
+                    let conn = cols[3].trim()
+                    if !conn.is_empty() && conn != "--" {
+                        ssid = conn
+                    }
+                }
+            } else {
+                connected = false
+            }
+            continue
+        }
+        // Format B: `nmcli -t -f ACTIVE,DEVICE,SSID,SIGNAL[,SECURITY] dev wifi list`
+        // or `nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi list`
+        let c0 = std.text.ascii_lower_str(cols[0].trim())
+        if c0 == "yes" || c0 == "*" {
+            if cols.len() >= 4 {
+                let dev = cols[1].trim()
+                if !pref.is_empty() && !dev.is_empty() && dev != pref {
+                    continue
+                }
+                if parse_leading_signed_int(cols[3]) is .Some(sig) {
+                    found = true
+                    connected = true
+                    if !dev.is_empty() {
+                        iface = dev
+                    }
+                    let s = cols[2].trim()
+                    if !s.is_empty() && s != "--" {
+                        ssid = s
+                    }
+                    if sig >= 0 && sig <= 100 {
+                        signal_pct = sig
+                    }
+                    continue
+                }
+            }
+            if cols.len() >= 3 {
+                if parse_leading_signed_int(cols[2]) is .Some(sig) {
+                    found = true
+                    connected = true
+                    let s = cols[1].trim()
+                    if !s.is_empty() && s != "--" {
+                        ssid = s
+                    }
+                    if sig >= 0 && sig <= 100 {
+                        signal_pct = sig
+                    }
+                }
+            }
+        }
+    }
+
+    if !found {
+        return .None
+    }
+    .Some(WifiLinkSample {
+        interface: iface,
+        source: "nmcli",
+        connected,
+        ssid,
+        signal_pct,
+    })
+}
+
+priv fn leading_indent_cols(line: str) -> u64 {
+    let cols: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 32 {
+            cols += 1
+        } else if b == 9 {
+            cols += 4
+        } else {
+            break
+        }
+    }
+    cols
+}
+
+/// Parse macOS Wi-Fi link status from `airport -I`, `wdutil info`, or `system_profiler SPAirPortDataType`.
+/// Returns `.None` for empty or unrecognized/usage output (e.g. unprivileged `wdutil info` usage text
+/// or deprecated `airport -I` warning text) so live probing can fall through to the next tool.
+pub fn parse_macos_wifi_output(iface: str, raw: str) -> Option<WifiLinkSample> {
+    let eff_iface = if iface.trim().is_empty() { "en0" } else { iface.trim() }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let low_all = std.text.ascii_lower_str(trimmed)
+    let source = if low_all.contains("agrctlrssi:") || low_all.contains("airport:") {
+        "macos-airport"
+    } else if low_all.contains("signal / noise:") || low_all.contains("current network information:") ||
+        low_all.contains("other local wi-fi networks:") || low_all.contains("card type: wi-fi") ||
+        low_all.contains("software versions:") {
+        "macos-system-profiler"
+    } else {
+        "macos-wdutil"
+    }
+    if low_all.contains("airport: off") {
+        return .Some(WifiLinkSample {
+            interface: eff_iface,
+            source,
+            connected: false,
+        })
+    }
+
+    let recognized = false
+    let connected = false
+    let explicitly_disconnected = false
+    let power_off = false
+    let ssid = ""
+    let has_rssi = false
+    let rssi_dbm: i64 = 0
+    let has_noise = false
+    let noise_dbm: i64 = 0
+    let in_current_net = false
+    let current_net_indent: u64 = 0
+    let current_net_saw_indented = false
+    let wdutil_skip_section = false
+
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let raw_line = lines[i]
+        let line = raw_line.trim()
+        let low = std.text.ascii_lower_str(line)
+        if line.is_empty() {
+            continue
+        }
+        let indent = leading_indent_cols(raw_line)
+        if in_current_net {
+            if low.starts_with("other local wi-fi networks:") || low.starts_with("other local wifi networks:") {
+                in_current_net = false
+                continue
+            }
+            if current_net_indent > 0 && indent <= current_net_indent {
+                in_current_net = false
+            } else if current_net_indent == 0 && current_net_saw_indented && indent == 0 {
+                in_current_net = false
+            } else if indent > current_net_indent {
+                current_net_saw_indented = true
+            }
+        }
+        if line == "WIFI" {
+            wdutil_skip_section = false
+            continue
+        }
+        if line == "BLUETOOTH" || line == "AWDL" || line == "NETWORK" {
+            wdutil_skip_section = true
+            continue
+        }
+        if wdutil_skip_section {
+            continue
+        }
+        if low.starts_with("interface name") && line.contains(":") {
+            let idx = line.find(":") catch { NotFound => 0 }
+            let dev = line[(idx + 1)..line.len()].trim()
+            if !dev.is_empty() && iface.trim().is_empty() {
+                eff_iface = dev
+            }
+            continue
+        }
+        if low.starts_with("agrctlrssi:") {
+            if parse_leading_signed_int(line[11..line.len()]) is .Some(v) {
+                recognized = true
+                if v < 0 {
+                    rssi_dbm = v
+                    has_rssi = true
+                    connected = true
+                }
+            }
+            continue
+        }
+        if low.starts_with("agrctlnoise:") {
+            if parse_leading_signed_int(line[12..line.len()]) is .Some(v) {
+                recognized = true
+                noise_dbm = v
+                has_noise = true
+            }
+            continue
+        }
+        if low.starts_with("state:") {
+            let st = low[6..low.len()].trim()
+            if st == "running" {
+                recognized = true
+                connected = true
+            } else if st == "init" || st == "off" || st == "disconnected" {
+                recognized = true
+                explicitly_disconnected = true
+            }
+            continue
+        }
+        if low.starts_with("power") && line.contains(":") {
+            let idx = line.find(":") catch { NotFound => 0 }
+            let val = std.text.ascii_lower_str(line[(idx + 1)..line.len()].trim())
+            if val.starts_with("off") {
+                recognized = true
+                explicitly_disconnected = true
+                power_off = true
+            } else if val.starts_with("on") {
+                recognized = true
+            }
+            continue
+        }
+        if low.starts_with("status:") {
+            let st = low[7..low.len()].trim()
+            if st == "connected" {
+                recognized = true
+                connected = true
+            } else if st.contains("not associated") || st == "off" || st.contains("disconnected") || st == "inactive" {
+                recognized = true
+                explicitly_disconnected = true
+            }
+            continue
+        }
+        if low.starts_with("current network information:") {
+            recognized = true
+            in_current_net = true
+            current_net_indent = indent
+            current_net_saw_indented = false
+            continue
+        }
+        if in_current_net && ssid.is_empty() && line.ends_with(":") && !low.starts_with("phy ") && !low.starts_with("channel:") {
+            let cand = line[0..(line.len() - 1)].trim()
+            if !cand.is_empty() {
+                ssid = cand
+            }
+            continue
+        }
+        if low.starts_with("signal / noise:") {
+            if !in_current_net {
+                continue
+            }
+            let rest = line[15..line.len()].trim()
+            let parts = rest.split("/")
+            if parts.len() >= 1 {
+                if parse_leading_signed_int(parts[0]) is .Some(v) {
+                    recognized = true
+                    rssi_dbm = v
+                    has_rssi = true
+                    if v < 0 { connected = true }
+                }
+            }
+            if parts.len() >= 2 {
+                if parse_leading_signed_int(parts[1]) is .Some(v) {
+                    recognized = true
+                    noise_dbm = v
+                    has_noise = true
+                }
+            }
+            continue
+        }
+        if low.starts_with("rssi") && line.contains(":") {
+            let idx = line.find(":") catch { NotFound => 0 }
+            if parse_leading_signed_int(line[(idx + 1)..line.len()]) is .Some(v) {
+                recognized = true
+                if v < 0 {
+                    rssi_dbm = v
+                    has_rssi = true
+                    connected = true
+                }
+            }
+            continue
+        }
+        if low.starts_with("noise") && line.contains(":") {
+            let idx = line.find(":") catch { NotFound => 0 }
+            if parse_leading_signed_int(line[(idx + 1)..line.len()]) is .Some(v) {
+                recognized = true
+                noise_dbm = v
+                has_noise = true
+            }
+            continue
+        }
+        if low.starts_with("ssid") && !low.starts_with("bssid") && line.contains(":") {
+            let idx = line.find(":") catch { NotFound => 0 }
+            let val = line[(idx + 1)..line.len()].trim()
+            let val_low = std.text.ascii_lower_str(val)
+            recognized = true
+            if val.is_empty() || val_low == "none" || val_low == "(null)" {
+                explicitly_disconnected = true
+            } else {
+                ssid = val
+                connected = true
+            }
+        }
+    }
+
+    if !recognized {
+        return .None
+    }
+
+    if explicitly_disconnected && !has_rssi {
+        connected = false
+    } else if explicitly_disconnected && (low_all.contains("state: init") || low_all.contains("not associated") || power_off) {
+        connected = false
+    }
+
+    .Some(WifiLinkSample {
+        interface: eff_iface,
+        source,
+        connected,
+        ssid,
+        has_rssi,
+        rssi_dbm,
+        has_noise,
+        noise_dbm,
+    })
+}
+
+/// Auto-detect and parse Linux (`iw` / `nmcli`) or macOS (`airport` / `wdutil` / `system_profiler`) Wi-Fi output.
+pub fn parse_wifi_output_auto(iface: str, raw: str) -> Option<WifiLinkSample> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let low = std.text.ascii_lower_str(trimmed)
+    if low.contains("connected to ") || low.contains("not connected") {
+        return .Some(parse_iw_link_output(iface, trimmed))
+    }
+    if parse_nmcli_wifi_output(trimmed, iface) is .Some(s) {
+        return .Some(s)
+    }
+    parse_macos_wifi_output(iface, raw)
+}
+
+/// Count Wi-Fi disconnect/deauth/disassoc events in a log snippet (e.g. `journalctl`, `iw event`, or `wifi.log`).
+pub fn parse_wifi_disconnect_count(raw: str) -> i64 {
+    let count: i64 = 0
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let low = std.text.ascii_lower_str(lines[i].trim())
+        if low.is_empty() {
+            continue
+        }
+        if low.contains("disconnected") ||
+            low.contains("deauthenticated") ||
+            low.contains("disassociated") ||
+            low.contains("lost carrier") ||
+            low.contains("link down") ||
+            low.contains("wlan_disconnect") {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Extract default LAN gateway IP from Linux `ip route show default` or macOS `route -n get default`.
+pub fn parse_default_gateway_ip(raw: str) -> Option<str> {
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        // Linux: `default via 192.0.2.1 dev eth0 ...`
+        if low.starts_with("default ") {
+            let toks = ws_tokens(line)
+            for j in 0..toks.len() {
+                if toks[j] == "via" && j + 1 < toks.len() {
+                    let ip = toks[j + 1].trim()
+                    if !ip.is_empty() && !ip.starts_with("link#") {
+                        return .Some(ip)
+                    }
+                }
+            }
+        }
+        // macOS: `gateway: 192.0.2.1`
+        if low.starts_with("gateway:") {
+            let ip = line[8..line.len()].trim()
+            if !ip.is_empty() && !ip.starts_with("link#") && ip != "default" {
+                return .Some(ip)
+            }
+        }
+    }
+    .None
+}
+
+/// Parse Linux (`iputils-ping`) or macOS (`BSD ping`) output into a LAN gateway reachability result.
+pub fn parse_ping_summary(gateway_ip: str, raw: str, exit_code: i64) -> GatewayProbeResult {
+    let loss_pct: i64 = -1
+    let rtt_ms: i64 = -1
+    let lines = raw.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        let low = std.text.ascii_lower_str(line)
+        if low.contains("% packet loss") {
+            if (try low.find("% packet loss")) is .Ok(pct_idx) {
+                let prefix = line[0..pct_idx].trim()
+                let toks = ws_tokens(prefix)
+                if !toks.is_empty() {
+                    let last = toks[toks.len() - 1]
+                    if parse_rounded_nonneg_float(last) is .Some(v) {
+                        loss_pct = if v > 100 { 100 } else { v }
+                    }
+                }
+            }
+        }
+        if (low.starts_with("rtt ") || low.starts_with("round-trip ")) && line.contains("=") {
+            if (try line.find("=")) is .Ok(eq_idx) {
+                let rhs = line[(eq_idx + 1)..line.len()].trim()
+                let toks = ws_tokens(rhs)
+                if !toks.is_empty() {
+                    let slash_parts = toks[0].split("/")
+                    if slash_parts.len() >= 2 {
+                        if parse_rounded_nonneg_float(slash_parts[1]) is .Some(avg_ms) {
+                            rtt_ms = avg_ms
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let reachable = if loss_pct >= 0 {
+        loss_pct < 100
+    } else {
+        exit_code == 0
+    }
+    let eff_loss = if !reachable && loss_pct < 0 { 100 } else { loss_pct }
+    let err = if reachable {
+        ""
+    } else if !raw.trim().is_empty() {
+        truncate_detail(raw, 200)
+    } else {
+        "ping $gateway_ip exited $exit_code"
+    }
+    GatewayProbeResult {
+        gateway_ip: gateway_ip.clone(),
+        reachable,
+        loss_pct: eff_loss,
+        rtt_ms: if reachable { rtt_ms } else { -1 },
+        error: err,
+    }
+}
+
+/// Build a `link_quality` fact from optional Wi-Fi and LAN gateway probe results.
+pub fn build_link_quality_fact(
+    wifi: Option<WifiLinkSample>,
+    gateway: Option<GatewayProbeResult>,
+    expect_wifi_connected: bool,
+) -> fleet_core.FactInput {
+    let iface = "lan"
+    let source = ""
+    let wifi_checked = false
+    let connected = true
+    let ssid = ""
+    let has_rssi = false
+    let rssi_dbm: i64 = 0
+    let has_noise = false
+    let noise_dbm: i64 = 0
+    let signal_pct: i64 = -1
+    let disconnects_count: i64 = 0
+
+    if wifi is .Some(w) {
+        wifi_checked = true
+        iface = if w.interface.is_empty() { "wifi" } else { w.interface.clone() }
+        source = w.source.clone()
+        connected = w.connected
+        ssid = w.ssid.clone()
+        has_rssi = w.has_rssi
+        rssi_dbm = w.rssi_dbm
+        has_noise = w.has_noise
+        noise_dbm = w.noise_dbm
+        signal_pct = w.signal_pct
+        disconnects_count = w.disconnects_count
+    }
+
+    let gateway_checked = false
+    let gateway_ip = ""
+    let gateway_reachable = true
+    let gateway_loss_pct: i64 = -1
+    let gateway_rtt_ms: i64 = -1
+    let gateway_error = ""
+
+    if gateway is .Some(g) {
+        gateway_checked = true
+        gateway_ip = g.gateway_ip.clone()
+        gateway_reachable = g.reachable
+        gateway_loss_pct = g.loss_pct
+        gateway_rtt_ms = g.rtt_ms
+        gateway_error = g.error.clone()
+        if source.is_empty() {
+            source = "lan-probe"
+        }
+    }
+
+    let entity_key = if wifi_checked {
+        "net/link:${sanitize_entity_segment(iface)}"
+    } else if !gateway_ip.is_empty() {
+        "net/link:gateway-${sanitize_entity_segment(gateway_ip)}"
+    } else {
+        "net/link:gateway"
+    }
+
+    fleet_core.FactInput {
+        entity_key,
+        kind: "link_quality",
+        payload_json: std.json.encode(LinkQualityPayload {
+            interface: iface,
+            source,
+            wifi_checked,
+            connected,
+            expect_connected: expect_wifi_connected,
+            ssid,
+            has_rssi,
+            rssi_dbm,
+            has_noise,
+            noise_dbm,
+            signal_pct,
+            disconnects_count,
+            gateway_checked,
+            gateway_ip,
+            gateway_reachable,
+            gateway_loss_pct,
+            gateway_rtt_ms,
+            gateway_error,
+        }),
+    }
+}
+
+/// Build OS-specific `ping` arguments for LAN gateway reachability probes.
+/// macOS/FreeBSD BSD `ping` interprets `-W` in milliseconds, while Linux `iputils-ping` uses seconds.
+pub fn build_gateway_ping_args(os_family: str, gateway_ip: str, count: i64, timeout_secs: i64) -> Vec<str> {
+    let cnt = if count < 1 { 1i64 } else if count > 10 { 10i64 } else { count }
+    let tout = if timeout_secs < 1 { 1i64 } else if timeout_secs > 30 { 30i64 } else { timeout_secs }
+    let wait_val = if os_family == "macos" || os_family == "freebsd" {
+        tout * 1000
+    } else {
+        tout
+    }
+    ["-c", "$cnt", "-W", "$wait_val", gateway_ip.clone()].to_vec()
+}
+
+/// Live Wi-Fi (Linux `iw`/`nmcli`, macOS `wdutil`/`airport`/`system_profiler`) and optional LAN gateway
+/// reachability probe shared by `workstation` and `mesh-storage` collectors.
+pub fn probe_link_quality_facts(
+    host: str,
+    cfg: LinkProbeConfig,
+    mut facts: Vec<fleet_core.FactInput>,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let want_wifi = cfg.check_wifi || !cfg.wifi_file.is_empty()
+    let want_gw = cfg.check_gateway || !cfg.gateway_ping_file.is_empty()
+    if !want_wifi && !want_gw {
+        return false
+    }
+
+    let any_failed = false
+    let wifi_sample: Option<WifiLinkSample> = .None
+    if want_wifi {
+        if !cfg.wifi_file.is_empty() {
+            if read_opt_text_file(cfg.wifi_file) is .Some(raw) {
+                wifi_sample = parse_wifi_output_auto(cfg.wifi_interface, raw)
+            } else {
+                any_failed = true
+                facts.push(build_probe_alert_fact("wifi-file", host, "unable to read wifi_file '${cfg.wifi_file}'"))
+            }
+        } else {
+            // 1. Linux `iw`
+            let target_iface = cfg.wifi_interface.trim()
+            if target_iface.is_empty() {
+                if run_cmd_exec("iw", ["dev"]) is CmdExecResult.Ok { stdout, .. } {
+                    let ifaces = parse_iw_dev_interfaces(stdout)
+                    if !ifaces.is_empty() {
+                        target_iface = ifaces[0].clone()
+                    }
+                }
+            }
+            if !target_iface.is_empty() {
+                if run_cmd_exec("iw", ["dev", target_iface.clone(), "link"]) is CmdExecResult.Ok { stdout, .. } {
+                    wifi_sample = .Some(parse_iw_link_output(target_iface, stdout))
+                }
+            }
+            // 2. Linux `nmcli` fallback
+            if wifi_sample.is_none() {
+                let nm_combined = ""
+                if run_cmd_exec("nmcli", ["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "dev", "status"]) is CmdExecResult.Ok { stdout, .. } {
+                    nm_combined.push(stdout)
+                    nm_combined.push("\n")
+                }
+                if run_cmd_exec("nmcli", ["-t", "-f", "ACTIVE,DEVICE,SSID,SIGNAL", "dev", "wifi", "list"]) is CmdExecResult.Ok { stdout, .. } {
+                    nm_combined.push(stdout)
+                    nm_combined.push("\n")
+                }
+                if !nm_combined.trim().is_empty() {
+                    wifi_sample = parse_nmcli_wifi_output(nm_combined, cfg.wifi_interface)
+                }
+            }
+            // 3. macOS `wdutil` / `airport` / `system_profiler`
+            if wifi_sample.is_none() {
+                if run_cmd_exec("wdutil", ["info"]) is CmdExecResult.Ok { stdout, .. } {
+                    wifi_sample = parse_macos_wifi_output(cfg.wifi_interface, stdout)
+                }
+            }
+            if wifi_sample.is_none() {
+                if run_cmd_exec("/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport", ["-I"]) is CmdExecResult.Ok { stdout, .. } {
+                    wifi_sample = parse_macos_wifi_output(cfg.wifi_interface, stdout)
+                }
+            }
+            if wifi_sample.is_none() {
+                if run_cmd_exec("system_profiler", ["SPAirPortDataType"]) is CmdExecResult.Ok { stdout, .. } {
+                    wifi_sample = parse_macos_wifi_output(cfg.wifi_interface, stdout)
+                }
+            }
+        }
+
+        if !cfg.wifi_disconnect_log_file.is_empty() {
+            if read_opt_text_file(cfg.wifi_disconnect_log_file) is .Some(log_raw) {
+                let dcnt = parse_wifi_disconnect_count(log_raw)
+                if wifi_sample is .Some(ws) {
+                    wifi_sample = .Some(WifiLinkSample {
+                        interface: ws.interface.clone(),
+                        source: ws.source.clone(),
+                        connected: ws.connected,
+                        ssid: ws.ssid.clone(),
+                        has_rssi: ws.has_rssi,
+                        rssi_dbm: ws.rssi_dbm,
+                        has_noise: ws.has_noise,
+                        noise_dbm: ws.noise_dbm,
+                        signal_pct: ws.signal_pct,
+                        disconnects_count: dcnt,
+                    })
+                }
+            }
+        }
+    }
+
+    let gw_result: Option<GatewayProbeResult> = .None
+    if want_gw {
+        let gw_ip = cfg.gateway_ip.trim()
+        if gw_ip.is_empty() {
+            if !cfg.gateway_route_file.is_empty() {
+                if read_opt_text_file(cfg.gateway_route_file) is .Some(rt_raw) {
+                    gw_ip = parse_default_gateway_ip(rt_raw) ?? ""
+                }
+            } else if run_cmd_exec("ip", ["route", "show", "default"]) is CmdExecResult.Ok { stdout, .. } {
+                gw_ip = parse_default_gateway_ip(stdout) ?? ""
+            } else if run_cmd_exec("route", ["-n", "get", "default"]) is CmdExecResult.Ok { stdout, .. } {
+                gw_ip = parse_default_gateway_ip(stdout) ?? ""
+            }
+        }
+
+        if !cfg.gateway_ping_file.is_empty() {
+            if read_opt_text_file(cfg.gateway_ping_file) is .Some(ping_raw) {
+                let eff_gw = if gw_ip.is_empty() { "default" } else { gw_ip }
+                gw_result = .Some(parse_ping_summary(eff_gw, ping_raw, 0))
+            } else {
+                any_failed = true
+                facts.push(build_probe_alert_fact("gateway-ping-file", host, "unable to read gateway_ping_file '${cfg.gateway_ping_file}'"))
+            }
+        } else if gw_ip.is_empty() {
+            gw_result = .Some(GatewayProbeResult {
+                gateway_ip: "default",
+                reachable: false,
+                loss_pct: 100,
+                rtt_ms: -1,
+                error: "unable to detect default LAN gateway IP",
+            })
+        } else {
+            let os_family = match run_cmd_exec("uname", ["-s"]) {
+                CmdExecResult.Ok { stdout, .. } => detect_os_family_from_uname(stdout),
+                CmdExecResult.Nonzero { .. } | CmdExecResult.Missing => "",
+            }
+            let ping_args = build_gateway_ping_args(os_family, gw_ip, cfg.gateway_ping_count, cfg.gateway_timeout_secs)
+            match run_cmd_exec("ping", ping_args.view_of()) {
+                CmdExecResult.Ok { stdout, .. } => {
+                    gw_result = .Some(parse_ping_summary(gw_ip, stdout, 0))
+                },
+                CmdExecResult.Nonzero { exit_code, stdout, stderr } => {
+                    let combined = if !stdout.trim().is_empty() { stdout } else { stderr }
+                    gw_result = .Some(parse_ping_summary(gw_ip, combined, exit_code))
+                },
+                CmdExecResult.Missing => {
+                    any_failed = true
+                    gw_result = .Some(GatewayProbeResult {
+                        gateway_ip: gw_ip,
+                        reachable: false,
+                        loss_pct: 100,
+                        rtt_ms: -1,
+                        error: "ping binary not found in PATH",
+                    })
+                },
+            }
+        }
+    }
+
+    if wifi_sample.is_some() || gw_result.is_some() {
+        facts.push(build_link_quality_fact(wifi_sample, gw_result, cfg.expect_wifi_connected))
+    }
+    any_failed
 }
 
 pub fn load_workstation_collector_config(path: str) -> WorkstationCollectConfig needs { std.sys.Fs } fails { fleet_core.ConfigError } {
@@ -2543,6 +3526,10 @@ pub fn collect_workstation_facts_with_integrity(
     }
 
     if probe_vm_watch_facts(cfg.host, cfg.vms.view_of(), now_secs, mut facts) {
+        any_probe_failed = true
+    }
+
+    if probe_link_quality_facts(cfg.host, cfg.link, mut facts) {
         any_probe_failed = true
     }
 
