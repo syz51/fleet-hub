@@ -135,9 +135,10 @@ export function TriagePage() {
 
   const loadedActiveCount = () => stateCounts().active;
   const effectiveActiveCount = () =>
-    Math.max(loadedActiveCount(), fleetStore.health()?.active_anomalies ?? 0);
-  const isActiveTruncated = () =>
-    (fleetStore.health()?.active_anomalies ?? 0) > loadedActiveCount();
+    fleetStore.openAnomaliesTruncated() || !fleetStore.coreLoaded()
+      ? Math.max(loadedActiveCount(), fleetStore.health()?.active_anomalies ?? 0)
+      : loadedActiveCount();
+  const isActiveTruncated = () => fleetStore.openAnomaliesTruncated();
 
   // Items matching the current state tab
   const stateRows = createMemo(() => {
@@ -798,7 +799,13 @@ export function TriagePage() {
         }
       >
         <Show
-          when={activeState() === "active" && effectiveActiveCount() === 0 && !hasFilters() && fleetStore.authStatus() === "ok"}
+          when={
+            fleetStore.coreLoaded() &&
+            activeState() === "active" &&
+            effectiveActiveCount() === 0 &&
+            !hasFilters() &&
+            fleetStore.authStatus() === "ok"
+          }
           fallback={
             <Show
               when={filtered().length > 0}

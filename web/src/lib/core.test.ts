@@ -2,8 +2,10 @@ import { describe, expect, test } from "vite-plus/test";
 import { createCollection, createLiveQueryCollection, eq, localOnlyCollectionOptions } from "@tanstack/db";
 import {
   CLOCK_TICK_MS,
+  OPEN_ANOMALIES_LIMIT,
   computeStaleSourceKey,
   isHeartbeatOnlyIngest,
+  isOpenAnomaliesTruncated,
   sortSourceKeys,
   type SourceKeyedRecord,
 } from "../db/fleetStore";
@@ -102,8 +104,21 @@ describe("fleetStore SSE heartbeat classification & idle clock", () => {
   };
 
   test("identifies pure heartbeat ingests with unchanged counts and known source", () => {
-    expect(isHeartbeatOnlyIngest(baseDelta, baseHealth, true)).toBe(true);
+    expect(isHeartbeatOnlyIngest(baseDelta, baseHealth, true, 3, false)).toBe(true);
     expect(CLOCK_TICK_MS).toBeGreaterThanOrEqual(5_000);
+  });
+
+  test("requires full refresh when loaded active anomalies diverge from SSE event count", () => {
+    expect(isHeartbeatOnlyIngest(baseDelta, baseHealth, true, 2, false)).toBe(false);
+    // When legitimately truncated at the open-anomalies page limit, allow heartbeat fast-path.
+    expect(isHeartbeatOnlyIngest(baseDelta, baseHealth, true, 2, true)).toBe(true);
+  });
+
+  test("only flags open-anomalies truncation when active rows themselves hit the fetch cap", () => {
+    expect(isOpenAnomaliesTruncated(54, 54, 55, OPEN_ANOMALIES_LIMIT)).toBe(false);
+    expect(isOpenAnomaliesTruncated(1000, 50, 51, OPEN_ANOMALIES_LIMIT)).toBe(false);
+    expect(isOpenAnomaliesTruncated(1000, 1000, 1000, OPEN_ANOMALIES_LIMIT)).toBe(false);
+    expect(isOpenAnomaliesTruncated(1000, 1000, 1001, OPEN_ANOMALIES_LIMIT)).toBe(true);
   });
 
   test("requires full refresh when transitions, counts, kind, or source membership change", () => {
