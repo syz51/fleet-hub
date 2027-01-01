@@ -120,8 +120,10 @@ export function EntitiesPage() {
             Virtualized fleet inventory — click any row to open full payload and transition diffs.
           </p>
         </div>
-        <span class="font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
-          {filtered().length} / {entities().length} entities
+        <span class="min-h-[16px] min-w-[140px] font-mono text-xs tabular-nums" style={{ color: "var(--text-muted)" }}>
+          <Show when={fleetStore.entitiesLoaded()}>
+            {filtered().length} / {entities().length} entities
+          </Show>
         </span>
       </div>
 
@@ -132,14 +134,14 @@ export function EntitiesPage() {
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
           placeholder="Search key, host, source, or payload..."
-          class="min-h-9 flex-1 basis-56 rounded-lg border px-3 py-1.5 text-xs"
+          class="min-h-[40px] flex-1 basis-56 rounded-lg border px-3 py-1.5 text-xs sm:min-h-9"
           style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
         />
         <select
           aria-label="Filter by host"
           value={hostFilter()}
           onChange={(e) => setHostFilter(e.currentTarget.value)}
-          class="min-h-9 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+          class="min-h-[40px] w-40 rounded-lg border px-2.5 py-1.5 font-mono text-xs sm:min-h-9"
           style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
         >
           <option value="">All hosts</option>
@@ -149,7 +151,7 @@ export function EntitiesPage() {
           aria-label="Filter by kind"
           value={kindFilter()}
           onChange={(e) => setKindFilter(e.currentTarget.value)}
-          class="min-h-9 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+          class="min-h-[40px] w-40 rounded-lg border px-2.5 py-1.5 font-mono text-xs sm:min-h-9"
           style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
         >
           <option value="">All kinds</option>
@@ -159,7 +161,7 @@ export function EntitiesPage() {
           aria-label="Sort entities"
           value={sortBy()}
           onChange={(e) => setSortBy(e.currentTarget.value as "updated" | "host" | "key" | "kind")}
-          class="min-h-9 rounded-lg border px-2.5 py-1.5 font-mono text-xs"
+          class="min-h-[40px] w-36 rounded-lg border px-2.5 py-1.5 font-mono text-xs sm:min-h-9"
           style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
         >
           <option value="updated">Sort: Updated</option>

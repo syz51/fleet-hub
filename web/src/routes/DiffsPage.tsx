@@ -55,7 +55,7 @@ export function DiffsPage() {
               setHostFilter(e.currentTarget.value);
               setVisibleCount(DIFFS_PAGE_SIZE);
             }}
-            class="min-h-8 rounded-lg border px-2.5 py-1 font-mono text-xs"
+            class="min-h-[40px] w-40 rounded-lg border px-2.5 py-1 font-mono text-xs sm:min-h-8"
             style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
           >
             <option value="">All hosts</option>
@@ -68,7 +68,7 @@ export function DiffsPage() {
               setKindFilter(e.currentTarget.value);
               setVisibleCount(DIFFS_PAGE_SIZE);
             }}
-            class="min-h-8 rounded-lg border px-2.5 py-1 font-mono text-xs"
+            class="min-h-[40px] w-40 rounded-lg border px-2.5 py-1 font-mono text-xs sm:min-h-8"
             style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
           >
             <option value="">All kinds</option>

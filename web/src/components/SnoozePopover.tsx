@@ -49,7 +49,7 @@ export function SnoozePopover(props: {
           "border-color": "var(--border)",
           color: "var(--text-secondary)",
         }}
-        class="inline-flex min-h-8 items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
+        class="inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)] sm:min-h-8 sm:min-w-0"
       >
         <Icon name="clock" size={13} />
         <span>Snooze</span>
