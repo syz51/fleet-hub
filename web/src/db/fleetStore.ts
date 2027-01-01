@@ -67,6 +67,7 @@ function syncCollection<T extends object, K extends string | number>(
   collection: Collection<T, K>,
   nextRows: T[],
   getKey: (item: T) => K,
+  preserveIf?: (existing: T) => boolean,
 ): void {
   const nextKeys = new Set<K>();
   const toInsert: T[] = [];
@@ -90,7 +91,7 @@ function syncCollection<T extends object, K extends string | number>(
   const toDelete: K[] = [];
   for (const existing of collection.toArray) {
     const k = getKey(existing);
-    if (!nextKeys.has(k)) {
+    if (!nextKeys.has(k) && !(preserveIf && preserveIf(existing))) {
       toDelete.push(k);
     }
   }
@@ -149,7 +150,35 @@ const [bootLoading, setBootLoading] = createSignal<boolean>(true);
 const [refreshing, setRefreshing] = createSignal<boolean>(false);
 const [entitiesLoaded, setEntitiesLoaded] = createSignal<boolean>(false);
 const [diffsLoaded, setDiffsLoaded] = createSignal<boolean>(false);
+const [suppressedLoaded, setSuppressedLoaded] = createSignal<boolean>(false);
+const [resolvedLoaded, setResolvedLoaded] = createSignal<boolean>(false);
 const [theme, setThemeSignal] = createSignal<ThemePreference>(loadInitialTheme());
+
+export type ActiveViewResource = "entities" | "diffs" | "suppressed" | "resolved";
+
+const activeViewCounts: Record<ActiveViewResource, number> = {
+  entities: 0,
+  diffs: 0,
+  suppressed: 0,
+  resolved: 0,
+};
+
+const staleResources: Record<ActiveViewResource, boolean> = {
+  entities: false,
+  diffs: false,
+  suppressed: false,
+  resolved: false,
+};
+
+export function registerViewConsumer(kind: ActiveViewResource): () => void {
+  activeViewCounts[kind] += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeViewCounts[kind] = Math.max(0, activeViewCounts[kind] - 1);
+  };
+}
 
 export interface InspectorTarget {
   host: string;
@@ -174,6 +203,12 @@ function clearAllCachedFleetData(): void {
   syncCollection(diffsCollection, [], (t) => t.id);
   setEntitiesLoaded(false);
   setDiffsLoaded(false);
+  setSuppressedLoaded(false);
+  setResolvedLoaded(false);
+  staleResources.entities = false;
+  staleResources.diffs = false;
+  staleResources.suppressed = false;
+  staleResources.resolved = false;
   setInspectorTarget(null);
   setHealth(null);
 }
@@ -200,17 +235,50 @@ export function updateSessionToken(token: string): void {
   void refreshCore();
 }
 
+const OPEN_ANOMALY_STATES = new Set<string>(["active", "acked", "snoozed"]);
+
+export async function ensureAnomalyStateLoaded(
+  state: "suppressed" | "resolved",
+  force = false,
+): Promise<void> {
+  const alreadyLoaded = state === "suppressed" ? suppressedLoaded() : resolvedLoaded();
+  if (alreadyLoaded && !staleResources[state] && !force) return;
+  const epoch = authEpoch;
+  try {
+    const rows = await fleetApi.anomalies(state, 200);
+    if (epoch !== authEpoch) return;
+    syncCollection(
+      anomaliesCollection,
+      rows,
+      (a) => a.id,
+      (existing) => existing.state !== state,
+    );
+    staleResources[state] = false;
+    if (state === "suppressed") setSuppressedLoaded(true);
+    else setResolvedLoaded(true);
+  } catch (err) {
+    if (epoch !== authEpoch) return;
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthStatus("needs_token");
+      clearAllCachedFleetData();
+    }
+    setErrorMessage(formatApiError(`Failed to load ${state} anomalies`, err));
+  }
+}
+
 export async function refreshCore(): Promise<void> {
   const epoch = authEpoch;
   const reqSeq = ++coreRefreshSeq;
+  const fetchSuppressed = activeViewCounts.suppressed > 0;
+  const fetchResolved = activeViewCounts.resolved > 0;
   setRefreshing(true);
   try {
-    const [hz, openList, suppressedList, resolvedList, srcList] = await Promise.all([
+    const [hz, openList, srcList, suppressedList, resolvedList] = await Promise.all([
       fleetApi.healthz(),
       fleetApi.anomalies("open", 1000),
-      fleetApi.anomalies("suppressed", 200),
-      fleetApi.anomalies("resolved", 200),
       fleetApi.sources(),
+      fetchSuppressed ? fleetApi.anomalies("suppressed", 200) : Promise.resolve<AnomalyRecord[] | null>(null),
+      fetchResolved ? fleetApi.anomalies("resolved", 200) : Promise.resolve<AnomalyRecord[] | null>(null),
     ]);
     // Discard stale responses superseded by a newer refresh or token change.
     if (epoch !== authEpoch || reqSeq !== coreRefreshSeq) return;
@@ -219,12 +287,34 @@ export async function refreshCore(): Promise<void> {
     setAuthStatus("ok");
     setErrorMessage("");
 
-    // Deduplicate across open/suppressed/resolved by id while keeping latest state.
+    const replacedStates = new Set<string>(OPEN_ANOMALY_STATES);
     const byId = new Map<number, AnomalyRecord>();
-    for (const a of [...resolvedList, ...suppressedList, ...openList]) {
+    if (resolvedList !== null) {
+      replacedStates.add("resolved");
+      for (const a of resolvedList) byId.set(a.id, a);
+      staleResources.resolved = false;
+      setResolvedLoaded(true);
+    } else if (resolvedLoaded()) {
+      staleResources.resolved = true;
+    }
+    if (suppressedList !== null) {
+      replacedStates.add("suppressed");
+      for (const a of suppressedList) byId.set(a.id, a);
+      staleResources.suppressed = false;
+      setSuppressedLoaded(true);
+    } else if (suppressedLoaded()) {
+      staleResources.suppressed = true;
+    }
+    for (const a of openList) {
       byId.set(a.id, a);
     }
-    syncCollection(anomaliesCollection, Array.from(byId.values()), (a) => a.id);
+
+    syncCollection(
+      anomaliesCollection,
+      Array.from(byId.values()),
+      (a) => a.id,
+      (existing) => !replacedStates.has(existing.state),
+    );
     syncCollection(
       sourcesCollection,
       srcList.map((s) => ({ ...s, _pk: `${s.host}::${s.source_id}` })),
@@ -251,7 +341,7 @@ export async function refreshCore(): Promise<void> {
 }
 
 export async function ensureEntitiesLoaded(force = false): Promise<void> {
-  if (entitiesLoaded() && !force) return;
+  if (entitiesLoaded() && !staleResources.entities && !force) return;
   const epoch = authEpoch;
   try {
     const rows = await fleetApi.entities({ limit: 1500 });
@@ -261,6 +351,7 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
       rows.map((e) => ({ ...e, _pk: `${e.host}::${e.source_id}::${e.entity_key}` })),
       (e) => e._pk,
     );
+    staleResources.entities = false;
     setEntitiesLoaded(true);
   } catch (err) {
     if (epoch !== authEpoch) return;
@@ -273,12 +364,13 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
 }
 
 export async function ensureDiffsLoaded(force = false): Promise<void> {
-  if (diffsLoaded() && !force) return;
+  if (diffsLoaded() && !staleResources.diffs && !force) return;
   const epoch = authEpoch;
   try {
     const rows = await fleetApi.diffs({ limit: 150 });
     if (epoch !== authEpoch) return;
     syncCollection(diffsCollection, rows, (t) => t.id);
+    staleResources.diffs = false;
     setDiffsLoaded(true);
   } catch (err) {
     if (epoch !== authEpoch) return;
@@ -336,7 +428,8 @@ export async function retireSourceAction(host: string, sourceId: string): Promis
   try {
     await fleetApi.retireSource(host, sourceId);
     await refreshCore();
-    if (entitiesLoaded()) await ensureEntitiesLoaded(true);
+    if (activeViewCounts.entities > 0) await ensureEntitiesLoaded(true);
+    else if (entitiesLoaded()) staleResources.entities = true;
     return true;
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
@@ -352,8 +445,18 @@ function scheduleDeltaRefresh(hasTransitions: boolean): void {
   deltaDebounce = setTimeout(() => {
     deltaDebounce = null;
     void refreshCore();
-    if (entitiesLoaded()) void ensureEntitiesLoaded(true);
-    if (diffsLoaded() && hasTransitions) void ensureDiffsLoaded(true);
+    if (activeViewCounts.entities > 0) {
+      void ensureEntitiesLoaded(true);
+    } else if (entitiesLoaded()) {
+      staleResources.entities = true;
+    }
+    if (hasTransitions) {
+      if (activeViewCounts.diffs > 0) {
+        void ensureDiffsLoaded(true);
+      } else if (diffsLoaded()) {
+        staleResources.diffs = true;
+      }
+    }
   }, 220);
 }
 
@@ -445,6 +548,8 @@ export const fleetStore = {
   refreshing,
   entitiesLoaded,
   diffsLoaded,
+  suppressedLoaded,
+  resolvedLoaded,
   theme,
   inspectorTarget,
   setInspectorTarget,

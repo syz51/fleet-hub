@@ -522,3 +522,117 @@ test "GET /v1/entities?limit=1000 returns entities beyond default 200 cap" {
         assert full_wire.contains("\"item/209\"")
     }
 }
+
+priv fn resp_wire_bytes(move resp: http.Response) -> Vec<u8> {
+    let tx = std.bytes.Bytes.new()
+    let date = std.bytes.of_str("Wed, 30 Dec 2026 00:00:00 GMT")
+    http.write_response(mut tx, move resp, date.view_of(), true, http.BodyMode.Full)
+    std.bytes.Bytes.into_vec(move tx)
+}
+
+priv fn split_http_wire(wire: [u8]) -> (str, Vec<u8>) fails { std.Malformed } {
+    let sep_idx: u64 = 0u64
+    let found = false
+    if wire.len() >= 4u64 {
+        for i in 0u64..(wire.len() - 3u64) {
+            if wire[i] == 13u8 && wire[i + 1u64] == 10u8 && wire[i + 2u64] == 13u8 && wire[i + 3u64] == 10u8 {
+                sep_idx = i
+                found = true
+                break
+            }
+        }
+    }
+    if !found {
+        fail std.Malformed { at: 0 }
+    }
+    let headers = std.text.from_utf8_slice(wire[0u64..sep_idx])?
+    let body = Vec.new()
+    for i in (sep_idx + 4u64)..wire.len() {
+        body.push(wire[i])
+    }
+    (headers, body)
+}
+
+test "GET /v1/* JSON endpoints negotiate gzip compression with Vary: Accept-Encoding" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let now: i64 = 20_000
+        begin_tx(mut store)?
+        for s in 0i64..20i64 {
+            upsert_source(mut store, "src-$s@node-a", "node-a", 300, now, "ok", "{}")?
+        }
+        let findings: Vec<AnomalyFinding> = Vec.new()
+        for i in 0i64..25i64 {
+            let _ = upsert_entity(mut store, "node-a", "src-0@node-a", FactInput {
+                entity_key: "service/worker-$i",
+                kind: "service",
+                payload_json: "{\"name\":\"worker-$i\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false,\"detail\":\"repeated diagnostic payload for gzip compression check\"}",
+            }, now)?
+            findings.push(AnomalyFinding {
+                dedup_key: "svc:node-a:worker-$i",
+                severity: "warn",
+                category: "outage",
+                host: "node-a",
+                entity_key: "service/worker-$i",
+                title: "Service worker-$i failed on node-a",
+                summary: "Repeated diagnostic summary text to exceed 1 KiB gzip threshold cleanly",
+                evidence_json: "{\"status\":\"failed\",\"worker\":$i}",
+            })
+        }
+        let _ = reconcile_anomalies_with_config(mut store, findings.view_of(), now, default_thresholds())?
+        commit_tx(mut store)?
+
+        let cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds: default_thresholds(),
+        }
+        let policy = effective_auth_policy(cfg)
+
+        // Check /v1/entities, /v1/diffs, /v1/anomalies, and /v1/sources with Accept-Encoding: gzip.
+        let cases: [(str, str, str)] = [
+            ("/v1/entities", "limit=100", "service/worker-24"),
+            ("/v1/diffs", "limit=100", "service/worker-24"),
+            ("/v1/anomalies", "state=active&limit=100", "svc:node-a:worker-24"),
+            ("/v1/sources", "", "src-19@node-a"),
+        ]
+        for idx in 0..cases.len() {
+            let (ep_path, ep_query, marker) = cases[idx]
+            let (plain_resp, _ev0) = dispatch_request_with_event(
+                mut store, cfg, policy, http.Method.Get, ep_path, ep_query, .None, .None, .None, "", now + 5,
+            )
+            let plain_wire = resp_wire_bytes(move plain_resp)
+            let (plain_hdrs, plain_body) = split_http_wire(plain_wire.view_of())?
+            assert plain_hdrs.starts_with("HTTP/1.1 200 ")
+            assert plain_hdrs.contains("Vary: Accept-Encoding")
+            assert !plain_hdrs.contains("Content-Encoding: gzip")
+
+            let (gz_resp, _ev1) = dispatch_request_with_event(
+                mut store, cfg, policy, http.Method.Get, ep_path, ep_query, .None, .Some("gzip, deflate, br"), .None, "", now + 5,
+            )
+            let gz_wire = resp_wire_bytes(move gz_resp)
+            let (gz_hdrs, gz_body) = split_http_wire(gz_wire.view_of())?
+            assert gz_hdrs.starts_with("HTTP/1.1 200 ")
+            assert gz_hdrs.contains("Content-Encoding: gzip")
+            assert gz_hdrs.contains("Vary: Accept-Encoding")
+            assert gz_body.len() < plain_body.len()
+            let inflated = std.compress.gzip.decompress(gz_body.view_of(), 4_194_304u64)?
+            let inflated_str = std.text.from_utf8(inflated)?
+            assert inflated_str.contains(marker)
+        }
+
+        // Small JSON bodies (< 1 KiB) remain uncompressed even when gzip is accepted.
+        let (small_resp, _ev2) = dispatch_request_with_event(
+            mut store, cfg, policy, http.Method.Get, "/v1/anomalies", "state=resolved&limit=10", .None, .Some("gzip"), .None, "", now + 5,
+        )
+        let small_wire = resp_wire_bytes(move small_resp)
+        let (small_hdrs, small_body) = split_http_wire(small_wire.view_of())?
+        assert small_hdrs.starts_with("HTTP/1.1 200 ")
+        assert !small_hdrs.contains("Content-Encoding: gzip")
+        assert small_hdrs.contains("Vary: Accept-Encoding")
+        assert std.text.from_utf8(small_body)? == "[]"
+    }
+}

@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { useSearch } from "@tanstack/solid-router";
 import {
   Virtualizer,
@@ -7,7 +7,12 @@ import {
   observeElementRect,
   type VirtualItem,
 } from "@tanstack/virtual-core";
-import { ensureEntitiesLoaded, entitiesCollection, fleetStore } from "../db/fleetStore";
+import {
+  ensureEntitiesLoaded,
+  entitiesCollection,
+  fleetStore,
+  registerViewConsumer,
+} from "../db/fleetStore";
 import { useCollectionRows } from "../db/useLiveQuery";
 import { formatAge, formatExactTime } from "../lib/format";
 
@@ -22,6 +27,8 @@ export function EntitiesPage() {
   const [scrollEl, setScrollEl] = createSignal<HTMLDivElement | null>(null);
   const [virtualItems, setVirtualItems] = createSignal<VirtualItem[]>([]);
   const [totalSize, setTotalSize] = createSignal(0);
+
+  onCleanup(registerViewConsumer("entities"));
 
   createEffect(
     () => true,

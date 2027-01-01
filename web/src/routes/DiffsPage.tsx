@@ -1,12 +1,17 @@
-import { For, Show, createEffect, createMemo, createSignal } from "solid-js";
-import { diffsCollection, ensureDiffsLoaded, fleetStore } from "../db/fleetStore";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { diffsCollection, ensureDiffsLoaded, fleetStore, registerViewConsumer } from "../db/fleetStore";
 import { useCollectionRows } from "../db/useLiveQuery";
 import { DiffView } from "../components/DiffView";
+
+const DIFFS_PAGE_SIZE = 30;
 
 export function DiffsPage() {
   const diffs = useCollectionRows(diffsCollection);
   const [hostFilter, setHostFilter] = createSignal("");
   const [kindFilter, setKindFilter] = createSignal("");
+  const [visibleCount, setVisibleCount] = createSignal(DIFFS_PAGE_SIZE);
+
+  onCleanup(registerViewConsumer("diffs"));
 
   createEffect(
     () => true,
@@ -26,6 +31,9 @@ export function DiffsPage() {
       .sort((a, b) => b.changed_at - a.changed_at || b.id - a.id);
   });
 
+  const visibleRows = createMemo(() => filtered().slice(0, visibleCount()));
+  const remainingCount = () => Math.max(0, filtered().length - visibleRows().length);
+
   return (
     <div class="flex flex-col gap-4">
       <div class="flex flex-wrap items-end justify-between gap-3">
@@ -39,7 +47,10 @@ export function DiffsPage() {
           <select
             aria-label="Filter diffs by host"
             value={hostFilter()}
-            onChange={(e) => setHostFilter(e.currentTarget.value)}
+            onChange={(e) => {
+              setHostFilter(e.currentTarget.value);
+              setVisibleCount(DIFFS_PAGE_SIZE);
+            }}
             class="min-h-8 rounded-lg border px-2.5 py-1 font-mono text-xs"
             style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
           >
@@ -49,7 +60,10 @@ export function DiffsPage() {
           <select
             aria-label="Filter diffs by kind"
             value={kindFilter()}
-            onChange={(e) => setKindFilter(e.currentTarget.value)}
+            onChange={(e) => {
+              setKindFilter(e.currentTarget.value);
+              setVisibleCount(DIFFS_PAGE_SIZE);
+            }}
             class="min-h-8 rounded-lg border px-2.5 py-1 font-mono text-xs"
             style={{ background: "var(--surface)", "border-color": "var(--border)", color: "var(--text)" }}
           >
@@ -71,7 +85,7 @@ export function DiffsPage() {
         }
       >
         <div class="flex flex-col gap-2.5">
-          <For each={filtered()}>
+          <For each={visibleRows()}>
             {(t) => (
               <DiffView
                 transition={t}
@@ -85,6 +99,34 @@ export function DiffsPage() {
               />
             )}
           </For>
+          <Show when={remainingCount() > 0}>
+            <div class="flex flex-wrap items-center justify-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setVisibleCount((n) => n + DIFFS_PAGE_SIZE)}
+                class="rounded-lg border px-3.5 py-1.5 font-mono text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
+                style={{
+                  background: "var(--surface)",
+                  "border-color": "var(--border)",
+                  color: "var(--text)",
+                }}
+              >
+                Show {Math.min(DIFFS_PAGE_SIZE, remainingCount())} more ({remainingCount()} remaining)
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleCount(filtered().length)}
+                class="rounded-lg border px-3 py-1.5 font-mono text-xs transition-colors hover:border-[var(--border-strong)]"
+                style={{
+                  background: "var(--surface-subtle)",
+                  "border-color": "var(--border)",
+                  color: "var(--text-secondary)",
+                }}
+              >
+                Show all ({filtered().length})
+              </button>
+            </div>
+          </Show>
         </div>
       </Show>
     </div>
