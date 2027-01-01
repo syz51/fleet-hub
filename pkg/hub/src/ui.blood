@@ -297,8 +297,14 @@ priv fn serve_ui_from_disk(
         }
         return .Some(build_disk_ui_response(move bytes, is_gzipped, ct, cache, if_none_match))
     }
+    if clean_rel == "index.html" {
+        return .None
+    }
     if looks_like_static_asset_path(path) {
-        return .Some(http.Response.error_json(404, "not_found", "ui asset not found"))
+        if read_disk_ui_asset(ui_dir, "index.html", want_gzip) is .Some(_) {
+            return .Some(http.Response.error_json(404, "not_found", "ui asset not found"))
+        }
+        return .None
     }
     if read_disk_ui_asset(ui_dir, "index.html", want_gzip) is .Some((bytes, is_gzipped)) {
         return .Some(build_disk_ui_response(
