@@ -10,7 +10,7 @@ import { useCollectionRows } from "../db/useLiveQuery";
 import { EvidenceCard } from "../components/EvidenceCard";
 import { Icon } from "../components/Icon";
 import { SnoozePopover } from "../components/SnoozePopover";
-import { runViewTransition, severityRank } from "../lib/domains";
+import { severityRank } from "../lib/domains";
 import { formatAge, formatExactTime } from "../lib/format";
 import {
   STATE_LABELS,
@@ -33,8 +33,17 @@ interface AnomalyCluster {
   host: string;
   category: string;
   severity: string;
-  items: AnomalyRecord[];
+  itemIds: number[];
+  leadTitle: string;
   oldestTs: number;
+}
+
+function shallowArrayEq<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!Object.is(a[i], b[i])) return false;
+  }
+  return true;
 }
 
 function severityStyles(sev: string): { accent: string; soft: string; text: string } {
@@ -78,10 +87,15 @@ export function TriagePage() {
     if (!next.category) delete next.category;
     if (!next.host) delete next.host;
     if (next.grouped !== false) delete next.grouped;
-    runViewTransition(() => {
-      void navigate({ to: "/", search: next as never, replace: true });
-    });
+    void navigate({ to: "/", search: next as never, replace: true });
   };
+
+  // Stable ID -> record lookup so keyed <For> cards update in place without DOM teardown.
+  const anomalyById = createMemo(() => {
+    const map = new Map<number, AnomalyRecord>();
+    for (const a of anomalies()) map.set(a.id, a);
+    return map;
+  });
 
   // Counts by state via reactive TanStack DB rows
   const stateCounts = createMemo(() => {
@@ -122,12 +136,17 @@ export function TriagePage() {
       byCat.set(r.category, (byCat.get(r.category) ?? 0) + 1);
       byHost.set(r.host, (byHost.get(r.host) ?? 0) + 1);
     }
-    return {
-      bySev,
-      categories: Array.from(byCat.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])),
-      hosts: Array.from(byHost.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])),
-    };
+    const categoryNames = Array.from(byCat.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([cat]) => cat);
+    const hostNames = Array.from(byHost.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([h]) => h);
+    return { bySev, byCat, byHost, categoryNames, hostNames };
   });
+
+  const categoryKeys = createMemo(() => facets().categoryNames, { equals: shallowArrayEq });
+  const hostKeys = createMemo(() => facets().hostNames, { equals: shallowArrayEq });
 
   const filtered = createMemo(() => {
     const sv = sevFilter();
@@ -138,17 +157,27 @@ export function TriagePage() {
       .sort((a, b) => {
         const sr = severityRank(b.severity) - severityRank(a.severity);
         if (sr !== 0) return sr;
-        return a.first_seen_at - b.first_seen_at;
+        return a.first_seen_at - b.first_seen_at || a.id - b.id;
       });
   });
 
   const viewModel = createMemo(() => {
     const rows = filtered();
-    const criticals = rows.filter((r) => r.severity === "critical");
-    const nonCriticals = rows.filter((r) => r.severity !== "critical");
+    const criticalIds: number[] = [];
+    const nonCriticals: AnomalyRecord[] = [];
+    for (const r of rows) {
+      if (r.severity === "critical") criticalIds.push(r.id);
+      else nonCriticals.push(r);
+    }
 
     if (!grouped()) {
-      return { criticals, singles: nonCriticals, clusters: [] as AnomalyCluster[] };
+      return {
+        criticalIds,
+        singleIds: nonCriticals.map((r) => r.id),
+        clusterKeys: [] as string[],
+        clusterByKey: new Map<string, AnomalyCluster>(),
+        nonCriticalTotal: nonCriticals.length,
+      };
     }
 
     const map = new Map<string, AnomalyRecord[]>();
@@ -158,11 +187,11 @@ export function TriagePage() {
       arr.push(item);
       map.set(k, arr);
     }
-    const singles: AnomalyRecord[] = [];
+    const singleIds: number[] = [];
     const clusters: AnomalyCluster[] = [];
     for (const [key, items] of map.entries()) {
       if (items.length === 1) {
-        singles.push(items[0]);
+        singleIds.push(items[0].id);
       } else {
         const topSev = items.some((i) => i.severity === "warn") ? "warn" : "info";
         const oldestTs = Math.min(...items.map((i) => i.first_seen_at || 0));
@@ -171,14 +200,38 @@ export function TriagePage() {
           host: items[0].host,
           category: items[0].category,
           severity: topSev,
-          items,
+          itemIds: items.map((i) => i.id),
+          leadTitle: items[0].title,
           oldestTs,
         });
       }
     }
-    clusters.sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || b.items.length - a.items.length);
-    return { criticals, singles, clusters };
+    clusters.sort(
+      (a, b) =>
+        severityRank(b.severity) - severityRank(a.severity) ||
+        b.itemIds.length - a.itemIds.length ||
+        a.key.localeCompare(b.key),
+    );
+    const clusterByKey = new Map<string, AnomalyCluster>();
+    const clusterKeys: string[] = [];
+    for (const c of clusters) {
+      clusterByKey.set(c.key, c);
+      clusterKeys.push(c.key);
+    }
+    return {
+      criticalIds,
+      singleIds,
+      clusterKeys,
+      clusterByKey,
+      nonCriticalTotal: nonCriticals.length,
+    };
   });
+
+  const criticalIds = createMemo(() => viewModel().criticalIds, { equals: shallowArrayEq });
+  const singleIds = createMemo(() => viewModel().singleIds, { equals: shallowArrayEq });
+  const clusterKeys = createMemo(() => viewModel().clusterKeys, { equals: shallowArrayEq });
+  const allClustersOpen = () =>
+    clusterKeys().length > 0 && clusterKeys().every((k) => openClusters().has(k));
 
   const hasFilters = () => Boolean(sevFilter() || catFilter() || hostFilter());
   const distinctHostCount = createMemo(() => new Set(sources().map((s) => s.host)).size);
@@ -260,25 +313,34 @@ export function TriagePage() {
     },
   );
 
-  const AnomalyCard = (p: { item: AnomalyRecord }) => {
-    const st = () => severityStyles(p.item.severity);
-    const isExpanded = () => expandedEvidence().has(p.item.id);
-    const isFocused = () => focusedId() === p.item.id;
-    const isBusy = () => busyId() === p.item.id;
-    const canAckOrSnooze = () => p.item.state === "active" || p.item.state === "acked" || p.item.state === "snoozed";
+  const AnomalyCard = (p: { id: number }) => {
+    const item = createMemo<AnomalyRecord | undefined>((prev) => anomalyById().get(p.id) ?? prev);
+    const severity = createMemo(() => item()?.severity ?? "warn");
+    const state = createMemo(() => item()?.state ?? "active");
+    const evidenceJson = createMemo(() => item()?.evidence_json ?? "");
+    const st = createMemo(() => severityStyles(severity()), {
+      equals: (a, b) => a.accent === b.accent,
+    });
+    const isExpanded = () => expandedEvidence().has(p.id);
+    const isFocused = () => focusedId() === p.id;
+    const isBusy = () => busyId() === p.id;
+    const canAckOrSnooze = () => {
+      const s = state();
+      return s === "active" || s === "acked" || s === "snoozed";
+    };
 
     return (
       <article
-        onClick={() => setFocusedId(p.item.id)}
-        class="surface-enter rounded-xl border p-4 transition-colors"
+        onClick={() => setFocusedId(p.id)}
+        class="rounded-xl border p-4 transition-colors"
         style={{
           background:
-            p.item.severity === "critical"
+            severity() === "critical"
               ? "linear-gradient(95deg, var(--crit-soft), var(--surface) 38%)"
               : "var(--surface)",
           "border-color": isFocused()
             ? "var(--accent-border)"
-            : p.item.severity === "critical"
+            : severity() === "critical"
               ? "oklch(0.665 0.21 25 / 0.38)"
               : "var(--border)",
           "border-left-width": "3px",
@@ -292,21 +354,21 @@ export function TriagePage() {
                 class="rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold uppercase tracking-wide"
                 style={{ background: st().soft, color: st().text }}
               >
-                {p.item.severity}
+                {severity()}
               </span>
               <span
                 class="rounded px-1.5 py-0.5 font-mono text-[11px]"
                 style={{ background: "var(--surface-elevated)", color: "var(--text-secondary)" }}
               >
-                {p.item.host}
+                {item()?.host ?? ""}
               </span>
               <span
                 class="rounded px-1.5 py-0.5 font-mono text-[11px]"
                 style={{ background: "var(--surface-elevated)", color: "var(--text-muted)" }}
               >
-                {p.item.category}
+                {item()?.category ?? ""}
               </span>
-              <Show when={p.item.flapping}>
+              <Show when={Boolean(item()?.flapping)}>
                 <span
                   class="rounded border px-1.5 py-0.5 font-mono text-[10.5px]"
                   style={{
@@ -315,10 +377,10 @@ export function TriagePage() {
                     color: "var(--warn-text)",
                   }}
                 >
-                  flapping ({p.item.flap_count ?? 0})
+                  flapping ({item()?.flap_count ?? 0})
                 </span>
               </Show>
-              <Show when={p.item.suppressed_by}>
+              <Show when={Boolean(item()?.suppressed_by)}>
                 <span
                   class="rounded border px-1.5 py-0.5 font-mono text-[10.5px]"
                   style={{
@@ -327,37 +389,37 @@ export function TriagePage() {
                     color: "var(--suppressed-text)",
                   }}
                 >
-                  suppressed: {p.item.suppressed_by}
+                  suppressed: {item()?.suppressed_by ?? ""}
                 </span>
               </Show>
             </div>
 
             <h3 class="mt-1.5 text-sm font-semibold leading-snug" style={{ color: "var(--text)" }}>
-              {p.item.title}
+              {item()?.title ?? ""}
             </h3>
-            <Show when={p.item.summary}>
+            <Show when={Boolean(item()?.summary)}>
               <p class="mt-1 text-[13px] leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                {p.item.summary}
+                {item()?.summary ?? ""}
               </p>
             </Show>
 
             <div class="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
-              <span class="truncate max-w-full" title={p.item.entity_key}>{p.item.entity_key}</span>
+              <span class="truncate max-w-full" title={item()?.entity_key ?? ""}>{item()?.entity_key ?? ""}</span>
               <span>
                 opened{" "}
-                <time class="border-b border-dotted" title={formatExactTime(p.item.first_seen_at)}>
-                  {formatAge(p.item.first_seen_at, fleetStore.nowSecs())}
+                <time class="border-b border-dotted" title={formatExactTime(item()?.first_seen_at ?? 0)}>
+                  {formatAge(item()?.first_seen_at ?? 0, fleetStore.nowSecs())}
                 </time>
               </span>
               <span>
                 seen{" "}
-                <time class="border-b border-dotted" title={formatExactTime(p.item.last_seen_at)}>
-                  {formatAge(p.item.last_seen_at, fleetStore.nowSecs())}
+                <time class="border-b border-dotted" title={formatExactTime(item()?.last_seen_at ?? 0)}>
+                  {formatAge(item()?.last_seen_at ?? 0, fleetStore.nowSecs())}
                 </time>
               </span>
-              <Show when={p.item.state === "snoozed" && p.item.snoozed_until > 0}>
+              <Show when={state() === "snoozed" && (item()?.snoozed_until ?? 0) > 0}>
                 <span style={{ color: "var(--warn-text)" }}>
-                  snoozed until {formatExactTime(p.item.snoozed_until)}
+                  snoozed until {formatExactTime(item()?.snoozed_until ?? 0)}
                 </span>
               </Show>
             </div>
@@ -366,7 +428,7 @@ export function TriagePage() {
           <div class="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => toggleEvidence(p.item.id)}
+              onClick={() => toggleEvidence(p.id)}
               class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
               style={{
                 background: isExpanded() ? "var(--accent-soft)" : "var(--surface-elevated)",
@@ -378,7 +440,10 @@ export function TriagePage() {
             </button>
             <button
               type="button"
-              onClick={() => fleetStore.setInspectorTarget({ host: p.item.host, key: p.item.entity_key })}
+              onClick={() => {
+                const rec = item();
+                if (rec) fleetStore.setInspectorTarget({ host: rec.host, key: rec.entity_key });
+              }}
               class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
               style={{
                 background: "var(--surface-elevated)",
@@ -388,11 +453,11 @@ export function TriagePage() {
             >
               Inspect
             </button>
-            <Show when={p.item.state === "active"}>
+            <Show when={state() === "active"}>
               <button
                 type="button"
                 disabled={isBusy()}
-                onClick={() => void runAction(p.item.id, "ack")}
+                onClick={() => void runAction(p.id, "ack")}
                 class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
                 style={{
                   background: "var(--surface-elevated)",
@@ -406,14 +471,14 @@ export function TriagePage() {
             <Show when={canAckOrSnooze()}>
               <SnoozePopover
                 disabled={isBusy()}
-                onSnooze={(secs) => void runAction(p.item.id, "snooze", secs)}
+                onSnooze={(secs) => void runAction(p.id, "snooze", secs)}
               />
             </Show>
-            <Show when={p.item.state !== "resolved"}>
+            <Show when={state() !== "resolved"}>
               <button
                 type="button"
                 disabled={isBusy()}
-                onClick={() => void runAction(p.item.id, "resolve")}
+                onClick={() => void runAction(p.id, "resolve")}
                 class="inline-flex min-h-8 items-center rounded-md border px-2.5 py-1 text-xs font-medium transition-colors hover:border-[var(--border-strong)]"
                 style={{
                   background: "var(--surface-elevated)",
@@ -428,9 +493,75 @@ export function TriagePage() {
         </div>
 
         <Show when={isExpanded()}>
-          <EvidenceCard category={p.item.category} evidenceJson={p.item.evidence_json} />
+          <EvidenceCard category={item()?.category ?? ""} evidenceJson={evidenceJson()} />
         </Show>
       </article>
+    );
+  };
+
+  const ClusterSection = (p: { clusterKey: string }) => {
+    const cluster = createMemo<AnomalyCluster | undefined>(
+      (prev) => viewModel().clusterByKey.get(p.clusterKey) ?? prev,
+    );
+    const itemIds = createMemo(() => cluster()?.itemIds ?? [], { equals: shallowArrayEq });
+    const severity = createMemo(() => cluster()?.severity ?? "warn");
+    const oldestTs = createMemo(() => cluster()?.oldestTs ?? 0);
+    const st = createMemo(() => severityStyles(severity()), {
+      equals: (a, b) => a.accent === b.accent,
+    });
+    const isOpen = () => openClusters().has(p.clusterKey);
+
+    return (
+      <section
+        class="overflow-hidden rounded-xl border"
+        style={{
+          background: "var(--surface)",
+          "border-color": "var(--border)",
+          "border-left-width": "3px",
+          "border-left-color": st().accent,
+        }}
+      >
+        <button
+          type="button"
+          aria-expanded={isOpen() ? "true" : "false"}
+          onClick={() => toggleCluster(p.clusterKey)}
+          class="flex w-full flex-wrap items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-[var(--surface-elevated)]"
+        >
+          <div class="flex min-w-0 items-center gap-2.5">
+            <Icon name={isOpen() ? "chevronDown" : "chevronRight"} size={15} />
+            <span
+              class="rounded-full px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums"
+              style={{ background: st().soft, color: st().text }}
+            >
+              {itemIds().length}
+            </span>
+            <span class="font-mono text-xs font-semibold" style={{ color: "var(--text)" }}>
+              {cluster()?.host ?? ""}
+            </span>
+            <span class="font-mono text-xs" style={{ color: "var(--text-muted)" }}>
+              {cluster()?.category ?? ""}
+            </span>
+            <span class="hidden truncate text-xs sm:inline" style={{ color: "var(--text-secondary)" }}>
+              — {cluster()?.leadTitle ?? ""}
+            </span>
+          </div>
+          <time
+            class="font-mono text-[11px] tabular-nums"
+            style={{ color: "var(--text-muted)" }}
+            title={formatExactTime(oldestTs())}
+          >
+            oldest {formatAge(oldestTs(), fleetStore.nowSecs())}
+          </time>
+        </button>
+        <Show when={isOpen()}>
+          <div
+            class="flex flex-col gap-2 border-t p-3"
+            style={{ background: "var(--surface-subtle)", "border-color": "var(--border)" }}
+          >
+            <For each={itemIds()}>{(id) => <AnomalyCard id={id} />}</For>
+          </div>
+        </Show>
+      </section>
     );
   };
 
@@ -499,12 +630,11 @@ export function TriagePage() {
             <Icon name="layers" size={13} />
             <span>{grouped() ? "Grouped" : "Flat list"}</span>
           </button>
-          <Show when={grouped() && viewModel().clusters.length > 0}>
+          <Show when={grouped() && clusterKeys().length > 0}>
             <button
               type="button"
               onClick={() => {
-                const allOpen = openClusters().size === viewModel().clusters.length;
-                setOpenClusters(allOpen ? new Set<string>() : new Set<string>(viewModel().clusters.map((c) => c.key)));
+                setOpenClusters(allClustersOpen() ? new Set<string>() : new Set<string>(clusterKeys()));
               }}
               class="inline-flex min-h-8 items-center rounded-lg border px-2.5 py-1 text-xs font-medium"
               style={{
@@ -513,7 +643,7 @@ export function TriagePage() {
                 color: "var(--text-secondary)",
               }}
             >
-              {openClusters().size === viewModel().clusters.length ? "Collapse clusters" : "Expand clusters"}
+              {allClustersOpen() ? "Collapse clusters" : "Expand clusters"}
             </button>
           </Show>
         </div>
@@ -559,15 +689,16 @@ export function TriagePage() {
             </div>
           </div>
 
-          <Show when={facets().categories.length > 0}>
+          <Show when={categoryKeys().length > 0}>
             <div class="flex flex-wrap items-center gap-2">
               <span class="w-16 font-mono text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
                 Category
               </span>
               <div class="flex flex-wrap items-center gap-1.5">
-                <For each={facets().categories}>
-                  {([cat, cnt]) => {
+                <For each={categoryKeys()}>
+                  {(cat) => {
                     const selected = () => catFilter() === cat;
+                    const cnt = () => facets().byCat.get(cat) ?? 0;
                     return (
                       <button
                         type="button"
@@ -580,7 +711,7 @@ export function TriagePage() {
                         }}
                       >
                         <span>{cat}</span>
-                        <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt}</span>
+                        <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt()}</span>
                       </button>
                     );
                   }}
@@ -589,15 +720,16 @@ export function TriagePage() {
             </div>
           </Show>
 
-          <Show when={facets().hosts.length > 0}>
+          <Show when={hostKeys().length > 0}>
             <div class="flex flex-wrap items-center gap-2">
               <span class="w-16 font-mono text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
                 Host
               </span>
               <div class="flex flex-wrap items-center gap-1.5">
-                <For each={facets().hosts}>
-                  {([h, cnt]) => {
+                <For each={hostKeys()}>
+                  {(h) => {
                     const selected = () => hostFilter() === h;
+                    const cnt = () => facets().byHost.get(h) ?? 0;
                     return (
                       <button
                         type="button"
@@ -610,7 +742,7 @@ export function TriagePage() {
                         }}
                       >
                         <span>{h}</span>
-                        <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt}</span>
+                        <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt()}</span>
                       </button>
                     );
                   }}
@@ -682,86 +814,29 @@ export function TriagePage() {
                 </div>
 
                 {/* Critical Pinned Section */}
-                <Show when={viewModel().criticals.length > 0}>
+                <Show when={criticalIds().length > 0}>
                   <div class="flex items-center gap-2 font-mono text-[11px] font-bold uppercase tracking-wider" style={{ color: "var(--crit-text)" }}>
-                    <span>Critical · {viewModel().criticals.length}</span>
+                    <span>Critical · {criticalIds().length}</span>
                     <div class="h-px flex-1" style={{ background: "oklch(0.665 0.21 25 / 0.3)" }} />
                   </div>
                   <div class="flex flex-col gap-2.5">
-                    <For each={viewModel().criticals}>{(item) => <AnomalyCard item={item} />}</For>
+                    <For each={criticalIds()}>{(id) => <AnomalyCard id={id} />}</For>
                   </div>
                 </Show>
 
                 {/* Non-critical Singles & Clusters */}
-                <Show when={viewModel().singles.length > 0 || viewModel().clusters.length > 0}>
-                  <Show when={viewModel().criticals.length > 0}>
+                <Show when={singleIds().length > 0 || clusterKeys().length > 0}>
+                  <Show when={criticalIds().length > 0}>
                     <div class="mt-2 flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                      <span>Warnings &amp; Info · {viewModel().singles.length + viewModel().clusters.reduce((acc, c) => acc + c.items.length, 0)}</span>
+                      <span>Warnings &amp; Info · {viewModel().nonCriticalTotal}</span>
                       <div class="h-px flex-1" style={{ background: "var(--border)" }} />
                     </div>
                   </Show>
 
                   <div class="flex flex-col gap-2.5">
-                    <For each={viewModel().clusters}>
-                      {(cluster) => {
-                        const isOpen = () => openClusters().has(cluster.key);
-                        const st = severityStyles(cluster.severity);
-                        return (
-                          <section
-                            class="overflow-hidden rounded-xl border"
-                            style={{
-                              background: "var(--surface)",
-                              "border-color": "var(--border)",
-                              "border-left-width": "3px",
-                              "border-left-color": st.accent,
-                            }}
-                          >
-                            <button
-                              type="button"
-                              aria-expanded={isOpen() ? "true" : "false"}
-                              onClick={() => toggleCluster(cluster.key)}
-                              class="flex w-full flex-wrap items-center justify-between gap-3 px-4 py-3 text-left transition-colors hover:bg-[var(--surface-elevated)]"
-                            >
-                              <div class="flex min-w-0 items-center gap-2.5">
-                                <Icon name={isOpen() ? "chevronDown" : "chevronRight"} size={15} />
-                                <span
-                                  class="rounded-full px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums"
-                                  style={{ background: st.soft, color: st.text }}
-                                >
-                                  {cluster.items.length}
-                                </span>
-                                <span class="font-mono text-xs font-semibold" style={{ color: "var(--text)" }}>
-                                  {cluster.host}
-                                </span>
-                                <span class="font-mono text-xs" style={{ color: "var(--text-muted)" }}>
-                                  {cluster.category}
-                                </span>
-                                <span class="hidden truncate text-xs sm:inline" style={{ color: "var(--text-secondary)" }}>
-                                  — {cluster.items[0].title}
-                                </span>
-                              </div>
-                              <time
-                                class="font-mono text-[11px] tabular-nums"
-                                style={{ color: "var(--text-muted)" }}
-                                title={formatExactTime(cluster.oldestTs)}
-                              >
-                                oldest {formatAge(cluster.oldestTs, fleetStore.nowSecs())}
-                              </time>
-                            </button>
-                            <Show when={isOpen()}>
-                              <div
-                                class="flex flex-col gap-2 border-t p-3"
-                                style={{ background: "var(--surface-subtle)", "border-color": "var(--border)" }}
-                              >
-                                <For each={cluster.items}>{(item) => <AnomalyCard item={item} />}</For>
-                              </div>
-                            </Show>
-                          </section>
-                        );
-                      }}
-                    </For>
+                    <For each={clusterKeys()}>{(key) => <ClusterSection clusterKey={key} />}</For>
 
-                    <For each={viewModel().singles}>{(item) => <AnomalyCard item={item} />}</For>
+                    <For each={singleIds()}>{(id) => <AnomalyCard id={id} />}</For>
                   </div>
                 </Show>
               </div>
