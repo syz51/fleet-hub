@@ -365,3 +365,189 @@ test "parse_budget_collector_toml and build_budget_collect_config merge TOML and
         assert (try parse_budget_collector_toml("[[sources]]\nkind = \"ci_quota\"\n")).is_err()
     }
 }
+
+test "parse_cloud_spend_json ingests normalized monthly/daily actual spend distinct from cloud_budget" {
+    let now: i64 = 1_767_100_000
+    let spec = BudgetSourceSpec {
+        kind: "cloud_spend",
+        name: "invoices",
+        provider: "example-cloud",
+    }
+
+    // 1. Array with monthly USD invoice + daily CNY invoice.
+    let raw = """
+        [
+            {
+                "provider": "example-cloud",
+                "account": "prod-acct",
+                "period": "monthly",
+                "billing_cycle": "2027-01",
+                "amount_usd": 184.50,
+                "baseline_usd": 90.00,
+                "ceiling_usd": 200.00,
+                "forecast_usd": 215.00,
+                "observed_at": $now
+            },
+            {
+                "provider": "example-cloud",
+                "account": "prod-acct",
+                "service": "compute",
+                "period": "daily",
+                "billing_cycle": "2027-01-01",
+                "amount_cny": 120.00,
+                "baseline_cny": 30.00,
+                "ceiling_cny": 100.00,
+                "observed_at": $now
+            }
+        ]
+    """
+    let facts = parse_cloud_spend_json(raw, spec, 86_400)
+    assert facts.len() == 2
+    assert facts[0].kind == "cloud_spend"
+    assert facts[0].entity_key == "budget/spend:example-cloud:prod-acct:monthly"
+    let p0 = std.json.decode<CloudSpendPayload>(facts[0].payload_json)?
+    assert p0.currency == "USD"
+    assert p0.amount_cents == 18450
+    assert p0.baseline_cents == 9000
+    assert p0.ceiling_cents == 20000
+    assert p0.forecast_cents == 21500
+    assert p0.ceiling_pct == 92
+    assert p0.spike_ratio_x100 == 205
+    assert p0.billing_cycle == "2027-01"
+
+    assert facts[1].kind == "cloud_spend"
+    assert facts[1].entity_key == "budget/spend:example-cloud:prod-acct:compute:daily"
+    let p1 = std.json.decode<CloudSpendPayload>(facts[1].payload_json)?
+    assert p1.currency == "CNY"
+    assert p1.amount_cents == 12000
+    assert p1.baseline_cents == 3000
+    assert p1.ceiling_cents == 10000
+    assert p1.ceiling_pct == 120
+    assert p1.spike_ratio_x100 == 400
+
+    // 2. Unified JSON keeps cloud_spend distinct from cloud_budget storage utilization.
+    let unified = """
+        {
+            "observed_at": $now,
+            "cloud_budget": [
+                {"provider": "example-cloud", "resource": "archive-bucket", "metric": "storage", "used_gb": 400, "limit_gb": 1000}
+            ],
+            "cloud_spend": [
+                {"provider": "example-cloud", "account": "prod-acct", "period": "monthly", "amount": 50.0, "currency": "eur", "ceiling": 100.0}
+            ]
+        }
+    """
+    let ufacts = parse_unified_budget_json(unified, BudgetSourceSpec { kind: "unified", name: "all" }, 86_400)
+    assert ufacts.len() == 2
+    assert ufacts[0].kind == "cloud_budget"
+    assert ufacts[1].kind == "cloud_spend"
+    let up1 = std.json.decode<CloudSpendPayload>(ufacts[1].payload_json)?
+    assert up1.currency == "EUR"
+    assert up1.amount_cents == 5000
+    assert up1.ceiling_pct == 50
+
+    // 3. Evaluate anomalies: monthly warns (92% ceiling + 2.05x baseline), daily is critical (120% + 4.0x), EUR healthy -> 0.
+    let entities = [
+        EntityRecord {
+            host: "node-a",
+            source_id: "budget@node-a",
+            entity_key: facts[0].entity_key.clone(),
+            kind: facts[0].kind.clone(),
+            payload_json: facts[0].payload_json.clone(),
+            payload_hash: "h0",
+            first_seen_at: now,
+            last_seen_at: now,
+            updated_at: now,
+        },
+        EntityRecord {
+            host: "node-a",
+            source_id: "budget@node-a",
+            entity_key: facts[1].entity_key.clone(),
+            kind: facts[1].kind.clone(),
+            payload_json: facts[1].payload_json.clone(),
+            payload_hash: "h1",
+            first_seen_at: now,
+            last_seen_at: now,
+            updated_at: now,
+        },
+        EntityRecord {
+            host: "node-a",
+            source_id: "budget@node-a",
+            entity_key: ufacts[1].entity_key.clone(),
+            kind: ufacts[1].kind.clone(),
+            payload_json: ufacts[1].payload_json.clone(),
+            payload_hash: "h2",
+            first_seen_at: now,
+            last_seen_at: now,
+            updated_at: now,
+        },
+    ]
+    let no_srcs = Vec.new<SourceRecord>()
+    let findings = evaluate_anomalies(no_srcs.view_of(), entities, now + 60, default_thresholds())
+    assert findings.len() == 2
+    assert findings[0].dedup_key == "cloud_spend:node-a:example-cloud:prod-acct:monthly"
+    assert findings[0].severity == "warn"
+    assert findings[0].category == "budget"
+    assert findings[0].summary.contains("$184.50")
+    assert findings[1].dedup_key == "cloud_spend:node-a:example-cloud:prod-acct:compute:daily"
+    assert findings[1].severity == "critical"
+    assert findings[1].summary.contains("CNY 120.00")
+
+    // 4. Stale cloud_spend telemetry raises budget_telemetry_stale; malformed JSON emits telemetry_missing.
+    let stale_entities = [
+        EntityRecord {
+            host: "node-a",
+            source_id: "budget@node-a",
+            entity_key: ufacts[1].entity_key.clone(),
+            kind: ufacts[1].kind.clone(),
+            payload_json: ufacts[1].payload_json.clone(),
+            payload_hash: "h2",
+            first_seen_at: now,
+            last_seen_at: now,
+            updated_at: now,
+        },
+    ]
+    let stale_findings = evaluate_anomalies(no_srcs.view_of(), stale_entities, now + 100_000, default_thresholds())
+    assert stale_findings.len() == 1
+    assert stale_findings[0].dedup_key.starts_with("budget_telemetry_stale:")
+
+    let bad_facts = parse_cloud_spend_json("{not json", spec, 86_400)
+    assert bad_facts.len() == 1
+    assert bad_facts[0].kind == "cloud_spend"
+    assert bad_facts[0].payload_json.contains("\"telemetry_missing\":true")
+}
+
+test "budget TOML and CLI accept cloud_spend sources and --cloud-spend-json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-spend-cfg-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let cfg_path = tmp.join("budget.toml")?
+        std.sys.write_text(cfg_path, """
+            [collector]
+            host = "node-a"
+            cloud_spend_inputs = ["/tmp/monthly-invoices.json"]
+
+            [[sources]]
+            kind = "cloud_spend"
+            provider = "example-cloud"
+            period = "daily"
+            path = "/tmp/daily-spend.json"
+        """)?
+
+        let (cfg, dry) = build_budget_collect_config([
+            "--config", cfg_path,
+            "--cloud-spend-json", "/tmp/extra-spend.json",
+            "--dry-run",
+        ])?
+        assert dry == true
+        assert cfg.sources.len() == 3
+        assert cfg.sources[0].kind == "cloud_spend"
+        assert cfg.sources[1].kind == "cloud_spend"
+        assert cfg.sources[1].period == "daily"
+        assert cfg.sources[2].kind == "cloud_spend"
+    }
+}

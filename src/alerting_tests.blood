@@ -1295,3 +1295,220 @@ test "maintenance window preserves acked and unexpired snoozed states and honors
         assert d.webhook_sent == 2
     }
 }
+
+test "notification delivery health tracks timestamps, consecutive failures, /metrics gauges, and self-anomaly lifecycle" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let thresholds = default_thresholds()
+        thresholds.notification_failure_warn_count = 1
+        thresholds.notification_failure_critical_count = 2
+
+        let notif = NotificationsConfig {
+            digest_interval_secs: 0,
+            max_items: 20,
+            min_severity: "critical",
+            failure_warn_count: 1,
+            failure_critical_count: 2,
+            webhook: WebhookDigestConfig {
+                enabled: true,
+                url: "https://hooks.example.com/digest",
+            },
+            email: EmailDigestConfig {
+                enabled: true,
+                to: ["ops@example.com"],
+                from: "fleet-hub@example.com",
+            },
+        }
+        let srv_cfg = ServerConfig {
+            db_path: ":memory:",
+            port: 9490,
+            ingest_token: "",
+            thresholds,
+            notifications: notif,
+        }
+
+        // Seed a real failing service entity via /v1/ingest so a critical anomaly opens.
+        let ing_body = """
+            {
+                "source_id": "host@node-a",
+                "host": "node-a",
+                "expected_interval_secs": 300,
+                "observed_at": 20000,
+                "facts": [
+                    {
+                        "entity_key": "service/systemd:api",
+                        "kind": "service",
+                        "payload": {"name": "api", "manager": "systemd", "status": "failed", "healthy": false}
+                    }
+                ]
+            }
+        """
+        assert resp_body_str(move dispatch_request(mut store, srv_cfg, http.Method.Post, "/v1/ingest", "", .None, ing_body, 20_000))?.starts_with("HTTP/1.1 200 ")
+
+        // Failure #1 on webhook, success on email at t=20_010.
+        let d1 = dispatch_critical_digests_with_senders(
+            mut store,
+            srv_cfg.notifications,
+            20_010,
+            { _ => "HTTP 503 upstream unavailable" },
+            { _ => "" },
+        )?
+        assert d1.webhook_sent == 0
+        assert d1.email_sent == 1
+        assert d1.health_changed == true
+
+        let h1 = load_notification_delivery_health(mut store)?
+        assert h1.webhook.last_success_at == 0
+        assert h1.webhook.last_failure_at == 20_010
+        assert h1.webhook.consecutive_failures == 1
+        assert h1.email.last_success_at == 20_010
+        assert h1.email.last_failure_at == 0
+        assert h1.email.consecutive_failures == 0
+
+        // Reconcile surfaces the self-anomaly (warn on 1st failure) and persists across future ingests.
+        run_startup_reconcile(mut store, 20_010, srv_cfg.thresholds)?
+        let self_a1 = list_anomalies(mut store, AnomalyFilter { state: "active", category: "availability" })?
+        assert self_a1.len() == 1
+        assert self_a1[0].dedup_key == "notification_delivery:webhook"
+        assert self_a1[0].severity == "warn"
+        assert self_a1[0].summary.contains("HTTP 503 upstream unavailable")
+
+        // GET /metrics exposes all 6 notification gauges with zero SQLite writes.
+        let changes_before = store_total_changes(store)
+        let met1 = resp_body_str(move dispatch_request(mut store, srv_cfg, http.Method.Get, "/metrics", "", .None, "", 20_015))?
+        assert met1.starts_with("HTTP/1.1 200 ")
+        assert met1.contains("fleet_hub_notification_last_success_timestamp_seconds{channel=\"webhook\"} 0\n")
+        assert met1.contains("fleet_hub_notification_last_success_timestamp_seconds{channel=\"email\"} 20010\n")
+        assert met1.contains("fleet_hub_notification_last_failure_timestamp_seconds{channel=\"webhook\"} 20010\n")
+        assert met1.contains("fleet_hub_notification_last_failure_timestamp_seconds{channel=\"email\"} 0\n")
+        assert met1.contains("fleet_hub_notification_consecutive_failures{channel=\"webhook\"} 1\n")
+        assert met1.contains("fleet_hub_notification_consecutive_failures{channel=\"email\"} 0\n")
+        assert store_total_changes(store) == changes_before
+
+        // Failure #2 on webhook at t=20_020 escalates self-anomaly warn -> critical.
+        let d2 = dispatch_critical_digests_with_senders(
+            mut store,
+            srv_cfg.notifications,
+            20_020,
+            { _ => "connection timeout" },
+            { _ => "" },
+        )?
+        assert d2.health_changed == true
+        run_startup_reconcile(mut store, 20_020, srv_cfg.thresholds)?
+        let self_a2 = list_anomalies(mut store, AnomalyFilter { state: "active", category: "availability" })?
+        assert self_a2.len() == 1
+        assert self_a2[0].dedup_key == "notification_delivery:webhook"
+        assert self_a2[0].severity == "critical"
+
+        // Recovery on webhook at t=20_030 resets consecutive_failures to 0, keeps last_failure_at, and resolves self-anomaly.
+        let d3 = dispatch_critical_digests_with_senders(
+            mut store,
+            srv_cfg.notifications,
+            20_030,
+            { _ => "" },
+            { _ => "" },
+        )?
+        assert d3.webhook_sent >= 1
+        assert d3.health_changed == true
+        run_startup_reconcile(mut store, 20_030, srv_cfg.thresholds)?
+        let h3 = load_notification_delivery_health(mut store)?
+        assert h3.webhook.last_success_at == 20_030
+        assert h3.webhook.last_failure_at == 20_020
+        assert h3.webhook.consecutive_failures == 0
+        assert list_anomalies(mut store, AnomalyFilter { state: "active", category: "availability" })?.len() == 0
+
+        let met3 = resp_body_str(move dispatch_request(mut store, srv_cfg, http.Method.Get, "/metrics", "", .None, "", 20_035))?
+        assert met3.contains("fleet_hub_notification_last_success_timestamp_seconds{channel=\"webhook\"} 20030\n")
+        assert met3.contains("fleet_hub_notification_last_failure_timestamp_seconds{channel=\"webhook\"} 20020\n")
+        assert met3.contains("fleet_hub_notification_consecutive_failures{channel=\"webhook\"} 0\n")
+    }
+}
+
+test "background tick raises and auto-resolves notification_delivery self-anomaly when sendmail fails then recovers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("fleet-hub-notif-health-")?
+        defer {
+            std.r#test.TempDir.close(move tmp) catch {
+                e => std.sys.Stdio.eprintln("cleanup tempdir failed: $e"),
+            }
+        }
+        let db_path = tmp.join("hub.db")?
+        let fail_script = tmp.join("sendmail-fail.sh")?
+        let ok_script = tmp.join("sendmail-ok.sh")?
+        std.sys.write_text(fail_script, "#!/bin/sh\necho 'smtp refused' >&2\nexit 1\n")?
+        std.sys.write_text(ok_script, "#!/bin/sh\ncat >/dev/null\nexit 0\n")?
+        for p in [fail_script.clone(), ok_script.clone()] {
+            let cmd = std.sys.command("chmod")
+            std.sys.arg(mut cmd, "+x")
+            std.sys.arg(mut cmd, p)
+            let _ = std.sys.Process.run(cmd)?
+        }
+
+        {
+            let store = init_store(db_path)?
+            defer { close_store(move store) }
+            upsert_source(mut store, "host@node-a", "node-a", 300, 60_000, "ok", "{}")?
+            let _ = upsert_entity(mut store, "node-a", "host@node-a", FactInput {
+                entity_key: "service/systemd:db",
+                kind: "service",
+                payload_json: "{\"name\":\"db\",\"manager\":\"systemd\",\"status\":\"failed\",\"healthy\":false}",
+            }, 60_000)?
+            run_startup_reconcile(mut store, 60_000, default_thresholds())?
+        }
+
+        let fail_cfg = ServerConfig {
+            db_path: db_path.clone(),
+            thresholds: default_thresholds(),
+            notifications: NotificationsConfig {
+                digest_interval_secs: 0,
+                max_items: 20,
+                min_severity: "critical",
+                email: EmailDigestConfig {
+                    enabled: true,
+                    to: ["ops@example.com"],
+                    from: "fleet-hub@example.com",
+                    sendmail_path: fail_script,
+                },
+            },
+        }
+        assert run_background_tick_for_config(fail_cfg, 60_010) == true
+        {
+            let ro = open_readonly_store(db_path)?
+            defer { close_store(move ro) }
+            let anoms = list_anomalies(mut ro, AnomalyFilter { state: "active", category: "availability" })?
+            assert anoms.len() == 1
+            assert anoms[0].dedup_key == "notification_delivery:email"
+            assert anoms[0].severity == "warn"
+            let met = resp_body_str(move dispatch_request(mut ro, fail_cfg, http.Method.Get, "/metrics", "", .None, "", 60_015))?
+            assert met.contains("fleet_hub_notification_last_failure_timestamp_seconds{channel=\"email\"} 60010\n")
+            assert met.contains("fleet_hub_notification_consecutive_failures{channel=\"email\"} 1\n")
+        }
+
+        let ok_cfg = ServerConfig {
+            db_path: db_path.clone(),
+            thresholds: default_thresholds(),
+            notifications: NotificationsConfig {
+                digest_interval_secs: 0,
+                max_items: 20,
+                min_severity: "critical",
+                email: EmailDigestConfig {
+                    enabled: true,
+                    to: ["ops@example.com"],
+                    from: "fleet-hub@example.com",
+                    sendmail_path: ok_script,
+                },
+            },
+        }
+        assert run_background_tick_for_config(ok_cfg, 60_020) == true
+        {
+            let ro = open_readonly_store(db_path)?
+            defer { close_store(move ro) }
+            assert list_anomalies(mut ro, AnomalyFilter { state: "active", category: "availability" })?.len() == 0
+            let met = resp_body_str(move dispatch_request(mut ro, ok_cfg, http.Method.Get, "/metrics", "", .None, "", 60_025))?
+            assert met.contains("fleet_hub_notification_last_success_timestamp_seconds{channel=\"email\"} 60020\n")
+            assert met.contains("fleet_hub_notification_consecutive_failures{channel=\"email\"} 0\n")
+        }
+    }
+}

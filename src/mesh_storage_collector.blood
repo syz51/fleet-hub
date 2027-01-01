@@ -45,10 +45,15 @@ pub struct MeshStorageCollectConfig {
     pub tailscale_status_file: str = "",
     pub always_on_peers: Vec<str> = [],
     pub always_on_tags: Vec<str> = [],
+    pub key_expiry_only_peers: Vec<str> = [],
+    pub key_expiry_only_tags: Vec<str> = [],
     pub allow_derp_peers: Vec<str> = [],
     pub ignore_peers: Vec<str> = [],
     pub key_expiry_warn_days: i64 = 14,
     pub key_expiry_critical_days: i64 = 3,
+
+    // Optional Wi-Fi / LAN link quality probe settings
+    pub link: LinkProbeConfig = LinkProbeConfig {},
 
     // Backup freshness & optional integrity verification targets & defaults
     pub backup_max_age_secs: i64 = 86_400,
@@ -102,6 +107,7 @@ pub struct TailscalePeerPayload {
     pub present: bool = true,
     pub online: bool = false,
     pub always_on: bool = false,
+    pub key_expiry_only: bool = false,
     pub active: bool = false,
     pub connection_mode: str = "idle",
     pub active_derp_relay: str = "",
@@ -566,9 +572,14 @@ priv fn parse_tailscale_node_obj(
         Vec.new<str>()
     }
 
-    let always_on = ms_peer_matches_list(cfg.always_on_peers.view_of(), name, hostname, dns_name) ||
+    let key_expiry_only = ms_peer_matches_list(cfg.key_expiry_only_peers.view_of(), name, hostname, dns_name) ||
+        ms_any_tag_matches(tags.view_of(), cfg.key_expiry_only_tags.view_of())
+    let always_on = !key_expiry_only && (
+        ms_peer_matches_list(cfg.always_on_peers.view_of(), name, hostname, dns_name) ||
         ms_any_tag_matches(tags.view_of(), cfg.always_on_tags.view_of())
-    let allow_derp = ms_peer_matches_list(cfg.allow_derp_peers.view_of(), name, hostname, dns_name)
+    )
+    let allow_derp = key_expiry_only ||
+        ms_peer_matches_list(cfg.allow_derp_peers.view_of(), name, hostname, dns_name)
 
     let connection_mode = if is_self {
         if online { "self" } else { "offline" }
@@ -599,6 +610,7 @@ priv fn parse_tailscale_node_obj(
         present: true,
         online,
         always_on,
+        key_expiry_only,
         active,
         connection_mode,
         active_derp_relay,
@@ -788,7 +800,9 @@ pub fn parse_tailscale_status_json(
     // Emit missing always-on peers explicitly so disappearing nodes surface as offline/missing anomalies.
     for i in 0..cfg.always_on_peers.len() {
         let req = ms_trim_trailing_dot(cfg.always_on_peers[i])
-        if req.is_empty() || ms_list_contains_ci(cfg.ignore_peers.view_of(), req) {
+        if req.is_empty() ||
+            ms_list_contains_ci(cfg.ignore_peers.view_of(), req) ||
+            ms_list_contains_ci(cfg.key_expiry_only_peers.view_of(), req) {
             continue
         }
         let low = std.text.ascii_lower_str(req)
@@ -1953,6 +1967,12 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
         if ms_toml_opt_str_list(ts, "tailscale", "always_on_tags")? is .Some(l) {
             cfg.always_on_tags = l
         }
+        if ms_toml_opt_str_list(ts, "tailscale", "key_expiry_only_peers")? is .Some(l) {
+            cfg.key_expiry_only_peers = l
+        }
+        if ms_toml_opt_str_list(ts, "tailscale", "key_expiry_only_tags")? is .Some(l) {
+            cfg.key_expiry_only_tags = l
+        }
         if ms_toml_opt_str_list(ts, "tailscale", "allow_derp_peers")? is .Some(l) {
             cfg.allow_derp_peers = l
         }
@@ -2141,6 +2161,10 @@ pub fn parse_mesh_storage_collector_toml(raw_toml: str) -> MeshStorageCollectCon
         fail ConfigError { message: "storage.warn_pct (${cfg.pool_warn_pct}) must not exceed storage.critical_pct (${cfg.pool_critical_pct})" }
     }
 
+    if ms_toml_opt_table(doc, "root", "link")? is .Some(lnk) {
+        cfg.link = parse_link_probe_toml(lnk, "link")?
+    }
+
     cfg
 }
 
@@ -2257,10 +2281,21 @@ pub fn build_mesh_storage_collect_config(
     let cli_ts_file: Option<str> = .None
     let cli_always_on = Vec.new<str>()
     let cli_always_on_tags = Vec.new<str>()
+    let cli_key_expiry_only_peers = Vec.new<str>()
+    let cli_key_expiry_only_tags = Vec.new<str>()
     let cli_allow_derp = Vec.new<str>()
     let cli_ignore_peers = Vec.new<str>()
     let cli_key_warn: Option<i64> = .None
     let cli_key_crit: Option<i64> = .None
+    let cli_check_wifi: Option<bool> = .None
+    let cli_wifi_iface: Option<str> = .None
+    let cli_wifi_file: Option<str> = .None
+    let cli_wifi_disconnect_log: Option<str> = .None
+    let cli_expect_wifi_conn: Option<bool> = .None
+    let cli_check_gateway: Option<bool> = .None
+    let cli_gateway_ip: Option<str> = .None
+    let cli_gateway_route_file: Option<str> = .None
+    let cli_gateway_ping_file: Option<str> = .None
     let cli_backup_max_age: Option<i64> = .None
     let cli_backup_int_max_age: Option<i64> = .None
     let cli_backup_int_crit_age: Option<i64> = .None
@@ -2316,6 +2351,14 @@ pub fn build_mesh_storage_collect_config(
         } else if a == "--always-on-tag" {
             if i + 1 >= ms_args.len { fail ConfigError { message: "--always-on-tag requires a tag" } }
             cli_always_on_tags.push(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--key-expiry-only-peer" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--key-expiry-only-peer requires a peer name" } }
+            cli_key_expiry_only_peers.push(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--key-expiry-only-tag" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--key-expiry-only-tag requires a tag" } }
+            cli_key_expiry_only_tags.push(ms_args[i + 1].trim())
             i += 2
         } else if a == "--allow-derp-peer" {
             if i + 1 >= ms_args.len { fail ConfigError { message: "--allow-derp-peer requires a peer name" } }
@@ -2435,6 +2478,39 @@ pub fn build_mesh_storage_collect_config(
             }
             cli_pool_max_age = .Some(n)
             i += 2
+        } else if a == "--check-wifi" {
+            cli_check_wifi = .Some(true)
+            i += 1
+        } else if a == "--wifi-interface" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--wifi-interface requires an interface name" } }
+            cli_wifi_iface = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--wifi-file" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--wifi-file requires a file path" } }
+            cli_wifi_file = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--wifi-disconnect-log" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--wifi-disconnect-log requires a file path" } }
+            cli_wifi_disconnect_log = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--allow-wifi-disconnected" {
+            cli_expect_wifi_conn = .Some(false)
+            i += 1
+        } else if a == "--check-gateway" {
+            cli_check_gateway = .Some(true)
+            i += 1
+        } else if a == "--gateway-ip" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--gateway-ip requires an IP address" } }
+            cli_gateway_ip = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--gateway-route-file" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--gateway-route-file requires a file path" } }
+            cli_gateway_route_file = .Some(ms_args[i + 1].trim())
+            i += 2
+        } else if a == "--gateway-ping-file" {
+            if i + 1 >= ms_args.len { fail ConfigError { message: "--gateway-ping-file requires a file path" } }
+            cli_gateway_ping_file = .Some(ms_args[i + 1].trim())
+            i += 2
         } else if a == "--dry-run" {
             dry_run = true
             i += 1
@@ -2473,6 +2549,21 @@ pub fn build_mesh_storage_collect_config(
     for j in 0..cli_always_on_tags.len() {
         if !cli_always_on_tags[j].is_empty() { cfg.always_on_tags.push(cli_always_on_tags[j].clone()) }
     }
+    for j in 0..cli_key_expiry_only_peers.len() {
+        if !cli_key_expiry_only_peers[j].is_empty() { cfg.key_expiry_only_peers.push(cli_key_expiry_only_peers[j].clone()) }
+    }
+    for j in 0..cli_key_expiry_only_tags.len() {
+        if !cli_key_expiry_only_tags[j].is_empty() { cfg.key_expiry_only_tags.push(cli_key_expiry_only_tags[j].clone()) }
+    }
+    if cli_check_wifi is .Some(b) { cfg.link.check_wifi = b }
+    if cli_wifi_iface is .Some(v) { cfg.link.wifi_interface = v }
+    if cli_wifi_file is .Some(v) { cfg.link.wifi_file = v }
+    if cli_wifi_disconnect_log is .Some(v) { cfg.link.wifi_disconnect_log_file = v }
+    if cli_expect_wifi_conn is .Some(b) { cfg.link.expect_wifi_connected = b }
+    if cli_check_gateway is .Some(b) { cfg.link.check_gateway = b }
+    if cli_gateway_ip is .Some(v) { cfg.link.gateway_ip = v }
+    if cli_gateway_route_file is .Some(v) { cfg.link.gateway_route_file = v }
+    if cli_gateway_ping_file is .Some(v) { cfg.link.gateway_ping_file = v }
     for j in 0..cli_allow_derp.len() {
         if !cli_allow_derp[j].is_empty() { cfg.allow_derp_peers.push(cli_allow_derp[j].clone()) }
     }
@@ -2845,6 +2936,11 @@ pub fn collect_mesh_storage_facts(
                 },
             }
         }
+    }
+
+    // 5. Optional Wi-Fi / LAN gateway link quality probe
+    if probe_link_quality_facts(cfg.host, cfg.link, mut facts) {
+        any_probe_failed = true
     }
 
     (facts, any_probe_failed)

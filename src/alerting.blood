@@ -4,6 +4,17 @@ namespace fleet_hub
 pub const DIGEST_CHANNEL_WEBHOOK: i64 = 1
 pub const DIGEST_CHANNEL_EMAIL: i64 = 2
 
+/// `hub_meta` keys tracking notification delivery health for `/metrics` and self-monitoring.
+pub const META_WEBHOOK_LAST_SUCCESS: str = "last_webhook_digest_at"
+pub const META_WEBHOOK_LAST_FAILURE: str = "last_webhook_digest_failure_at"
+pub const META_WEBHOOK_CONSECUTIVE_FAILURES: str = "webhook_digest_consecutive_failures"
+pub const META_EMAIL_LAST_SUCCESS: str = "last_email_digest_at"
+pub const META_EMAIL_LAST_FAILURE: str = "last_email_digest_failure_at"
+pub const META_EMAIL_CONSECUTIVE_FAILURES: str = "email_digest_consecutive_failures"
+
+pub const HUB_SELF_HOST: str = "fleet-hub"
+pub const HUB_SELF_SOURCE_ID: str = "hub@self"
+
 priv const MAX_STORED_FLAP_EVENTS: u64 = 64
 
 /// Delivery error returned by webhook or email digest channels.
@@ -680,8 +691,79 @@ priv fn digest_due(last_sent: i64, now_secs: i64, interval_secs: i64) -> bool {
     (now_secs - last_sent) >= interval_secs
 }
 
+/// Read persisted webhook and email digest delivery health counters from `hub_meta` (strictly read-only).
+pub fn load_notification_delivery_health(
+    mut store: HubStore,
+) -> NotificationDeliveryHealth needs { std.sys.Fs } fails { StoreError } {
+    NotificationDeliveryHealth {
+        webhook: NotificationChannelHealth {
+            last_success_at: get_digest_meta_ts(mut store, META_WEBHOOK_LAST_SUCCESS)?,
+            last_failure_at: get_digest_meta_ts(mut store, META_WEBHOOK_LAST_FAILURE)?,
+            consecutive_failures: get_digest_meta_ts(mut store, META_WEBHOOK_CONSECUTIVE_FAILURES)?,
+        },
+        email: NotificationChannelHealth {
+            last_success_at: get_digest_meta_ts(mut store, META_EMAIL_LAST_SUCCESS)?,
+            last_failure_at: get_digest_meta_ts(mut store, META_EMAIL_LAST_FAILURE)?,
+            consecutive_failures: get_digest_meta_ts(mut store, META_EMAIL_CONSECUTIVE_FAILURES)?,
+        },
+    }
+}
+
+priv fn record_notification_delivery_outcome(
+    mut store: HubStore,
+    channel: str,
+    succeeded: bool,
+    now_secs: i64,
+    err_msg: str,
+) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let (k_succ, k_fail, k_consec) = if channel == "email" {
+        (META_EMAIL_LAST_SUCCESS, META_EMAIL_LAST_FAILURE, META_EMAIL_CONSECUTIVE_FAILURES)
+    } else {
+        (META_WEBHOOK_LAST_SUCCESS, META_WEBHOOK_LAST_FAILURE, META_WEBHOOK_CONSECUTIVE_FAILURES)
+    }
+    let prev_succ = get_digest_meta_ts(mut store, k_succ)?
+    let prev_fail = get_digest_meta_ts(mut store, k_fail)?
+    let prev_consec = get_digest_meta_ts(mut store, k_consec)?
+
+    let next_succ = if succeeded { now_secs } else { prev_succ }
+    let next_fail = if succeeded { prev_fail } else { now_secs }
+    let next_consec = if succeeded { 0i64 } else { prev_consec + 1 }
+
+    if succeeded {
+        set_digest_meta_ts(mut store, k_succ, next_succ)?
+        set_digest_meta_ts(mut store, k_consec, 0)?
+    } else {
+        set_digest_meta_ts(mut store, k_fail, next_fail)?
+        set_digest_meta_ts(mut store, k_consec, next_consec)?
+    }
+
+    let detail = if succeeded {
+        ""
+    } else {
+        let trimmed = err_msg.trim()
+        if trimmed.len() > 400 { trimmed[0..400].clone() } else { trimmed }
+    }
+    let payload = NotificationHealthPayload {
+        channel: channel.clone(),
+        healthy: succeeded,
+        last_success_at: next_succ,
+        last_failure_at: next_fail,
+        consecutive_failures: next_consec,
+        last_error: detail,
+    }
+    let _ = upsert_entity(mut store, HUB_SELF_HOST, HUB_SELF_SOURCE_ID, FactInput {
+        entity_key: "hub/notification:$channel",
+        kind: "notification_health",
+        payload_json: std.json.encode(payload),
+    }, now_secs)?
+
+    // Reconcile self-anomalies immediately whenever delivery fails or recovers from prior failures.
+    !succeeded || prev_consec > 0
+}
+
 /// Core testable digest dispatcher with pluggable channel sender closures (return `""` on success,
-/// error string on failure). Tracks per-channel delivery bitmasks and interval timestamps in SQLite.
+/// error string on failure). Tracks per-channel delivery bitmasks, delivery health counters, and
+/// hub self-monitoring entities in SQLite.
 pub fn dispatch_critical_digests_with_senders(
     mut store: HubStore,
     cfg: NotificationsConfig,
@@ -697,9 +779,10 @@ pub fn dispatch_critical_digests_with_senders(
     let email_sent: u64 = 0
     let webhook_error = ""
     let email_error = ""
+    let health_changed = false
 
     if cfg.webhook.enabled {
-        let last_wh = get_digest_meta_ts(mut store, "last_webhook_digest_at")?
+        let last_wh = get_digest_meta_ts(mut store, META_WEBHOOK_LAST_SUCCESS)?
         if digest_due(last_wh, now_secs, interval) {
             let (pending, total_pending) = list_pending_digest_anomalies(
                 mut store,
@@ -716,9 +799,14 @@ pub fn dispatch_critical_digests_with_senders(
                         ids.push(pending[i].id)
                     }
                     mark_digest_notified(mut store, ids.view_of(), DIGEST_CHANNEL_WEBHOOK)?
-                    set_digest_meta_ts(mut store, "last_webhook_digest_at", now_secs)?
+                    if record_notification_delivery_outcome(mut store, "webhook", true, now_secs, "")? {
+                        health_changed = true
+                    }
                     webhook_sent = pending.len()
                 } else {
+                    if record_notification_delivery_outcome(mut store, "webhook", false, now_secs, err)? {
+                        health_changed = true
+                    }
                     webhook_error = err
                 }
             }
@@ -726,7 +814,7 @@ pub fn dispatch_critical_digests_with_senders(
     }
 
     if cfg.email.enabled {
-        let last_em = get_digest_meta_ts(mut store, "last_email_digest_at")?
+        let last_em = get_digest_meta_ts(mut store, META_EMAIL_LAST_SUCCESS)?
         if digest_due(last_em, now_secs, interval) {
             let (pending, total_pending) = list_pending_digest_anomalies(
                 mut store,
@@ -743,9 +831,14 @@ pub fn dispatch_critical_digests_with_senders(
                         ids.push(pending[i].id)
                     }
                     mark_digest_notified(mut store, ids.view_of(), DIGEST_CHANNEL_EMAIL)?
-                    set_digest_meta_ts(mut store, "last_email_digest_at", now_secs)?
+                    if record_notification_delivery_outcome(mut store, "email", true, now_secs, "")? {
+                        health_changed = true
+                    }
                     email_sent = pending.len()
                 } else {
+                    if record_notification_delivery_outcome(mut store, "email", false, now_secs, err)? {
+                        health_changed = true
+                    }
                     email_error = err
                 }
             }
@@ -757,6 +850,7 @@ pub fn dispatch_critical_digests_with_senders(
         email_sent,
         webhook_error,
         email_error,
+        health_changed,
     }
 }
 
