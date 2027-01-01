@@ -161,6 +161,11 @@ const [entitiesLoaded, setEntitiesLoaded] = createSignal<boolean>(false);
 const [entitiesHitCap, setEntitiesHitCap] = createSignal<boolean>(false);
 const [entitiesLoadedCount, setEntitiesLoadedCount] = createSignal<number>(0);
 const [diffsLoaded, setDiffsLoaded] = createSignal<boolean>(false);
+const [diffsLoading, setDiffsLoading] = createSignal<boolean>(false);
+const [diffsLoadingMore, setDiffsLoadingMore] = createSignal<boolean>(false);
+const [diffsHasMore, setDiffsHasMore] = createSignal<boolean>(false);
+const [diffsNextOffset, setDiffsNextOffset] = createSignal<number>(0);
+const [knownDiffKinds, setKnownDiffKinds] = createSignal<string[]>([]);
 const [suppressedLoaded, setSuppressedLoaded] = createSignal<boolean>(false);
 const [resolvedLoaded, setResolvedLoaded] = createSignal<boolean>(false);
 const [suppressedLoading, setSuppressedLoading] = createSignal<boolean>(false);
@@ -224,6 +229,44 @@ export const CLOCK_TICK_MS = 5_000;
 export const OPEN_ANOMALIES_LIMIT = 1000;
 export const ENTITIES_PAGE_SIZE = 1000;
 export const ENTITIES_MAX_CLIENT_ROWS = 5000;
+export const DIFFS_SERVER_PAGE_SIZE = 150;
+
+export interface DiffsQueryFilter {
+  host?: string;
+  kind?: string;
+}
+
+interface NormalizedDiffsFilter {
+  host: string;
+  kind: string;
+}
+
+function normalizeDiffsFilter(filter?: DiffsQueryFilter): NormalizedDiffsFilter {
+  return {
+    host: filter?.host?.trim() || "",
+    kind: filter?.kind?.trim() || "",
+  };
+}
+
+function diffsFilterKey(filter: NormalizedDiffsFilter): string {
+  return `${filter.host}\0${filter.kind}`;
+}
+
+function recordKnownDiffKinds(rows: readonly TransitionRecord[]): void {
+  if (rows.length === 0) return;
+  const prev = knownDiffKinds();
+  const next = new Set(prev);
+  let changed = false;
+  for (const r of rows) {
+    if (r.kind && !next.has(r.kind)) {
+      next.add(r.kind);
+      changed = true;
+    }
+  }
+  if (changed) {
+    setKnownDiffKinds(Array.from(next).sort());
+  }
+}
 
 /**
  * Returns true when client-side entity pagination hit the bounded row cap
@@ -345,6 +388,10 @@ let visibilityHandler: (() => void) | null = null;
 let initialized = false;
 let authEpoch = 0;
 let coreRefreshSeq = 0;
+let activeDiffsFilter: NormalizedDiffsFilter = { host: "", kind: "" };
+let loadedDiffsFilterKey: string | null = null;
+let inFlightDiffsFilterKey: string | null = null;
+let diffsPagesLoaded = 0;
 
 function clearAllCachedFleetData(): void {
   syncCollection(anomaliesCollection, [], (a) => a.id);
@@ -357,6 +404,15 @@ function clearAllCachedFleetData(): void {
   setEntitiesHitCap(false);
   setEntitiesLoadedCount(0);
   setDiffsLoaded(false);
+  setDiffsLoading(false);
+  setDiffsLoadingMore(false);
+  setDiffsHasMore(false);
+  setDiffsNextOffset(0);
+  setKnownDiffKinds([]);
+  activeDiffsFilter = { host: "", kind: "" };
+  loadedDiffsFilterKey = null;
+  inFlightDiffsFilterKey = null;
+  diffsPagesLoaded = 0;
   setSuppressedLoaded(false);
   setResolvedLoaded(false);
   setSuppressedLoading(false);
@@ -621,15 +677,75 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
   }
 }
 
-export async function ensureDiffsLoaded(force = false): Promise<void> {
-  if (diffsLoaded() && !staleResources.diffs && !force) return;
+export async function ensureDiffsLoaded(
+  filter?: DiffsQueryFilter,
+  force = false,
+): Promise<void> {
+  const nextFilter = filter !== undefined ? normalizeDiffsFilter(filter) : activeDiffsFilter;
+  const nextKey = diffsFilterKey(nextFilter);
+  const filterChanged = loadedDiffsFilterKey !== nextKey;
+
+  if (!force && !staleResources.diffs) {
+    if (!filterChanged && diffsLoaded()) return;
+    if (inFlightDiffsFilterKey === nextKey) return;
+  }
+
+  activeDiffsFilter = nextFilter;
   const epoch = authEpoch;
   const startVersion = resourceVersion.diffs;
   const reqSeq = ++resourceReqSeq.diffs;
+  inFlightDiffsFilterKey = nextKey;
+  setDiffsLoadingMore(false);
+
+  if (filterChanged || !diffsLoaded()) {
+    setDiffsLoading(true);
+    if (filterChanged) {
+      syncCollection(diffsCollection, [], (t) => t.id);
+      loadedDiffsFilterKey = null;
+      diffsPagesLoaded = 0;
+      setDiffsHasMore(false);
+      setDiffsNextOffset(0);
+    }
+  }
+
   try {
-    const rows = await fleetApi.diffs({ limit: 150 });
+    const rows = await fleetApi.diffs({
+      host: nextFilter.host || undefined,
+      kind: nextFilter.kind || undefined,
+      limit: DIFFS_SERVER_PAGE_SIZE,
+      offset: 0,
+    });
     if (epoch !== authEpoch || reqSeq !== resourceReqSeq.diffs) return;
-    syncCollection(diffsCollection, rows, (t) => t.id);
+
+    recordKnownDiffKinds(rows);
+
+    const canMergeIntoMultiPage =
+      !filterChanged &&
+      diffsPagesLoaded > 1 &&
+      diffsCollection.toArray.length > 0;
+
+    if (canMergeIntoMultiPage) {
+      let addedCount = 0;
+      for (const row of rows) {
+        if (!diffsCollection.get(row.id)) addedCount += 1;
+      }
+      if (addedCount < DIFFS_SERVER_PAGE_SIZE) {
+        syncCollection(diffsCollection, rows, (t) => t.id, () => true);
+        setDiffsNextOffset((prev) => prev + addedCount);
+      } else {
+        syncCollection(diffsCollection, rows, (t) => t.id);
+        diffsPagesLoaded = 1;
+        setDiffsNextOffset(rows.length);
+        setDiffsHasMore(rows.length >= DIFFS_SERVER_PAGE_SIZE);
+      }
+    } else {
+      syncCollection(diffsCollection, rows, (t) => t.id);
+      diffsPagesLoaded = 1;
+      setDiffsNextOffset(rows.length);
+      setDiffsHasMore(rows.length >= DIFFS_SERVER_PAGE_SIZE);
+    }
+
+    loadedDiffsFilterKey = nextKey;
     if (resourceVersion.diffs === startVersion) {
       staleResources.diffs = false;
     }
@@ -641,6 +757,57 @@ export async function ensureDiffsLoaded(force = false): Promise<void> {
       clearAllCachedFleetData();
     }
     setErrorMessage(formatApiError("Failed to load recent diffs", err));
+  } finally {
+    if (reqSeq === resourceReqSeq.diffs) {
+      inFlightDiffsFilterKey = null;
+      setDiffsLoading(false);
+    }
+  }
+}
+
+export async function loadMoreDiffs(): Promise<void> {
+  if (!diffsLoaded() || !diffsHasMore() || diffsLoading() || diffsLoadingMore()) {
+    return;
+  }
+  const filter = activeDiffsFilter;
+  const expectedKey = diffsFilterKey(filter);
+  if (loadedDiffsFilterKey !== expectedKey) return;
+
+  const offset = diffsNextOffset();
+  const epoch = authEpoch;
+  const reqSeq = ++resourceReqSeq.diffs;
+  setDiffsLoadingMore(true);
+
+  try {
+    const rows = await fleetApi.diffs({
+      host: filter.host || undefined,
+      kind: filter.kind || undefined,
+      limit: DIFFS_SERVER_PAGE_SIZE,
+      offset,
+    });
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.diffs) return;
+
+    recordKnownDiffKinds(rows);
+    if (rows.length > 0) {
+      syncCollection(diffsCollection, rows, (t) => t.id, () => true);
+    }
+    diffsPagesLoaded += 1;
+    setDiffsNextOffset(offset + rows.length);
+    setDiffsHasMore(rows.length >= DIFFS_SERVER_PAGE_SIZE);
+  } catch (err) {
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.diffs) return;
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthStatus("needs_token");
+      clearAllCachedFleetData();
+    }
+    setErrorMessage(formatApiError("Failed to load older diffs", err));
+  } finally {
+    if (reqSeq === resourceReqSeq.diffs) {
+      setDiffsLoadingMore(false);
+      if (staleResources.diffs && activeViewCounts.diffs > 0) {
+        void ensureDiffsLoaded(undefined, true);
+      }
+    }
   }
 }
 
@@ -716,8 +883,8 @@ function scheduleDeltaRefresh(hasTransitions: boolean): void {
     }
     if (transitionsChanged) {
       markResourceStale("diffs");
-      if (activeViewCounts.diffs > 0) {
-        void ensureDiffsLoaded(true);
+      if (activeViewCounts.diffs > 0 && !diffsLoadingMore()) {
+        void ensureDiffsLoaded(undefined, true);
       }
     }
   }, 220);
@@ -878,6 +1045,10 @@ export const fleetStore = {
   entitiesLoaded,
   entitiesTruncated,
   diffsLoaded,
+  diffsLoading,
+  diffsLoadingMore,
+  diffsHasMore,
+  knownDiffKinds,
   suppressedLoaded,
   resolvedLoaded,
   suppressedLoading,
