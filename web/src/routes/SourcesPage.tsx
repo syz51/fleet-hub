@@ -3,6 +3,7 @@ import { Dialog } from "@kobalte/core/dialog";
 import {
   computeStaleSourceKey,
   fleetStore,
+  isSourceStale,
   retireSourceAction,
   sortSourceKeys,
   sourcesCollection,
@@ -33,7 +34,9 @@ export function SourcesPage() {
 
   // Memoize only the set of currently stale source keys so `sortedKeys` never
   // re-sorts on clock ticks when staleness membership has not changed.
-  const stalePksKey = createMemo(() => computeStaleSourceKey(sources(), fleetStore.nowSecs()));
+  const stalePksKey = createMemo(() =>
+    computeStaleSourceKey(sources(), fleetStore.nowSecs(), fleetStore.staleGraceSecs()),
+  );
 
   const sortedKeys = createMemo(
     () => sortSourceKeys(sources(), stalePksKey()),
@@ -92,9 +95,12 @@ export function SourcesPage() {
                 const ageSecs = createMemo(() =>
                   Math.max(0, fleetStore.nowSecs() - (src()?.last_seen_at ?? 0)),
                 );
-                const stale = createMemo(
-                  () => ageSecs() > (src()?.expected_interval_secs ?? 0) + 30,
-                );
+                const stale = createMemo(() => {
+                  const s = src();
+                  return s
+                    ? isSourceStale(s, fleetStore.nowSecs(), fleetStore.staleGraceSecs())
+                    : false;
+                });
                 const pct = createMemo(() =>
                   Math.min(
                     100,

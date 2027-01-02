@@ -7,6 +7,7 @@ pub const QUERY_MAX_TRANSITIONS_LIMIT: i64 = 50
 pub const QUERY_DEFAULT_MAX_BYTES: u64 = 32_768
 pub const QUERY_MIN_MAX_BYTES: u64 = 512
 pub const QUERY_HARD_MAX_BYTES: u64 = 262_144
+pub const MAX_STALE_GRACE_SECS: i64 = 86_400
 
 /// Error returned by read-only CLI or MCP queries.
 pub struct QueryError {
@@ -229,6 +230,22 @@ pub struct RawQueryCliFlags {
 priv struct RemoteEntityDetail {
     entity: EntityRecord,
     transitions: Vec<TransitionRecord>,
+}
+
+@derive(Copy, std.Json)
+priv struct RemoteHealthResponse {
+    stale_grace_secs: Option<i64> = .None,
+}
+
+/// Clamp `stale_grace_secs` into `[0, MAX_STALE_GRACE_SECS]` (86,400s / 24h).
+pub fn clamp_stale_grace_secs(raw: i64) -> i64 {
+    if raw < 0 {
+        0
+    } else if raw > MAX_STALE_GRACE_SECS {
+        MAX_STALE_GRACE_SECS
+    } else {
+        raw
+    }
 }
 
 /// Clamp `max_bytes` into `[QUERY_MIN_MAX_BYTES, QUERY_HARD_MAX_BYTES]`.
@@ -869,6 +886,33 @@ pub fn build_sources_query_url(hub_url: str) -> str {
     "${trim_trailing_slash(hub_url)}/v1/sources"
 }
 
+/// Build the `GET /v1/healthz` URL for remote hub health and threshold discovery.
+pub fn build_healthz_url(hub_url: str) -> str {
+    "${trim_trailing_slash(hub_url)}/v1/healthz"
+}
+
+/// Extract and clamp `stale_grace_secs` from a `/v1/healthz` HTTP response, falling back
+/// cleanly to `fallback_grace_secs` when the status is non-2xx, JSON decoding fails, or
+/// an older hub omits `stale_grace_secs`.
+pub fn resolve_remote_stale_grace_secs(
+    healthz_status: i64,
+    healthz_body: str,
+    fallback_grace_secs: i64,
+) -> i64 {
+    let fallback = clamp_stale_grace_secs(fallback_grace_secs)
+    if healthz_status < 200 || healthz_status >= 300 {
+        return fallback
+    }
+    let decoded = std.json.decode<RemoteHealthResponse>(healthz_body) catch {
+        std.json.Bad { .. } => return fallback,
+    }
+    if decoded.stale_grace_secs is .Some(v) {
+        clamp_stale_grace_secs(v)
+    } else {
+        fallback
+    }
+}
+
 /// Build the properly encoded `GET /v1/diffs` URL for remote fleet-wide or scoped diff queries.
 pub fn build_diffs_query_url(hub_url: str, opts: DiffQueryOptions, now_secs: i64) -> str {
     let limit = clamp_agent_limit(opts.limit, QUERY_DEFAULT_LIMIT, QUERY_MAX_LIMIT)
@@ -1113,7 +1157,13 @@ pub fn execute_remote_sources_query(
     if status == 404 {
         fail QueryError { message: "hub endpoint /v1/sources returned HTTP 404" }
     }
-    decode_remote_sources(body, opts, now_secs, target.stale_grace_secs)?
+    let fallback = clamp_stale_grace_secs(target.stale_grace_secs)
+    let hz_url = build_healthz_url(target.hub_url)
+    let stale_grace_secs = match (try get_hub_http(hz_url, token)) {
+        .Ok((hz_status, hz_body)) => resolve_remote_stale_grace_secs(hz_status, hz_body, fallback),
+        .Err(_) => fallback,
+    }
+    decode_remote_sources(body, opts, now_secs, stale_grace_secs)?
 }
 
 priv fn parse_cli_i64_strict(flag: str, raw: str) -> i64 fails { ConfigError } {

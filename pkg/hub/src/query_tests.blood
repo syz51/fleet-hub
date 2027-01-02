@@ -765,3 +765,79 @@ test "query anomalies supports state=suppressed and conditionally emits flapping
         assert remote_decoded.items[0].suppressed_by == "planned-reboot"
     }
 }
+
+test "remote sources stale_grace_secs discovery honors /v1/healthz and falls back cleanly" {
+    provide { std.sys.Host } {
+        assert fleet_core.build_healthz_url("http://127.0.0.1:9490") == "http://127.0.0.1:9490/v1/healthz"
+        assert fleet_core.build_healthz_url("http://127.0.0.1:9490/") == "http://127.0.0.1:9490/v1/healthz"
+
+        // Explicit 0 and non-default 120 values from /v1/healthz are honored verbatim.
+        let hz_zero = "{\"ok\":true,\"version\":\"0.3.0\",\"sources_count\":1,\"entities_count\":2,\"active_anomalies\":0,\"critical_anomalies\":0,\"stale_grace_secs\":0}"
+        assert fleet_core.resolve_remote_stale_grace_secs(200, hz_zero, 30) == 0
+
+        let hz_120 = "{\"ok\":true,\"version\":\"0.3.0\",\"sources_count\":1,\"entities_count\":2,\"active_anomalies\":0,\"critical_anomalies\":0,\"stale_grace_secs\":120}"
+        assert fleet_core.resolve_remote_stale_grace_secs(200, hz_120, 30) == 120
+
+        // Older hub response omitting stale_grace_secs (or null / error / non-200) falls back cleanly.
+        let hz_older = "{\"ok\":true,\"version\":\"0.2.0\",\"sources_count\":1,\"entities_count\":2,\"active_anomalies\":0,\"critical_anomalies\":0}"
+        assert fleet_core.resolve_remote_stale_grace_secs(200, hz_older, 30) == 30
+        assert fleet_core.resolve_remote_stale_grace_secs(200, hz_older, 45) == 45
+        assert fleet_core.resolve_remote_stale_grace_secs(200, "{\"ok\":true,\"stale_grace_secs\":null}", 30) == 30
+        assert fleet_core.resolve_remote_stale_grace_secs(404, "{\"error\":\"not_found\"}", 30) == 30
+        assert fleet_core.resolve_remote_stale_grace_secs(500, "internal error", 30) == 30
+        assert fleet_core.resolve_remote_stale_grace_secs(200, "not-json", 30) == 30
+
+        // Out-of-range values are clamped to [0, 86400].
+        assert fleet_core.resolve_remote_stale_grace_secs(200, "{\"stale_grace_secs\":-10}", 30) == 0
+        assert fleet_core.resolve_remote_stale_grace_secs(200, "{\"stale_grace_secs\":999999}", 30) == 86_400
+
+        // End-to-end dispatch against /v1/healthz + /v1/sources for grace=0 and grace=120.
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+        begin_tx(mut store)?
+        upsert_source(mut store, "host@node-a", "node-a", 60, 1000, "ok", "{}")?
+        commit_tx(mut store)?
+
+        let th_zero = fleet_core.default_thresholds()
+        th_zero.stale_grace_secs = 0
+        let cfg_zero = ServerConfig { db_path: ":memory:", thresholds: th_zero }
+        let hz_zero_wire = resp_body_str(
+            move dispatch_request(mut store, cfg_zero, http.Method.Get, "/v1/healthz", "", .None, "", 1075),
+        )?
+        let hz_zero_sep = hz_zero_wire.find("\r\n\r\n")?
+        let hz_zero_body = hz_zero_wire[(hz_zero_sep + 4)..hz_zero_wire.len()].clone()
+
+        let src_wire = resp_body_str(
+            move dispatch_request(mut store, cfg_zero, http.Method.Get, "/v1/sources", "", .None, "", 1075),
+        )?
+        let src_sep = src_wire.find("\r\n\r\n")?
+        let src_body = src_wire[(src_sep + 4)..src_wire.len()].clone()
+
+        // At now=1075 (lag=75s, interval=60s): stale under grace=0, fresh under grace=120.
+        let grace_zero = fleet_core.resolve_remote_stale_grace_secs(200, hz_zero_body, 30)
+        assert grace_zero == 0
+        let res_zero = fleet_core.decode_remote_sources(src_body, fleet_core.SourcesQueryOptions {}, 1075, grace_zero)?
+        assert res_zero.stale_count == 1
+        assert res_zero.items[0].stale
+
+        let th_120 = fleet_core.default_thresholds()
+        th_120.stale_grace_secs = 120
+        let cfg_120 = ServerConfig { db_path: ":memory:", thresholds: th_120 }
+        let hz_120_wire = resp_body_str(
+            move dispatch_request(mut store, cfg_120, http.Method.Get, "/v1/healthz", "", .None, "", 1180),
+        )?
+        let hz_120_sep = hz_120_wire.find("\r\n\r\n")?
+        let hz_120_body = hz_120_wire[(hz_120_sep + 4)..hz_120_wire.len()].clone()
+
+        let grace_120 = fleet_core.resolve_remote_stale_grace_secs(200, hz_120_body, 30)
+        assert grace_120 == 120
+        // At now=1180 (lag=180s == 60 + 120): still fresh.
+        let res_120_fresh = fleet_core.decode_remote_sources(src_body, fleet_core.SourcesQueryOptions {}, 1180, grace_120)?
+        assert res_120_fresh.stale_count == 0
+        assert !res_120_fresh.items[0].stale
+        // At now=1181 (lag=181s > 60 + 120): stale.
+        let res_120_stale = fleet_core.decode_remote_sources(src_body, fleet_core.SourcesQueryOptions {}, 1181, grace_120)?
+        assert res_120_stale.stale_count == 1
+        assert res_120_stale.items[0].stale
+    }
+}

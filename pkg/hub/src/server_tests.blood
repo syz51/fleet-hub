@@ -82,6 +82,7 @@ test "HTTP ingest, auth check, anomaly lifecycle, entity inspector, healthz, and
         assert hz.starts_with("HTTP/1.1 200 ")
         assert hz.contains("\"sources_count\":1")
         assert hz.contains("\"entities_count\":2")
+        assert hz.contains("\"stale_grace_secs\":30")
 
         let met = resp_body_str(move dispatch_request(mut store, cfg, http.Method.Get, "/metrics", "", .None, "", 1050))?
         assert met.starts_with("HTTP/1.1 200 ")
@@ -645,5 +646,37 @@ test "GET /v1/* JSON endpoints negotiate gzip compression with Vary: Accept-Enco
         assert !small_hdrs.contains("Content-Encoding: gzip")
         assert small_hdrs.contains("Vary: Accept-Encoding")
         assert std.text.from_utf8(small_body)? == "[]"
+    }
+}
+
+test "GET /v1/healthz exposes configured and clamped stale_grace_secs" {
+    provide { std.sys.Host } {
+        let store = open_memory_store()?
+        defer { close_store(move store) }
+
+        let cases: [(i64, i64)] = [
+            (30, 30),
+            (0, 0),
+            (120, 120),
+            (-15, 0),
+            (100_000, 86_400),
+        ]
+        for i in 0..cases.len() {
+            let (raw_grace, expected_grace) = cases[i]
+            let th = fleet_core.default_thresholds()
+            th.stale_grace_secs = raw_grace
+            let cfg = ServerConfig {
+                db_path: ":memory:",
+                port: 9490,
+                ingest_token: "",
+                thresholds: th,
+            }
+            let wire = resp_body_str(
+                move dispatch_request(mut store, cfg, http.Method.Get, "/v1/healthz", "", .None, "", 1000),
+            )?
+            assert wire.starts_with("HTTP/1.1 200 ")
+            assert wire.contains("\"ok\":true")
+            assert wire.contains("\"stale_grace_secs\":$expected_grace")
+        }
     }
 }

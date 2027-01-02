@@ -2,10 +2,13 @@ import { describe, expect, test } from "vite-plus/test";
 import { createCollection, createLiveQueryCollection, eq, localOnlyCollectionOptions } from "@tanstack/db";
 import {
   CLOCK_TICK_MS,
+  DEFAULT_STALE_GRACE_SECS,
   OPEN_ANOMALIES_LIMIT,
   computeStaleSourceKey,
   isHeartbeatOnlyIngest,
   isOpenAnomaliesTruncated,
+  isSourceStale,
+  resolveStaleGraceSecs,
   sortSourceKeys,
   type SourceKeyedRecord,
 } from "../db/fleetStore";
@@ -410,5 +413,29 @@ describe("fleetStore SSE heartbeat classification & idle clock", () => {
     const keyAt1081 = computeStaleSourceKey(sources, 1081);
     expect(keyAt1081).toBe("node-b::s2");
     expect(sortSourceKeys(sources, keyAt1081)).toEqual(["node-b::s2", "node-a::s1"]);
+
+    // Configured stale_grace_secs=0 marks s2 stale at 990 + 60 + 1 = 1051 (and fresh at 1050).
+    expect(computeStaleSourceKey(sources, 1050, 0)).toBe("");
+    expect(computeStaleSourceKey(sources, 1051, 0)).toBe("node-b::s2");
+    expect(isSourceStale(sources[1], 1050, 0)).toBe(false);
+    expect(isSourceStale(sources[1], 1051, 0)).toBe(true);
+
+    // Configured stale_grace_secs=120 keeps s2 fresh past 1081 and marks stale at 990 + 60 + 121 = 1171.
+    expect(computeStaleSourceKey(sources, 1081, 120)).toBe("");
+    expect(computeStaleSourceKey(sources, 1170, 120)).toBe("");
+    expect(computeStaleSourceKey(sources, 1171, 120)).toBe("node-b::s2");
+    expect(isSourceStale(sources[1], 1170, 120)).toBe(false);
+    expect(isSourceStale(sources[1], 1171, 120)).toBe(true);
+  });
+
+  test("resolveStaleGraceSecs honors 0 and custom values, clamps bounds, and falls back to 30 on older hubs", () => {
+    expect(resolveStaleGraceSecs(null)).toBe(DEFAULT_STALE_GRACE_SECS);
+    expect(resolveStaleGraceSecs(undefined)).toBe(DEFAULT_STALE_GRACE_SECS);
+    expect(resolveStaleGraceSecs(baseHealth)).toBe(DEFAULT_STALE_GRACE_SECS);
+    expect(resolveStaleGraceSecs({ stale_grace_secs: 0 })).toBe(0);
+    expect(resolveStaleGraceSecs({ stale_grace_secs: 120 })).toBe(120);
+    expect(resolveStaleGraceSecs({ stale_grace_secs: -15 })).toBe(0);
+    expect(resolveStaleGraceSecs({ stale_grace_secs: 999_999 })).toBe(86_400);
+    expect(resolveStaleGraceSecs({ stale_grace_secs: Number.NaN })).toBe(DEFAULT_STALE_GRACE_SECS);
   });
 });

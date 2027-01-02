@@ -1101,3 +1101,43 @@ describe("ensureEntitiesQueryLoaded and loadMoreEntitiesQuery server-filtered pa
     expect(entitiesQueryCollection.toArray.length).toBe(0);
   });
 });
+
+describe("fleetStore.staleGraceSecs integration with /v1/healthz", () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(fleetApi, "anomalies").mockResolvedValue([]);
+    vi.spyOn(fleetApi, "sources").mockResolvedValue([]);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test("tracks configured stale_grace_secs (0 and 120), clamps extremes, and falls back to 30 on older hubs", async () => {
+    const hzSpy = vi.spyOn(fleetApi, "healthz");
+
+    // Older hub omitting stale_grace_secs falls back to 30.
+    hzSpy.mockResolvedValueOnce(makeHealth(1));
+    await refreshCore();
+    expect(fleetStore.staleGraceSecs()).toBe(30);
+
+    // Explicit 0 is preserved (not treated as falsy).
+    hzSpy.mockResolvedValueOnce({ ...makeHealth(1), stale_grace_secs: 0 });
+    await refreshCore();
+    expect(fleetStore.staleGraceSecs()).toBe(0);
+
+    // Non-default 120 is propagated.
+    hzSpy.mockResolvedValueOnce({ ...makeHealth(1), stale_grace_secs: 120 });
+    await refreshCore();
+    expect(fleetStore.staleGraceSecs()).toBe(120);
+
+    // Out-of-range values are clamped.
+    hzSpy.mockResolvedValueOnce({ ...makeHealth(1), stale_grace_secs: -10 });
+    await refreshCore();
+    expect(fleetStore.staleGraceSecs()).toBe(0);
+
+    hzSpy.mockResolvedValueOnce({ ...makeHealth(1), stale_grace_secs: 100_000 });
+    await refreshCore();
+    expect(fleetStore.staleGraceSecs()).toBe(86_400);
+  });
+});

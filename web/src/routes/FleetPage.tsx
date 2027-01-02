@@ -5,6 +5,7 @@ import {
   ensureEntitiesLoaded,
   entitiesCollection,
   fleetStore,
+  isSourceStale,
   registerViewConsumer,
   sourcesCollection,
 } from "../db/fleetStore";
@@ -151,9 +152,8 @@ export function FleetPage() {
                 {(row) => {
                   const staleSources = () => {
                     const now = fleetStore.nowSecs();
-                    return row.hostSources.filter(
-                      (s) => now - s.last_seen_at > s.expected_interval_secs + 30,
-                    ).length;
+                    const grace = fleetStore.staleGraceSecs();
+                    return row.hostSources.filter((s) => isSourceStale(s, now, grace)).length;
                   };
                   return (
                   <tr

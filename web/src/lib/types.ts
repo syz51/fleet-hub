@@ -26,6 +26,7 @@ export interface HealthResponse {
   entities_count: number;
   active_anomalies: number;
   critical_anomalies: number;
+  stale_grace_secs?: number;
 }
 
 export interface AnomalyRecord {
