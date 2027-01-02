@@ -1506,4 +1506,108 @@ describe("extractDomainMetrics", () => {
       { label: "Error", value: "connection refused", tone: "crit" },
     ]);
   });
+
+  test("does not hijack config_sync, static_expiry, agent_board_deploy_train, or notification_health payloads", () => {
+    // Regression: ConfigSyncPayload serializes freshness_tracked/last_sync_at/last_sync_ts and must not trigger isStoragePool.
+    const configSync = extractDomainMetrics("drift", {
+      name: "dotfiles",
+      role: "workstation",
+      checkout_path: "/home/user/.dotfiles",
+      resolved_path: "/home/user/.dotfiles",
+      is_symlink: false,
+      broken_symlink: false,
+      healthy: false,
+      status: "dirty",
+      commit_sha: "abc1234",
+      branch: "main",
+      expected_sha: "def5678",
+      upstream_sha: "def5678",
+      dirty: true,
+      check_dirty: true,
+      align_across_hosts: true,
+      freshness_tracked: true,
+      last_sync_at: "2027-01-01T00:00:00Z",
+      last_sync_ts: 1_798_761_600,
+      max_age_secs: 86400,
+      critical_age_secs: 172800,
+      error: "uncommitted changes",
+    });
+    expect(configSync.bar).toBeUndefined();
+    expect(configSync.chips.find((c) => c.label === "Last Sync")).toBeUndefined();
+    expect(configSync.chips.find((c) => c.label === "Health")).toBeUndefined();
+    expect(configSync.chips.some((c) => c.label === "checkout path" && c.value === "/home/user/.dotfiles")).toBe(true);
+    expect(configSync.chips.some((c) => c.label === "Status" && c.value === "dirty")).toBe(true);
+
+    // Regression: StaticExpiryPayload with has_usage=true, limit/used/provider, and warn_pct=0/critical_pct=0 must not trigger isCloudBudget.
+    const staticExpiryUsage = extractDomainMetrics("budget", {
+      name: "monthly-transfer",
+      item_kind: "bandwidth_cap",
+      provider: "example-isp",
+      owner: "ops",
+      auto_renew: false,
+      has_expiry: false,
+      expires_at: "",
+      expires_ts: 0,
+      has_usage: true,
+      used: 960,
+      limit: 1000,
+      unit: "GB",
+      used_pct: 96,
+      period: "monthly",
+      reset_day: 1,
+      warn_pct: 0,
+      critical_pct: 0,
+      usage_observed_at: 1_800_000_000,
+      usage_max_age_secs: 86400,
+      severity: "",
+      error: "",
+    });
+    expect(staticExpiryUsage.bar).toEqual({ label: "Used", pct: 96, tone: "crit" });
+    expect(staticExpiryUsage.chips).toContainEqual({ label: "Used", value: "96%", tone: "crit" });
+    expect(staticExpiryUsage.chips.find((c) => c.label === "Usage")).toBeUndefined();
+
+    // Regression: AgentBoardDeployTrainPayload serializes last_success_at and must not trigger isBackupStatus.
+    const deployTrain = extractDomainMetrics("deploy", {
+      status: "failed",
+      healthy: false,
+      last_run_at: "2027-01-02T10:00:00Z",
+      last_success_at: "2027-01-01T00:00:00Z",
+      age_secs: -1,
+      max_age_secs: 86400,
+      failed_hosts_count: 2,
+      failed_hosts_summary: "node-a, node-b",
+      pending_commits: 5,
+      error: "rollout failed",
+      summary: "2 hosts failed",
+    });
+    expect(deployTrain.bar).toBeUndefined();
+    expect(deployTrain.chips.find((c) => c.label === "Health")).toBeUndefined();
+    expect(deployTrain.chips).toEqual([
+      { label: "Status", value: "failed" },
+      { label: "healthy", value: "false" },
+      { label: "last run at", value: "2027-01-02T10:00:00Z" },
+      { label: "last success at", value: "2027-01-01T00:00:00Z" },
+      { label: "age secs", value: "-1" },
+      { label: "max age secs", value: "86400" },
+    ]);
+
+    // Regression: NotificationHealthPayload serializes last_success_at and must not trigger isBackupStatus.
+    const notifHealth = extractDomainMetrics("notification", {
+      channel: "webhook",
+      healthy: false,
+      last_success_at: "2027-01-01T00:00:00Z",
+      last_failure_at: "2027-01-02T10:00:00Z",
+      consecutive_failures: 4,
+      last_error: "502 bad gateway",
+    });
+    expect(notifHealth.chips.filter((c) => c.label === "Health")).toEqual([
+      { label: "Health", value: "Failing", tone: "crit" },
+    ]);
+    expect(notifHealth.chips).toEqual([
+      { label: "Channel", value: "webhook", tone: "info" },
+      { label: "Health", value: "Failing", tone: "crit" },
+      { label: "Consecutive Failures", value: "4", tone: "crit" },
+      { label: "Last Error", value: "502 bad gateway", tone: "crit" },
+    ]);
+  });
 });

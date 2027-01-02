@@ -131,9 +131,14 @@ export function extractDomainMetrics(
       num("percentage_used") === undefined &&
       num("available_spare") === undefined &&
       (str("provider") !== undefined || num("remaining_pct") !== undefined || str("reset_at") !== undefined));
+  const isStaticExpiry =
+    bool("has_usage") !== undefined ||
+    bool("has_expiry") !== undefined ||
+    str("item_kind") !== undefined;
   const isCloudBudget =
     !isAiQuota &&
     !isTokenBurn &&
+    !isStaticExpiry &&
     (num("spend_cents") !== undefined ||
       num("budget_cents") !== undefined ||
       num("noncurrent_gb") !== undefined ||
@@ -144,24 +149,29 @@ export function extractDomainMetrics(
       (num("limit") !== undefined && num("used") !== undefined && str("provider") !== undefined));
   const isBackupStatus =
     num("last_success_ts") !== undefined ||
-    str("last_success_at") !== undefined ||
     num("snapshot_count") !== undefined ||
     str("snapshot_id") !== undefined ||
     bool("integrity_tracked") !== undefined ||
     bool("integrity_has_result") !== undefined ||
     bool("integrity_ok") !== undefined ||
     num("integrity_checked_ts") !== undefined;
+  const isConfigSync =
+    typeof data.checkout_path === "string" ||
+    typeof data.commit_sha === "string" ||
+    bool("dirty") !== undefined ||
+    bool("check_dirty") !== undefined ||
+    bool("align_across_hosts") !== undefined;
   const isStoragePool =
     !isBackupStatus &&
     !isCloudBudget &&
+    !isConfigSync &&
     (num("quota_bytes") !== undefined ||
       num("free_bytes") !== undefined ||
       num("free_warn_gib") !== undefined ||
       num("free_critical_gib") !== undefined ||
-      bool("freshness_tracked") !== undefined ||
-      num("last_sync_ts") !== undefined ||
-      str("last_sync_at") !== undefined ||
-      (num("used_bytes") !== undefined && (num("used_pct") !== undefined || str("backend") !== undefined)));
+      (num("used_bytes") !== undefined && (num("used_pct") !== undefined || str("backend") !== undefined)) ||
+      (str("backend") !== undefined &&
+        (bool("freshness_tracked") !== undefined || num("last_sync_ts") !== undefined || str("last_sync_at") !== undefined)));
 
   // Resource / Storage / Quota gauges
   const pctFields: Array<[string, string]> = [
@@ -1524,14 +1534,8 @@ export function extractDomainMetrics(
   }
 
   // systemd journald disk footprint telemetry
-  const isStoragePoolPayload =
-    num("quota_bytes") !== undefined ||
-    num("free_bytes") !== undefined ||
-    num("used_pct") !== undefined ||
-    bool("freshness_tracked") !== undefined ||
-    str("backend") !== undefined;
   const isJournaldUsage =
-    !isStoragePoolPayload &&
+    !isStoragePool &&
     !isDockerDiskUsage &&
     (num("used_mb") !== undefined ||
       (num("used_bytes") !== undefined && (category === "resource" || num("warn_mb") !== undefined || num("critical_mb") !== undefined)));
