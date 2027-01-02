@@ -4,9 +4,11 @@ import {
   anomaliesCollection,
   ensureAnomalyStateLoaded,
   fleetStore,
+  loadMoreAnomalyState,
   mutateAnomaly,
   registerViewConsumer,
   sourcesCollection,
+  type PaginatedAnomalyState,
 } from "../db/fleetStore";
 import { useCollectionRows } from "../db/useLiveQuery";
 import { EvidenceCard } from "../components/EvidenceCard";
@@ -48,6 +50,10 @@ function shallowArrayEq<T>(a: readonly T[], b: readonly T[]): boolean {
   return true;
 }
 
+function isPaginatedAnomalyState(st: AnomalyState): st is PaginatedAnomalyState {
+  return st === "suppressed" || st === "resolved";
+}
+
 function severityStyles(sev: string): { accent: string; soft: string; text: string } {
   if (sev === "critical") return { accent: "var(--crit)", soft: "var(--crit-soft)", text: "var(--crit-text)" };
   if (sev === "info") return { accent: "var(--info)", soft: "var(--info-soft)", text: "var(--info-text)" };
@@ -71,27 +77,65 @@ export function TriagePage() {
     return raw && VALID_STATES.includes(raw) ? raw : "active";
   });
 
-  // Lazy-load suppressed/resolved anomalies only when those tabs are selected,
-  // and keep them live-refreshed only while viewed.
+  const sevFilter = () => search().severity?.trim() || "";
+  const catFilter = () => search().category?.trim() || "";
+  const hostFilter = () => search().host?.trim() || "";
+  const grouped = () => search().grouped !== false;
+
+  // Keep suppressed/resolved tabs registered as active view consumers while selected.
   createEffect(
     () => activeState(),
     (st) => {
-      if (st === "suppressed" || st === "resolved") {
-        const release = registerViewConsumer(st);
-        void ensureAnomalyStateLoaded(st);
-        return release;
+      if (isPaginatedAnomalyState(st)) {
+        return registerViewConsumer(st);
       }
       return undefined;
+    },
+  );
+
+  // Lazy-load suppressed/resolved anomalies with active server-side URL filters.
+  createEffect(
+    () => [activeState(), sevFilter(), catFilter(), hostFilter()] as const,
+    ([st, severity, category, host]) => {
+      if (isPaginatedAnomalyState(st)) {
+        void ensureAnomalyStateLoaded(st, { severity, category, host });
+      }
+    },
+  );
+
+  // Re-fetch active filtered suppressed/resolved tab after a session token change reloads core state.
+  createEffect(
+    () => fleetStore.coreLoaded(),
+    (loaded) => {
+      const st = activeState();
+      if (!loaded || !isPaginatedAnomalyState(st)) return;
+      const alreadyLoaded =
+        st === "suppressed" ? fleetStore.suppressedLoaded() : fleetStore.resolvedLoaded();
+      if (!alreadyLoaded) {
+        void ensureAnomalyStateLoaded(st, {
+          severity: sevFilter(),
+          category: catFilter(),
+          host: hostFilter(),
+        });
+      }
     },
   );
 
   const isTabLoading = () =>
     (activeState() === "suppressed" && fleetStore.suppressedLoading()) ||
     (activeState() === "resolved" && fleetStore.resolvedLoading());
-  const sevFilter = () => search().severity || "";
-  const catFilter = () => search().category || "";
-  const hostFilter = () => search().host || "";
-  const grouped = () => search().grouped !== false;
+  const activeTabHasMore = () =>
+    (activeState() === "suppressed" && fleetStore.suppressedHasMore()) ||
+    (activeState() === "resolved" && fleetStore.resolvedHasMore());
+  const activeTabLoadingMore = () =>
+    (activeState() === "suppressed" && fleetStore.suppressedLoadingMore()) ||
+    (activeState() === "resolved" && fleetStore.resolvedLoadingMore());
+  const handleLoadOlder = () => {
+    const st = activeState();
+    if (isPaginatedAnomalyState(st)) {
+      void loadMoreAnomalyState(st);
+    }
+  };
 
   const updateSearch = (patch: Partial<TriageSearch>) => {
     const next: TriageSearch = {
@@ -146,8 +190,10 @@ export function TriagePage() {
     return anomalies().filter((a) => a.state === st);
   });
 
-  // Facets calculated over current state rows
+  // Facets calculated over current state rows (plus known facets on server-filtered tabs
+  // so selecting a host/category filter keeps other choices clickable).
   const facets = createMemo(() => {
+    const st = activeState();
     const rows = stateRows();
     const bySev = new Map<string, number>();
     const byCat = new Map<string, number>();
@@ -156,6 +202,30 @@ export function TriagePage() {
       bySev.set(r.severity, (bySev.get(r.severity) ?? 0) + 1);
       byCat.set(r.category, (byCat.get(r.category) ?? 0) + 1);
       byHost.set(r.host, (byHost.get(r.host) ?? 0) + 1);
+    }
+    if (isPaginatedAnomalyState(st)) {
+      const knownCats =
+        st === "suppressed"
+          ? fleetStore.knownSuppressedCategories()
+          : fleetStore.knownResolvedCategories();
+      const knownHosts =
+        st === "suppressed"
+          ? fleetStore.knownSuppressedHosts()
+          : fleetStore.knownResolvedHosts();
+      for (const c of knownCats) {
+        if (c && !byCat.has(c)) byCat.set(c, 0);
+      }
+      const activeCat = catFilter();
+      if (activeCat && !byCat.has(activeCat)) byCat.set(activeCat, 0);
+
+      for (const s of sources()) {
+        if (s.host && !byHost.has(s.host)) byHost.set(s.host, 0);
+      }
+      for (const h of knownHosts) {
+        if (h && !byHost.has(h)) byHost.set(h, 0);
+      }
+      const activeHost = hostFilter();
+      if (activeHost && !byHost.has(activeHost)) byHost.set(activeHost, 0);
     }
     const categoryNames = Array.from(byCat.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -613,6 +683,9 @@ export function TriagePage() {
               const isLazyUnloaded = () =>
                 (st === "suppressed" && !fleetStore.suppressedLoaded()) ||
                 (st === "resolved" && !fleetStore.resolvedLoaded());
+              const isLazyHasMore = () =>
+                (st === "suppressed" && fleetStore.suppressedHasMore()) ||
+                (st === "resolved" && fleetStore.resolvedHasMore());
               return (
                 <button
                   type="button"
@@ -632,7 +705,7 @@ export function TriagePage() {
                       color: selected() ? "var(--text)" : "var(--text-muted)",
                     }}
                   >
-                    {isLazyUnloaded() ? "–" : count()}
+                    {isLazyUnloaded() ? "–" : isLazyHasMore() ? `${count()}+` : count()}
                   </span>
                 </button>
               );
@@ -689,6 +762,8 @@ export function TriagePage() {
                 {(sev) => {
                   const selected = () => sevFilter() === sev;
                   const count = () => facets().bySev.get(sev) ?? 0;
+                  const hideCount = () =>
+                    isPaginatedAnomalyState(activeState()) && Boolean(sevFilter()) && !selected();
                   const st = severityStyles(sev);
                   return (
                     <button
@@ -703,14 +778,26 @@ export function TriagePage() {
                     >
                       <span class="h-1.5 w-1.5 rounded-full" style={{ background: st.accent }} />
                       <span>{sev}</span>
-                      <span class="font-mono text-[10.5px] tabular-nums" style={{ color: "var(--text-muted)" }}>
-                        {count()}
-                      </span>
+                      <Show when={!hideCount()}>
+                        <span class="font-mono text-[10.5px] tabular-nums" style={{ color: "var(--text-muted)" }}>
+                          {count()}
+                        </span>
+                      </Show>
                     </button>
                   );
                 }}
               </For>
             </div>
+            <Show when={hasFilters() && hostKeys().length === 0}>
+              <button
+                type="button"
+                onClick={() => updateSearch({ severity: "", category: "", host: "" })}
+                class="ml-auto inline-flex min-h-[40px] items-center rounded-md px-2 py-1 text-xs font-medium hover:underline sm:min-h-0"
+                style={{ color: "var(--accent)" }}
+              >
+                Clear filters
+              </button>
+            </Show>
           </div>
 
           <Show when={categoryKeys().length > 0}>
@@ -723,6 +810,8 @@ export function TriagePage() {
                   {(cat) => {
                     const selected = () => catFilter() === cat;
                     const cnt = () => facets().byCat.get(cat) ?? 0;
+                    const hideCount = () =>
+                      isPaginatedAnomalyState(activeState()) && Boolean(catFilter()) && !selected();
                     return (
                       <button
                         type="button"
@@ -735,7 +824,9 @@ export function TriagePage() {
                         }}
                       >
                         <span>{cat}</span>
-                        <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt()}</span>
+                        <Show when={!hideCount()}>
+                          <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt()}</span>
+                        </Show>
                       </button>
                     );
                   }}
@@ -754,6 +845,8 @@ export function TriagePage() {
                   {(h) => {
                     const selected = () => hostFilter() === h;
                     const cnt = () => facets().byHost.get(h) ?? 0;
+                    const hideCount = () =>
+                      isPaginatedAnomalyState(activeState()) && Boolean(hostFilter()) && !selected();
                     return (
                       <button
                         type="button"
@@ -766,7 +859,9 @@ export function TriagePage() {
                         }}
                       >
                         <span>{h}</span>
-                        <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt()}</span>
+                        <Show when={!hideCount()}>
+                          <span class="tabular-nums" style={{ color: "var(--text-muted)" }}>{cnt()}</span>
+                        </Show>
                       </button>
                     );
                   }}
@@ -839,6 +934,10 @@ export function TriagePage() {
                 <div class="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
                   <span class="tabular-nums">
                     Showing {filtered().length} {STATE_LABELS[activeState()].toLowerCase()} item{filtered().length === 1 ? "" : "s"}
+                    <Show when={activeTabHasMore()}>
+                      {" "}
+                      <span style={{ color: "var(--text-secondary)" }}>(more available)</span>
+                    </Show>
                   </span>
                   <span class="hidden sm:inline">
                     Keys: <kbd class="rounded border px-1" style={{ "border-color": "var(--border)" }}>j</kbd>/<kbd class="rounded border px-1" style={{ "border-color": "var(--border)" }}>k</kbd> move · <kbd class="rounded border px-1" style={{ "border-color": "var(--border)" }}>e</kbd> evidence · <kbd class="rounded border px-1" style={{ "border-color": "var(--border)" }}>a</kbd> ack · <kbd class="rounded border px-1" style={{ "border-color": "var(--border)" }}>Enter</kbd> inspect
@@ -869,6 +968,26 @@ export function TriagePage() {
                     <For each={clusterKeys()}>{(key) => <ClusterSection clusterKey={key} />}</For>
 
                     <For each={singleIds()}>{(id) => <AnomalyCard id={id} />}</For>
+                  </div>
+                </Show>
+
+                <Show when={activeTabHasMore()}>
+                  <div class="flex items-center justify-center pt-2">
+                    <button
+                      type="button"
+                      disabled={activeTabLoadingMore()}
+                      onClick={() => handleLoadOlder()}
+                      class="inline-flex min-h-[40px] items-center justify-center rounded-lg border px-3.5 py-1.5 font-mono text-xs font-medium transition-colors hover:border-[var(--border-strong)] disabled:opacity-50 sm:min-h-8"
+                      style={{
+                        background: "var(--surface)",
+                        "border-color": "var(--border)",
+                        color: "var(--accent)",
+                      }}
+                    >
+                      {activeTabLoadingMore()
+                        ? `Loading older ${STATE_LABELS[activeState()].toLowerCase()}...`
+                        : `Load older ${STATE_LABELS[activeState()].toLowerCase()}`}
+                    </button>
                   </div>
                 </Show>
               </div>

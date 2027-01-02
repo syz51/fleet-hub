@@ -101,8 +101,27 @@ export function formatApiError(context: string, err: unknown): string {
 
 export const fleetApi = {
   healthz: () => apiFetch<HealthResponse>("/v1/healthz"),
-  anomalies: (state: string, limit = 1000) =>
-    apiFetch<AnomalyRecord[]>(`/v1/anomalies?state=${encodeURIComponent(state)}&limit=${limit}`),
+  anomalies: (
+    state: string,
+    limit = 1000,
+    params?: {
+      severity?: string;
+      category?: string;
+      host?: string;
+      offset?: number;
+    },
+  ) => {
+    const qs = new URLSearchParams();
+    qs.set("state", state);
+    if (params?.severity) qs.set("severity", params.severity);
+    if (params?.category) qs.set("category", params.category);
+    if (params?.host) qs.set("host", params.host);
+    qs.set("limit", String(limit));
+    if (params?.offset !== undefined && Number.isFinite(params.offset)) {
+      qs.set("offset", String(Math.max(0, Math.trunc(params.offset))));
+    }
+    return apiFetch<AnomalyRecord[]>(`/v1/anomalies?${qs.toString()}`);
+  },
   sources: () => apiFetch<SourceRecord[]>("/v1/sources"),
   entities: (
     params?: {

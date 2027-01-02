@@ -6,11 +6,14 @@ import {
   createRouter,
 } from "@tanstack/solid-router";
 import {
+  ANOMALY_STATE_PAGE_SIZE,
   DIFFS_SERVER_PAGE_SIZE,
   ENTITIES_MAX_CLIENT_ROWS,
   ENTITIES_PAGE_SIZE,
+  anomaliesCollection,
   buildEntitiesSearch,
   diffsCollection,
+  ensureAnomalyStateLoaded,
   ensureDiffsLoaded,
   ensureEntitiesLoaded,
   ensureEntitiesQueryLoaded,
@@ -18,9 +21,11 @@ import {
   entitiesQueryCollection,
   fleetStore,
   isEntitiesTruncated,
+  loadMoreAnomalyState,
   loadMoreDiffs,
   loadMoreEntitiesQuery,
   refreshCore,
+  registerViewConsumer,
   resetEntitiesQuery,
   updateSessionToken,
   validateEntitiesSearch,
@@ -34,7 +39,7 @@ import {
   collectEntityKinds,
   createEntitiesSearchSync,
 } from "../routes/EntitiesPage";
-import type { EntityRecord, HealthResponse, TransitionRecord } from "../lib/types";
+import type { AnomalyRecord, EntityRecord, HealthResponse, TransitionRecord } from "../lib/types";
 
 function makeEntity(index: number, overrides: Partial<EntityRecord> = {}): EntityRecord {
   const host = `node-${(index % 4) + 1}`;
@@ -1139,5 +1144,465 @@ describe("fleetStore.staleGraceSecs integration with /v1/healthz", () => {
     hzSpy.mockResolvedValueOnce({ ...makeHealth(1), stale_grace_secs: 100_000 });
     await refreshCore();
     expect(fleetStore.staleGraceSecs()).toBe(86_400);
+  });
+});
+
+function makeAnomaly(
+  id: number,
+  overrides: Partial<AnomalyRecord> = {},
+): AnomalyRecord {
+  const host = `node-${(id % 3) + 1}`;
+  return {
+    id,
+    dedup_key: `dedup:${id}`,
+    severity: id % 2 === 0 ? "warn" : "critical",
+    category: id % 2 === 0 ? "resource" : "outage",
+    host,
+    entity_key: `service:svc-${id}`,
+    title: `Anomaly #${id}`,
+    summary: `Summary for #${id}`,
+    evidence_json: "{}",
+    state: "resolved",
+    first_seen_at: 1700000000 + id,
+    last_seen_at: 1700000100 + id,
+    resolved_at: 1700000200 + id,
+    acked_at: 0,
+    snoozed_until: 0,
+    ...overrides,
+  };
+}
+
+function makeAnomalyPage(
+  startId: number,
+  count: number,
+  overrides: Partial<AnomalyRecord> = {},
+): AnomalyRecord[] {
+  return Array.from({ length: count }, (_, i) => makeAnomaly(startId + i, overrides));
+}
+
+describe("fleetApi.anomalies filter and offset serialization", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test("preserves backwards-compatible defaults and forwards optional filters and offset", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response("[]", {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    await fleetApi.anomalies("open");
+    await fleetApi.anomalies("resolved", 200);
+    await fleetApi.anomalies("resolved", 200, { offset: 0 });
+    await fleetApi.anomalies("suppressed", 200, {
+      severity: "critical",
+      category: "outage",
+      host: "node-a",
+      offset: 400,
+    });
+    await fleetApi.anomalies("resolved", 200, { offset: -15 });
+    await fleetApi.anomalies("resolved", 200, { offset: 200.8 });
+    await fleetApi.anomalies("resolved", 200, { offset: Number.NaN });
+    await fleetApi.anomalies("resolved", 200, { offset: Number.POSITIVE_INFINITY });
+
+    const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(urls).toEqual([
+      "/v1/anomalies?state=open&limit=1000",
+      "/v1/anomalies?state=resolved&limit=200",
+      "/v1/anomalies?state=resolved&limit=200&offset=0",
+      "/v1/anomalies?state=suppressed&severity=critical&category=outage&host=node-a&limit=200&offset=400",
+      "/v1/anomalies?state=resolved&limit=200&offset=0",
+      "/v1/anomalies?state=resolved&limit=200&offset=200",
+      "/v1/anomalies?state=resolved&limit=200",
+      "/v1/anomalies?state=resolved&limit=200",
+    ]);
+  });
+});
+
+describe("ensureAnomalyStateLoaded and loadMoreAnomalyState server-filtered pagination", () => {
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(fleetApi, "healthz").mockResolvedValue(makeHealth(0));
+    vi.spyOn(fleetApi, "anomalies").mockResolvedValue([]);
+    vi.spyOn(fleetApi, "sources").mockResolvedValue([]);
+    updateSessionToken("");
+    await refreshCore();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test("forwards server-side filters and paginates resolved anomalies past 200 rows with deduplication", async () => {
+    const activeOpen = makeAnomaly(1, { state: "active", host: "node-a", severity: "critical" });
+    const anomaliesSpy = vi.spyOn(fleetApi, "anomalies").mockImplementation(async (state, _limit, params) => {
+      if (state === "open") return [activeOpen];
+      const offset = params?.offset ?? 0;
+      if (offset === 0) {
+        return makeAnomalyPage(1000, ANOMALY_STATE_PAGE_SIZE, {
+          state: "resolved",
+          host: "node-b",
+          severity: "warn",
+          category: "resource",
+        });
+      }
+      if (offset === ANOMALY_STATE_PAGE_SIZE) {
+        // Boundary shift: 2 IDs overlap with page 0
+        return [
+          makeAnomaly(1198, { state: "resolved", host: "node-b", severity: "warn", category: "resource" }),
+          makeAnomaly(1199, { state: "resolved", host: "node-b", severity: "warn", category: "resource" }),
+          ...makeAnomalyPage(1200, ANOMALY_STATE_PAGE_SIZE - 2, {
+            state: "resolved",
+            host: "node-b",
+            severity: "warn",
+            category: "resource",
+          }),
+        ];
+      }
+      return makeAnomalyPage(1398, 25, {
+        state: "resolved",
+        host: "node-b",
+        severity: "warn",
+        category: "resource",
+      });
+    });
+
+    vi.spyOn(fleetApi, "healthz").mockResolvedValue({
+      ...makeHealth(4),
+      active_anomalies: 1,
+      critical_anomalies: 1,
+    });
+    await refreshCore();
+
+    await ensureAnomalyStateLoaded("resolved", {
+      host: "node-b",
+      severity: "warn",
+      category: "resource",
+    });
+    expect(fleetStore.resolvedLoaded()).toBe(true);
+    expect(fleetStore.resolvedHasMore()).toBe(true);
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(
+      ANOMALY_STATE_PAGE_SIZE,
+    );
+    expect(anomaliesCollection.get(1)?.state).toBe("active");
+
+    await loadMoreAnomalyState("resolved");
+    expect(fleetStore.resolvedHasMore()).toBe(true);
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(
+      ANOMALY_STATE_PAGE_SIZE * 2 - 2,
+    );
+
+    await loadMoreAnomalyState("resolved");
+    expect(fleetStore.resolvedHasMore()).toBe(false);
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(
+      ANOMALY_STATE_PAGE_SIZE * 2 - 2 + 25,
+    );
+
+    // Exhausted loadMoreAnomalyState is a no-op
+    await loadMoreAnomalyState("resolved");
+
+    const resolvedCalls = anomaliesSpy.mock.calls.filter(([state]) => state === "resolved");
+    expect(resolvedCalls).toEqual([
+      [
+        "resolved",
+        ANOMALY_STATE_PAGE_SIZE,
+        { severity: "warn", category: "resource", host: "node-b", offset: 0 },
+      ],
+      [
+        "resolved",
+        ANOMALY_STATE_PAGE_SIZE,
+        {
+          severity: "warn",
+          category: "resource",
+          host: "node-b",
+          offset: ANOMALY_STATE_PAGE_SIZE,
+        },
+      ],
+      [
+        "resolved",
+        ANOMALY_STATE_PAGE_SIZE,
+        {
+          severity: "warn",
+          category: "resource",
+          host: "node-b",
+          offset: ANOMALY_STATE_PAGE_SIZE * 2,
+        },
+      ],
+    ]);
+    // Open anomalies remain intact throughout resolved pagination
+    expect(anomaliesCollection.get(1)?.state).toBe("active");
+  });
+
+  test("handles exact page-size multiple on suppressed tab by clearing hasMore on empty follow-up page", async () => {
+    const anomaliesSpy = vi.spyOn(fleetApi, "anomalies").mockImplementation(async (state, _limit, params) => {
+      if (state !== "suppressed") return [];
+      if ((params?.offset ?? 0) === 0) {
+        return makeAnomalyPage(2000, ANOMALY_STATE_PAGE_SIZE, {
+          state: "suppressed",
+          host: "node-a",
+          category: "outage",
+          suppressed_by: "maint-window",
+        });
+      }
+      return [];
+    });
+
+    await ensureAnomalyStateLoaded("suppressed", { host: "node-a" });
+    expect(fleetStore.suppressedLoaded()).toBe(true);
+    expect(fleetStore.suppressedHasMore()).toBe(true);
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "suppressed").length).toBe(
+      ANOMALY_STATE_PAGE_SIZE,
+    );
+
+    await loadMoreAnomalyState("suppressed");
+    expect(fleetStore.suppressedHasMore()).toBe(false);
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "suppressed").length).toBe(
+      ANOMALY_STATE_PAGE_SIZE,
+    );
+    expect(anomaliesSpy.mock.calls.filter(([s]) => s === "suppressed")).toHaveLength(2);
+  });
+
+  test("resets pagination on filter switch, preserves other states, and retains known facets", async () => {
+    vi.spyOn(fleetApi, "anomalies").mockImplementation(async (state, _limit, params) => {
+      if (state === "suppressed") {
+        return [makeAnomaly(50, { state: "suppressed", host: "node-s", category: "security" })];
+      }
+      if (state === "resolved") {
+        if (!params?.host && !params?.category) {
+          return [
+            makeAnomaly(101, { state: "resolved", host: "node-a", category: "outage" }),
+            makeAnomaly(102, { state: "resolved", host: "node-b", category: "storage" }),
+          ];
+        }
+        if (params?.host === "node-a") {
+          return makeAnomalyPage(500, ANOMALY_STATE_PAGE_SIZE, {
+            state: "resolved",
+            host: "node-a",
+            category: "outage",
+          });
+        }
+        return [];
+      }
+      return [];
+    });
+
+    await ensureAnomalyStateLoaded("suppressed", {});
+    await ensureAnomalyStateLoaded("resolved", {});
+    expect(fleetStore.knownResolvedCategories()).toEqual(["outage", "storage"]);
+    expect(fleetStore.knownResolvedHosts()).toEqual(["node-a", "node-b"]);
+    expect(fleetStore.resolvedHasMore()).toBe(false);
+
+    // Switching resolved filter replaces only resolved rows and preserves suppressed rows
+    await ensureAnomalyStateLoaded("resolved", { host: "node-a" });
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(
+      ANOMALY_STATE_PAGE_SIZE,
+    );
+    expect(anomaliesCollection.get(102)).toBeUndefined();
+    expect(anomaliesCollection.get(50)?.state).toBe("suppressed");
+    expect(fleetStore.resolvedHasMore()).toBe(true);
+    expect(fleetStore.knownResolvedCategories()).toEqual(["outage", "storage"]);
+    expect(fleetStore.knownResolvedHosts()).toEqual(["node-a", "node-b"]);
+
+    await ensureAnomalyStateLoaded("resolved", { host: "node-c" });
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(0);
+    expect(anomaliesCollection.get(50)?.state).toBe("suppressed");
+    expect(fleetStore.resolvedHasMore()).toBe(false);
+    expect(fleetStore.knownResolvedHosts()).toEqual(["node-a", "node-b"]);
+  });
+
+  test("discards stale out-of-order responses when filter switches supersede initial or pagination requests", async () => {
+    const slowHostA = deferred<AnomalyRecord[]>();
+    const slowPage1 = deferred<AnomalyRecord[]>();
+
+    vi.spyOn(fleetApi, "anomalies").mockImplementation(async (state, _limit, params) => {
+      if (state !== "resolved") return [];
+      if (params?.host === "node-a" && (params?.offset ?? 0) === 0) {
+        return slowHostA.promise;
+      }
+      if (params?.host === "node-b" && (params?.offset ?? 0) === 0) {
+        return makeAnomalyPage(3000, ANOMALY_STATE_PAGE_SIZE, {
+          state: "resolved",
+          host: "node-b",
+        });
+      }
+      if (params?.host === "node-b" && params?.offset === ANOMALY_STATE_PAGE_SIZE) {
+        return slowPage1.promise;
+      }
+      return [makeAnomaly(9999, { state: "resolved", host: "node-c", category: "network" })];
+    });
+
+    const staleInitial = ensureAnomalyStateLoaded("resolved", { host: "node-a" });
+    const freshInitial = ensureAnomalyStateLoaded("resolved", { host: "node-b" });
+    await freshInitial;
+
+    slowHostA.resolve([makeAnomaly(111, { state: "resolved", host: "node-a" })]);
+    await staleInitial;
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(
+      ANOMALY_STATE_PAGE_SIZE,
+    );
+    expect(anomaliesCollection.get(111)).toBeUndefined();
+    expect(anomaliesCollection.get(3000)?.host).toBe("node-b");
+
+    // Start loadMoreAnomalyState for node-b, then switch to node-c before page 1 resolves
+    const staleMore = loadMoreAnomalyState("resolved");
+    const switchToC = ensureAnomalyStateLoaded("resolved", { host: "node-c" });
+    await switchToC;
+
+    slowPage1.resolve(makeAnomalyPage(3200, 40, { state: "resolved", host: "node-b" }));
+    await staleMore;
+
+    expect(
+      anomaliesCollection.toArray.filter((a) => a.state === "resolved").map((a) => a.id),
+    ).toEqual([9999]);
+    expect(fleetStore.resolvedHasMore()).toBe(false);
+    expect(fleetStore.resolvedLoadingMore()).toBe(false);
+  });
+
+  test("reconciles multi-page active filter on refreshCore and protects open anomalies from stale pagination", async () => {
+    const release = registerViewConsumer("resolved");
+    try {
+      let openRows: AnomalyRecord[] = [];
+      let refreshPhase = 0;
+      const slowPage2 = deferred<AnomalyRecord[]>();
+      const resolvedRequests: Array<{ host?: string; offset?: number }> = [];
+
+      vi.spyOn(fleetApi, "anomalies").mockImplementation(async (state, _limit, params) => {
+        if (state === "open") return openRows;
+        if (state !== "resolved") return [];
+        resolvedRequests.push({ host: params?.host, offset: params?.offset });
+
+        if (refreshPhase === 0) {
+          if ((params?.offset ?? 0) === 0) {
+            return makeAnomalyPage(4000, ANOMALY_STATE_PAGE_SIZE, {
+              state: "resolved",
+              host: "node-a",
+            });
+          }
+          return makeAnomalyPage(4200, ANOMALY_STATE_PAGE_SIZE, {
+            state: "resolved",
+            host: "node-a",
+          });
+        }
+        if (refreshPhase === 1) {
+          // Page 2 in flight while refreshCore lands
+          if (params?.offset === ANOMALY_STATE_PAGE_SIZE * 2) {
+            return slowPage2.promise;
+          }
+        }
+        // Post-refresh phase: anomaly 4401 re-opened, total resolved shrank to 410 rows
+        if ((params?.offset ?? 0) === 0) {
+          return makeAnomalyPage(4000, ANOMALY_STATE_PAGE_SIZE, {
+            state: "resolved",
+            host: "node-a",
+          });
+        }
+        if (params?.offset === ANOMALY_STATE_PAGE_SIZE) {
+          return makeAnomalyPage(4200, ANOMALY_STATE_PAGE_SIZE, {
+            state: "resolved",
+            host: "node-a",
+          });
+        }
+        return makeAnomalyPage(4402, 10, {
+          state: "resolved",
+          host: "node-a",
+        });
+      });
+
+      await ensureAnomalyStateLoaded("resolved", { host: "node-a" });
+      await loadMoreAnomalyState("resolved");
+      expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(400);
+      expect(fleetStore.resolvedHasMore()).toBe(true);
+
+      // Start loading page 2 while a core refresh lands and re-opens anomaly 4401
+      refreshPhase = 1;
+      const inFlightPage2 = loadMoreAnomalyState("resolved");
+
+      openRows = [makeAnomaly(4401, { state: "active", host: "node-a", severity: "critical" })];
+      vi.spyOn(fleetApi, "healthz").mockResolvedValue({
+        ...makeHealth(4),
+        active_anomalies: 1,
+        critical_anomalies: 1,
+      });
+      await refreshCore();
+
+      // refreshCore must not clobber in-flight loadMoreAnomalyState; anomaly 4401 is active
+      expect(fleetStore.resolvedLoadingMore()).toBe(true);
+      expect(anomaliesCollection.get(4401)?.state).toBe("active");
+
+      // Now page 2 returns containing stale resolved 4401; it must not overwrite active 4401
+      refreshPhase = 2;
+      slowPage2.resolve([
+        makeAnomaly(4401, { state: "resolved", host: "node-a" }),
+        ...makeAnomalyPage(4402, 10, { state: "resolved", host: "node-a" }),
+      ]);
+      await inFlightPage2;
+
+      // Wait for the stale post-loadMore refresh microtasks to settle
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(anomaliesCollection.get(4401)?.state).toBe("active");
+      expect(anomaliesCollection.toArray.filter((a) => a.state === "resolved").length).toBe(410);
+      expect(fleetStore.resolvedHasMore()).toBe(false);
+      // Every resolved request forwarded host=node-a
+      expect(resolvedRequests.every((r) => r.host === "node-a")).toBe(true);
+    } finally {
+      release();
+    }
+  });
+
+  test("cancels stale ensureAnomalyStateLoaded when a newer refreshCore lands mid-flight", async () => {
+    const staleSuppressed = deferred<AnomalyRecord[]>();
+    let openRows: AnomalyRecord[] = [];
+
+    vi.spyOn(fleetApi, "anomalies").mockImplementation(async (state) => {
+      if (state === "open") return openRows;
+      if (state === "suppressed") return staleSuppressed.promise;
+      return [];
+    });
+
+    const slowFetch = ensureAnomalyStateLoaded("suppressed", { host: "node-a" });
+
+    // Core refresh runs mid-flight and re-opens anomaly 88 as active
+    openRows = [makeAnomaly(88, { state: "active", host: "node-a", severity: "critical" })];
+    vi.spyOn(fleetApi, "healthz").mockResolvedValue({
+      ...makeHealth(2),
+      active_anomalies: 1,
+      critical_anomalies: 1,
+    });
+    await refreshCore();
+    expect(anomaliesCollection.get(88)?.state).toBe("active");
+
+    // Stale suppressed response containing 88 must be discarded without overwriting active state
+    staleSuppressed.resolve([makeAnomaly(88, { state: "suppressed", host: "node-a" })]);
+    await slowFetch;
+
+    expect(anomaliesCollection.get(88)?.state).toBe("active");
+    expect(fleetStore.suppressedLoaded()).toBe(false);
+    expect(fleetStore.suppressedLoading()).toBe(false);
+  });
+
+  test("deduplicates concurrent non-forced calls and aborts cleanly on authEpoch change", async () => {
+    const pending = deferred<AnomalyRecord[]>();
+    const anomaliesSpy = vi.spyOn(fleetApi, "anomalies").mockImplementation(async (state) => {
+      if (state === "suppressed") return pending.promise;
+      return [];
+    });
+
+    const p1 = ensureAnomalyStateLoaded("suppressed", { category: "security" });
+    const p2 = ensureAnomalyStateLoaded("suppressed", { category: "security" });
+    expect(anomaliesSpy.mock.calls.filter(([s]) => s === "suppressed")).toHaveLength(1);
+
+    updateSessionToken("rotated-token");
+    pending.resolve([makeAnomaly(77, { state: "suppressed", category: "security" })]);
+    await Promise.all([p1, p2]);
+
+    expect(fleetStore.suppressedLoaded()).toBe(false);
+    expect(fleetStore.suppressedHasMore()).toBe(false);
+    expect(fleetStore.knownSuppressedCategories()).toEqual([]);
+    expect(anomaliesCollection.toArray.filter((a) => a.state === "suppressed").length).toBe(0);
   });
 });
