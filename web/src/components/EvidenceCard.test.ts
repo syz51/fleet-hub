@@ -956,4 +956,658 @@ describe("extractDomainMetrics", () => {
       { label: "Status", value: "shut off" },
     ]);
   });
+
+  test("extracts token_burn tokens/cost/spike vs thresholds, avoids cloud_spend collision, and suppresses -1 sentinels", () => {
+    const res = extractDomainMetrics("budget", {
+      scope: "example/app",
+      scope_type: "project",
+      window: "daily",
+      tokens_total: 64_000_000,
+      tokens_baseline: 20_000_000,
+      cost_cents: 6200,
+      cost_baseline_cents: 2000,
+      currency: "USD",
+      spike_ratio_x100: 320,
+      max_age_secs: -1,
+      telemetry_missing: false,
+      telemetry_error: "",
+      spike_warn_ratio_x100: -1,
+      spike_critical_ratio_x100: -1,
+      daily_tokens_warn: -1,
+      daily_tokens_critical: -1,
+      daily_cost_warn_cents: -1,
+      daily_cost_critical_cents: -1,
+    });
+
+    expect(res.bar).toBeUndefined();
+    // 3.20x is warn (< 400 token_burn crit, NOT cloud_spend's 300 crit) and appears only once.
+    expect(res.chips).toEqual([
+      { label: "Tokens", value: "64M / 20M", tone: "warn" },
+      { label: "Cost", value: "$62.00 / $20.00", tone: "warn" },
+      { label: "Spike", value: "3.20x", tone: "warn" },
+      { label: "Scope", value: "example/app", tone: "info" },
+      { label: "Window", value: "daily" },
+    ]);
+
+    const critPrecomputed = extractDomainMetrics("budget", {
+      scope: "batch-eval",
+      window: "rolling_24h",
+      tokens_total: 0,
+      tokens_baseline: 0,
+      cost_cents: 18500,
+      cost_baseline_cents: 0,
+      currency: "EUR",
+      spike_ratio_x100: 450,
+      daily_cost_critical_cents: 15000,
+      max_age_secs: -1,
+    });
+    expect(critPrecomputed.chips).toEqual([
+      { label: "Cost", value: "EUR 185.00", tone: "crit" },
+      { label: "Spike", value: "4.50x", tone: "crit" },
+      { label: "Scope", value: "batch-eval", tone: "info" },
+      { label: "Window", value: "rolling_24h" },
+    ]);
+
+    const missing = extractDomainMetrics("budget", {
+      scope: "example/app",
+      window: "daily",
+      tokens_total: 0,
+      tokens_baseline: 0,
+      cost_cents: 0,
+      spike_ratio_x100: 0,
+      max_age_secs: -1,
+      telemetry_missing: true,
+      telemetry_error: "usage file missing",
+      daily_tokens_warn: -1,
+    });
+    expect(missing.chips).toEqual([
+      { label: "Telemetry", value: "Missing", tone: "warn" },
+      { label: "Error", value: "usage file missing", tone: "warn" },
+      { label: "Scope", value: "example/app", tone: "info" },
+      { label: "Window", value: "daily" },
+    ]);
+  });
+
+  test("extracts ai_quota bar, 429s, exhausted badge, provider/model/reset_at, and suppresses -1 sentinels", () => {
+    // 93% is warn (< 95% default quota_critical_pct), proving generic pctFields (92% crit) does not preempt it.
+    const warn = extractDomainMetrics("budget", {
+      provider: "example-ai",
+      model: "model-pro",
+      exhausted: false,
+      http_429_count: 8,
+      quota_used_pct: 93,
+      remaining_pct: 7,
+      window_secs: 3600,
+      reset_at: "2027-01-02T15:00:00Z",
+      max_age_secs: -1,
+      telemetry_missing: false,
+      warn_429_count: -1,
+      critical_429_count: -1,
+      quota_warn_pct: -1,
+      quota_critical_pct: -1,
+    });
+
+    expect(warn.bar).toEqual({ label: "AI Quota Used", pct: 93, tone: "warn" });
+    expect(warn.chips).toEqual([
+      { label: "Quota Used", value: "93%", tone: "warn" },
+      { label: "Remaining", value: "7%", tone: "warn" },
+      { label: "HTTP 429s", value: "8", tone: "warn" },
+      { label: "Resets", value: "2027-01-02T15:00:00Z" },
+      { label: "Provider", value: "example-ai", tone: "info" },
+      { label: "Model", value: "model-pro" },
+    ]);
+
+    const exhaustedFromRem = extractDomainMetrics("budget", {
+      provider: "example-ai",
+      model: "model-fast",
+      exhausted: true,
+      http_429_count: 25,
+      quota_used_pct: -1,
+      remaining_pct: 0,
+      max_age_secs: -1,
+      warn_429_count: -1,
+      critical_429_count: -1,
+      quota_warn_pct: -1,
+      quota_critical_pct: -1,
+    });
+    expect(exhaustedFromRem.bar).toEqual({ label: "AI Quota Used", pct: 100, tone: "crit" });
+    expect(exhaustedFromRem.chips).toEqual([
+      { label: "Quota", value: "Exhausted", tone: "crit" },
+      { label: "Quota Used", value: "100%", tone: "crit" },
+      { label: "HTTP 429s", value: "25", tone: "crit" },
+      { label: "Provider", value: "example-ai", tone: "info" },
+      { label: "Model", value: "model-fast" },
+    ]);
+
+    const missing = extractDomainMetrics("budget", {
+      provider: "example-ai",
+      model: "model-pro",
+      exhausted: false,
+      http_429_count: 0,
+      quota_used_pct: -1,
+      remaining_pct: -1,
+      telemetry_missing: true,
+      telemetry_error: "401 unauthorized",
+      warn_429_count: -1,
+    });
+    expect(missing.bar).toBeUndefined();
+    expect(missing.chips).toEqual([
+      { label: "Telemetry", value: "Missing", tone: "warn" },
+      { label: "Error", value: "401 unauthorized", tone: "warn" },
+      { label: "Provider", value: "example-ai", tone: "info" },
+      { label: "Model", value: "model-pro" },
+    ]);
+  });
+
+  test("extracts cloud_budget used_pct bar, usage/limit, spend/budget, noncurrent_pct, and suppresses -1 sentinels", () => {
+    // 93% is warn (< 95% default critical_pct), proving generic pctFields does not emit a duplicate Used chip or crit bar.
+    const res = extractDomainMetrics("budget", {
+      provider: "r2",
+      resource: "backups-bucket",
+      metric: "storage",
+      unit: "gb",
+      used: 930,
+      limit: 1000,
+      used_pct: 93,
+      spend_cents: 4500,
+      budget_cents: 5000,
+      currency: "USD",
+      noncurrent_gb: 600,
+      noncurrent_pct: 65,
+      max_age_secs: -1,
+      telemetry_missing: false,
+      warn_pct: -1,
+      critical_pct: -1,
+      spend_warn_cents: -1,
+      spend_critical_cents: -1,
+      noncurrent_warn_pct: -1,
+      noncurrent_critical_pct: -1,
+    });
+
+    // Critical noncurrent (65% >= 60%) wins bar priority over warn storage used (93% < 95%).
+    expect(res.bar).toEqual({ label: "Noncurrent Versions", pct: 65, tone: "crit" });
+    expect(res.chips).toEqual([
+      { label: "Used", value: "93%", tone: "warn" },
+      { label: "Usage", value: "930/1000 gb", tone: "warn" },
+      { label: "Spend", value: "$45.00 / $50.00", tone: "warn" },
+      { label: "Noncurrent", value: "65% (600 GB)", tone: "crit" },
+      { label: "Provider", value: "r2", tone: "info" },
+      { label: "Resource", value: "backups-bucket" },
+    ]);
+
+    const derived = extractDomainMetrics("budget", {
+      provider: "gdrive",
+      resource: "daily-upload",
+      metric: "upload_cap",
+      unit: "gb",
+      used: 720,
+      limit: 750,
+      used_pct: -1,
+      spend_cents: 0,
+      budget_cents: 0,
+      noncurrent_gb: 0,
+      noncurrent_pct: -1,
+      max_age_secs: -1,
+      warn_pct: -1,
+      critical_pct: -1,
+    });
+    expect(derived.bar).toEqual({ label: "Cloud Budget", pct: 96, tone: "crit" });
+    expect(derived.chips).toEqual([
+      { label: "Used", value: "96%", tone: "crit" },
+      { label: "Usage", value: "720/750 gb", tone: "crit" },
+      { label: "Provider", value: "gdrive", tone: "info" },
+      { label: "Resource", value: "daily-upload" },
+    ]);
+  });
+
+  test("extracts backup_status backend, health, last_success_ts age, snapshot_count, gated integrity_ok, and error", () => {
+    const now = 1_800_000_000;
+    const failed = extractDomainMetrics(
+      "backup",
+      {
+        name: "pg-nightly",
+        backend: "restic",
+        status: "failed",
+        healthy: false,
+        last_success_ts: now - 36 * 3600,
+        snapshot_count: 14,
+        max_age_secs: 86400,
+        critical_age_secs: 172800,
+        integrity_tracked: true,
+        integrity_has_result: true,
+        integrity_ok: false,
+        error: "repository lock timeout",
+      },
+      now,
+    );
+
+    expect(failed.bar).toBeUndefined();
+    expect(failed.chips).toEqual([
+      { label: "Backend", value: "restic", tone: "info" },
+      { label: "Health", value: "Failed", tone: "crit" },
+      { label: "Last Success", value: "1d 12h ago", tone: "warn" },
+      { label: "Snapshots", value: "14" },
+      { label: "Integrity", value: "Failed", tone: "crit" },
+      { label: "Error", value: "repository lock timeout", tone: "crit" },
+      { label: "Status", value: "failed" },
+    ]);
+
+    // Untracked integrity with default integrity_ok=true and snapshot_count=-1 must not leak.
+    const untracked = extractDomainMetrics(
+      "backup",
+      {
+        name: "app-files",
+        backend: "borg",
+        status: "ok",
+        healthy: true,
+        last_success_ts: now - 1800,
+        snapshot_count: -1,
+        max_age_secs: 86400,
+        integrity_tracked: false,
+        integrity_has_result: false,
+        integrity_ok: true,
+        error: "",
+      },
+      now,
+    );
+    expect(untracked.chips).toEqual([
+      { label: "Backend", value: "borg", tone: "info" },
+      { label: "Health", value: "Healthy", tone: "ok" },
+      { label: "Last Success", value: "30m ago", tone: "ok" },
+      { label: "Status", value: "ok" },
+    ]);
+
+    // Tracked integrity without a result shows Unverified rather than leaking default integrity_ok=true.
+    const unverified = extractDomainMetrics(
+      "backup",
+      {
+        name: "db-archive",
+        backend: "restic",
+        status: "ok",
+        healthy: true,
+        last_success_ts: now - 3600,
+        snapshot_count: -1,
+        integrity_tracked: true,
+        integrity_has_result: false,
+        integrity_ok: true,
+      },
+      now,
+    );
+    expect(unverified.chips).toEqual([
+      { label: "Backend", value: "restic", tone: "info" },
+      { label: "Health", value: "Healthy", tone: "ok" },
+      { label: "Last Success", value: "1h ago", tone: "ok" },
+      { label: "Integrity", value: "Unverified", tone: "warn" },
+      { label: "Status", value: "ok" },
+    ]);
+  });
+
+  test("extracts storage_pool used_pct bar, capacity/free bytes, freshness_tracked sync age, and guards sentinels/journald", () => {
+    const now = 1_800_000_000;
+    const GiB = 1024 * 1024 * 1024;
+    const res = extractDomainMetrics(
+      "storage",
+      {
+        name: "tank",
+        backend: "zfs",
+        status: "degraded",
+        healthy: false,
+        used_bytes: 880 * GiB,
+        quota_bytes: 1000 * GiB,
+        free_bytes: 120 * GiB,
+        used_pct: 88,
+        warn_pct: 80,
+        critical_pct: 92,
+        free_warn_gib: 150,
+        free_critical_gib: 50,
+        freshness_tracked: true,
+        last_sync_ts: now - 90_000,
+        max_age_secs: 86400,
+        critical_age_secs: 172800,
+      },
+      now,
+    );
+
+    expect(res.bar).toEqual({ label: "Pool Used", pct: 88, tone: "warn" });
+    expect(res.chips).toEqual([
+      { label: "Backend", value: "zfs", tone: "info" },
+      { label: "Health", value: "Degraded", tone: "warn" },
+      { label: "Used", value: "88%", tone: "warn" },
+      { label: "Capacity", value: "880 GiB / 1000 GiB" },
+      { label: "Free", value: "120 GiB", tone: "warn" },
+      { label: "Last Sync", value: "1d 1h ago", tone: "warn" },
+      { label: "Status", value: "degraded" },
+    ]);
+
+    // -1 sentinels and freshness_tracked=false must not emit bogus size/pct/sync chips or trigger journald_usage.
+    const sentinels = extractDomainMetrics(
+      "storage",
+      {
+        name: "cold-archive",
+        backend: "rclone",
+        status: "faulted",
+        healthy: false,
+        used_bytes: -1,
+        quota_bytes: -1,
+        free_bytes: -1,
+        used_pct: -1,
+        free_warn_gib: -1,
+        free_critical_gib: -1,
+        freshness_tracked: false,
+        last_sync_ts: 0,
+      },
+      now,
+    );
+    expect(sentinels.bar).toBeUndefined();
+    expect(sentinels.chips).toEqual([
+      { label: "Backend", value: "rclone", tone: "info" },
+      { label: "Health", value: "Unhealthy", tone: "crit" },
+      { label: "Status", value: "faulted" },
+    ]);
+  });
+
+  test("extracts sqlite_state db/wal sizes and wal_exists without colliding with postgres_health", () => {
+    const bloated = extractDomainMetrics("resource", {
+      name: "hub-state",
+      path: "/var/lib/fleet-hub/state.db",
+      exists: true,
+      db_size_bytes: 768 * 1024 * 1024,
+      db_size_mb: 768,
+      wal_exists: true,
+      wal_size_bytes: 300 * 1024 * 1024,
+      wal_size_mb: 300,
+      db_warn_mb: 512,
+      db_critical_mb: 2048,
+      wal_warn_mb: 64,
+      wal_critical_mb: 256,
+      error: "",
+    });
+    expect(bloated.bar).toBeUndefined();
+    expect(bloated.chips).toEqual([
+      { label: "DB Size", value: "768 MiB", tone: "warn" },
+      { label: "WAL Size", value: "300 MiB", tone: "crit" },
+      { label: "WAL", value: "Present", tone: "crit" },
+    ]);
+
+    const missing = extractDomainMetrics("resource", {
+      name: "cache-db",
+      path: "/var/lib/app/cache.db",
+      exists: false,
+      optional: false,
+      db_size_bytes: 0,
+      db_size_mb: 0,
+      wal_exists: false,
+      error: "permission denied",
+    });
+    expect(missing.chips).toEqual([
+      { label: "DB File", value: "Missing", tone: "warn" },
+      { label: "Error", value: "permission denied", tone: "warn" },
+    ]);
+
+    // Collision guard: postgres_health payload with db_size_mb must stay in postgres_health only.
+    const pgWithSize = extractDomainMetrics("database", {
+      name: "primary",
+      database: "app",
+      ready: true,
+      connections_used_pct: 40,
+      db_size_mb: 1024,
+      db_size_warn_mb: 512,
+    });
+    expect(pgWithSize.chips.filter((c) => c.label === "DB Size")).toHaveLength(1);
+    expect(pgWithSize.chips.find((c) => c.label === "WAL")).toBeUndefined();
+  });
+
+  test("extracts state_dir entry_count, stale_entry_count, total_mb, and truncated badge", () => {
+    const bloated = extractDomainMetrics("resource", {
+      name: "agent-tmp",
+      path: "/var/tmp/agent-work",
+      exists: true,
+      entry_count: 2450,
+      scanned_entries: 5000,
+      stale_entry_count: 180,
+      total_bytes: 1536 * 1024 * 1024,
+      total_mb: 1536,
+      truncated: true,
+      entries_warn: 500,
+      entries_critical: 2000,
+      size_warn_mb: 1024,
+      size_critical_mb: 4096,
+      stale_entries_warn: 100,
+      stale_entries_critical: 500,
+      error: "",
+    });
+
+    expect(bloated.bar).toBeUndefined();
+    expect(bloated.chips).toEqual([
+      { label: "Entries", value: "2450", tone: "crit" },
+      { label: "Stale Entries", value: "180", tone: "warn" },
+      { label: "Dir Size", value: "1.5 GiB", tone: "warn" },
+      { label: "Scan", value: "Truncated", tone: "warn" },
+    ]);
+
+    const missing = extractDomainMetrics("resource", {
+      name: "spool",
+      path: "/var/spool/app",
+      exists: false,
+      optional: false,
+      entry_count: 0,
+      stale_entry_count: 0,
+      total_mb: 0,
+      truncated: false,
+      error: "stat failed",
+    });
+    expect(missing.chips).toEqual([
+      { label: "Directory", value: "Missing", tone: "warn" },
+      { label: "Error", value: "stat failed", tone: "warn" },
+    ]);
+  });
+
+  test("extracts secret_delivery vault/agent gated on *_checked and rendered template counters", () => {
+    const failing = extractDomainMetrics("security", {
+      name: "prod-secrets",
+      healthy: false,
+      vault_checked: true,
+      vault_reachable: true,
+      vault_initialized: true,
+      vault_sealed: true,
+      agent_checked: true,
+      agent_unit: "vault-agent.service",
+      agent_active: false,
+      agent_state: "failed",
+      templates_checked: 4,
+      templates_stale: 2,
+      templates_missing: 1,
+      templates_empty: 1,
+    });
+
+    expect(failing.bar).toBeUndefined();
+    expect(failing.chips).toEqual([
+      { label: "Vault", value: "Sealed", tone: "crit" },
+      { label: "Secret Agent", value: "failed (vault-agent.service)", tone: "crit" },
+      { label: "Templates Missing", value: "1", tone: "crit" },
+      { label: "Templates Empty", value: "1", tone: "crit" },
+      { label: "Templates Stale", value: "2", tone: "warn" },
+    ]);
+
+    // Unchecked vault/agent defaults must not leak chips.
+    const templatesOnly = extractDomainMetrics("security", {
+      name: "env-templates",
+      healthy: true,
+      vault_checked: false,
+      vault_reachable: false,
+      vault_sealed: true,
+      agent_checked: false,
+      agent_active: false,
+      templates_checked: 3,
+      templates_stale: 0,
+      templates_missing: 0,
+      templates_empty: 0,
+    });
+    expect(templatesOnly.chips).toEqual([{ label: "Templates", value: "3/3 fresh", tone: "ok" }]);
+  });
+
+  test("extracts cloudflared_probe HA connections, protocol, gated QUIC/post-quantum, and unreachable state", () => {
+    const degraded = extractDomainMetrics("availability", {
+      name: "edge-tunnel",
+      healthy: false,
+      metrics_reachable: true,
+      ha_connections: 2,
+      min_ha_connections: 4,
+      critical_ha_connections: 1,
+      protocol: "http2",
+      quic_active: false,
+      require_quic: true,
+      post_quantum_active: false,
+      post_quantum_status: "disabled",
+      require_post_quantum: true,
+      edge_locations: ["sjc", "lax"],
+      error: "",
+    });
+
+    expect(degraded.bar).toBeUndefined();
+    expect(degraded.chips).toEqual([
+      { label: "HA Connections", value: "2/4", tone: "warn" },
+      { label: "Protocol", value: "http2", tone: "warn" },
+      { label: "QUIC", value: "Inactive", tone: "warn" },
+      { label: "Post-Quantum", value: "disabled", tone: "warn" },
+      { label: "Edges", value: "sjc, lax" },
+    ]);
+
+    // Optional QUIC / post-quantum disabled suppresses those chips; 0 HA is crit.
+    const disconnectedOptional = extractDomainMetrics("availability", {
+      name: "edge-tunnel",
+      healthy: false,
+      metrics_reachable: true,
+      ha_connections: 0,
+      min_ha_connections: 4,
+      critical_ha_connections: 1,
+      protocol: "quic",
+      quic_active: false,
+      require_quic: false,
+      post_quantum_active: false,
+      post_quantum_status: "unknown",
+      require_post_quantum: false,
+    });
+    expect(disconnectedOptional.chips).toEqual([
+      { label: "HA Connections", value: "0/4", tone: "crit" },
+      { label: "Protocol", value: "quic", tone: "info" },
+    ]);
+
+    const unreachable = extractDomainMetrics("availability", {
+      name: "edge-tunnel",
+      healthy: false,
+      metrics_reachable: false,
+      ha_connections: 0,
+      min_ha_connections: 4,
+      error: "connection refused",
+    });
+    expect(unreachable.chips).toEqual([
+      { label: "Metrics", value: "Unreachable", tone: "crit" },
+      { label: "Error", value: "connection refused", tone: "crit" },
+    ]);
+  });
+
+  test("does not hijack config_sync, static_expiry, agent_board_deploy_train, or notification_health payloads", () => {
+    // Regression: ConfigSyncPayload serializes freshness_tracked/last_sync_at/last_sync_ts and must not trigger isStoragePool.
+    const configSync = extractDomainMetrics("drift", {
+      name: "dotfiles",
+      role: "workstation",
+      checkout_path: "/home/user/.dotfiles",
+      resolved_path: "/home/user/.dotfiles",
+      is_symlink: false,
+      broken_symlink: false,
+      healthy: false,
+      status: "dirty",
+      commit_sha: "abc1234",
+      branch: "main",
+      expected_sha: "def5678",
+      upstream_sha: "def5678",
+      dirty: true,
+      check_dirty: true,
+      align_across_hosts: true,
+      freshness_tracked: true,
+      last_sync_at: "2027-01-01T00:00:00Z",
+      last_sync_ts: 1_798_761_600,
+      max_age_secs: 86400,
+      critical_age_secs: 172800,
+      error: "uncommitted changes",
+    });
+    expect(configSync.bar).toBeUndefined();
+    expect(configSync.chips.find((c) => c.label === "Last Sync")).toBeUndefined();
+    expect(configSync.chips.find((c) => c.label === "Health")).toBeUndefined();
+    expect(configSync.chips.some((c) => c.label === "checkout path" && c.value === "/home/user/.dotfiles")).toBe(true);
+    expect(configSync.chips.some((c) => c.label === "Status" && c.value === "dirty")).toBe(true);
+
+    // Regression: StaticExpiryPayload with has_usage=true, limit/used/provider, and warn_pct=0/critical_pct=0 must not trigger isCloudBudget.
+    const staticExpiryUsage = extractDomainMetrics("budget", {
+      name: "monthly-transfer",
+      item_kind: "bandwidth_cap",
+      provider: "example-isp",
+      owner: "ops",
+      auto_renew: false,
+      has_expiry: false,
+      expires_at: "",
+      expires_ts: 0,
+      has_usage: true,
+      used: 960,
+      limit: 1000,
+      unit: "GB",
+      used_pct: 96,
+      period: "monthly",
+      reset_day: 1,
+      warn_pct: 0,
+      critical_pct: 0,
+      usage_observed_at: 1_800_000_000,
+      usage_max_age_secs: 86400,
+      severity: "",
+      error: "",
+    });
+    expect(staticExpiryUsage.bar).toEqual({ label: "Used", pct: 96, tone: "crit" });
+    expect(staticExpiryUsage.chips).toContainEqual({ label: "Used", value: "96%", tone: "crit" });
+    expect(staticExpiryUsage.chips.find((c) => c.label === "Usage")).toBeUndefined();
+
+    // Regression: AgentBoardDeployTrainPayload serializes last_success_at and must not trigger isBackupStatus.
+    const deployTrain = extractDomainMetrics("deploy", {
+      status: "failed",
+      healthy: false,
+      last_run_at: "2027-01-02T10:00:00Z",
+      last_success_at: "2027-01-01T00:00:00Z",
+      age_secs: -1,
+      max_age_secs: 86400,
+      failed_hosts_count: 2,
+      failed_hosts_summary: "node-a, node-b",
+      pending_commits: 5,
+      error: "rollout failed",
+      summary: "2 hosts failed",
+    });
+    expect(deployTrain.bar).toBeUndefined();
+    expect(deployTrain.chips.find((c) => c.label === "Health")).toBeUndefined();
+    expect(deployTrain.chips).toEqual([
+      { label: "Status", value: "failed" },
+      { label: "healthy", value: "false" },
+      { label: "last run at", value: "2027-01-02T10:00:00Z" },
+      { label: "last success at", value: "2027-01-01T00:00:00Z" },
+      { label: "age secs", value: "-1" },
+      { label: "max age secs", value: "86400" },
+    ]);
+
+    // Regression: NotificationHealthPayload serializes last_success_at and must not trigger isBackupStatus.
+    const notifHealth = extractDomainMetrics("notification", {
+      channel: "webhook",
+      healthy: false,
+      last_success_at: "2027-01-01T00:00:00Z",
+      last_failure_at: "2027-01-02T10:00:00Z",
+      consecutive_failures: 4,
+      last_error: "502 bad gateway",
+    });
+    expect(notifHealth.chips.filter((c) => c.label === "Health")).toEqual([
+      { label: "Health", value: "Failing", tone: "crit" },
+    ]);
+    expect(notifHealth.chips).toEqual([
+      { label: "Channel", value: "webhook", tone: "info" },
+      { label: "Health", value: "Failing", tone: "crit" },
+      { label: "Consecutive Failures", value: "4", tone: "crit" },
+      { label: "Last Error", value: "502 bad gateway", tone: "crit" },
+    ]);
+  });
 });
