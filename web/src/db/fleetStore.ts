@@ -185,6 +185,14 @@ const [suppressedLoaded, setSuppressedLoaded] = createSignal<boolean>(false);
 const [resolvedLoaded, setResolvedLoaded] = createSignal<boolean>(false);
 const [suppressedLoading, setSuppressedLoading] = createSignal<boolean>(false);
 const [resolvedLoading, setResolvedLoading] = createSignal<boolean>(false);
+const [suppressedLoadingMore, setSuppressedLoadingMore] = createSignal<boolean>(false);
+const [resolvedLoadingMore, setResolvedLoadingMore] = createSignal<boolean>(false);
+const [suppressedHasMore, setSuppressedHasMore] = createSignal<boolean>(false);
+const [resolvedHasMore, setResolvedHasMore] = createSignal<boolean>(false);
+const [knownSuppressedCategories, setKnownSuppressedCategories] = createSignal<string[]>([]);
+const [knownResolvedCategories, setKnownResolvedCategories] = createSignal<string[]>([]);
+const [knownSuppressedHosts, setKnownSuppressedHosts] = createSignal<string[]>([]);
+const [knownResolvedHosts, setKnownResolvedHosts] = createSignal<string[]>([]);
 const [theme, setThemeSignal] = createSignal<ThemePreference>(loadInitialTheme());
 
 export type ActiveViewResource =
@@ -253,9 +261,92 @@ export const CLOCK_TICK_MS = 5_000;
 export const DEFAULT_STALE_GRACE_SECS = 30;
 export const MAX_STALE_GRACE_SECS = 86_400;
 export const OPEN_ANOMALIES_LIMIT = 1000;
+export const ANOMALY_STATE_PAGE_SIZE = 200;
 export const ENTITIES_PAGE_SIZE = 1000;
 export const ENTITIES_MAX_CLIENT_ROWS = 5000;
 export const DIFFS_SERVER_PAGE_SIZE = 150;
+
+export type PaginatedAnomalyState = "suppressed" | "resolved";
+
+export interface AnomalyStateFilter {
+  severity?: string;
+  category?: string;
+  host?: string;
+}
+
+interface NormalizedAnomalyStateFilter {
+  severity: string;
+  category: string;
+  host: string;
+}
+
+function normalizeAnomalyStateFilter(filter?: AnomalyStateFilter): NormalizedAnomalyStateFilter {
+  return {
+    severity: filter?.severity?.trim() || "",
+    category: filter?.category?.trim() || "",
+    host: filter?.host?.trim() || "",
+  };
+}
+
+function anomalyStateFilterKey(filter: NormalizedAnomalyStateFilter): string {
+  return `${filter.severity}\0${filter.category}\0${filter.host}`;
+}
+
+function getAnomalyStateSignals(state: PaginatedAnomalyState) {
+  return state === "suppressed"
+    ? {
+        loaded: suppressedLoaded,
+        setLoaded: setSuppressedLoaded,
+        loading: suppressedLoading,
+        setLoading: setSuppressedLoading,
+        loadingMore: suppressedLoadingMore,
+        setLoadingMore: setSuppressedLoadingMore,
+        hasMore: suppressedHasMore,
+        setHasMore: setSuppressedHasMore,
+        knownCategories: knownSuppressedCategories,
+        setKnownCategories: setKnownSuppressedCategories,
+        knownHosts: knownSuppressedHosts,
+        setKnownHosts: setKnownSuppressedHosts,
+      }
+    : {
+        loaded: resolvedLoaded,
+        setLoaded: setResolvedLoaded,
+        loading: resolvedLoading,
+        setLoading: setResolvedLoading,
+        loadingMore: resolvedLoadingMore,
+        setLoadingMore: setResolvedLoadingMore,
+        hasMore: resolvedHasMore,
+        setHasMore: setResolvedHasMore,
+        knownCategories: knownResolvedCategories,
+        setKnownCategories: setKnownResolvedCategories,
+        knownHosts: knownResolvedHosts,
+        setKnownHosts: setKnownResolvedHosts,
+      };
+}
+
+function recordKnownAnomalyStateFacets(
+  state: PaginatedAnomalyState,
+  rows: readonly Pick<AnomalyRecord, "category" | "host">[],
+): void {
+  if (rows.length === 0) return;
+  const sig = getAnomalyStateSignals(state);
+  const nextCats = new Set(sig.knownCategories());
+  let catsChanged = false;
+  const nextHosts = new Set(sig.knownHosts());
+  let hostsChanged = false;
+  for (const r of rows) {
+    if (r.category && !nextCats.has(r.category)) {
+      nextCats.add(r.category);
+      catsChanged = true;
+    }
+    if (r.host && !nextHosts.has(r.host)) {
+      nextHosts.add(r.host);
+      hostsChanged = true;
+    }
+  }
+  if (catsChanged) sig.setKnownCategories(Array.from(nextCats).sort());
+  if (hostsChanged) sig.setKnownHosts(Array.from(nextHosts).sort());
+}
 
 export interface EntitiesSearch {
   host?: string;
@@ -525,6 +616,35 @@ let loadedEntitiesFilterKey: string | null = null;
 let inFlightEntitiesFilterKey: string | null = null;
 let entitiesQueryPagesLoaded = 0;
 
+interface AnomalyStatePaginationMeta {
+  activeFilter: NormalizedAnomalyStateFilter;
+  filterInitialized: boolean;
+  loadedFilterKey: string | null;
+  inFlightFilterKey: string | null;
+  inFlightVersion: number | null;
+  inFlightCoreSeq: number | null;
+  pagesLoaded: number;
+  nextOffset: number;
+}
+
+function createEmptyAnomalyStatePagination(): AnomalyStatePaginationMeta {
+  return {
+    activeFilter: { severity: "", category: "", host: "" },
+    filterInitialized: false,
+    loadedFilterKey: null,
+    inFlightFilterKey: null,
+    inFlightVersion: null,
+    inFlightCoreSeq: null,
+    pagesLoaded: 0,
+    nextOffset: 0,
+  };
+}
+
+const anomalyStatePagination: Record<PaginatedAnomalyState, AnomalyStatePaginationMeta> = {
+  suppressed: createEmptyAnomalyStatePagination(),
+  resolved: createEmptyAnomalyStatePagination(),
+};
+
 function clearAllCachedFleetData(): void {
   syncCollection(anomaliesCollection, [], (a) => a.id);
   syncCollection(sourcesCollection, [], (s) => s._pk);
@@ -561,6 +681,16 @@ function clearAllCachedFleetData(): void {
   setResolvedLoaded(false);
   setSuppressedLoading(false);
   setResolvedLoading(false);
+  setSuppressedLoadingMore(false);
+  setResolvedLoadingMore(false);
+  setSuppressedHasMore(false);
+  setResolvedHasMore(false);
+  setKnownSuppressedCategories([]);
+  setKnownResolvedCategories([]);
+  setKnownSuppressedHosts([]);
+  setKnownResolvedHosts([]);
+  anomalyStatePagination.suppressed = createEmptyAnomalyStatePagination();
+  anomalyStatePagination.resolved = createEmptyAnomalyStatePagination();
   pendingDeltaHasTransitions = false;
   if (straddleResyncTimer !== null) {
     clearTimeout(straddleResyncTimer);
@@ -600,42 +730,120 @@ export function updateSessionToken(token: string): void {
 const OPEN_ANOMALY_STATES = new Set<string>(["active", "acked", "snoozed"]);
 
 export async function ensureAnomalyStateLoaded(
-  state: "suppressed" | "resolved",
+  state: PaginatedAnomalyState,
+  filter?: AnomalyStateFilter,
   force = false,
 ): Promise<void> {
-  const alreadyLoaded = state === "suppressed" ? suppressedLoaded() : resolvedLoaded();
-  if (alreadyLoaded && !staleResources[state] && !force) return;
+  const meta = anomalyStatePagination[state];
+  const sig = getAnomalyStateSignals(state);
+  const nextFilter =
+    filter !== undefined ? normalizeAnomalyStateFilter(filter) : meta.activeFilter;
+  const nextKey = anomalyStateFilterKey(nextFilter);
+  const filterChanged = meta.loadedFilterKey !== nextKey;
+
+  if (!force) {
+    if (!staleResources[state] && !filterChanged && sig.loaded()) return;
+    if (
+      meta.inFlightFilterKey === nextKey &&
+      meta.inFlightVersion === resourceVersion[state] &&
+      meta.inFlightCoreSeq === coreRefreshSeq
+    ) {
+      return;
+    }
+  }
+
+  meta.activeFilter = nextFilter;
+  meta.filterInitialized = true;
   const epoch = authEpoch;
   const startCoreSeq = coreRefreshSeq;
   const startVersion = resourceVersion[state];
   const reqSeq = ++resourceReqSeq[state];
-  const setLoading = state === "suppressed" ? setSuppressedLoading : setResolvedLoading;
-  if (!alreadyLoaded) setLoading(true);
+  meta.inFlightFilterKey = nextKey;
+  meta.inFlightVersion = startVersion;
+  meta.inFlightCoreSeq = startCoreSeq;
+  sig.setLoadingMore(false);
+
+  const pagesToFetch = !filterChanged && meta.pagesLoaded > 1 ? meta.pagesLoaded : 1;
+
+  if (filterChanged || !sig.loaded()) {
+    sig.setLoading(true);
+    if (filterChanged) {
+      syncCollection(
+        anomaliesCollection,
+        [],
+        (a) => a.id,
+        (existing) => existing.state !== state,
+      );
+      meta.loadedFilterKey = null;
+      meta.pagesLoaded = 0;
+      meta.nextOffset = 0;
+      sig.setLoaded(false);
+      sig.setHasMore(false);
+    }
+  }
+
+  const isStale = () => epoch !== authEpoch || reqSeq !== resourceReqSeq[state];
+
   try {
-    const rows = await fleetApi.anomalies(state, 200);
-    if (epoch !== authEpoch || reqSeq !== resourceReqSeq[state]) return;
+    const byId = new Map<number, AnomalyRecord>();
+    let offset = 0;
+    let pagesFetched = 0;
+    let hasMore = false;
+
+    while (pagesFetched < pagesToFetch) {
+      const page = await fleetApi.anomalies(state, ANOMALY_STATE_PAGE_SIZE, {
+        severity: nextFilter.severity || undefined,
+        category: nextFilter.category || undefined,
+        host: nextFilter.host || undefined,
+        offset,
+      });
+      if (isStale()) return;
+
+      for (const a of page) {
+        if (!byId.has(a.id)) {
+          byId.set(a.id, a);
+        }
+      }
+
+      pagesFetched += 1;
+      offset += page.length;
+      if (page.length < ANOMALY_STATE_PAGE_SIZE) {
+        hasMore = false;
+        break;
+      }
+      hasMore = true;
+    }
+
+    if (isStale()) return;
+
     // If a newer core refresh ran while this lazy fetch was in flight, avoid overwriting
     // re-opened anomalies with stale state; keep stale and re-fetch if still viewed.
     if (coreRefreshSeq !== startCoreSeq) {
       markResourceStale(state);
       if (activeViewCounts[state] > 0) {
-        void ensureAnomalyStateLoaded(state, true);
+        void ensureAnomalyStateLoaded(state, undefined, true);
       }
       return;
     }
+
+    const rows = Array.from(byId.values());
+    recordKnownAnomalyStateFacets(state, rows);
     syncCollection(
       anomaliesCollection,
       rows,
       (a) => a.id,
       (existing) => existing.state !== state,
     );
+    meta.loadedFilterKey = nextKey;
+    meta.pagesLoaded = pagesFetched;
+    meta.nextOffset = offset;
+    sig.setHasMore(hasMore);
     if (resourceVersion[state] === startVersion) {
       staleResources[state] = false;
     }
-    if (state === "suppressed") setSuppressedLoaded(true);
-    else setResolvedLoaded(true);
+    sig.setLoaded(true);
   } catch (err) {
-    if (epoch !== authEpoch || reqSeq !== resourceReqSeq[state]) return;
+    if (isStale()) return;
     if (err instanceof ApiError && err.status === 401) {
       setAuthStatus("needs_token");
       clearAllCachedFleetData();
@@ -643,7 +851,73 @@ export async function ensureAnomalyStateLoaded(
     setErrorMessage(formatApiError(`Failed to load ${state} anomalies`, err));
   } finally {
     if (reqSeq === resourceReqSeq[state]) {
-      setLoading(false);
+      meta.inFlightFilterKey = null;
+      meta.inFlightVersion = null;
+      meta.inFlightCoreSeq = null;
+      sig.setLoading(false);
+    }
+  }
+}
+
+export async function loadMoreAnomalyState(state: PaginatedAnomalyState): Promise<void> {
+  const sig = getAnomalyStateSignals(state);
+  const meta = anomalyStatePagination[state];
+  if (!sig.loaded() || !sig.hasMore() || sig.loading() || sig.loadingMore()) {
+    return;
+  }
+  const filter = meta.activeFilter;
+  const expectedKey = anomalyStateFilterKey(filter);
+  if (meta.loadedFilterKey !== expectedKey) return;
+
+  const offset = meta.nextOffset;
+  const epoch = authEpoch;
+  const startCoreSeq = coreRefreshSeq;
+  const reqSeq = ++resourceReqSeq[state];
+  sig.setLoadingMore(true);
+
+  try {
+    const page = await fleetApi.anomalies(state, ANOMALY_STATE_PAGE_SIZE, {
+      severity: filter.severity || undefined,
+      category: filter.category || undefined,
+      host: filter.host || undefined,
+      offset,
+    });
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq[state]) return;
+
+    const deduped = new Map<number, AnomalyRecord>();
+    for (const a of page) {
+      if (deduped.has(a.id)) continue;
+      // If a core refresh landed while this page was in flight, avoid overwriting
+      // an anomaly that already transitioned into an open state.
+      if (coreRefreshSeq !== startCoreSeq) {
+        const existing = anomaliesCollection.get(a.id);
+        if (existing && OPEN_ANOMALY_STATES.has(existing.state)) {
+          continue;
+        }
+      }
+      deduped.set(a.id, a);
+    }
+    const toUpsert = Array.from(deduped.values());
+    recordKnownAnomalyStateFacets(state, page);
+    if (toUpsert.length > 0) {
+      syncCollection(anomaliesCollection, toUpsert, (a) => a.id, () => true);
+    }
+    meta.pagesLoaded += 1;
+    meta.nextOffset = offset + page.length;
+    sig.setHasMore(page.length >= ANOMALY_STATE_PAGE_SIZE);
+  } catch (err) {
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq[state]) return;
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthStatus("needs_token");
+      clearAllCachedFleetData();
+    }
+    setErrorMessage(formatApiError(`Failed to load older ${state} anomalies`, err));
+  } finally {
+    if (reqSeq === resourceReqSeq[state]) {
+      sig.setLoadingMore(false);
+      if (staleResources[state] && activeViewCounts[state] > 0) {
+        void ensureAnomalyStateLoaded(state, undefined, true);
+      }
     }
   }
 }
@@ -651,22 +925,16 @@ export async function ensureAnomalyStateLoaded(
 export async function refreshCore(reconcileAttempt = 0): Promise<void> {
   const epoch = authEpoch;
   const reqSeq = ++coreRefreshSeq;
-  const fetchSuppressed = activeViewCounts.suppressed > 0;
-  const fetchResolved = activeViewCounts.resolved > 0;
-  const startSupVer = resourceVersion.suppressed;
-  const startResVer = resourceVersion.resolved;
   if (straddleResyncTimer !== null) {
     clearTimeout(straddleResyncTimer);
     straddleResyncTimer = null;
   }
   setRefreshing(true);
   try {
-    const [hz, openList, srcList, suppressedList, resolvedList] = await Promise.all([
+    const [hz, openList, srcList] = await Promise.all([
       fleetApi.healthz(),
       fleetApi.anomalies("open", OPEN_ANOMALIES_LIMIT),
       fleetApi.sources(),
-      fetchSuppressed ? fleetApi.anomalies("suppressed", 200) : Promise.resolve<AnomalyRecord[] | null>(null),
-      fetchResolved ? fleetApi.anomalies("resolved", 200) : Promise.resolve<AnomalyRecord[] | null>(null),
     ]);
     // Discard stale responses superseded by a newer refresh or token change.
     if (epoch !== authEpoch || reqSeq !== coreRefreshSeq) return;
@@ -703,33 +971,11 @@ export async function refreshCore(reconcileAttempt = 0): Promise<void> {
     setAuthStatus("ok");
     setErrorMessage("");
 
-    const replacedStates = new Set<string>(OPEN_ANOMALY_STATES);
-    const byId = new Map<number, AnomalyRecord>();
-    if (resolvedList !== null) {
-      replacedStates.add("resolved");
-      for (const a of resolvedList) byId.set(a.id, a);
-      if (resourceVersion.resolved === startResVer) staleResources.resolved = false;
-      setResolvedLoaded(true);
-    } else {
-      markResourceStale("resolved");
-    }
-    if (suppressedList !== null) {
-      replacedStates.add("suppressed");
-      for (const a of suppressedList) byId.set(a.id, a);
-      if (resourceVersion.suppressed === startSupVer) staleResources.suppressed = false;
-      setSuppressedLoaded(true);
-    } else {
-      markResourceStale("suppressed");
-    }
-    for (const a of openList) {
-      byId.set(a.id, a);
-    }
-
     syncCollection(
       anomaliesCollection,
-      Array.from(byId.values()),
+      openList,
       (a) => a.id,
-      (existing) => !replacedStates.has(existing.state),
+      (existing) => !OPEN_ANOMALY_STATES.has(existing.state),
     );
     syncCollection(
       sourcesCollection,
@@ -738,6 +984,17 @@ export async function refreshCore(reconcileAttempt = 0): Promise<void> {
     );
     setCoreLoaded(true);
     setLastSyncAt(Math.floor(Date.now() / 1000));
+
+    for (const st of ["suppressed", "resolved"] as const) {
+      markResourceStale(st);
+      if (
+        activeViewCounts[st] > 0 &&
+        !getAnomalyStateSignals(st).loadingMore() &&
+        anomalyStatePagination[st].filterInitialized
+      ) {
+        void ensureAnomalyStateLoaded(st, undefined, true);
+      }
+    }
 
     // If /v1/healthz and /v1/anomalies straddled a live ingest transaction,
     // schedule one bounded follow-up sync so counts and cards converge cleanly.
@@ -1455,6 +1712,14 @@ export const fleetStore = {
   resolvedLoaded,
   suppressedLoading,
   resolvedLoading,
+  suppressedLoadingMore,
+  resolvedLoadingMore,
+  suppressedHasMore,
+  resolvedHasMore,
+  knownSuppressedCategories,
+  knownResolvedCategories,
+  knownSuppressedHosts,
+  knownResolvedHosts,
   theme,
   inspectorTarget,
   setInspectorTarget,
