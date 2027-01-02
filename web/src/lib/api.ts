@@ -123,14 +123,17 @@ export const fleetApi = {
     return apiFetch<AnomalyRecord[]>(`/v1/anomalies?${qs.toString()}`);
   },
   sources: () => apiFetch<SourceRecord[]>("/v1/sources"),
-  entities: (params?: {
-    host?: string;
-    kind?: string;
-    source_id?: string;
-    q?: string;
-    limit?: number;
-    offset?: number;
-  }) => {
+  entities: (
+    params?: {
+      host?: string;
+      kind?: string;
+      source_id?: string;
+      q?: string;
+      limit?: number;
+      offset?: number;
+    },
+    init?: RequestInit,
+  ) => {
     const qs = new URLSearchParams();
     if (params?.host) qs.set("host", params.host);
     if (params?.kind) qs.set("kind", params.kind);
@@ -140,7 +143,7 @@ export const fleetApi = {
     if (params?.offset !== undefined && Number.isFinite(params.offset)) {
       qs.set("offset", String(Math.max(0, Math.trunc(params.offset))));
     }
-    return apiFetch<EntityRecord[]>(`/v1/entities?${qs.toString()}`);
+    return apiFetch<EntityRecord[]>(`/v1/entities?${qs.toString()}`, init);
   },
   entityDetail: (host: string, key: string, sourceId = "", limit = 50) => {
     const qs = new URLSearchParams({ host, key, limit: String(limit) });
