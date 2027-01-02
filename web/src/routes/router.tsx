@@ -5,6 +5,7 @@ import {
   lazyRouteComponent,
 } from "@tanstack/solid-router";
 import { Shell } from "../components/Shell";
+import { validateEntitiesSearch } from "../db/fleetStore";
 import { TriagePage, type TriageSearch } from "./TriagePage";
 import type { DiffsSearch } from "./DiffsPage";
 import { VALID_STATES, type AnomalyState } from "../lib/types";
@@ -42,6 +43,7 @@ const fleetRoute = createRoute({
 const entitiesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/entities",
+  validateSearch: validateEntitiesSearch,
   component: lazyRouteComponent(() => import("./EntitiesPage"), "EntitiesPage"),
 });
 

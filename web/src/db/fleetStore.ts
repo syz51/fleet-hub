@@ -47,6 +47,13 @@ export const entitiesCollection = createCollection(
   }),
 );
 
+export const entitiesQueryCollection = createCollection(
+  localOnlyCollectionOptions<EntityKeyedRecord>({
+    id: "entities-query",
+    getKey: (e) => e._pk,
+  }),
+);
+
 export const diffsCollection = createCollection(
   localOnlyCollectionOptions<TransitionRecord>({
     id: "diffs",
@@ -160,6 +167,14 @@ const [openAnomaliesTruncated, setOpenAnomaliesTruncated] = createSignal<boolean
 const [entitiesLoaded, setEntitiesLoaded] = createSignal<boolean>(false);
 const [entitiesHitCap, setEntitiesHitCap] = createSignal<boolean>(false);
 const [entitiesLoadedCount, setEntitiesLoadedCount] = createSignal<number>(0);
+const [entitiesQueryLoaded, setEntitiesQueryLoaded] = createSignal<boolean>(false);
+const [entitiesQueryLoading, setEntitiesQueryLoading] = createSignal<boolean>(false);
+const [entitiesQueryLoadingMore, setEntitiesQueryLoadingMore] = createSignal<boolean>(false);
+const [entitiesQueryHasMore, setEntitiesQueryHasMore] = createSignal<boolean>(false);
+const [entitiesQueryNextOffset, setEntitiesQueryNextOffset] = createSignal<number>(0);
+const [entitiesQueryExpandedUnfiltered, setEntitiesQueryExpandedUnfiltered] =
+  createSignal<boolean>(false);
+const [knownEntityKinds, setKnownEntityKinds] = createSignal<string[]>([]);
 const [diffsLoaded, setDiffsLoaded] = createSignal<boolean>(false);
 const [diffsLoading, setDiffsLoading] = createSignal<boolean>(false);
 const [diffsLoadingMore, setDiffsLoadingMore] = createSignal<boolean>(false);
@@ -172,10 +187,16 @@ const [suppressedLoading, setSuppressedLoading] = createSignal<boolean>(false);
 const [resolvedLoading, setResolvedLoading] = createSignal<boolean>(false);
 const [theme, setThemeSignal] = createSignal<ThemePreference>(loadInitialTheme());
 
-export type ActiveViewResource = "entities" | "diffs" | "suppressed" | "resolved";
+export type ActiveViewResource =
+  | "entities"
+  | "entitiesQuery"
+  | "diffs"
+  | "suppressed"
+  | "resolved";
 
 const activeViewCounts: Record<ActiveViewResource, number> = {
   entities: 0,
+  entitiesQuery: 0,
   diffs: 0,
   suppressed: 0,
   resolved: 0,
@@ -183,6 +204,7 @@ const activeViewCounts: Record<ActiveViewResource, number> = {
 
 const staleResources: Record<ActiveViewResource, boolean> = {
   entities: false,
+  entitiesQuery: false,
   diffs: false,
   suppressed: false,
   resolved: false,
@@ -190,6 +212,7 @@ const staleResources: Record<ActiveViewResource, boolean> = {
 
 const resourceVersion: Record<ActiveViewResource, number> = {
   entities: 0,
+  entitiesQuery: 0,
   diffs: 0,
   suppressed: 0,
   resolved: 0,
@@ -197,6 +220,7 @@ const resourceVersion: Record<ActiveViewResource, number> = {
 
 const resourceReqSeq: Record<ActiveViewResource, number> = {
   entities: 0,
+  entitiesQuery: 0,
   diffs: 0,
   suppressed: 0,
   resolved: 0,
@@ -230,6 +254,85 @@ export const OPEN_ANOMALIES_LIMIT = 1000;
 export const ENTITIES_PAGE_SIZE = 1000;
 export const ENTITIES_MAX_CLIENT_ROWS = 5000;
 export const DIFFS_SERVER_PAGE_SIZE = 150;
+
+export interface EntitiesSearch {
+  host?: string;
+  kind?: string;
+  q?: string;
+}
+
+export type EntitiesQueryFilter = EntitiesSearch;
+
+interface NormalizedEntitiesFilter {
+  host: string;
+  kind: string;
+  q: string;
+}
+
+export function validateEntitiesSearch(raw: Record<string, unknown>): EntitiesSearch {
+  const host = typeof raw.host === "string" ? raw.host.trim() : "";
+  const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+  const q = typeof raw.q === "string" ? raw.q.trim() : "";
+  const out: EntitiesSearch = {};
+  if (host) out.host = host;
+  else if ("host" in raw) out.host = undefined;
+  if (kind) out.kind = kind;
+  else if ("kind" in raw) out.kind = undefined;
+  if (q) out.q = q;
+  else if ("q" in raw) out.q = undefined;
+  return out;
+}
+
+export function buildEntitiesSearch(
+  current: EntitiesSearch,
+  patch: Partial<EntitiesSearch>,
+): EntitiesSearch {
+  const next: EntitiesSearch = {
+    host: current.host?.trim() || undefined,
+    kind: current.kind?.trim() || undefined,
+    q: current.q?.trim() || undefined,
+    ...patch,
+  };
+  if (next.host) next.host = next.host.trim();
+  if (next.kind) next.kind = next.kind.trim();
+  if (next.q) next.q = next.q.trim();
+  if (!next.host) delete next.host;
+  if (!next.kind) delete next.kind;
+  if (!next.q) delete next.q;
+  return next;
+}
+
+function normalizeEntitiesFilter(filter?: EntitiesQueryFilter): NormalizedEntitiesFilter {
+  return {
+    host: filter?.host?.trim() || "",
+    kind: filter?.kind?.trim() || "",
+    q: filter?.q?.trim() || "",
+  };
+}
+
+function entitiesFilterKey(filter: NormalizedEntitiesFilter): string {
+  return `${filter.host}\0${filter.kind}\0${filter.q}`;
+}
+
+function hasEntitiesFilter(filter: NormalizedEntitiesFilter): boolean {
+  return Boolean(filter.host || filter.kind || filter.q);
+}
+
+function recordKnownEntityKinds(rows: readonly Pick<EntityRecord, "kind">[]): void {
+  if (rows.length === 0) return;
+  const prev = knownEntityKinds();
+  const next = new Set(prev);
+  let changed = false;
+  for (const r of rows) {
+    if (r.kind && !next.has(r.kind)) {
+      next.add(r.kind);
+      changed = true;
+    }
+  }
+  if (changed) {
+    setKnownEntityKinds(Array.from(next).sort());
+  }
+}
 
 export interface DiffsQueryFilter {
   host?: string;
@@ -392,17 +495,33 @@ let activeDiffsFilter: NormalizedDiffsFilter = { host: "", kind: "" };
 let loadedDiffsFilterKey: string | null = null;
 let inFlightDiffsFilterKey: string | null = null;
 let diffsPagesLoaded = 0;
+let activeEntitiesFilter: NormalizedEntitiesFilter = { host: "", kind: "", q: "" };
+let loadedEntitiesFilterKey: string | null = null;
+let inFlightEntitiesFilterKey: string | null = null;
+let entitiesQueryPagesLoaded = 0;
 
 function clearAllCachedFleetData(): void {
   syncCollection(anomaliesCollection, [], (a) => a.id);
   syncCollection(sourcesCollection, [], (s) => s._pk);
   syncCollection(entitiesCollection, [], (e) => e._pk);
+  syncCollection(entitiesQueryCollection, [], (e) => e._pk);
   syncCollection(diffsCollection, [], (t) => t.id);
   setOpenAnomaliesTruncated(false);
   setCoreLoaded(false);
   setEntitiesLoaded(false);
   setEntitiesHitCap(false);
   setEntitiesLoadedCount(0);
+  setEntitiesQueryLoaded(false);
+  setEntitiesQueryLoading(false);
+  setEntitiesQueryLoadingMore(false);
+  setEntitiesQueryHasMore(false);
+  setEntitiesQueryNextOffset(0);
+  setEntitiesQueryExpandedUnfiltered(false);
+  setKnownEntityKinds([]);
+  activeEntitiesFilter = { host: "", kind: "", q: "" };
+  loadedEntitiesFilterKey = null;
+  inFlightEntitiesFilterKey = null;
+  entitiesQueryPagesLoaded = 0;
   setDiffsLoaded(false);
   setDiffsLoading(false);
   setDiffsLoadingMore(false);
@@ -422,7 +541,7 @@ function clearAllCachedFleetData(): void {
     clearTimeout(straddleResyncTimer);
     straddleResyncTimer = null;
   }
-  for (const k of ["entities", "diffs", "suppressed", "resolved"] as const) {
+  for (const k of ["entities", "entitiesQuery", "diffs", "suppressed", "resolved"] as const) {
     staleResources[k] = false;
     resourceVersion[k] += 1;
     resourceReqSeq[k] += 1;
@@ -660,6 +779,7 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
 
     if (isStale()) return;
     const rows = Array.from(byPk.values());
+    recordKnownEntityKinds(rows);
     syncCollection(entitiesCollection, rows, (e) => e._pk);
     setEntitiesLoadedCount(rows.length);
     setEntitiesHitCap(hitCap);
@@ -674,6 +794,245 @@ export async function ensureEntitiesLoaded(force = false): Promise<void> {
       clearAllCachedFleetData();
     }
     setErrorMessage(formatApiError("Failed to load entities", err));
+  }
+}
+
+export function resetEntitiesQuery(): void {
+  resourceReqSeq.entitiesQuery += 1;
+  activeEntitiesFilter = { host: "", kind: "", q: "" };
+  loadedEntitiesFilterKey = null;
+  inFlightEntitiesFilterKey = null;
+  entitiesQueryPagesLoaded = 0;
+  syncCollection(entitiesQueryCollection, [], (e) => e._pk);
+  setEntitiesQueryLoaded(false);
+  setEntitiesQueryLoading(false);
+  setEntitiesQueryLoadingMore(false);
+  setEntitiesQueryHasMore(false);
+  setEntitiesQueryNextOffset(0);
+  setEntitiesQueryExpandedUnfiltered(false);
+}
+
+export async function ensureEntitiesQueryLoaded(
+  filter?: EntitiesQueryFilter,
+  force = false,
+): Promise<void> {
+  const nextFilter =
+    filter !== undefined ? normalizeEntitiesFilter(filter) : activeEntitiesFilter;
+  const nextKey = entitiesFilterKey(nextFilter);
+  const filterChanged = loadedEntitiesFilterKey !== nextKey;
+
+  if (!force && !staleResources.entitiesQuery) {
+    if (!filterChanged && entitiesQueryLoaded()) return;
+    if (inFlightEntitiesFilterKey === nextKey) return;
+  }
+
+  activeEntitiesFilter = nextFilter;
+  if (hasEntitiesFilter(nextFilter)) {
+    setEntitiesQueryExpandedUnfiltered(false);
+  }
+  const epoch = authEpoch;
+  const startVersion = resourceVersion.entitiesQuery;
+  const reqSeq = ++resourceReqSeq.entitiesQuery;
+  inFlightEntitiesFilterKey = nextKey;
+  setEntitiesQueryLoadingMore(false);
+
+  const pagesToFetch =
+    !filterChanged && entitiesQueryPagesLoaded > 1
+      ? entitiesQueryPagesLoaded
+      : 1;
+
+  if (filterChanged || !entitiesQueryLoaded()) {
+    setEntitiesQueryLoading(true);
+    if (filterChanged) {
+      syncCollection(entitiesQueryCollection, [], (e) => e._pk);
+      loadedEntitiesFilterKey = null;
+      entitiesQueryPagesLoaded = 0;
+      setEntitiesQueryLoaded(false);
+      setEntitiesQueryHasMore(false);
+      setEntitiesQueryNextOffset(0);
+    }
+  }
+
+  const isStale = () =>
+    epoch !== authEpoch || reqSeq !== resourceReqSeq.entitiesQuery;
+
+  try {
+    const byPk = new Map<string, EntityKeyedRecord>();
+    let offset = 0;
+    let pagesFetched = 0;
+    let hasMore = false;
+
+    while (pagesFetched < pagesToFetch) {
+      const page = await fleetApi.entities({
+        host: nextFilter.host || undefined,
+        kind: nextFilter.kind || undefined,
+        q: nextFilter.q || undefined,
+        limit: ENTITIES_PAGE_SIZE,
+        offset,
+      });
+      if (isStale()) return;
+
+      for (const e of page) {
+        const _pk = `${e.host}::${e.source_id}::${e.entity_key}`;
+        const prev = byPk.get(_pk);
+        if (!prev || e.updated_at >= prev.updated_at) {
+          byPk.set(_pk, { ...e, _pk });
+        }
+      }
+
+      pagesFetched += 1;
+      offset += page.length;
+      if (page.length < ENTITIES_PAGE_SIZE) {
+        hasMore = false;
+        break;
+      }
+      hasMore = true;
+    }
+
+    if (isStale()) return;
+    const rows = Array.from(byPk.values());
+    recordKnownEntityKinds(rows);
+    syncCollection(entitiesQueryCollection, rows, (e) => e._pk);
+    loadedEntitiesFilterKey = nextKey;
+    entitiesQueryPagesLoaded = pagesFetched;
+    setEntitiesQueryNextOffset(offset);
+    setEntitiesQueryHasMore(hasMore);
+    if (resourceVersion.entitiesQuery === startVersion) {
+      staleResources.entitiesQuery = false;
+    }
+    setEntitiesQueryLoaded(true);
+  } catch (err) {
+    if (isStale()) return;
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthStatus("needs_token");
+      clearAllCachedFleetData();
+    }
+    setErrorMessage(formatApiError("Failed to load entities", err));
+  } finally {
+    if (reqSeq === resourceReqSeq.entitiesQuery) {
+      inFlightEntitiesFilterKey = null;
+      setEntitiesQueryLoading(false);
+    }
+  }
+}
+
+export async function loadMoreEntitiesQuery(): Promise<void> {
+  if (entitiesQueryLoading() || entitiesQueryLoadingMore()) {
+    return;
+  }
+
+  // Unfiltered expansion past the 5,000-row client cache cap: seed from entitiesCollection
+  // without mutating entitiesCollection (which FleetPage & CommandPalette depend on).
+  if (!entitiesQueryLoaded() && !hasEntitiesFilter(activeEntitiesFilter)) {
+    if (!entitiesLoaded() || !entitiesTruncated()) {
+      return;
+    }
+    const filter: NormalizedEntitiesFilter = { host: "", kind: "", q: "" };
+    const offset = ENTITIES_MAX_CLIENT_ROWS;
+    const epoch = authEpoch;
+    const reqSeq = ++resourceReqSeq.entitiesQuery;
+    activeEntitiesFilter = filter;
+    setEntitiesQueryLoadingMore(true);
+
+    try {
+      const page = await fleetApi.entities({
+        limit: ENTITIES_PAGE_SIZE,
+        offset,
+      });
+      if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entitiesQuery) return;
+
+      const byPk = new Map<string, EntityKeyedRecord>();
+      for (const existing of entitiesCollection.toArray) {
+        byPk.set(existing._pk, existing);
+      }
+      for (const e of page) {
+        const _pk = `${e.host}::${e.source_id}::${e.entity_key}`;
+        const prev = byPk.get(_pk);
+        if (!prev || e.updated_at >= prev.updated_at) {
+          byPk.set(_pk, { ...e, _pk });
+        }
+      }
+
+      const rows = Array.from(byPk.values());
+      recordKnownEntityKinds(rows);
+      syncCollection(entitiesQueryCollection, rows, (e) => e._pk);
+      loadedEntitiesFilterKey = entitiesFilterKey(filter);
+      entitiesQueryPagesLoaded =
+        Math.ceil(ENTITIES_MAX_CLIENT_ROWS / ENTITIES_PAGE_SIZE) + 1;
+      setEntitiesQueryNextOffset(offset + page.length);
+      setEntitiesQueryHasMore(page.length >= ENTITIES_PAGE_SIZE);
+      setEntitiesQueryExpandedUnfiltered(true);
+      setEntitiesQueryLoaded(true);
+    } catch (err) {
+      if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entitiesQuery) return;
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthStatus("needs_token");
+        clearAllCachedFleetData();
+      }
+      setErrorMessage(formatApiError("Failed to load more entities", err));
+    } finally {
+      if (reqSeq === resourceReqSeq.entitiesQuery) {
+        setEntitiesQueryLoadingMore(false);
+        if (staleResources.entitiesQuery && activeViewCounts.entitiesQuery > 0) {
+          void ensureEntitiesQueryLoaded(undefined, true);
+        }
+      }
+    }
+    return;
+  }
+
+  if (!entitiesQueryLoaded() || !entitiesQueryHasMore()) {
+    return;
+  }
+  const filter = activeEntitiesFilter;
+  const expectedKey = entitiesFilterKey(filter);
+  if (loadedEntitiesFilterKey !== expectedKey) return;
+
+  const offset = entitiesQueryNextOffset();
+  const epoch = authEpoch;
+  const reqSeq = ++resourceReqSeq.entitiesQuery;
+  setEntitiesQueryLoadingMore(true);
+
+  try {
+    const page = await fleetApi.entities({
+      host: filter.host || undefined,
+      kind: filter.kind || undefined,
+      q: filter.q || undefined,
+      limit: ENTITIES_PAGE_SIZE,
+      offset,
+    });
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entitiesQuery) return;
+
+    const deduped = new Map<string, EntityKeyedRecord>();
+    for (const e of page) {
+      const _pk = `${e.host}::${e.source_id}::${e.entity_key}`;
+      const existing = deduped.get(_pk) ?? entitiesQueryCollection.get(_pk);
+      if (!existing || e.updated_at >= existing.updated_at) {
+        deduped.set(_pk, { ...e, _pk });
+      }
+    }
+    const toUpsert = Array.from(deduped.values());
+    recordKnownEntityKinds(page);
+    if (toUpsert.length > 0) {
+      syncCollection(entitiesQueryCollection, toUpsert, (e) => e._pk, () => true);
+    }
+    entitiesQueryPagesLoaded += 1;
+    setEntitiesQueryNextOffset(offset + page.length);
+    setEntitiesQueryHasMore(page.length >= ENTITIES_PAGE_SIZE);
+  } catch (err) {
+    if (epoch !== authEpoch || reqSeq !== resourceReqSeq.entitiesQuery) return;
+    if (err instanceof ApiError && err.status === 401) {
+      setAuthStatus("needs_token");
+      clearAllCachedFleetData();
+    }
+    setErrorMessage(formatApiError("Failed to load more entities", err));
+  } finally {
+    if (reqSeq === resourceReqSeq.entitiesQuery) {
+      setEntitiesQueryLoadingMore(false);
+      if (staleResources.entitiesQuery && activeViewCounts.entitiesQuery > 0) {
+        void ensureEntitiesQueryLoaded(undefined, true);
+      }
+    }
   }
 }
 
@@ -858,7 +1217,11 @@ export async function retireSourceAction(host: string, sourceId: string): Promis
     await fleetApi.retireSource(host, sourceId);
     await refreshCore();
     markResourceStale("entities");
+    markResourceStale("entitiesQuery");
     if (activeViewCounts.entities > 0) await ensureEntitiesLoaded(true);
+    if (activeViewCounts.entitiesQuery > 0 && !entitiesQueryLoadingMore()) {
+      await ensureEntitiesQueryLoaded(undefined, true);
+    }
     return true;
   } catch (err) {
     if (err instanceof ApiError && err.status === 401) {
@@ -878,8 +1241,12 @@ function scheduleDeltaRefresh(hasTransitions: boolean): void {
     deltaDebounce = null;
     void refreshCore();
     markResourceStale("entities");
+    markResourceStale("entitiesQuery");
     if (activeViewCounts.entities > 0) {
       void ensureEntitiesLoaded(true);
+    }
+    if (activeViewCounts.entitiesQuery > 0 && !entitiesQueryLoadingMore()) {
+      void ensureEntitiesQueryLoaded(undefined, true);
     }
     if (transitionsChanged) {
       markResourceStale("diffs");
@@ -1044,6 +1411,12 @@ export const fleetStore = {
   openAnomaliesTruncated,
   entitiesLoaded,
   entitiesTruncated,
+  entitiesQueryLoaded,
+  entitiesQueryLoading,
+  entitiesQueryLoadingMore,
+  entitiesQueryHasMore,
+  entitiesQueryExpandedUnfiltered,
+  knownEntityKinds,
   diffsLoaded,
   diffsLoading,
   diffsLoadingMore,

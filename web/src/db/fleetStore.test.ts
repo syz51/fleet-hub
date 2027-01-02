@@ -1,20 +1,39 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
 import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+} from "@tanstack/solid-router";
+import {
   DIFFS_SERVER_PAGE_SIZE,
   ENTITIES_MAX_CLIENT_ROWS,
   ENTITIES_PAGE_SIZE,
+  buildEntitiesSearch,
   diffsCollection,
   ensureDiffsLoaded,
   ensureEntitiesLoaded,
+  ensureEntitiesQueryLoaded,
   entitiesCollection,
+  entitiesQueryCollection,
   fleetStore,
   isEntitiesTruncated,
   loadMoreDiffs,
+  loadMoreEntitiesQuery,
   refreshCore,
+  resetEntitiesQuery,
   updateSessionToken,
+  validateEntitiesSearch,
+  type EntitiesSearch,
 } from "./fleetStore";
 import { fleetApi } from "../lib/api";
 import { collectDiffHosts, collectDiffKinds } from "../routes/DiffsPage";
+import {
+  ENTITIES_QUERY_DEBOUNCE_MS,
+  collectEntityHosts,
+  collectEntityKinds,
+  createEntitiesSearchSync,
+} from "../routes/EntitiesPage";
 import type { EntityRecord, HealthResponse, TransitionRecord } from "../lib/types";
 
 function makeEntity(index: number, overrides: Partial<EntityRecord> = {}): EntityRecord {
@@ -575,5 +594,510 @@ describe("DiffsPage host and kind dropdown derivation helpers", () => {
       "cert_expiry",
     );
     expect(kinds).toEqual(["cert_expiry", "disk_smart", "host_resources", "service"]);
+  });
+});
+
+describe("EntitiesSearch validation, URL history sync, and dropdown helpers", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("validateEntitiesSearch trims valid strings and omits empty or non-string params", () => {
+    expect(
+      validateEntitiesSearch({
+        host: " node-a ",
+        kind: "service",
+        q: "  nginx ",
+      }),
+    ).toEqual({ host: "node-a", kind: "service", q: "nginx" });
+
+    expect(
+      validateEntitiesSearch({
+        host: "   ",
+        kind: 42,
+        q: null,
+        extra: "ignored",
+      }),
+    ).toEqual({ host: undefined, kind: undefined, q: undefined });
+    expect(validateEntitiesSearch({})).toEqual({});
+  });
+
+  test("buildEntitiesSearch merges patches cleanly and deletes cleared fields", () => {
+    expect(
+      buildEntitiesSearch({ host: "node-a", kind: "service" }, { q: "  nginx " }),
+    ).toEqual({ host: "node-a", kind: "service", q: "nginx" });
+
+    expect(
+      buildEntitiesSearch({ host: "node-a", kind: "service", q: "nginx" }, { kind: undefined }),
+    ).toEqual({ host: "node-a", q: "nginx" });
+
+    expect(
+      buildEntitiesSearch({ host: "node-a", q: "nginx" }, { host: " ", q: "" }),
+    ).toEqual({});
+  });
+
+  test("TanStack Router entitiesRoute validates search across deep links, in-route navigation, and Back/Forward", async () => {
+    const rootRoute = createRootRoute({});
+    const entitiesRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/entities",
+      validateSearch: validateEntitiesSearch,
+    });
+    const history = createMemoryHistory({
+      initialEntries: ["/entities?host=%20node-a%20&kind=service&q=nginx"],
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([entitiesRoute]),
+      history,
+    });
+
+    const validatedSearch = () => {
+      const parsed = router.parseLocation(history.location);
+      const matches = router.matchRoutes(parsed);
+      return matches.at(-1)?.search;
+    };
+
+    expect(validatedSearch()).toEqual({
+      host: "node-a",
+      kind: "service",
+      q: "nginx",
+    });
+
+    // In-route navigation updates active search params
+    history.push("/entities?host=node-b&q=disk");
+    expect(validatedSearch()).toEqual({
+      host: "node-b",
+      q: "disk",
+    });
+
+    // Browser Back restores previous search params
+    history.back();
+    expect(validatedSearch()).toEqual({
+      host: "node-a",
+      kind: "service",
+      q: "nginx",
+    });
+
+    // Browser Forward restores next search params
+    history.forward();
+    expect(validatedSearch()).toEqual({
+      host: "node-b",
+      q: "disk",
+    });
+
+    // Whitespace/empty params clear to undefined even when merged over parentSearch
+    history.push("/entities?host=%20%20&kind=&q=%20");
+    expect(validatedSearch()).toEqual({
+      host: undefined,
+      kind: undefined,
+      q: undefined,
+    });
+  });
+
+  test("createEntitiesSearchSync debounces q input, flushes on host/kind change, and reacts to external Back/Forward", () => {
+    vi.useFakeTimers();
+
+    let urlSearch: EntitiesSearch = {};
+    let queryInput = "";
+    const navigations: EntitiesSearch[] = [];
+
+    const sync = createEntitiesSearchSync({
+      getUrlSearch: () => urlSearch,
+      getQueryInput: () => queryInput,
+      setQueryInput: (v) => {
+        queryInput = v;
+      },
+      navigateSearch: (next) => {
+        navigations.push(next);
+        urlSearch = next;
+        sync.onExternalUrlQueryChange(next.q || "");
+      },
+    });
+
+    // Rapid keystrokes coalesce to a single debounced URL navigation
+    sync.onQueryInput("ng");
+    sync.onQueryInput("ngi");
+    sync.onQueryInput("nginx");
+    expect(navigations).toEqual([]);
+    expect(queryInput).toBe("nginx");
+
+    vi.advanceTimersByTime(ENTITIES_QUERY_DEBOUNCE_MS);
+    expect(navigations).toEqual([{ q: "nginx" }]);
+    expect(queryInput).toBe("nginx");
+
+    // Selecting host before debounce completes flushes current draft q alongside host
+    sync.onQueryInput("redis");
+    sync.updateFilter({ host: "node-b" });
+    expect(navigations).toEqual([{ q: "nginx" }, { host: "node-b", q: "redis" }]);
+
+    // External URL change (Back/Forward or in-route navigation) cancels pending debounce and updates input
+    sync.onQueryInput("unsaved-draft");
+    urlSearch = { host: "node-a", kind: "service", q: "postgres" };
+    sync.onExternalUrlQueryChange("postgres");
+    vi.advanceTimersByTime(ENTITIES_QUERY_DEBOUNCE_MS * 2);
+    expect(queryInput).toBe("postgres");
+    expect(navigations).toHaveLength(2);
+
+    // Clear resets input and URL params immediately
+    sync.clearAll();
+    expect(queryInput).toBe("");
+    expect(urlSearch).toEqual({});
+    expect(navigations).toHaveLength(3);
+
+    // Calling clearAll when already empty skips redundant navigation
+    sync.clearAll();
+    expect(navigations).toHaveLength(3);
+
+    sync.dispose();
+  });
+
+  test("createEntitiesSearchSync does not clobber newer keystrokes when own debounced navigation echoes back", () => {
+    vi.useFakeTimers();
+
+    let urlSearch: EntitiesSearch = {};
+    let queryInput = "";
+    let pendingCommit: (() => void) | null = null;
+
+    const sync = createEntitiesSearchSync({
+      getUrlSearch: () => urlSearch,
+      getQueryInput: () => queryInput,
+      setQueryInput: (v) => {
+        queryInput = v;
+      },
+      navigateSearch: (next) => {
+        pendingCommit = () => {
+          urlSearch = next;
+          sync.onExternalUrlQueryChange(next.q || "");
+        };
+      },
+    });
+
+    sync.onQueryInput("ngi");
+    vi.advanceTimersByTime(ENTITIES_QUERY_DEBOUNCE_MS);
+    expect(pendingCommit).not.toBeNull();
+
+    // User types another character before router finishes committing "ngi"
+    sync.onQueryInput("nginx");
+    pendingCommit!();
+    expect(queryInput).toBe("nginx");
+
+    vi.advanceTimersByTime(ENTITIES_QUERY_DEBOUNCE_MS);
+    pendingCommit!();
+    expect(urlSearch).toEqual({ q: "nginx" });
+
+    sync.dispose();
+  });
+
+  test("collectEntityHosts and collectEntityKinds union all sources, cached rows, query rows, known kinds, and active URL params", () => {
+    expect(
+      collectEntityHosts(
+        [{ host: "node-z" }, { host: "node-a" }],
+        [{ host: "node-b" }],
+        [{ host: "node-c" }],
+        "deep-link-node",
+      ),
+    ).toEqual(["deep-link-node", "node-a", "node-b", "node-c", "node-z"]);
+
+    expect(
+      collectEntityKinds(
+        [{ kind: "service" }],
+        [{ kind: "disk_smart" }],
+        ["host_resources", "service"],
+        "cert_expiry",
+      ),
+    ).toEqual(["cert_expiry", "disk_smart", "host_resources", "service"]);
+  });
+});
+
+describe("ensureEntitiesQueryLoaded and loadMoreEntitiesQuery server-filtered pagination", () => {
+  beforeEach(async () => {
+    vi.restoreAllMocks();
+    vi.spyOn(fleetApi, "healthz").mockResolvedValue(makeHealth(0));
+    vi.spyOn(fleetApi, "anomalies").mockResolvedValue([]);
+    vi.spyOn(fleetApi, "sources").mockResolvedValue([]);
+    updateSessionToken("");
+    await refreshCore();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  test("queries /v1/entities server-side for host/kind/q filters and reaches rows beyond the 5,000-row client cap without touching entitiesCollection", async () => {
+    // Populate unfiltered cache capped at 5,000 rows (indices 0..4999)
+    const totalFleet = ENTITIES_MAX_CLIENT_ROWS + 750;
+    const beyondCapMatch = makeEntity(5600, {
+      host: "node-z",
+      kind: "cert_expiry",
+      entity_key: "cert:deep-beyond-cap",
+      source_id: "tls@node-z",
+      payload_json: '{"cn":"beyond-cap.example"}',
+    });
+
+    const entitiesSpy = vi.spyOn(fleetApi, "entities").mockImplementation(async (params) => {
+      if (params?.host === "node-z" && params?.kind === "cert_expiry" && params?.q === "beyond-cap") {
+        return (params.offset ?? 0) === 0 ? [beyondCapMatch] : [];
+      }
+      const offset = params?.offset ?? 0;
+      const limit = params?.limit ?? ENTITIES_PAGE_SIZE;
+      const remaining = Math.max(0, totalFleet - offset);
+      return makeEntityPage(offset, Math.min(limit, remaining));
+    });
+    vi.spyOn(fleetApi, "healthz").mockResolvedValue(makeHealth(totalFleet));
+    await refreshCore();
+    await ensureEntitiesLoaded(true);
+
+    expect(entitiesCollection.toArray.length).toBe(ENTITIES_MAX_CLIENT_ROWS);
+    expect(fleetStore.entitiesTruncated()).toBe(true);
+    expect(entitiesCollection.get("node-z::tls@node-z::cert:deep-beyond-cap")).toBeUndefined();
+
+    // Filtered query reaches row 5600 directly via GET /v1/entities
+    await ensureEntitiesQueryLoaded({
+      host: "node-z",
+      kind: "cert_expiry",
+      q: "beyond-cap",
+    });
+
+    expect(fleetStore.entitiesQueryLoaded()).toBe(true);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(false);
+    expect(entitiesQueryCollection.toArray.map((e) => e.entity_key)).toEqual([
+      "cert:deep-beyond-cap",
+    ]);
+    // Unfiltered entitiesCollection for FleetPage & CommandPalette remains untouched
+    expect(entitiesCollection.toArray.length).toBe(ENTITIES_MAX_CLIENT_ROWS);
+    expect(entitiesSpy).toHaveBeenLastCalledWith({
+      host: "node-z",
+      kind: "cert_expiry",
+      q: "beyond-cap",
+      limit: ENTITIES_PAGE_SIZE,
+      offset: 0,
+    });
+  });
+
+  test("paginates filtered results past 5,000 rows with offset deduplication and stops cleanly on short/empty pages", async () => {
+    const totalMatches = 2150;
+    const entitiesSpy = vi.spyOn(fleetApi, "entities").mockImplementation(async (params) => {
+      const offset = params?.offset ?? 0;
+      if (offset === 0) {
+        return Array.from({ length: ENTITIES_PAGE_SIZE }, (_, i) =>
+          makeEntity(i, { host: "node-a", kind: "service" }),
+        );
+      }
+      if (offset === ENTITIES_PAGE_SIZE) {
+        // Boundary shift: entity 999 repeats with fresher updated_at
+        return [
+          makeEntity(999, {
+            host: "node-a",
+            kind: "service",
+            updated_at: 1700999999,
+            payload_json: '{"fresh":true}',
+          }),
+          ...Array.from({ length: ENTITIES_PAGE_SIZE - 1 }, (_, i) =>
+            makeEntity(1000 + i, { host: "node-a", kind: "service" }),
+          ),
+        ];
+      }
+      const remaining = Math.max(0, totalMatches - offset);
+      return Array.from({ length: Math.min(ENTITIES_PAGE_SIZE, remaining) }, (_, i) =>
+        makeEntity(offset + i, { host: "node-a", kind: "service" }),
+      );
+    });
+
+    await ensureEntitiesQueryLoaded({ host: "node-a", kind: "service" });
+    expect(entitiesQueryCollection.toArray.length).toBe(1000);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(true);
+
+    await loadMoreEntitiesQuery();
+    expect(entitiesQueryCollection.toArray.length).toBe(1999);
+    expect(
+      entitiesQueryCollection.get("node-a::services@node-4::service:svc-999")?.updated_at,
+    ).toBe(1700999999);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(true);
+
+    await loadMoreEntitiesQuery();
+    expect(entitiesQueryCollection.toArray.length).toBe(2149);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(false);
+
+    // Exhausted loadMoreEntitiesQuery is a no-op
+    await loadMoreEntitiesQuery();
+
+    expect(entitiesSpy.mock.calls.map(([p]) => p)).toEqual([
+      { host: "node-a", kind: "service", q: undefined, limit: 1000, offset: 0 },
+      { host: "node-a", kind: "service", q: undefined, limit: 1000, offset: 1000 },
+      { host: "node-a", kind: "service", q: undefined, limit: 1000, offset: 2000 },
+    ]);
+  });
+
+  test("handles exact page-size multiple by clearing entitiesQueryHasMore on empty follow-up page", async () => {
+    const entitiesSpy = vi.spyOn(fleetApi, "entities").mockImplementation(async (params) => {
+      if ((params?.offset ?? 0) === 0) {
+        return makeEntityPage(0, ENTITIES_PAGE_SIZE);
+      }
+      return [];
+    });
+
+    await ensureEntitiesQueryLoaded({ q: "svc" });
+    expect(fleetStore.entitiesQueryHasMore()).toBe(true);
+
+    await loadMoreEntitiesQuery();
+    expect(fleetStore.entitiesQueryHasMore()).toBe(false);
+    expect(entitiesQueryCollection.toArray.length).toBe(ENTITIES_PAGE_SIZE);
+    expect(entitiesSpy).toHaveBeenCalledTimes(2);
+  });
+
+  test("allows unfiltered Load more past ENTITIES_MAX_CLIENT_ROWS while keeping entitiesCollection capped at 5,000", async () => {
+    const total = ENTITIES_MAX_CLIENT_ROWS + 1350;
+    const entitiesSpy = vi.spyOn(fleetApi, "entities").mockImplementation(async (params) => {
+      const offset = params?.offset ?? 0;
+      const limit = params?.limit ?? ENTITIES_PAGE_SIZE;
+      const remaining = Math.max(0, total - offset);
+      return makeEntityPage(offset, Math.min(limit, remaining));
+    });
+    vi.spyOn(fleetApi, "healthz").mockResolvedValue(makeHealth(total));
+    await refreshCore();
+    await ensureEntitiesLoaded(true);
+
+    expect(entitiesCollection.toArray.length).toBe(ENTITIES_MAX_CLIENT_ROWS);
+    expect(fleetStore.entitiesTruncated()).toBe(true);
+    expect(fleetStore.entitiesQueryExpandedUnfiltered()).toBe(false);
+
+    // First Load more seeds 5,000 rows and fetches offset=5000 (1,000 rows)
+    await loadMoreEntitiesQuery();
+    expect(fleetStore.entitiesQueryExpandedUnfiltered()).toBe(true);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(true);
+    expect(entitiesQueryCollection.toArray.length).toBe(ENTITIES_MAX_CLIENT_ROWS + 1000);
+    // Shared unfiltered entitiesCollection stays strictly capped at 5,000
+    expect(entitiesCollection.toArray.length).toBe(ENTITIES_MAX_CLIENT_ROWS);
+
+    // Second Load more fetches remaining 350 rows at offset=6000
+    await loadMoreEntitiesQuery();
+    expect(fleetStore.entitiesQueryHasMore()).toBe(false);
+    expect(entitiesQueryCollection.toArray.length).toBe(total);
+    expect(entitiesCollection.toArray.length).toBe(ENTITIES_MAX_CLIENT_ROWS);
+
+    expect(entitiesSpy.mock.calls.slice(-2).map(([p]) => p)).toEqual([
+      { limit: 1000, offset: 5000 },
+      { host: undefined, kind: undefined, q: undefined, limit: 1000, offset: 6000 },
+    ]);
+  });
+
+  test("resets pagination and retains knownEntityKinds across filter switches", async () => {
+    vi.spyOn(fleetApi, "entities").mockImplementation(async (params) => {
+      if (params?.host === "node-a") {
+        return [
+          makeEntity(1, { host: "node-a", kind: "service" }),
+          makeEntity(2, { host: "node-a", kind: "disk_smart" }),
+        ];
+      }
+      if (params?.host === "node-b") {
+        return [makeEntity(3, { host: "node-b", kind: "cert_expiry" })];
+      }
+      return [];
+    });
+
+    await ensureEntitiesQueryLoaded({ host: "node-a" });
+    expect(fleetStore.knownEntityKinds()).toEqual(["disk_smart", "service"]);
+    expect(entitiesQueryCollection.toArray.length).toBe(2);
+
+    await ensureEntitiesQueryLoaded({ host: "node-b" });
+    expect(entitiesQueryCollection.toArray.length).toBe(1);
+    expect(fleetStore.knownEntityKinds()).toEqual(["cert_expiry", "disk_smart", "service"]);
+
+    await ensureEntitiesQueryLoaded({ host: "node-c" });
+    expect(entitiesQueryCollection.toArray.length).toBe(0);
+    expect(fleetStore.knownEntityKinds()).toEqual(["cert_expiry", "disk_smart", "service"]);
+  });
+
+  test("discards stale out-of-order responses when filter switches or resetEntitiesQuery supersede in-flight requests", async () => {
+    const slowHostA = deferred<EntityRecord[]>();
+    const slowPage1 = deferred<EntityRecord[]>();
+    const slowHostD = deferred<EntityRecord[]>();
+
+    vi.spyOn(fleetApi, "entities").mockImplementation(async (params) => {
+      if (params?.host === "node-a") return slowHostA.promise;
+      if (params?.host === "node-b" && (params?.offset ?? 0) === 0) {
+        return makeEntityPage(0, ENTITIES_PAGE_SIZE);
+      }
+      if (params?.host === "node-b" && params?.offset === ENTITIES_PAGE_SIZE) {
+        return slowPage1.promise;
+      }
+      if (params?.host === "node-d") return slowHostD.promise;
+      return [makeEntity(999, { host: "node-c", kind: "storage_pool" })];
+    });
+
+    // Newer filter supersedes in-flight initial query
+    const staleA = ensureEntitiesQueryLoaded({ host: "node-a" });
+    const freshB = ensureEntitiesQueryLoaded({ host: "node-b" });
+    await freshB;
+
+    slowHostA.resolve([makeEntity(1, { host: "node-a", kind: "service" })]);
+    await staleA;
+    expect(entitiesQueryCollection.toArray.length).toBe(ENTITIES_PAGE_SIZE);
+    expect(entitiesQueryCollection.get("node-a::services@node-2::service:svc-1")).toBeUndefined();
+
+    // Filter switch supersedes in-flight loadMoreEntitiesQuery
+    const staleMore = loadMoreEntitiesQuery();
+    const freshC = ensureEntitiesQueryLoaded({ host: "node-c" });
+    await freshC;
+
+    slowPage1.resolve(makeEntityPage(1000, 50));
+    await staleMore;
+    expect(entitiesQueryCollection.toArray.map((e) => e.entity_key)).toEqual(["service:svc-999"]);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(false);
+    expect(fleetStore.entitiesQueryLoadingMore()).toBe(false);
+
+    // resetEntitiesQuery cancels in-flight query cleanly
+    const canceledD = ensureEntitiesQueryLoaded({ host: "node-d" });
+    resetEntitiesQuery();
+    slowHostD.resolve([makeEntity(77, { host: "node-d", kind: "service" })]);
+    await canceledD;
+    expect(fleetStore.entitiesQueryLoaded()).toBe(false);
+    expect(entitiesQueryCollection.toArray.length).toBe(0);
+  });
+
+  test("refreshes all loaded pages on forced same-filter refresh and deduplicates concurrent non-forced calls", async () => {
+    const pending = deferred<EntityRecord[]>();
+    let call = 0;
+    const entitiesSpy = vi.spyOn(fleetApi, "entities").mockImplementation(async (params) => {
+      call += 1;
+      if (call === 1) return pending.promise;
+      if (call === 2) return makeEntityPage(1000, 200);
+      // Forced refresh re-fetches both loaded pages
+      if ((params?.offset ?? 0) === 0) return makeEntityPage(0, ENTITIES_PAGE_SIZE);
+      return makeEntityPage(1000, 150);
+    });
+
+    const p1 = ensureEntitiesQueryLoaded({ host: "node-a" });
+    const p2 = ensureEntitiesQueryLoaded({ host: "node-a" });
+    expect(entitiesSpy).toHaveBeenCalledTimes(1);
+
+    pending.resolve(makeEntityPage(0, ENTITIES_PAGE_SIZE));
+    await Promise.all([p1, p2]);
+    expect(entitiesQueryCollection.toArray.length).toBe(1000);
+
+    await loadMoreEntitiesQuery();
+    expect(entitiesQueryCollection.toArray.length).toBe(1200);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(false);
+
+    // Forced same-filter refresh re-fetches both pages and reflects pruned rows
+    await ensureEntitiesQueryLoaded(undefined, true);
+    expect(entitiesQueryCollection.toArray.length).toBe(1150);
+    expect(entitiesSpy).toHaveBeenCalledTimes(4);
+  });
+
+  test("aborts in-flight entities query cleanly when authEpoch changes via updateSessionToken", async () => {
+    const pending = deferred<EntityRecord[]>();
+    vi.spyOn(fleetApi, "entities").mockImplementation(async () => pending.promise);
+
+    const loadPromise = ensureEntitiesQueryLoaded({ host: "node-a" });
+    updateSessionToken("rotated-token");
+
+    pending.resolve([makeEntity(42, { host: "node-a", kind: "service" })]);
+    await loadPromise;
+
+    expect(fleetStore.entitiesQueryLoaded()).toBe(false);
+    expect(fleetStore.entitiesQueryHasMore()).toBe(false);
+    expect(fleetStore.knownEntityKinds()).toEqual([]);
+    expect(entitiesQueryCollection.toArray.length).toBe(0);
   });
 });
