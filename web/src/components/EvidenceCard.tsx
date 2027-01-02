@@ -35,6 +35,22 @@ function truncateText(s: string, maxLen = 80): string {
   return s.length > maxLen ? `${s.slice(0, maxLen - 3)}...` : s;
 }
 
+function formatCompactCount(n: number): string {
+  if (!Number.isFinite(n)) return "0";
+  const abs = Math.abs(n);
+  const sign = n < 0 ? "-" : "";
+  if (abs >= 1_000_000_000) {
+    return `${sign}${Number((abs / 1_000_000_000).toFixed(1))}B`;
+  }
+  if (abs >= 1_000_000) {
+    return `${sign}${Number((abs / 1_000_000).toFixed(1))}M`;
+  }
+  if (abs >= 1_000) {
+    return `${sign}${Number((abs / 1_000).toFixed(1))}K`;
+  }
+  return String(Math.round(n));
+}
+
 function barSeverityRank(tone: MetricBar["tone"]): number {
   if (tone === "crit") return 3;
   if (tone === "warn") return 2;
@@ -87,6 +103,65 @@ export function extractDomainMetrics(
       bar = candidate;
     }
   };
+  const resolveBudgetThresh = (k: string, fallback: number): number => {
+    const v = num(k);
+    return v !== undefined && v >= 0 ? v : fallback;
+  };
+
+  // Early domain detection predicates used to prevent generic pctFields / cloud_spend collisions
+  const isTokenBurn =
+    num("tokens_total") !== undefined ||
+    num("tokens_baseline") !== undefined ||
+    num("cost_cents") !== undefined ||
+    num("cost_baseline_cents") !== undefined ||
+    num("daily_tokens_warn") !== undefined ||
+    num("daily_tokens_critical") !== undefined ||
+    num("daily_cost_warn_cents") !== undefined ||
+    num("daily_cost_critical_cents") !== undefined;
+  const isAiQuota =
+    num("http_429_count") !== undefined ||
+    num("quota_used_pct") !== undefined ||
+    bool("exhausted") !== undefined ||
+    num("warn_429_count") !== undefined ||
+    num("critical_429_count") !== undefined ||
+    num("quota_warn_pct") !== undefined ||
+    num("quota_critical_pct") !== undefined ||
+    (str("model") !== undefined &&
+      bool("health_passed") === undefined &&
+      num("percentage_used") === undefined &&
+      num("available_spare") === undefined &&
+      (str("provider") !== undefined || num("remaining_pct") !== undefined || str("reset_at") !== undefined));
+  const isCloudBudget =
+    !isAiQuota &&
+    !isTokenBurn &&
+    (num("spend_cents") !== undefined ||
+      num("budget_cents") !== undefined ||
+      num("noncurrent_gb") !== undefined ||
+      num("noncurrent_pct") !== undefined ||
+      num("noncurrent_warn_pct") !== undefined ||
+      num("noncurrent_critical_pct") !== undefined ||
+      (str("resource") !== undefined && (num("used") !== undefined || num("limit") !== undefined || num("used_pct") !== undefined)) ||
+      (num("limit") !== undefined && num("used") !== undefined && str("provider") !== undefined));
+  const isBackupStatus =
+    num("last_success_ts") !== undefined ||
+    str("last_success_at") !== undefined ||
+    num("snapshot_count") !== undefined ||
+    str("snapshot_id") !== undefined ||
+    bool("integrity_tracked") !== undefined ||
+    bool("integrity_has_result") !== undefined ||
+    bool("integrity_ok") !== undefined ||
+    num("integrity_checked_ts") !== undefined;
+  const isStoragePool =
+    !isBackupStatus &&
+    !isCloudBudget &&
+    (num("quota_bytes") !== undefined ||
+      num("free_bytes") !== undefined ||
+      num("free_warn_gib") !== undefined ||
+      num("free_critical_gib") !== undefined ||
+      bool("freshness_tracked") !== undefined ||
+      num("last_sync_ts") !== undefined ||
+      str("last_sync_at") !== undefined ||
+      (num("used_bytes") !== undefined && (num("used_pct") !== undefined || str("backend") !== undefined)));
 
   // Resource / Storage / Quota gauges
   const pctFields: Array<[string, string]> = [
@@ -99,6 +174,8 @@ export function extractDomainMetrics(
     ["wear_pct", "Battery Wear"],
   ];
   for (const [k, label] of pctFields) {
+    if (k === "quota_used_pct" && isAiQuota) continue;
+    if (k === "used_pct" && (isCloudBudget || isStoragePool)) continue;
     const v = nonNeg(k);
     if (v !== undefined) {
       if (!bar) {
@@ -426,7 +503,7 @@ export function extractDomainMetrics(
   if (!telemetryMissing && baselineCents !== undefined) {
     chips.push({ label: "Baseline", value: formatCents(baselineCents, currency) });
   }
-  if (!telemetryMissing && effSpike !== undefined) {
+  if (!telemetryMissing && !isTokenBurn && effSpike !== undefined) {
     chips.push({
       label: "Spike",
       value: formatRatioX100(effSpike),
@@ -1239,11 +1316,6 @@ export function extractDomainMetrics(
   }
 
   // CI quota headroom telemetry
-  const isAiQuota =
-    num("http_429_count") !== undefined ||
-    num("quota_used_pct") !== undefined ||
-    bool("exhausted") !== undefined ||
-    str("model") !== undefined;
   const isCiQuota =
     !isAiQuota &&
     (num("total_quota") !== undefined ||
@@ -1606,6 +1678,707 @@ export function extractDomainMetrics(
         value: vmEvalDays <= 0 ? "Expired" : `${vmEvalDays}d left`,
         tone: licTone,
       });
+    }
+  }
+
+  // Token & cost burn anomaly telemetry
+  if (isTokenBurn) {
+    matchedDomain = true;
+    const tbScope = str("scope");
+    const tbWindow = str("window");
+
+    if (!telemetryMissing) {
+      const tokensTotal = nonNeg("tokens_total");
+      const tokensBaseline = pos("tokens_baseline");
+      const costCents = nonNeg("cost_cents");
+      const costBaselineCents = pos("cost_baseline_cents");
+      const tbCurrency = str("currency") ?? "USD";
+      const tbSpikeWarn = resolveBudgetThresh("spike_warn_ratio_x100", 200);
+      const tbSpikeCrit = resolveBudgetThresh("spike_critical_ratio_x100", 400);
+      const tbTokWarn = resolveBudgetThresh("daily_tokens_warn", 50_000_000);
+      const tbTokCrit = resolveBudgetThresh("daily_tokens_critical", 150_000_000);
+      const tbCostWarn = resolveBudgetThresh("daily_cost_warn_cents", 5000);
+      const tbCostCrit = resolveBudgetThresh("daily_cost_critical_cents", 15000);
+
+      const tokRatio =
+        tokensTotal !== undefined && tokensTotal > 0 && tokensBaseline !== undefined
+          ? Math.floor((tokensTotal * 100) / tokensBaseline)
+          : 0;
+      const costRatio =
+        costCents !== undefined && costCents > 0 && costBaselineCents !== undefined
+          ? Math.floor((costCents * 100) / costBaselineCents)
+          : 0;
+      const rawTbSpike = pos("spike_ratio_x100") ?? 0;
+      const effTbSpike = Math.max(tokRatio, costRatio) > 0 ? Math.max(tokRatio, costRatio) : rawTbSpike;
+
+      if (tokensTotal !== undefined && (tokensTotal > 0 || tokensBaseline !== undefined)) {
+        const tokTone =
+          (tbTokCrit > 0 && tokensTotal >= tbTokCrit) || (tokRatio > 0 && tbSpikeCrit > 0 && tokRatio >= tbSpikeCrit)
+            ? "crit"
+            : (tbTokWarn > 0 && tokensTotal >= tbTokWarn) || (tokRatio > 0 && tbSpikeWarn > 0 && tokRatio >= tbSpikeWarn)
+              ? "warn"
+              : "normal";
+        const tokVal =
+          tokensBaseline !== undefined
+            ? `${formatCompactCount(tokensTotal)} / ${formatCompactCount(tokensBaseline)}`
+            : formatCompactCount(tokensTotal);
+        chips.push({ label: "Tokens", value: tokVal, tone: tokTone });
+      }
+      if (costCents !== undefined && (costCents > 0 || costBaselineCents !== undefined)) {
+        const costTone =
+          (tbCostCrit > 0 && costCents >= tbCostCrit) || (costRatio > 0 && tbSpikeCrit > 0 && costRatio >= tbSpikeCrit)
+            ? "crit"
+            : (tbCostWarn > 0 && costCents >= tbCostWarn) || (costRatio > 0 && tbSpikeWarn > 0 && costRatio >= tbSpikeWarn)
+              ? "warn"
+              : "normal";
+        const costVal =
+          costBaselineCents !== undefined
+            ? `${formatCents(costCents, tbCurrency)} / ${formatCents(costBaselineCents, tbCurrency)}`
+            : formatCents(costCents, tbCurrency);
+        chips.push({ label: "Cost", value: costVal, tone: costTone });
+      }
+      if (effTbSpike > 0) {
+        const spTone =
+          tbSpikeCrit > 0 && effTbSpike >= tbSpikeCrit
+            ? "crit"
+            : tbSpikeWarn > 0 && effTbSpike >= tbSpikeWarn
+              ? "warn"
+              : "normal";
+        chips.push({ label: "Spike", value: formatRatioX100(effTbSpike), tone: spTone });
+      }
+    }
+
+    if (tbScope) {
+      chips.push({ label: "Scope", value: truncateText(tbScope, 40), tone: "info" });
+    }
+    if (tbWindow) {
+      chips.push({ label: "Window", value: tbWindow });
+    }
+  }
+
+  // AI provider rate-limit (HTTP 429) & quota exhaustion telemetry
+  if (isAiQuota) {
+    matchedDomain = true;
+    const aiProvider = str("provider");
+    const aiModel = str("model");
+    const aiResetAt = str("reset_at");
+
+    if (!telemetryMissing) {
+      const aiExhausted = bool("exhausted") === true;
+      const http429 = nonNeg("http_429_count");
+      const rawQuotaUsedPct = nonNeg("quota_used_pct");
+      const rawAiRemPct = nonNeg("remaining_pct");
+      const effQuotaUsedPct =
+        rawQuotaUsedPct !== undefined
+          ? clampPct(rawQuotaUsedPct)
+          : rawAiRemPct !== undefined
+            ? 100 - clampPct(rawAiRemPct)
+            : undefined;
+      const effAiRemPct =
+        rawAiRemPct !== undefined
+          ? clampPct(rawAiRemPct)
+          : effQuotaUsedPct !== undefined
+            ? 100 - effQuotaUsedPct
+            : undefined;
+
+      const warn429 = resolveBudgetThresh("warn_429_count", 5);
+      const crit429 = resolveBudgetThresh("critical_429_count", 20);
+      const qWarn = resolveBudgetThresh("quota_warn_pct", 80);
+      const qCrit = resolveBudgetThresh("quota_critical_pct", 95);
+
+      if (aiExhausted) {
+        chips.push({ label: "Quota", value: "Exhausted", tone: "crit" });
+        if (effQuotaUsedPct === undefined) {
+          setBar({ label: "AI Quota Used", pct: 100, tone: "crit" });
+        }
+      }
+      if (effQuotaUsedPct !== undefined) {
+        const qTone: MetricBar["tone"] =
+          aiExhausted || (qCrit > 0 && effQuotaUsedPct >= qCrit)
+            ? "crit"
+            : qWarn > 0 && effQuotaUsedPct >= qWarn
+              ? "warn"
+              : "info";
+        setBar({ label: "AI Quota Used", pct: effQuotaUsedPct, tone: qTone });
+        chips.push({
+          label: "Quota Used",
+          value: `${effQuotaUsedPct}%`,
+          tone: qTone === "info" ? "normal" : qTone,
+        });
+        if (effAiRemPct !== undefined && !aiExhausted) {
+          chips.push({
+            label: "Remaining",
+            value: `${effAiRemPct}%`,
+            tone: qTone === "info" ? "ok" : qTone,
+          });
+        }
+      }
+      if (http429 !== undefined && (http429 > 0 || (effQuotaUsedPct === undefined && !aiExhausted))) {
+        const tone429 =
+          crit429 > 0 && http429 >= crit429
+            ? "crit"
+            : warn429 > 0 && http429 >= warn429
+              ? "warn"
+              : http429 === 0
+                ? "ok"
+                : "normal";
+        chips.push({ label: "HTTP 429s", value: String(http429), tone: tone429 });
+      }
+      if (aiResetAt) {
+        chips.push({ label: "Resets", value: truncateText(aiResetAt, 32) });
+      }
+    }
+
+    if (aiProvider) {
+      chips.push({ label: "Provider", value: aiProvider, tone: "info" });
+    }
+    if (aiModel) {
+      chips.push({ label: "Model", value: truncateText(aiModel, 40) });
+    }
+  }
+
+  // Cloud storage / egress / noncurrent-version budget telemetry
+  if (isCloudBudget && !isCiQuota) {
+    matchedDomain = true;
+    const cbProvider = str("provider");
+    const cbResource = str("resource");
+    const cbUnit = str("unit");
+
+    if (!telemetryMissing) {
+      const cbUsed = nonNeg("used");
+      const cbLimit = pos("limit");
+      const rawCbUsedPct = nonNeg("used_pct");
+      const effCbUsedPct =
+        rawCbUsedPct !== undefined
+          ? rawCbUsedPct
+          : cbLimit !== undefined && cbUsed !== undefined
+            ? Math.floor((cbUsed * 100) / cbLimit)
+            : undefined;
+      const cbSpendCents = nonNeg("spend_cents");
+      const cbBudgetCents = pos("budget_cents");
+      const cbCurrency = str("currency") ?? "USD";
+      const effCbSpendPct =
+        cbBudgetCents !== undefined && cbSpendCents !== undefined
+          ? Math.floor((cbSpendCents * 100) / cbBudgetCents)
+          : undefined;
+      const cbNoncurrentGb = pos("noncurrent_gb");
+      const rawNcPct = nonNeg("noncurrent_pct");
+      const effNcPct =
+        rawNcPct !== undefined
+          ? clampPct(rawNcPct)
+          : cbNoncurrentGb !== undefined && cbUsed !== undefined && cbUsed > 0
+            ? clampPct(Math.floor((cbNoncurrentGb * 100) / cbUsed))
+            : undefined;
+
+      const cbWarnPct = resolveBudgetThresh("warn_pct", 80);
+      const cbCritPct = resolveBudgetThresh("critical_pct", 95);
+      const cbSpendWarn = pos("spend_warn_cents");
+      const cbSpendCrit = pos("spend_critical_cents");
+      const ncWarnPct = resolveBudgetThresh("noncurrent_warn_pct", 30);
+      const ncCritPct = resolveBudgetThresh("noncurrent_critical_pct", 60);
+
+      if (effCbUsedPct !== undefined) {
+        const uTone: MetricBar["tone"] =
+          cbCritPct > 0 && effCbUsedPct >= cbCritPct
+            ? "crit"
+            : cbWarnPct > 0 && effCbUsedPct >= cbWarnPct
+              ? "warn"
+              : "info";
+        setBar({ label: "Cloud Budget", pct: Math.max(0, effCbUsedPct), tone: uTone });
+        chips.push({
+          label: "Used",
+          value: `${effCbUsedPct}%`,
+          tone: uTone === "info" ? "normal" : uTone,
+        });
+      }
+      if (cbUsed !== undefined && (cbLimit !== undefined || cbUsed > 0)) {
+        const usageTone =
+          effCbUsedPct !== undefined && cbCritPct > 0 && effCbUsedPct >= cbCritPct
+            ? "crit"
+            : effCbUsedPct !== undefined && cbWarnPct > 0 && effCbUsedPct >= cbWarnPct
+              ? "warn"
+              : "normal";
+        const usageVal =
+          cbLimit !== undefined
+            ? cbUnit
+              ? `${cbUsed}/${cbLimit} ${cbUnit}`
+              : `${cbUsed}/${cbLimit}`
+            : cbUnit
+              ? `${cbUsed} ${cbUnit}`
+              : String(cbUsed);
+        chips.push({ label: "Usage", value: usageVal, tone: usageTone });
+      }
+      if (cbSpendCents !== undefined && (cbSpendCents > 0 || cbBudgetCents !== undefined)) {
+        const spTone: MetricChip["tone"] =
+          (cbSpendCrit !== undefined && cbSpendCents >= cbSpendCrit) ||
+          (effCbSpendPct !== undefined && cbCritPct > 0 && effCbSpendPct >= cbCritPct)
+            ? "crit"
+            : (cbSpendWarn !== undefined && cbSpendCents >= cbSpendWarn) ||
+                (effCbSpendPct !== undefined && cbWarnPct > 0 && effCbSpendPct >= cbWarnPct)
+              ? "warn"
+              : "normal";
+        if (effCbSpendPct !== undefined) {
+          setBar({
+            label: "Cloud Spend Budget",
+            pct: Math.max(0, effCbSpendPct),
+            tone: spTone === "normal" ? "info" : spTone,
+          });
+        }
+        const spVal =
+          cbBudgetCents !== undefined
+            ? `${formatCents(cbSpendCents, cbCurrency)} / ${formatCents(cbBudgetCents, cbCurrency)}`
+            : formatCents(cbSpendCents, cbCurrency);
+        chips.push({ label: "Spend", value: spVal, tone: spTone });
+      }
+      if (effNcPct !== undefined && (effNcPct > 0 || cbNoncurrentGb !== undefined)) {
+        const ncTone: MetricBar["tone"] =
+          ncCritPct > 0 && effNcPct >= ncCritPct
+            ? "crit"
+            : ncWarnPct > 0 && effNcPct >= ncWarnPct
+              ? "warn"
+              : "info";
+        if (effNcPct > 0) {
+          setBar({ label: "Noncurrent Versions", pct: effNcPct, tone: ncTone });
+        }
+        const ncVal = cbNoncurrentGb !== undefined ? `${effNcPct}% (${cbNoncurrentGb} GB)` : `${effNcPct}%`;
+        chips.push({
+          label: "Noncurrent",
+          value: ncVal,
+          tone: ncTone === "info" ? "normal" : ncTone,
+        });
+      }
+    }
+
+    if (cbProvider) {
+      chips.push({ label: "Provider", value: cbProvider, tone: "info" });
+    }
+    if (cbResource) {
+      chips.push({ label: "Resource", value: truncateText(cbResource, 40) });
+    }
+  }
+
+  // Backup freshness & integrity verification telemetry
+  if (isBackupStatus && !isFirewallDrops) {
+    matchedDomain = true;
+    const bkBackend = str("backend");
+    const bkHealthy = bool("healthy");
+    const bkStatus = str("status")?.toLowerCase();
+    const bkLastTs = pos("last_success_ts");
+    const bkMaxAge = pos("max_age_secs") ?? 86400;
+    const bkCritAge = pos("critical_age_secs") ?? (pos("max_age_secs") !== undefined ? pos("max_age_secs")! * 2 : 172800);
+    const bkSnapCount = nonNeg("snapshot_count");
+    const bkIntTracked = bool("integrity_tracked");
+    const bkIntHasResult = bool("integrity_has_result");
+    const bkIntOk = bool("integrity_ok");
+    const bkIntTs = pos("integrity_checked_ts");
+    const bkIntMaxAge = pos("integrity_max_age_secs") ?? 0;
+    const bkIntCritAge = pos("integrity_critical_age_secs") ?? (bkIntMaxAge > 0 ? bkIntMaxAge * 2 : 0);
+    const bkErr = str("error");
+
+    if (bkBackend) {
+      chips.push({ label: "Backend", value: bkBackend, tone: "info" });
+    }
+    if (bkHealthy !== undefined || bkStatus !== undefined) {
+      const isFailed = bkHealthy === false || bkStatus === "failed" || bkStatus === "error";
+      const isMissing = !isFailed && bkStatus === "missing";
+      const isDegraded = !isFailed && !isMissing && (bkStatus === "degraded" || bkStatus === "warning");
+      chips.push({
+        label: "Health",
+        value: isFailed ? "Failed" : isMissing ? "Missing" : isDegraded ? "Degraded" : "Healthy",
+        tone: isFailed || isMissing ? "crit" : isDegraded ? "warn" : "ok",
+      });
+    }
+    if (bkLastTs !== undefined) {
+      const age = Math.max(0, nowSecs - bkLastTs);
+      const ageTone = bkCritAge > 0 && age >= bkCritAge ? "crit" : bkMaxAge > 0 && age > bkMaxAge ? "warn" : "ok";
+      chips.push({ label: "Last Success", value: age > 0 ? `${formatDuration(age)} ago` : "just now", tone: ageTone });
+    } else if (bkStatus === "missing" || num("last_success_ts") === 0) {
+      chips.push({ label: "Last Success", value: "Never", tone: "crit" });
+    }
+    if (bkSnapCount !== undefined) {
+      chips.push({ label: "Snapshots", value: String(bkSnapCount) });
+    }
+    if (bkIntTracked === true && bkIntHasResult === true) {
+      if (bkIntOk === false) {
+        chips.push({ label: "Integrity", value: "Failed", tone: "crit" });
+      } else if (bkIntOk === true) {
+        chips.push({ label: "Integrity", value: "OK", tone: "ok" });
+      }
+      if (bkIntTs !== undefined && nowSecs >= bkIntTs && bkIntMaxAge > 0) {
+        const intAge = nowSecs - bkIntTs;
+        if (intAge > bkIntMaxAge) {
+          chips.push({
+            label: "Integrity Age",
+            value: formatDuration(intAge),
+            tone: bkIntCritAge > 0 && intAge >= bkIntCritAge ? "crit" : "warn",
+          });
+        }
+      }
+    } else if (bkIntTracked === true && bkIntHasResult === false) {
+      chips.push({ label: "Integrity", value: "Unverified", tone: "warn" });
+    }
+    if (bkErr) {
+      chips.push({ label: "Error", value: truncateText(bkErr), tone: "crit" });
+    }
+  }
+
+  // Storage pool quota utilization & sync freshness telemetry
+  if (isStoragePool && !isFirewallDrops && !isDockerDiskUsage && !isJournaldUsage) {
+    matchedDomain = true;
+    const spBackend = str("backend");
+    const spHealthy = bool("healthy");
+    const spStatus = str("status")?.toLowerCase();
+    const spUsedBytes = nonNeg("used_bytes");
+    const spQuotaBytes = pos("quota_bytes");
+    const spFreeBytes = nonNeg("free_bytes");
+    const rawSpUsedPct = nonNeg("used_pct");
+    const effSpUsedPct =
+      rawSpUsedPct !== undefined
+        ? clampPct(rawSpUsedPct)
+        : spUsedBytes !== undefined && spQuotaBytes !== undefined
+          ? clampPct(Math.floor((spUsedBytes * 100) / spQuotaBytes))
+          : undefined;
+    const spWarnPct = pos("warn_pct") ?? 80;
+    const spCritPct = pos("critical_pct") ?? 92;
+    const spFreeWarnGib = nonNeg("free_warn_gib");
+    const spFreeCritGib = nonNeg("free_critical_gib");
+    const spFreshTracked = bool("freshness_tracked");
+    const spLastSyncTs = pos("last_sync_ts");
+    const spMaxAge = pos("max_age_secs") ?? 86400;
+    const spCritAge = pos("critical_age_secs") ?? spMaxAge * 2;
+
+    if (spBackend) {
+      chips.push({ label: "Backend", value: spBackend, tone: "info" });
+    }
+    const spBadStatuses = new Set(["degraded", "faulted", "offline", "unavail", "suspended", "removed", "failed", "error"]);
+    const spIsBadStatus = spStatus !== undefined && spBadStatuses.has(spStatus);
+    if (spHealthy === false || spIsBadStatus) {
+      chips.push({
+        label: "Health",
+        value: spStatus === "degraded" ? "Degraded" : "Unhealthy",
+        tone: spStatus === "degraded" ? "warn" : "crit",
+      });
+    }
+    if (effSpUsedPct !== undefined) {
+      const pctTone: MetricBar["tone"] =
+        effSpUsedPct >= spCritPct ? "crit" : effSpUsedPct >= spWarnPct ? "warn" : "info";
+      setBar({ label: "Pool Used", pct: effSpUsedPct, tone: pctTone });
+      chips.push({
+        label: "Used",
+        value: `${effSpUsedPct}%`,
+        tone: pctTone === "info" ? "normal" : pctTone,
+      });
+    }
+    if (spUsedBytes !== undefined && spQuotaBytes !== undefined) {
+      chips.push({ label: "Capacity", value: `${formatBytes(spUsedBytes)} / ${formatBytes(spQuotaBytes)}` });
+    } else if (spUsedBytes !== undefined) {
+      chips.push({ label: "Used Size", value: formatBytes(spUsedBytes) });
+    } else if (spQuotaBytes !== undefined) {
+      chips.push({ label: "Quota", value: formatBytes(spQuotaBytes) });
+    }
+    if (spFreeBytes !== undefined) {
+      const freeGibVal = Math.floor(spFreeBytes / 1_073_741_824);
+      const freeTone =
+        spFreeCritGib !== undefined && freeGibVal <= spFreeCritGib
+          ? "crit"
+          : spFreeWarnGib !== undefined && freeGibVal <= spFreeWarnGib
+            ? "warn"
+            : "normal";
+      chips.push({ label: "Free", value: formatBytes(spFreeBytes), tone: freeTone });
+    }
+    if (spFreshTracked === true) {
+      if (spLastSyncTs !== undefined) {
+        const age = Math.max(0, nowSecs - spLastSyncTs);
+        const syncTone = spCritAge > 0 && age >= spCritAge ? "crit" : spMaxAge > 0 && age > spMaxAge ? "warn" : "ok";
+        chips.push({ label: "Last Sync", value: age > 0 ? `${formatDuration(age)} ago` : "just now", tone: syncTone });
+      } else {
+        chips.push({ label: "Last Sync", value: "Never", tone: "crit" });
+      }
+    }
+  }
+
+  // SQLite database & WAL state-bloat telemetry
+  const isSqliteState =
+    !isPostgresHealth &&
+    (bool("wal_exists") !== undefined ||
+      num("wal_size_bytes") !== undefined ||
+      num("wal_size_mb") !== undefined ||
+      bool("shm_exists") !== undefined ||
+      num("db_warn_mb") !== undefined ||
+      num("db_critical_mb") !== undefined ||
+      num("wal_warn_mb") !== undefined ||
+      num("wal_critical_mb") !== undefined ||
+      num("db_size_mb") !== undefined ||
+      num("db_size_bytes") !== undefined);
+
+  if (isSqliteState) {
+    matchedDomain = true;
+    const sqExists = bool("exists");
+    const sqErr = str("error");
+    const sqDbBytesRaw = nonNeg("db_size_bytes");
+    const sqDbMbRaw = nonNeg("db_size_mb");
+    const sqDbBytes =
+      sqDbBytesRaw !== undefined && sqDbBytesRaw > 0
+        ? sqDbBytesRaw
+        : sqDbMbRaw !== undefined
+          ? sqDbMbRaw * 1_048_576
+          : sqDbBytesRaw;
+    const sqWalExists = bool("wal_exists");
+    const sqWalBytesRaw = nonNeg("wal_size_bytes");
+    const sqWalMbRaw = nonNeg("wal_size_mb");
+    const sqWalBytes =
+      sqWalBytesRaw !== undefined && sqWalBytesRaw > 0
+        ? sqWalBytesRaw
+        : sqWalMbRaw !== undefined
+          ? sqWalMbRaw * 1_048_576
+          : sqWalBytesRaw;
+    const dbWarnBytes = (pos("db_warn_mb") ?? 512) * 1_048_576;
+    const dbCritBytes = (pos("db_critical_mb") ?? 2048) * 1_048_576;
+    const walWarnBytes = (pos("wal_warn_mb") ?? 64) * 1_048_576;
+    const walCritBytes = (pos("wal_critical_mb") ?? 256) * 1_048_576;
+
+    if (sqExists === false) {
+      chips.push({ label: "DB File", value: "Missing", tone: bool("optional") === true ? "normal" : "warn" });
+    }
+    if (sqErr) {
+      chips.push({ label: "Error", value: truncateText(sqErr), tone: "warn" });
+    }
+    if (sqExists !== false && sqDbBytes !== undefined) {
+      const dbTone = sqDbBytes >= dbCritBytes ? "crit" : sqDbBytes >= dbWarnBytes ? "warn" : "normal";
+      chips.push({ label: "DB Size", value: formatBytes(sqDbBytes), tone: dbTone });
+    }
+    if (sqExists !== false && (sqWalExists === true || (sqWalBytes !== undefined && sqWalBytes > 0))) {
+      const walSize = sqWalBytes ?? 0;
+      const walTone = walSize >= walCritBytes ? "crit" : walSize >= walWarnBytes ? "warn" : "normal";
+      chips.push({ label: "WAL Size", value: formatBytes(walSize), tone: walTone });
+    }
+    if (sqExists !== false && sqWalExists !== undefined) {
+      const walSize = sqWalBytes ?? 0;
+      const walStateTone = sqWalExists
+        ? walSize >= walCritBytes
+          ? "crit"
+          : walSize >= walWarnBytes
+            ? "warn"
+            : "info"
+        : "ok";
+      chips.push({ label: "WAL", value: sqWalExists ? "Present" : "Absent", tone: walStateTone });
+    }
+  }
+
+  // State/temp directory entry & size bloat telemetry
+  const isStateDir =
+    num("entry_count") !== undefined ||
+    num("stale_entry_count") !== undefined ||
+    num("scanned_entries") !== undefined ||
+    num("entries_warn") !== undefined ||
+    num("entries_critical") !== undefined ||
+    num("stale_entries_warn") !== undefined ||
+    num("stale_entries_critical") !== undefined;
+
+  if (isStateDir) {
+    matchedDomain = true;
+    const sdExists = bool("exists");
+    const sdErr = str("error");
+    const sdEntries = nonNeg("entry_count");
+    const sdStale = nonNeg("stale_entry_count");
+    const sdBytesRaw = nonNeg("total_bytes");
+    const sdMbRaw = nonNeg("total_mb");
+    const sdBytes =
+      sdBytesRaw !== undefined && sdBytesRaw > 0
+        ? sdBytesRaw
+        : sdMbRaw !== undefined && sdMbRaw > 0
+          ? sdMbRaw * 1_048_576
+          : sdBytesRaw;
+    const sdTruncated = bool("truncated") === true;
+    const entriesWarn = pos("entries_warn") ?? 500;
+    const entriesCrit = pos("entries_critical") ?? 2000;
+    const sizeWarnBytes = pos("size_warn_mb") !== undefined ? pos("size_warn_mb")! * 1_048_576 : 0;
+    const sizeCritBytes = pos("size_critical_mb") !== undefined ? pos("size_critical_mb")! * 1_048_576 : 0;
+    const staleWarn = pos("stale_entries_warn") ?? 0;
+    const staleCrit = pos("stale_entries_critical") ?? 0;
+
+    if (sdExists === false) {
+      chips.push({ label: "Directory", value: "Missing", tone: bool("optional") === true ? "normal" : "warn" });
+    }
+    if (sdErr) {
+      chips.push({ label: "Error", value: truncateText(sdErr), tone: "warn" });
+    }
+    if (sdExists !== false && sdEntries !== undefined) {
+      const eTone = sdEntries >= entriesCrit ? "crit" : sdEntries >= entriesWarn ? "warn" : "normal";
+      chips.push({ label: "Entries", value: String(sdEntries), tone: eTone });
+    }
+    if (sdExists !== false && sdStale !== undefined && sdStale > 0) {
+      const stTone =
+        staleCrit > 0 && sdStale >= staleCrit ? "crit" : staleWarn > 0 && sdStale >= staleWarn ? "warn" : "normal";
+      chips.push({ label: "Stale Entries", value: String(sdStale), tone: stTone });
+    }
+    if (sdExists !== false && sdBytes !== undefined && (sdBytes > 0 || sizeWarnBytes > 0 || sizeCritBytes > 0)) {
+      const szTone =
+        sizeCritBytes > 0 && sdBytes >= sizeCritBytes
+          ? "crit"
+          : sizeWarnBytes > 0 && sdBytes >= sizeWarnBytes
+            ? "warn"
+            : "normal";
+      chips.push({ label: "Dir Size", value: formatBytes(sdBytes), tone: szTone });
+    }
+    if (sdTruncated) {
+      chips.push({ label: "Scan", value: "Truncated", tone: "warn" });
+    }
+  }
+
+  // Vault / secret-agent / rendered template delivery telemetry
+  const isSecretDelivery =
+    bool("vault_checked") !== undefined ||
+    bool("vault_sealed") !== undefined ||
+    bool("vault_reachable") !== undefined ||
+    bool("agent_checked") !== undefined ||
+    bool("agent_active") !== undefined ||
+    num("templates_checked") !== undefined ||
+    num("templates_stale") !== undefined ||
+    num("templates_missing") !== undefined ||
+    num("templates_empty") !== undefined;
+
+  if (isSecretDelivery) {
+    matchedDomain = true;
+    const sdVaultChecked = bool("vault_checked");
+    const sdVaultReachable = bool("vault_reachable");
+    const sdVaultInit = bool("vault_initialized");
+    const sdVaultSealed = bool("vault_sealed");
+    const sdVaultStandby = bool("vault_standby");
+    const sdVaultAllowStandby = bool("vault_allow_standby");
+    const sdVaultErr = str("vault_error");
+    const sdAgentChecked = bool("agent_checked");
+    const sdAgentActive = bool("agent_active");
+    const sdAgentUnit = str("agent_unit");
+    const sdAgentState = str("agent_state");
+    const sdAgentErr = str("agent_error");
+    const tplChecked = nonNeg("templates_checked");
+    const tplStale = nonNeg("templates_stale");
+    const tplMissing = nonNeg("templates_missing");
+    const tplEmpty = nonNeg("templates_empty");
+    const sdTopErr = str("error");
+
+    if (sdVaultChecked === true) {
+      if (sdVaultReachable === false || sdVaultErr) {
+        chips.push({ label: "Vault", value: "Unreachable", tone: "crit" });
+        if (sdVaultErr) {
+          chips.push({ label: "Vault Error", value: truncateText(sdVaultErr), tone: "crit" });
+        }
+      } else if (sdVaultInit === false) {
+        chips.push({ label: "Vault", value: "Uninitialized", tone: "crit" });
+      } else if (sdVaultSealed === true) {
+        chips.push({ label: "Vault", value: "Sealed", tone: "crit" });
+      } else if (sdVaultStandby === true && sdVaultAllowStandby === false) {
+        chips.push({ label: "Vault", value: "Standby", tone: "warn" });
+      } else {
+        chips.push({ label: "Vault", value: sdVaultStandby === true ? "Standby" : "Unsealed", tone: "ok" });
+      }
+    }
+    if (sdAgentChecked === true) {
+      const agentOk = sdAgentActive !== false && !sdAgentErr;
+      const agentVal = agentOk
+        ? sdAgentUnit
+          ? `Active (${truncateText(sdAgentUnit, 28)})`
+          : "Active"
+        : sdAgentState
+          ? sdAgentUnit
+            ? `${sdAgentState} (${truncateText(sdAgentUnit, 24)})`
+            : sdAgentState
+          : sdAgentUnit
+            ? `Inactive (${truncateText(sdAgentUnit, 28)})`
+            : "Inactive";
+      chips.push({ label: "Secret Agent", value: agentVal, tone: agentOk ? "ok" : "crit" });
+      if (sdAgentErr) {
+        chips.push({ label: "Agent Error", value: truncateText(sdAgentErr), tone: "crit" });
+      }
+    }
+    if (tplMissing !== undefined && tplMissing > 0) {
+      chips.push({ label: "Templates Missing", value: String(tplMissing), tone: "crit" });
+    }
+    if (tplEmpty !== undefined && tplEmpty > 0) {
+      chips.push({ label: "Templates Empty", value: String(tplEmpty), tone: "crit" });
+    }
+    if (tplStale !== undefined && tplStale > 0) {
+      chips.push({ label: "Templates Stale", value: String(tplStale), tone: "warn" });
+    }
+    if (
+      tplChecked !== undefined &&
+      tplChecked > 0 &&
+      (tplMissing ?? 0) === 0 &&
+      (tplEmpty ?? 0) === 0 &&
+      (tplStale ?? 0) === 0
+    ) {
+      chips.push({ label: "Templates", value: `${tplChecked}/${tplChecked} fresh`, tone: "ok" });
+    }
+    if (sdTopErr) {
+      chips.push({ label: "Error", value: truncateText(sdTopErr), tone: "crit" });
+    }
+  }
+
+  // Cloudflared connector HA edge connection & post-quantum QUIC probe telemetry
+  const isCloudflaredProbe =
+    num("ha_connections") !== undefined ||
+    num("min_ha_connections") !== undefined ||
+    bool("metrics_reachable") !== undefined ||
+    bool("quic_active") !== undefined ||
+    bool("require_quic") !== undefined ||
+    bool("post_quantum_active") !== undefined ||
+    str("post_quantum_status") !== undefined;
+
+  if (isCloudflaredProbe) {
+    matchedDomain = true;
+    const cfReachable = bool("metrics_reachable");
+    const cfErr = str("error");
+    const cfHa = nonNeg("ha_connections");
+    const cfMinHa = pos("min_ha_connections") ?? 4;
+    const cfCritHa = nonNeg("critical_ha_connections") ?? 1;
+    const cfProtocol = str("protocol");
+    const cfQuicActive = bool("quic_active");
+    const cfReqQuic = bool("require_quic");
+    const cfPqActive = bool("post_quantum_active");
+    const cfPqStatus = str("post_quantum_status");
+    const cfReqPq = bool("require_post_quantum");
+    const cfEdges = Array.isArray(data.edge_locations)
+      ? data.edge_locations.filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+      : [];
+
+    if (cfReachable === false || cfErr) {
+      chips.push({ label: "Metrics", value: "Unreachable", tone: "crit" });
+      if (cfErr) {
+        chips.push({ label: "Error", value: truncateText(cfErr), tone: "crit" });
+      }
+    } else {
+      if (cfHa !== undefined) {
+        const haTone = cfHa < cfCritHa ? "crit" : cfHa < cfMinHa ? "warn" : "ok";
+        chips.push({ label: "HA Connections", value: `${cfHa}/${cfMinHa}`, tone: haTone });
+      }
+      if (cfProtocol) {
+        const protoTone = cfReqQuic === true && cfQuicActive === false ? "warn" : "info";
+        chips.push({ label: "Protocol", value: cfProtocol, tone: protoTone });
+      }
+      if (cfReqQuic === true && cfQuicActive !== undefined) {
+        chips.push({
+          label: "QUIC",
+          value: cfQuicActive ? "Active" : "Inactive",
+          tone: cfQuicActive ? "ok" : "warn",
+        });
+      }
+      if (cfReqPq === true && (cfPqActive !== undefined || cfPqStatus !== undefined)) {
+        const pqVal =
+          cfPqActive === true
+            ? "Active"
+            : cfPqStatus && cfPqStatus.toLowerCase() !== "unknown"
+              ? cfPqStatus
+              : "Inactive";
+        chips.push({
+          label: "Post-Quantum",
+          value: pqVal,
+          tone: cfPqActive === true ? "ok" : "warn",
+        });
+      }
+      if (cfEdges.length > 0) {
+        chips.push({ label: "Edges", value: truncateText(cfEdges.join(", "), 40) });
+      }
     }
   }
 
