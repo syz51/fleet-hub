@@ -157,6 +157,7 @@ priv struct HealthResponse {
     entities_count: u64,
     active_anomalies: u64,
     critical_anomalies: u64,
+    stale_grace_secs: i64 = 30,
 }
 
 @derive(std.Json)
@@ -610,6 +611,7 @@ priv fn dispatch_request_with_event(
         let stats = get_store_stats(mut store) catch {
             e => return (http.Response.error_json(500, "store_error", e.message), .None),
         }
+        let stale_grace_secs = fleet_core.clamp_stale_grace_secs(cfg.thresholds.stale_grace_secs)
         return (http.Response.json(200, HealthResponse {
             ok: true,
             version: fleet_core.version(),
@@ -617,6 +619,7 @@ priv fn dispatch_request_with_event(
             entities_count: stats.entities_count,
             active_anomalies: stats.active_anomalies,
             critical_anomalies: stats.critical_anomalies,
+            stale_grace_secs,
         }), .None)
     }
 
