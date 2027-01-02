@@ -226,6 +226,8 @@ export interface InspectorTarget {
 const [inspectorTarget, setInspectorTarget] = createSignal<InspectorTarget | null>(null);
 
 export const CLOCK_TICK_MS = 5_000;
+export const DEFAULT_STALE_GRACE_SECS = 30;
+export const MAX_STALE_GRACE_SECS = 86_400;
 export const OPEN_ANOMALIES_LIMIT = 1000;
 export const ENTITIES_PAGE_SIZE = 1000;
 export const ENTITIES_MAX_CLIENT_ROWS = 5000;
@@ -321,13 +323,36 @@ function countLoadedActiveAnomalies(): number {
   return count;
 }
 
+export function resolveStaleGraceSecs(
+  healthValue: Pick<HealthResponse, "stale_grace_secs"> | null | undefined,
+): number {
+  const raw = healthValue?.stale_grace_secs;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return DEFAULT_STALE_GRACE_SECS;
+  }
+  if (raw < 0) return 0;
+  if (raw > MAX_STALE_GRACE_SECS) return MAX_STALE_GRACE_SECS;
+  return Math.trunc(raw);
+}
+
+const staleGraceSecs = (): number => resolveStaleGraceSecs(health());
+
+export function isSourceStale(
+  source: Pick<SourceRecord, "expected_interval_secs" | "last_seen_at">,
+  nowSecs: number,
+  graceSecs = DEFAULT_STALE_GRACE_SECS,
+): boolean {
+  return nowSecs - source.last_seen_at > source.expected_interval_secs + graceSecs;
+}
+
 export function computeStaleSourceKey(
   sources: readonly SourceKeyedRecord[],
   nowSecs: number,
+  graceSecs = DEFAULT_STALE_GRACE_SECS,
 ): string {
   const stale: string[] = [];
   for (const s of sources) {
-    if (nowSecs - s.last_seen_at > s.expected_interval_secs + 30) {
+    if (isSourceStale(s, nowSecs, graceSecs)) {
       stale.push(s._pk);
     }
   }
@@ -918,6 +943,9 @@ export function initFleetStore(): void {
           entities_count: ev.entities_count,
           active_anomalies: ev.active_anomalies,
           critical_anomalies: ev.critical_anomalies,
+          ...(prev?.stale_grace_secs !== undefined
+            ? { stale_grace_secs: prev.stale_grace_secs }
+            : {}),
         });
         return;
       }
@@ -1026,6 +1054,7 @@ export function disposeFleetStore(): void {
 
 export const fleetStore = {
   health,
+  staleGraceSecs,
   streamMode,
   lastSyncAt,
   lastEventSeq,
